@@ -28,14 +28,15 @@ export function browserHandler({assets,events},handle) {
   const root=resolve(assets);
   return async(req,res)=>{
     const path=req.url?.split('?')[0];
-    if(path!=='/'&&!path?.startsWith('/assets/')&&!path?.startsWith('/web/'))return false;
+    const workbench=path==='/workbench'||path==='/workbench/';
+    if(path!=='/'&&!workbench&&!path?.startsWith('/assets/')&&!path?.startsWith('/web/'))return false;
     const host=req.headers.host,port=req.socket.localPort;
     if(![`127.0.0.1:${port}`,`localhost:${port}`].includes(host)){json(res,403,{error:'unauthorized'});return true;}
     res.setHeader('X-Content-Type-Options','nosniff');
     res.setHeader('Referrer-Policy','no-referrer');
     res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
-    if(req.method==='GET'&&(path==='/'||path.startsWith('/assets/'))){
-      const file=path==='/'?resolve(root,'index.html'):resolve(root,'.'+path);
+    if(req.method==='GET'&&(path==='/'||workbench||path.startsWith('/assets/'))){
+      const file=resolve(root,workbench?'workbench.html':path==='/'?'index.html':'.'+path);
       if(!file.startsWith(root+sep)||!/^\/[\w./-]*$/.test(path)||path.split('/').includes('..')){json(res,404,{error:'not_found'});return true;}
       try{const data=await readFile(file);res.writeHead(200,{'Content-Type':types[extname(file)]||'application/octet-stream'});res.end(data);}
       catch{json(res,404,{error:'web_assets_unavailable'});}
@@ -46,11 +47,13 @@ export function browserHandler({assets,events},handle) {
       ||!/^application\/json(?:;|$)/i.test(req.headers['content-type']||'')){
       json(res,403,{error:'unauthorized'});return true;
     }
+    // Browsers share cookies across ports. Each local Bot needs its own session.
+    const cookiePrefix=`opennova_web_${port}=`;
     if(path==='/web/session'){
-      res.setHeader('Set-Cookie',`opennova_web=${cookie}; HttpOnly; SameSite=Strict; Path=/web/`);
+      res.setHeader('Set-Cookie',`${cookiePrefix}${cookie}; HttpOnly; SameSite=Strict; Path=/web/`);
       json(res,200,{csrf});return true;
     }
-    const supplied=req.headers.cookie?.split(';').map(s=>s.trim()).find(s=>s.startsWith('opennova_web='))?.slice(13);
+    const supplied=req.headers.cookie?.split(';').map(s=>s.trim()).find(s=>s.startsWith(cookiePrefix))?.slice(cookiePrefix.length);
     if(!equal(supplied,cookie)){json(res,401,{error:'web_session_expired'});return true;}
     if(!equal(req.headers['x-opennova-csrf'],csrf)){json(res,403,{error:'unauthorized'});return true;}
     const name=path.slice('/web/api/'.length);

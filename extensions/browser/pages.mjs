@@ -1,5 +1,5 @@
 import {readDOM} from './dom.mjs';
-import {isChatPage} from './windows.mjs';
+import {isChatPage,isWorkbenchPage} from './windows.mjs';
 const same=(a,b)=>a&&b&&a.bindingId===b.bindingId&&a.tabId===b.tabId&&a.documentId===b.documentId&&a.revision===b.revision;
 export function createPageAdapter({chrome,windows,publish}){
  let queue=Promise.resolve(),navigation=null;
@@ -10,6 +10,7 @@ export function createPageAdapter({chrome,windows,publish}){
  async function refresh({activate=false,advanceRevision=false}={}){
   const binding=await windows.binding();if(!binding.workTabId)return save({page:null,selection:null});
   let tab,frame;try{tab=await chrome.tabs.get(binding.workTabId);frame=await chrome.webNavigation.getFrame({tabId:tab.id,frameId:0});}catch{return save({page:null,selection:null});}
+  if(isWorkbenchPage(tab.url,binding.chatUrl)||isWorkbenchPage(tab.pendingUrl,binding.chatUrl))return save({page:null,selection:null});
   const nav=navigation?.bindingId===binding.bindingId&&navigation.tabId===tab.id?navigation:null;
   if(!frame||nav?.loading)return save({page:null,selection:null});
   const previous=await load(),p=previous.page,documentId=frame.documentId;
@@ -104,10 +105,11 @@ export function createPageAdapter({chrome,windows,publish}){
    if(command.method==='read')return serial(()=>{check();return read(command.page);});
    if(command.method==='open'){
     const url=new URL(command.args.url);if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw Error('invalid_url');
-    const b=await windows.binding();if(isChatPage(url.href,b.chatUrl||base+'/'))throw Error('chat_page_cannot_be_work_page');
+    const b=await windows.binding(),chatUrl=b.chatUrl||base+'/';if(isChatPage(url.href,chatUrl)||isWorkbenchPage(url.href,chatUrl))throw Error('chat_page_cannot_be_work_page');
     const existing=b.workTabId?await chrome.tabs.get(b.workTabId).catch(()=>null):null;
     if(!existing||existing.windowId!==b.workWindowId)await windows.ensureWindows({chatUrl:base+'/'});
-    const bound=await windows.binding();if(command.page){const current=(await load()).page;if(!same(command.page,current))throw Error('stale_page');}
+    if(command.page){const current=(await load()).page;if(!same(command.page,current))throw Error('stale_page');}
+    const bound=await windows.navigationBinding();
     navigation={bindingId:bound.bindingId,tabId:bound.workTabId,loading:true,error:false};await serial(()=>save({page:null,selection:null},true));check();
     const opened=await chrome.tabs.update(bound.workTabId,{url:url.href,active:true});
     // An active tab can still be behind another app. Foreground only explicit

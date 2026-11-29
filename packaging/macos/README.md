@@ -18,3 +18,9 @@ The application is assembled under `output/macos/stage/OpenNova.app`; distributa
 All runtime writes belong in `~/Library/Application Support/OpenNova/`. `OPENNOVA_APP_DATA` and both port variables can be overridden for isolated tests. The controller defaults to text mode, never starts authorization automatically, and only stops the Bot process it started. Configured secrets are stored in private files and are not sent over its UI event stream.
 
 Use the included Chinese installation guide for first launch, Chrome extension pairing and optional service configuration. The package does not include a Chrome browser, personal project assets, account tokens, or local TTS model weights.
+
+## Native workbench candidate
+
+Run `python3.11 scripts/macos/build.py --candidate` with the same build prerequisites. The signed app is written to `output/macos/workbench-candidate/stage/OpenNova.app`. To use it alongside the installed edition, place it in a different folder, such as `~/Applications/OpenNova 候选版/`, and double-click it in Finder.
+
+The candidate opens two AppKit windows containing the workbench and chat in WebKit. Its bundle identifier is `local.opennova.workbench-candidate`. The Bot, workspace, account and logs live under `~/Library/Application Support/OpenNova Workbench Candidate/`, with local ports 19760 and 19761. The app starts in text mode. Use **OpenNova → 设置与诊断… → 登录 ChatGPT** for the first account authorization. **窗口 → 显示工作台** and **窗口 → 显示对话** bring either window back.

@@ -32,7 +32,7 @@ export function TeamOverview({overview,onSelect,onOwner,onFilter,owner='all'}){
   </section>;
 }
 
-export function TeamWatch({api,watch,disabled,onRefresh,onSelect,owner='all'}){
+export function TeamWatch({api,watch,disabled,onRefresh,onSelect,owner='all',initiallyOpen=false}){
   const [draft,setDraft]=useState(()=>watchPolicyDraft(watch?.policy)),[pending,setPending]=useState(''),[error,setError]=useState(''),[notice,setNotice]=useState('');
   const [pageLimit,setPageLimit]=useState(0),[page,setPage]=useState(null),[loading,setLoading]=useState(false);
   const submission=useRef(null),revision=watch?.policy?.revision;
@@ -60,7 +60,7 @@ export function TeamWatch({api,watch,disabled,onRefresh,onSelect,owner='all'}){
     finally{setPending('');}
   }
   const change=(key,value)=>setDraft(current=>({...current,[key]:value}));
-  return <details className="team-watch"><summary>总管值守 · {watch.policy.enabled?'已开启':'已关闭'}{watch.unacknowledged>0?` · ${watch.unacknowledged} 条待知晓`:''}</summary>
+  return <details className="team-watch" open={initiallyOpen||undefined}><summary>总管值守 · {watch.policy.enabled?'已开启':'已关闭'}{watch.unacknowledged>0?` · ${watch.unacknowledged} 条待知晓`:''}</summary>
     <p className="subtle">提醒即将到期、逾期、等待较久或一段时间没有进展的任务。长期无进度只会提醒，由你决定是否接续或关闭。</p>
     {watch.problem&&<p className="error" role="alert">值守检查暂时不可用，请检查服务日志。任务记录仍可查看。</p>}
     {error&&<p className="error" role="alert">{error}</p>}{notice&&<p className="task-intro" role="status">{notice}</p>}

@@ -1,6 +1,9 @@
 export function isChatPage(url,chatUrl){
  try{const a=new URL(url),b=new URL(chatUrl);return a.origin===b.origin&&a.pathname===b.pathname;}catch{return false;}
 }
+export function isWorkbenchPage(url,chatUrl){
+ try{const a=new URL(url);return a.origin===new URL(chatUrl).origin&&['/workbench','/workbench/'].includes(a.pathname);}catch{return false;}
+}
 export function layout(area){
  const {left,top,width,height}=area,gap=12;
  if(width<1000){const h=Math.floor((height-gap)/2);return {work:{left,top,width,height:h},chat:{left,top:top+h+gap,width,height:height-h-gap}};}
@@ -27,8 +30,32 @@ export function createWindowManager(chrome){
   const chatUrl=options.chatUrl,u=new URL(chatUrl);if(u.origin!==`http://127.0.0.1:${u.port}`||u.username||u.password)throw Error('invalid_chat_url');
   let b=await get();const displays=await chrome.system.display.getInfo(),area=options.bounds||(displays.find(d=>d.isPrimary)||displays[0]).workArea;
   const bounds=layout(area);let workCreated=false,chatCreated=false;
-  if(!await isWorkValid(b)&&Number.isInteger(b.workWindowId))b=await repair(b);
-  if(!await isWorkValid(b)){workCreated=true;creatingWork=true;const w=await chrome.windows.create({url:'about:blank',type:'normal',focused:false,...bounds.work});b={...b,bindingId:crypto.randomUUID(),workWindowId:w.id,workTabId:w.tabs[0].id};}
+  if(Number.isInteger(b.workWindowId)&&!await isWorkValid(b))b=await repair(b);
+  const taskId=options.taskId;
+  if(taskId!==undefined&&(!options.workbench||typeof taskId!=='string'||!/^[\w-]{1,128}$/.test(taskId)))throw Error('invalid_task_id');
+  const workbenchUrl=new URL(taskId?'/workbench#/tasks/all/'+taskId:'/workbench',chatUrl).href;
+  const isWorkbench=tab=>isWorkbenchPage(tab.pendingUrl||tab.url,chatUrl);
+  let target;
+  if(options.workbench){
+   const normal=await chrome.windows.getAll({populate:true,windowTypes:['normal']});
+   const tabs=normal.filter(w=>w.type==='normal').flatMap(w=>w.tabs||[]);
+   target=tabs.find(t=>t.windowId===b.workWindowId&&isWorkbench(t))||tabs.find(isWorkbench);
+  }
+  if(target){
+   if(taskId&&(target.pendingUrl||target.url)!==workbenchUrl)await chrome.tabs.update(target.id,{url:workbenchUrl,active:true});
+   else if(!target.active)await chrome.tabs.update(target.id,{active:true});
+   if(target.id!==b.workTabId)b={...b,bindingId:crypto.randomUUID(),workWindowId:target.windowId,workTabId:target.id};
+  }else if(!await isWorkValid(b)){
+   workCreated=true;creatingWork=true;
+   const w=await chrome.windows.create({url:options.workbench?workbenchUrl:'about:blank',type:'normal',focused:false,...bounds.work});
+   b={...b,bindingId:crypto.randomUUID(),workWindowId:w.id,workTabId:w.tabs[0].id};
+  }else if(options.workbench){
+   const current=await chrome.tabs.get(b.workTabId);
+   target=(current.pendingUrl||current.url)==='about:blank'
+    ?await chrome.tabs.update(current.id,{url:workbenchUrl,active:true})
+    :await chrome.tabs.create({windowId:b.workWindowId,url:workbenchUrl,active:true});
+   b={...b,bindingId:crypto.randomUUID(),workTabId:target.id};
+  }
   const matches=w=>w?.type==='popup'&&w.id!==b.workWindowId&&w.tabs?.some(t=>t.url===chatUrl||t.pendingUrl===chatUrl);
   let chat;try{chat=await chrome.windows.get(b.chatWindowId,{populate:true});}catch{}
   // An extension reload may clear session IDs while its dedicated popup survives.
@@ -54,11 +81,17 @@ export function createWindowManager(chrome){
    }
   }
   b.chatUrl=chatUrl;await save(b);
-  if(options.activate){for(const id of [b.workWindowId,b.chatWindowId]){const w=await chrome.windows.get(id);await chrome.windows.update(id,{focused:true,...(w.state==='minimized'?{state:'normal'}:{})});}}
-  return {workWindowId:b.workWindowId,workTabId:b.workTabId,chatWindowId:b.chatWindowId};
+  if(options.activate){for(const id of (options.workbench?[b.chatWindowId,b.workWindowId]:[b.workWindowId,b.chatWindowId])){const w=await chrome.windows.get(id);await chrome.windows.update(id,{focused:true,...(w.state==='minimized'?{state:'normal'}:{})});}}
+  return {workWindowId:b.workWindowId,workTabId:b.workTabId,chatWindowId:b.chatWindowId,...(options.workbench?{workbench:true}:{}),...(taskId?{taskId}:{})};
  }
  async function bind(tab){const b=await get();if(tab.windowId===b.chatWindowId||isChatPage(tab.url,b.chatUrl))throw Error('chat_page_cannot_be_work_page');if(!/^https?:\/\//.test(tab.url||''))throw Error('unsupported_page');return save({...b,bindingId:crypto.randomUUID(),workWindowId:tab.windowId,workTabId:tab.id});}
  return {binding:get,bind:tab=>serial(()=>bind(tab)),
+  navigationBinding(){return serial(async()=>{
+   const b=await get(),tab=await chrome.tabs.get(b.workTabId);
+   if(!isWorkbenchPage(tab.pendingUrl||tab.url,b.chatUrl))return b;
+   const next=await chrome.tabs.create({windowId:b.workWindowId,url:'about:blank',active:false});
+   return save({...b,bindingId:crypto.randomUUID(),workTabId:next.id});
+  });},
   showChat({chatUrl},check=()=>{}){return serial(async()=>{
    const url=new URL(chatUrl);
    if(url.protocol!=='http:'||url.hostname!=='127.0.0.1'||!url.port||url.pathname!=='/'||url.search||url.hash||url.username||url.password)throw Error('invalid_chat_url');
@@ -85,11 +118,12 @@ export function createWindowManager(chrome){
    const b=await get();
    if(!page||b.bindingId!==page.bindingId||b.workTabId!==page.tabId)throw Error('context_changed');
    const tab=await chrome.tabs.get(b.workTabId),frame=await chrome.webNavigation.getFrame({tabId:tab.id,frameId:0});
-   if(tab.windowId===b.chatWindowId||isChatPage(tab.url,b.chatUrl))throw Error('chat_page_cannot_be_work_page');
+   const internal=url=>isChatPage(url,b.chatUrl)||isWorkbenchPage(url,b.chatUrl);
+   if(tab.windowId===b.chatWindowId||internal(tab.url)||internal(tab.pendingUrl))throw Error('chat_page_cannot_be_work_page');
    if(tab.windowId!==b.workWindowId||tab.url!==page.url||frame?.documentId!==page.documentId)throw Error('context_changed');
    if(scope==='window'){
     const w=await chrome.windows.get(b.workWindowId,{populate:true});
-    if(w.tabs?.some(t=>isChatPage(t.url,b.chatUrl)||isChatPage(t.pendingUrl,b.chatUrl)))throw Error('chat_page_cannot_be_work_page');
+    if(w.tabs?.some(t=>internal(t.url)||internal(t.pendingUrl)))throw Error('chat_page_cannot_be_work_page');
    }
    check();
    if(scope==='window')await chrome.windows.remove(b.workWindowId);

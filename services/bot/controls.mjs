@@ -110,9 +110,10 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
       return receipt;
     }
     if(path==='/desktop-open'){
-      if(Object.keys(body).length)throw Error('invalid_desktop_request');
+      if(Object.keys(body).some(key=>key!=='taskId')||(Object.hasOwn(body,'taskId')&&
+        !(typeof body.taskId==='string'&&/^[\w-]{1,128}$/.test(body.taskId))))throw Error('invalid_desktop_request');
       if(!desktopOpen)throw Error('browser_not_enabled');
-      return desktopOpen();
+      return desktopOpen(body);
     }
     if(path==='/health')return health();
     if(path==='/stream-snapshot'){

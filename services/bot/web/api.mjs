@@ -82,6 +82,7 @@ Object.assign(labels,{
   project_required:'请先选择要使用的项目。',
   project_archived:'这个项目已归档，请恢复项目或选择其他项目后再操作。',
   invalid_project_directory:'项目目录不存在或无法使用，请选择已有目录，也可以留空。',
+  invalid_project_scene:'请选择医美影像或自媒体场景。',
   project_directory_unavailable:'项目目录暂时不可用，请在项目概览修正目录；原项目和后台任务记录仍保留。',
 });
 export function errorText(error){

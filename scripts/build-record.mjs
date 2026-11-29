@@ -31,6 +31,7 @@ export const BUILD_ARTIFACTS=[
   'engine/harness/packages/llm/llm/lib/index.js','engine/bot/ds-bot/client.js',
   'engine/siwc/packages/local/dist/index.js','engine/siwc/packages/local/dist/items.js',
   'output/bot/web/index.html','output/bot/web/assets/app.js','output/bot/web/assets/app.css',
+  'output/bot/web/workbench.html','output/bot/web/assets/workbench.js','output/bot/web/assets/workbench.css',
 ];
 
 export function buildArtifacts(root=ROOT) {

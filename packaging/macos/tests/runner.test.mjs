@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,rmSync,statSync,writeFileSync,mkdirSync,existsSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {runtimeLayout,ensureConfiguration,saveSettings,settingsSummary,appEnvironment} from '../runner.mjs';
+import {runtimeLayout,candidateLayout,ensureConfiguration,saveSettings,settingsSummary,appEnvironment} from '../runner.mjs';
 
 function fixture(t){
   const data=mkdtempSync(join(tmpdir(),'opennova-app-test-'));
@@ -19,6 +19,20 @@ test('packaged profile lives outside application resources and is initialized pr
   assert.equal(statSync(l.settings).mode&0o777,0o600);
   assert.equal(JSON.parse(readFileSync(l.settings)).tts.provider,'doubao');
   assert.equal(settingsSummary(l).hasAsrKey,false);
+});
+test('the native candidate keeps its Bot, workspace, account and ports separate from the installed app',t=>{
+  const home=mkdtempSync(join(tmpdir(),'opennova-native-layout-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const root=join(home,'OpenNova.app/Contents/Resources/app');
+  const daily=runtimeLayout(root,{},home), candidate=candidateLayout(root,home);
+  const env=appEnvironment(candidate,{OPENNOVA_BOT_HOME:daily.botHome,OPENNOVA_WORKSPACE:daily.workspace,OPENNOVA_SIWC_STORAGE:join(daily.data,'auth')});
+  assert.deepEqual([candidate.port,candidate.webPort],[19760,19761]);
+  assert.ok(![daily.port,daily.webPort].includes(candidate.port)&&![daily.port,daily.webPort].includes(candidate.webPort));
+  assert.notEqual(candidate.data,daily.data);
+  assert.equal(env.OPENNOVA_BOT_HOME,join(candidate.data,'bot'));
+  assert.equal(env.OPENNOVA_WORKSPACE,join(candidate.data,'Workspace'));
+  assert.equal(env.OPENNOVA_SIWC_STORAGE,join(candidate.data,'auth'));
+  assert.equal(existsSync(daily.data),false);
 });
 test('saving settings preserves blank credentials and never returns their values',t=>{
   const l=fixture(t);

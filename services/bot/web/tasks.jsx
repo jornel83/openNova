@@ -20,34 +20,37 @@ export function TaskCard({task,onOpen}){
   </button>;
 }
 
-export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,projects}){
+export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,projects,workbenchSection}){
   const [detail,setDetail]=useState(null),[error,setError]=useState(''),[pending,setPending]=useState(false);
   const [connectionError,setConnectionError]=useState(''),[notice,setNotice]=useState('');
   const [owner,setOwner]=useState('all');
-  const [filter,setFilter]=useState('all'),[page,setPage]=useState(null),[pageLimit,setPageLimit]=useState(50);
+  const [filter,setFilter]=useState(workbenchSection||'all'),[page,setPage]=useState(null),[pageLimit,setPageLimit]=useState(50);
   const [overview,setOverview]=useState(null),[overviewError,setOverviewError]=useState(''),[overviewVersion,setOverviewVersion]=useState(0);
-  const [historyOpen,setHistoryOpen]=useState(false),[listLoading,setListLoading]=useState(false);
+  const [historyOpen,setHistoryOpen]=useState(!!workbenchSection),[listLoading,setListLoading]=useState(false);
   const [runId,setRunId]=useState(null),[log,setLog]=useState(null),[clock,setClock]=useState(Date.now());
   const [form,setForm]=useState({title:'',command:'',workdir:'.',artifacts:'',minutes:'30',managementEnabled:true});
   const projectBinding=useTaskProjectBinding(projects),submitting=useRef(false);
   const submission=useRef(null),retryAction=useRef(null),closureAction=useRef(null),closureBusy=useRef(false),detailVersion=useRef(0),logRef=useRef(null),selectedRef=useRef(selectedId);
   selectedRef.current=selectedId;
+  const detailProject=selectedId===detail?.task.id?detail?.task.projectId:null;
   useEffect(()=>{const timer=setInterval(()=>setClock(Date.now()),1000);return()=>clearInterval(timer);},[]);
   useEffect(()=>{
     let stopped=false;setListLoading(true);
     const refresh=async()=>{
       try{
-        const result=await taskPages(api,{owner,filter,pageLimit,stopped:()=>stopped});
+        const scope=workbenchSection&&detailProject?{projectId:detailProject}:{};
+        const result=await taskPages(api,{owner,filter,pageLimit,scope,stopped:()=>stopped});
         if(!stopped){setPage({...result,scope:owner+':'+filter});setConnectionError('');}
       }catch(e){if(!stopped)setConnectionError(errorText(e));}finally{if(!stopped)setListLoading(false);}
     };
     void refresh();return()=>{stopped=true;};
-  },[summary,pageLimit,owner,filter,online,overviewVersion]);
+  },[summary,pageLimit,owner,filter,online,overviewVersion,workbenchSection,detailProject]);
   useEffect(()=>{
+    if(workbenchSection)return;
     let stopped=false;
     const refresh=async()=>{try{const value=await api.call('team-overview',{...(owner==='all'?{}:{ownerId:owner}),limit:3});if(!stopped){setOverview({...value,owner});setOverviewError('');}}catch(e){if(!stopped)setOverviewError(errorText(e));}};
     void refresh();return()=>{stopped=true;};
-  },[summary,owner,online,overviewVersion]);
+  },[summary,owner,online,overviewVersion,workbenchSection]);
   useEffect(()=>{
     setDetail(null);setRunId(null);setError('');setConnectionError('');setNotice('');retryAction.current=null;closureAction.current=null;detailVersion.current++;
     if(!selectedId)return;
@@ -127,45 +130,49 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
     }finally{closureBusy.current=false;}
   }
   const currentPage=page?.scope===owner+':'+filter?page:null;
-  const tasks=currentPage?.tasks??(owner==='all'&&filter==='all'?(summary?.tasks??[]).filter(task=>taskClosureStatus(task)!=='closed'):[]);
-  const choices=[...new Map([...(summary?.tasks??[]),...tasks].filter(task=>!taskUnavailable(task)).map(task=>[task.id,task])).values()];
+  const tasks=currentPage?.tasks??(!workbenchSection&&owner==='all'&&filter==='all'?(summary?.tasks??[]).filter(task=>taskClosureStatus(task)!=='closed'):[]);
+  const choices=[...new Map([...(summary?.tasks??[]),...tasks].filter(task=>!taskUnavailable(task)&&(!workbenchSection||task.projectId===(detailProject||projects?.state?.projectId))).map(task=>[task.id,task])).values()];
   const currentOverview=overview?.owner===owner?overview:null;
   const chooseOwner=value=>{setOwner(value);setPageLimit(50);};
   const chooseFilter=value=>{setFilter(value);setPageLimit(50);setHistoryOpen(true);};
+  const createForms=!selectedId&&<>
+    <p className="task-intro">可以直接对 Nova 说任务要求，或补充员工需要的信息。任务执行期间，你可以继续聊天。</p>
+    <AgentTaskForm api={api} projects={projects} team={team} tasks={choices} action={action} onSelect={onSelect} disabled={!online||pending}/>
+    <details className="task-create"><summary>直接运行命令</summary>
+      <form onSubmit={submit} onChangeCapture={projectBinding.capture}>
+        <TaskProjectNotice binding={projectBinding} retrying={!!submission.current} disabled={!online||pending}/>
+        <AssigneeSelect team={team} value={form.assignedBotId} onChange={v=>setForm({...form,assignedBotId:v})}/>
+        <label>任务名称<input required maxLength={160} value={form.title} onChange={e=>setForm({...form,title:e.target.value})}/></label>
+        <label>命令<textarea required maxLength={16000} rows={3} value={form.command} onChange={e=>setForm({...form,command:e.target.value})}/></label>
+        <label>项目内工作目录<input required value={form.workdir} onChange={e=>setForm({...form,workdir:e.target.value})}/></label>
+        <label>最长运行时间（分钟）<input required type="number" min={1} max={120} value={form.minutes} onChange={e=>setForm({...form,minutes:e.target.value})}/></label>
+        <label>结果文件（可选，每行一个相对路径）<textarea rows={2} value={form.artifacts} onChange={e=>setForm({...form,artifacts:e.target.value})}/></label>
+        <label className="task-check"><input type="checkbox" checked={form.managementEnabled??true} onChange={e=>setForm({...form,managementEnabled:e.target.checked})}/>自动检查成果并跟进</label>
+        <p className="subtle">{(form.managementEnabled??true)?'独立检查命令结果与执行证据；失败或需要你判断时会提示，不会自动重放命令。':'自动检查已关闭，完成后由你查看结果。'}</p>
+        {submission.current&&<p className="subtle">重试会核对上次提交的同一任务，当前编辑内容不会重新提交。</p>}
+        <button className="task-primary" type="submit" disabled={!online||pending||!submission.current&&projectBinding.blocked}>{pending?'正在提交…':submission.current?'重试提交':'提交后台任务'}</button>
+      </form>
+    </details>
+  </>;
   return <section className="task-panel" aria-label="后台任务">
-    <div className="task-heading"><h2>{selectedId?'任务详情':'后台任务'}</h2>{selectedId&&<button type="button" onClick={()=>onSelect(null)}>返回列表</button>}</div>
+    {(!workbenchSection||selectedId)&&<div className="task-heading"><h2>{selectedId?'任务详情':'后台任务'}</h2>{selectedId&&<button type="button" onClick={()=>onSelect(null)}>返回列表</button>}</div>}
     {(error||connectionError)&&<p className="error" role="alert">{error||connectionError}</p>}
     {notice&&<p className="task-intro" role="status">{notice}</p>}
     {summary?.problem&&<p className="error" role="alert">任务调度暂时不可用，已保存的任务仍可查看。请检查服务日志。</p>}
     {!selectedId?<>
+      {workbenchSection&&<details className="wb-create-tasks"><summary>新建任务</summary>{createForms}</details>}
       {team&&<label className="team-owner-filter">按负责人筛选<select value={owner} onChange={e=>chooseOwner(e.target.value)}><option value="all">全部员工与总管</option>{team.members.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}</select></label>}
       {overviewError&&<p className="error" role="alert">团队总览暂时未能刷新：{overviewError}</p>}
-      <TeamOverview overview={currentOverview} owner={owner} onSelect={onSelect} onOwner={chooseOwner} onFilter={chooseFilter}/>
+      {!workbenchSection&&<><TeamOverview overview={currentOverview} owner={owner} onSelect={onSelect} onOwner={chooseOwner} onFilter={chooseFilter}/>
       <TeamWatch key={'watch:'+owner} api={api} watch={currentOverview?.watch} owner={owner} disabled={!online||pending} onSelect={onSelect} onRefresh={()=>setOverviewVersion(n=>n+1)}/>
       <details className="team-management"><summary>管理员工</summary><TeamPanel api={api} team={team} disabled={!online||busy} onSelect={onSelect}/></details>
-      <SkillLibrary api={api} disabled={!online||busy||pending}/>
+      <SkillLibrary api={api} disabled={!online||busy||pending}/></>}
       <details className="task-history" open={historyOpen} onToggle={event=>setHistoryOpen(event.currentTarget.open)}><summary>任务记录{currentPage?` · ${currentPage.total??tasks.length} 项`:''}</summary>
-        <div className="task-filters" aria-label="任务筛选">{[['all','全部'],['active','进行中'],['attention','需要你处理'],['recent','最近成果'],['closed','已关闭']].map(([value,label])=><button key={value} type="button" aria-pressed={filter===value} onClick={()=>chooseFilter(value)}>{label}</button>)}</div>
+        {(!workbenchSection||workbenchSection==='all')&&<div className="task-filters" aria-label="任务筛选">{(workbenchSection?[['all','全部'],['recent','最近交付']]:[['all','全部'],['active','进行中'],['attention','需要你处理'],['recent','最近成果'],['closed','已关闭']]).map(([value,label])=><button key={value} type="button" aria-pressed={filter===value} onClick={()=>chooseFilter(value)}>{label}</button>)}</div>}
         <div className="task-list">{tasks.map(task=><TaskCard key={task.id} task={task} onOpen={onSelect}/>)}{!tasks.length&&<p className="task-empty">{listLoading?'正在读取任务…':'这里暂时没有任务。'}</p>}</div>
         {currentPage?.hasMore&&<button className="task-more" type="button" disabled={listLoading} onClick={()=>setPageLimit(n=>n+50)}>{listLoading?'正在读取…':'加载更多任务'}</button>}
       </details>
-      <p className="task-intro">可以直接对 Nova 说任务要求，或补充员工需要的信息。任务执行期间，你可以继续聊天。</p>
-      <AgentTaskForm api={api} projects={projects} team={team} tasks={choices} action={action} onSelect={onSelect} disabled={!online||pending}/>
-      <details className="task-create"><summary>直接运行命令</summary>
-        <form onSubmit={submit} onChangeCapture={projectBinding.capture}>
-          <TaskProjectNotice binding={projectBinding} retrying={!!submission.current} disabled={!online||pending}/>
-          <AssigneeSelect team={team} value={form.assignedBotId} onChange={v=>setForm({...form,assignedBotId:v})}/>
-          <label>任务名称<input required maxLength={160} value={form.title} onChange={e=>setForm({...form,title:e.target.value})}/></label>
-          <label>命令<textarea required maxLength={16000} rows={3} value={form.command} onChange={e=>setForm({...form,command:e.target.value})}/></label>
-          <label>项目内工作目录<input required value={form.workdir} onChange={e=>setForm({...form,workdir:e.target.value})}/></label>
-          <label>最长运行时间（分钟）<input required type="number" min={1} max={120} value={form.minutes} onChange={e=>setForm({...form,minutes:e.target.value})}/></label>
-          <label>结果文件（可选，每行一个相对路径）<textarea rows={2} value={form.artifacts} onChange={e=>setForm({...form,artifacts:e.target.value})}/></label>
-          <label className="task-check"><input type="checkbox" checked={form.managementEnabled??true} onChange={e=>setForm({...form,managementEnabled:e.target.checked})}/>自动检查成果并跟进</label>
-          <p className="subtle">{(form.managementEnabled??true)?'独立检查命令结果与执行证据；失败或需要你判断时会提示，不会自动重放命令。':'自动检查已关闭，完成后由你查看结果。'}</p>
-          {submission.current&&<p className="subtle">重试会核对上次提交的同一任务，当前编辑内容不会重新提交。</p>}
-          <button className="task-primary" type="submit" disabled={!online||pending||!submission.current&&projectBinding.blocked}>{pending?'正在提交…':submission.current?'重试提交':'提交后台任务'}</button>
-        </form>
-      </details>
+      {!workbenchSection&&createForms}
     </>:detail?<>
       <h3 className="task-title">{detail.task.title}</h3>
       {detail.task.documentResearch&&detail.task.inputSnapshot?.version===2&&<details className="task-command"><summary>启动时的资料版本 · {detail.task.inputSnapshot.files.length} 份</summary>

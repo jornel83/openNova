@@ -3,6 +3,7 @@ import {createPageAdapter} from '../pages.mjs';
 function fixture(){let store={},url='https://example.com/one',doc='d1',tabId=1,bindingId='b';const published=[];
  const chrome={storage:{session:{get:async()=>structuredClone(store),set:async v=>Object.assign(store,structuredClone(v))}},tabs:{get:async()=>({id:tabId,windowId:10,url,title:'Page',status:'complete'})},webNavigation:{getFrame:async()=>({documentId:doc})},scripting:{executeScript:async p=>p.files?[]:[{result:p.args?{text:'hello',truncated:false,targets:[],contentType:'text/html'}:'complete'}]}};
  const windows={binding:async()=>({bindingId,workTabId:tabId,workWindowId:10,chatUrl:'http://127.0.0.1:18562/'})};
+ windows.navigationBinding=windows.binding;
  const pages=createPageAdapter({chrome,windows,publish:(c,a)=>published.push({c,a})});
  return {pages,published,chrome,windows,setURL:v=>url=v,setDoc:v=>doc=v,setTab:(id)=>{tabId=id;bindingId='b'+id;}};}
 test('real navigation and SPA routes invalidate old references and selections',async()=>{

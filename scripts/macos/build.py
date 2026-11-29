@@ -20,13 +20,20 @@ import tarfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT / 'output/macos'
-APP = OUT / 'stage/OpenNova.app'
-RESOURCES = APP / 'Contents/Resources'
-CODE = RESOURCES / 'app'
-RUNTIME = RESOURCES / 'runtime'
-BIN = RUNTIME / 'bin'
-CACHE = OUT / 'cache'
+def configure_output(candidate=False):
+    global OUT, APP, RESOURCES, CODE, RUNTIME, BIN, CACHE
+    OUT = ROOT / 'output/macos'
+    if candidate:
+        OUT = OUT / 'workbench-candidate'
+    APP = OUT / 'stage/OpenNova.app'
+    RESOURCES = APP / 'Contents/Resources'
+    CODE = RESOURCES / 'app'
+    RUNTIME = RESOURCES / 'runtime'
+    BIN = RUNTIME / 'bin'
+    CACHE = OUT / 'cache'
+
+
+configure_output()
 NODE_VERSION = '24.14.1'
 NODE_SHA256 = '25495ff85bd89e2d8a24d88566d7e2f827c6b0d3d872b2cebf75371f93fcb1fe'
 VAD_SHA256 = '1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3'
@@ -181,7 +188,7 @@ class Dylibs:
 def runtime():
     BIN.mkdir(parents=True, exist_ok=True)
     CACHE.mkdir(parents=True, exist_ok=True)
-    run([sys.executable, ROOT / 'scripts/macos/prepare-compat.py'])
+    run([sys.executable, ROOT / 'scripts/macos/prepare-compat.py', '--output', OUT / 'compat-libs'])
     print('Preparing standalone Node and Python...', flush=True)
     archive = fetch(f'https://nodejs.org/dist/v{NODE_VERSION}/node-v{NODE_VERSION}-darwin-arm64.tar.gz',
                     CACHE / f'node-v{NODE_VERSION}-darwin-arm64.tar.gz', NODE_SHA256)
@@ -269,7 +276,7 @@ def runtime():
     print('Runtime prepared.', flush=True)
 
 
-def assemble():
+def assemble(candidate=False):
     # Fail before changing staging when the ignored native build output is absent.
     system_binary = verify_system_artifact(ROOT)
     if CODE.is_symlink():
@@ -346,9 +353,13 @@ def assemble():
          ROOT / 'services/agent/keychain.swift', '-o', helper])
     executable = APP / 'Contents/MacOS/OpenNova'
     executable.parent.mkdir(parents=True, exist_ok=True)
-    run(['/usr/bin/xcrun', 'swiftc', '-O', '-target', 'arm64-apple-macos15.0',
-         ROOT / 'packaging/macos/Launcher.swift', '-o', executable])
-    copy(ROOT / 'packaging/macos/Info.plist', APP / 'Contents/Info.plist')
+    run(['/usr/bin/xcrun', 'swiftc', '-O', '-parse-as-library', '-target', 'arm64-apple-macos15.0',
+         ROOT / 'packaging/macos/Launcher.swift', ROOT / 'packaging/macos/ProductWindows.swift', '-o', executable])
+    info = plistlib.loads((ROOT / 'packaging/macos/Info.plist').read_bytes())
+    if candidate:
+        info.update(CFBundleIdentifier='local.opennova.workbench-candidate', OpenNovaNativeWindows=True,
+                    NSAppTransportSecurity={'NSAllowsLocalNetworking': True})
+    (APP / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
     run(['/usr/bin/swift', ROOT / 'packaging/macos/make-icon.swift', RESOURCES / 'OpenNova.icns'])
     print('App assembled.', flush=True)
 
@@ -400,7 +411,8 @@ def finalize():
     run([BIN / 'node', '--input-type=module', '-e',
          "import {recordBuild} from './scripts/build-record.mjs'; recordBuild();"], cwd=CODE)
     version = json.loads((CODE / 'package.json').read_text())['version']
-    manifest = {'product': 'OpenNova', 'version': version, 'channel': 'internal', 'architecture': 'arm64',
+    candidate = plistlib.loads((APP / 'Contents/Info.plist').read_bytes()).get('OpenNovaNativeWindows', False)
+    manifest = {'product': 'OpenNova', 'version': version, 'channel': 'workbench-candidate' if candidate else 'internal', 'architecture': 'arm64',
                 'minimumMacOS': '15.0', 'node': NODE_VERSION, 'python': '3.11.15',
                 'developerID': False, 'notarized': False,
                 'runtimeFiles': {str(path.relative_to(RUNTIME)): sha(path) for path in RUNTIME.rglob('*')
@@ -440,11 +452,17 @@ def disk_image():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--phase', choices=['runtime', 'assemble', 'finalize', 'dmg', 'all'], default='all')
+    parser.add_argument('--candidate', action='store_true', help='Build the isolated native workbench .app (no installer).')
     args = parser.parse_args()
     if sys.platform != 'darwin' or capture(['/usr/bin/uname', '-m']) != 'arm64':
         parser.error('This internal builder requires Apple Silicon macOS.')
+    if args.candidate and args.phase == 'dmg':
+        parser.error('The workbench candidate is delivered as a separate .app.')
+    configure_output(args.candidate)
     OUT.mkdir(parents=True, exist_ok=True)
-    phases = {'runtime': runtime, 'assemble': assemble, 'finalize': finalize, 'dmg': disk_image}
+    phases = {'runtime': runtime, 'assemble': lambda: assemble(args.candidate), 'finalize': finalize}
+    if not args.candidate:
+        phases['dmg'] = disk_image
     for name, callback in phases.items():
         if args.phase in (name, 'all'):
             callback()

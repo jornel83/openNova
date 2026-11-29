@@ -6,6 +6,21 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {ProjectStore,DEFAULT_PROJECT_ID} from '../projects/store.mjs';
 
+test('workbench scenes persist with a project and legacy projects stay unclassified until assigned',t=>{
+  const f=fixture(t),legacy=f.project(),initial=f.store.state();
+  const input={action:'create',actionId:'workbench-film',name:'短片',sceneId:'film'};
+  const film=f.store.mutate(input).result;
+  assert.equal(f.store.mutate(input).result.id,film.id);
+  assert.throws(()=>f.store.mutate({...input,sceneId:'social'}),/project_action_conflict/);
+  assert.throws(()=>f.project({sceneId:'other'}),/invalid_project_scene/);
+  assert.equal(f.reopen().get(film.id).sceneId,'film');
+  assert.equal(f.store.get(legacy.id).sceneId,undefined);
+  const edit={action:'update',projectId:legacy.id,revision:legacy.revision,sceneId:'social'};
+  assert.equal(f.store.mutate({...edit,actionId:'classify'}).result.sceneId,'social');
+  assert.throws(()=>f.store.mutate({...edit,actionId:'stale',sceneId:'film'}),/project_changed/);
+  assert.deepEqual(f.store.state(),initial);
+});
+
 function fixture(t,seed){
   const root=realpathSync(mkdtempSync(join(tmpdir(),'nova-projects-'))),home=join(root,'home'),workspace=join(root,'workspace'),other=join(root,'ordinary-folder'),events=[];
   mkdirSync(home);mkdirSync(workspace);mkdirSync(other);
