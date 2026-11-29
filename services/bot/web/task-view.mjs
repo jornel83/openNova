@@ -1,6 +1,8 @@
 import {labels as errorLabels} from './api.mjs';
 import {diagnosticText} from '../../agent/errors.mjs';
 export const taskLabels={blocked:'等待前置条件',paused:'已暂停',pausing:'暂停中',waiting_input:'等待补充',waiting_event:'等待事件',queued:'排队中',running:'运行中',cancelling:'取消中',completed:'已完成',failed:'执行失败',cancelled:'已取消',interrupted:'异常中断'};
+const projectTaskStatuses={queued:'等待中',running:'进行中',completed:'已完成',failed:'失败',cancelled:'已取消',interrupted:'已中断',needs_user:'待补充',paused:'已暂停',timed_out:'已超时'};
+export const projectTaskStatusLabel=status=>projectTaskStatuses[status]||'查看任务状态';
 export const activeTask=task=>['blocked','queued','running','pausing','cancelling'].includes(task.status);
 export const taskClosureStatus=task=>['closing','closed'].includes(task?.closure?.status)?task.closure.status:null;
 export const taskUnavailable=task=>!!taskClosureStatus(task)||['closing','closed'].includes(task?.parentClosure?.status);

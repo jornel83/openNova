@@ -122,10 +122,12 @@ test('archived projects are readable and restoration does not resume a task',asy
 });
 
 test('summary separates adopted decisions and options and preserves interrupted task state',async()=>{
-  const task={id:'task',title:'校对资料',status:'interrupted'},extras={records:[{id:'old',type:'decision',text:'旧决定不应恢复',status:'retired'}],tasks:[task],summary:{decisions:[{id:'decision',text:'采用方案甲'}],options:[{id:'option',text:'尚未采纳方案乙'}],questions:[],nextSteps:[],tasks:[task],reports:[],truncated:false}};
+  const task={id:'task',title:'校对资料',status:'interrupted'},extras={records:[{id:'old',type:'decision',text:'旧决定不应恢复',status:'retired'}],tasks:[task],summary:{decisions:[{id:'decision',text:'采用方案甲'}],options:[{id:'option',text:'尚未采纳方案乙'}],questions:[],nextSteps:[],tasks:[task],reports:[{id:'report',summary:'报告已写入项目',taskId:'report-task'}],truncated:false}};
   const f=fixture(catalog(),extras),opened=[],view=render(React.createElement(ProjectContext,{api:f.api,view:f.current,onOpenTask:id=>opened.push(id)}));await open(view);
   assert.ok(view.getByText('采用方案甲'));assert.ok(view.getByText('尚未采纳方案乙'));assert.equal(view.queryByText('旧决定不应恢复'),null);assert.match(view.container.textContent,/校对资料 · 已中断/);
-  fireEvent.click(view.getByRole('button',{name:'校对资料 · 已中断'}));assert.deepEqual(opened,['task']);
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:'校对资料 · 已中断'})));
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:'查看成果'})));
+  assert.deepEqual(opened,['task','report-task']);
 });
 
 test('composer integration freezes ownership and narrow overview constraints stay in place',()=>{

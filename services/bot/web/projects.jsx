@@ -1,10 +1,11 @@
 import React,{useEffect,useId,useRef,useState} from 'react';
 import {errorText} from './api.mjs';
 import {ProjectExperiments} from './project-experiments.jsx';
+import {ProjectSummary} from './project-summary.jsx';
+import {projectTaskStatusLabel} from './task-view.mjs';
 
 const recordTypes={decision:'已确认决定',option:'备选方案',question:'未决问题',next_step:'下一步'};
 const referenceTypes={file:'文件',directory:'目录',url:'网页',selection:'选区',artifact:'任务成果'};
-const taskStatuses={queued:'等待中',running:'进行中',completed:'已完成',failed:'失败',cancelled:'已取消',interrupted:'已中断',needs_user:'待补充',paused:'已暂停',timed_out:'已超时'};
 const projectErrors={project_changed:'项目已更新，请核对最新内容后重新编辑。',project_state_changed:'当前项目已变化，请核对后重试。',project_action_conflict:'这次操作与之前提交的内容不一致，请刷新后核对。',project_revision_conflict:'项目已更新，请核对最新内容后重新编辑。',stale_project:'当前项目已变化，请核对后重试。',unknown_project:'没有找到这个项目，请刷新项目列表。',project_archived:'这个项目已归档，恢复后可以继续编辑。'};
 const messageFor=error=>projectErrors[error?.code||error?.message]||errorText(error);
 export function expectedProject(view){return view?.state?{projectId:view.state.projectId??null,revision:view.state.revision}:undefined;}
@@ -61,16 +62,6 @@ function referenceAccess(reference){
   return reference.readStatus==='read'?'已读取来源 · 使用时核对版本':'已关联来源 · 尚未读取';
 }
 
-function ResumeSummary({summary,onOpenTask}){
-  if(typeof summary==='string')return <p>{summary}</p>;
-  const groups=[['decisions','已确认决定'],['options','备选方案'],['questions','未决问题'],['nextSteps','下一步']];
-  const hasContent=groups.some(([key])=>summary?.[key]?.length)||summary?.tasks?.length||summary?.reports?.length;
-  return <>{!hasContent&&<p className="subtle">还没有接续摘要。</p>}{groups.map(([key,label])=>!!summary?.[key]?.length&&<div key={key}><h5>{label}</h5><ul>{summary[key].map((record,index)=><li key={record.id||index}>{typeof record==='string'?record:record.text}</li>)}</ul></div>)}
-    {!!summary?.tasks?.length&&<div><h5>任务进展</h5><ul>{summary.tasks.map(task=><li key={task.id}><button type="button" className="project-summary-task" onClick={()=>onOpenTask?.(task.id)}>{task.title||task.id} · {taskStatuses[task.status]||'查看任务状态'}</button></li>)}</ul></div>}
-    {!!summary?.reports?.length&&<div><h5>最近成果</h5><ul>{summary.reports.map((report,index)=><li key={report.id||index}>{report.summary||report.title||'查看任务成果'}{report.taskId&&<button type="button" onClick={()=>onOpenTask?.(report.taskId)}>查看成果</button>}</li>)}</ul></div>}
-    {summary?.truncated&&<p className="subtle">摘要展示最近内容，更多记录见下方项目资料与任务。</p>}</>;
-}
-
 function ProjectDetail({detail,currentContext,disabled,mutate,onOpenTask,onSelectProject}){
   const {project}=detail,[editor,setEditor]=useState(null);
   const records=detail.records||[],references=detail.references||[],tasks=Array.isArray(detail.tasks)?detail.tasks:detail.tasks?.tasks||[];
@@ -85,7 +76,7 @@ function ProjectDetail({detail,currentContext,disabled,mutate,onOpenTask,onSelec
     {project.availability&&project.availability!=='available'&&<p className="project-error" role="status">项目目录暂时不可用。可编辑目录后继续，原项目记录仍保留。</p>}
     <div className="project-actions"><button type="button" disabled={!editable} onClick={()=>onSelectProject(project.id)}>接续项目</button><button type="button" disabled={!editable} onClick={()=>setEditor({kind:'project'})}>编辑项目信息</button><button type="button" disabled={disabled} onClick={()=>void submit('project-action',{action:project.status==='archived'?'restore':'archive',id:project.id,revision:project.revision})}>{project.status==='archived'?'恢复项目':'归档项目'}</button></div>
     {editor?.kind==='project'&&<ProjectEditor project={project} disabled={!editable} onSave={value=>submit('project-action',{action:'update',id:project.id,...value})} onClose={()=>setEditor(null)}/>}
-    <section className="project-summary"><h4>接续摘要</h4><ResumeSummary summary={detail.summary} onOpenTask={onOpenTask}/></section>
+    <section className="project-summary"><h4>接续摘要</h4><ProjectSummary summary={detail.summary} onOpenTask={onOpenTask}/></section>
     <section><div className="project-section-heading"><h4>项目资料</h4><button type="button" disabled={!editable} onClick={()=>setEditor({kind:'reference'})}>添加资料</button></div>
       {!references.length&&<p className="subtle">可以关联文件、目录或网页，稍后也能补充。</p>}
       <ul className="project-items">{references.filter(reference=>reference.status!=='removed').map(reference=><li key={reference.id}><div><strong>{reference.title||reference.path||reference.url||referenceTypes[reference.kind]}</strong><small>{referenceTypes[reference.kind]} · {referenceAccess(reference)}</small>{(reference.path||reference.url)&&<small>{reference.path||reference.url}</small>}{reference.purpose&&<p>{reference.purpose}</p>}</div><div className="project-actions"><button type="button" disabled={!editable} onClick={()=>setEditor({kind:'reference',id:reference.id})}>编辑资料</button><button type="button" disabled={!editable} onClick={()=>void submit('project-reference',{action:'remove',referenceId:reference.id,revision:project.revision})}>移除关联</button></div></li>)}</ul>
@@ -96,7 +87,7 @@ function ProjectDetail({detail,currentContext,disabled,mutate,onOpenTask,onSelec
       <ul className="project-items">{records.filter(record=>!['retired','superseded'].includes(record.status)).map(record=><li key={record.id}><div><small>{recordTypes[record.type]||'项目记录'}</small><p>{record.text}</p></div><div className="project-actions"><button type="button" disabled={!editable} onClick={()=>setEditor({kind:'record',id:record.id})}>更正记录</button><button type="button" disabled={!editable} onClick={()=>void submit('project-record',{action:'retire',recordId:record.id,type:record.type,text:record.text,revision:project.revision})}>作废记录</button></div></li>)}</ul>
       {editor?.kind==='record'&&<RecordEditor key={editor.id||'new'} record={selectedRecord} project={project} disabled={!editable} onSave={value=>submit('project-record',{action:editor.id?'update':'add',...(editor.id?{recordId:editor.id}:{}),...value})} onClose={()=>setEditor(null)}/>}
     </section>
-    <section><h4>关联任务</h4>{!tasks.length?<p className="subtle">暂无关联任务，日常讨论不需要创建任务。</p>:<ul className="project-items">{tasks.map(task=><li key={task.id}><button type="button" className="project-task" onClick={()=>onOpenTask?.(task.id)}><strong>{task.title||task.name||task.id}</strong><span>{taskStatuses[task.status]||'查看任务状态'}</span></button></li>)}</ul>}</section>
+    <section><h4>关联任务</h4>{!tasks.length?<p className="subtle">暂无关联任务，日常讨论不需要创建任务。</p>:<ul className="project-items">{tasks.map(task=><li key={task.id}><button type="button" className="project-task" onClick={()=>onOpenTask?.(task.id)}><strong>{task.title||task.name||task.id}</strong><span>{projectTaskStatusLabel(task.status)}</span></button></li>)}</ul>}</section>
   </div>;
 }
 
