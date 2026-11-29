@@ -24,11 +24,11 @@ export function watchError(error){
 }
 
 /** Every page uses the same server-side scope; local rows are never the filter source. */
-export async function taskPages(api,{owner='all',filter='all',pageLimit=50,stopped=()=>false}){
+export async function taskPages(api,{owner='all',filter='all',pageLimit=50,scope={},stopped=()=>false}){
   const rows=[];let result={tasks:[],total:0,hasMore:false};
   for(let offset=0;offset<pageLimit;offset+=50){
     if(stopped())return null;
-    result=await api.call('background-tasks',{...(owner==='all'?{}:{ownerId:owner}),filter,limit:50,offset});
+    result=await api.call('background-tasks',{...scope,...(owner==='all'?{}:{ownerId:owner}),filter,limit:50,offset});
     if(stopped())return null;
     rows.push(...result.tasks);if(!result.hasMore)break;
   }

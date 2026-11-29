@@ -14,7 +14,6 @@ import {documentProposal} from './file-state.mjs';
 import {emptyReplyStream,receiveReplyEvent,receiveReplySnapshot} from './reply-stream.mjs';
 import {ConversationMessage,TaskNotices} from './conversation-message.jsx';
 import {Icon} from './icons.jsx';
-import {TaskPanel} from './tasks.jsx';
 import {ProjectContext,expectedProject,activeProjectContext} from './projects.jsx';
 import './app.css';
 
@@ -30,10 +29,9 @@ const storage={get(){try{return JSON.parse(sessionStorage.getItem('opennova.web.
 
 function App(){
   const [snapshot,setSnapshot]=useState(null),[online,setOnline]=useState(false),[draft,setDraft]=useState(savedDraft),[error,setError]=useState(''),[sending,setSending]=useState(false),[limit,setLimit]=useState(50),[outbox,setOutbox]=useState(storage.get);
-  const [openingWork,setOpeningWork]=useState(false);
-  const [view,setView]=useState(()=>{try{return sessionStorage.getItem('opennova.web.view')==='tasks'?'tasks':'chat';}catch{return 'chat';}}),[selectedTask,setSelectedTask]=useState(()=>{try{return sessionStorage.getItem('opennova.web.task')||null;}catch{return null;}});
-  useEffect(()=>{try{sessionStorage.setItem('opennova.web.view',view);selectedTask?sessionStorage.setItem('opennova.web.task',selectedTask):sessionStorage.removeItem('opennova.web.task');}catch{}},[view,selectedTask]);
-  const openTask=id=>{setSelectedTask(id);setView('tasks');};
+  const [openingWork,setOpeningWork]=useState(false),[workLink,setWorkLink]=useState(null);
+  const localWork=useRef(null);
+  const openTask=id=>openWork(null,id);
   const [voicePending,setVoicePending]=useState(false),[lastControl,setLastControl]=useState(null);
   const [replyStream,setReplyStream]=useState(emptyReplyStream);
   const inflight=useRef(false),outgoing=useRef(outbox),count=useRef(0),applied=useRef(0),scroll=useRef(),stick=useRef(true),input=useRef();
@@ -99,10 +97,38 @@ function App(){
     catch(e){setError(errorText(e));if(e.code&&e.code!=='network')setOutgoing(null);}
     finally{inflight.current=false;setSending(false);input.current?.focus();}
   }
-  async function openWork(){
+  async function openWork(event,taskId){
+    const path=taskId?'/workbench#/tasks/all/'+encodeURIComponent(taskId):'/workbench';
+    const nativeWorkbench=window.webkit?.messageHandlers?.openNovaWorkbench;
+    if(nativeWorkbench){
+      event?.preventDefault();nativeWorkbench.postMessage(taskId?{taskId}:'open');return;
+    }
+    if(event&&(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey))return;
+    if(!snapshot?.desktop?.browser?.connected||workLink){
+      const previous=localWork.current;
+      if(previous&&!previous.closed){
+        try{
+          if(previous.location.origin===location.origin&&['/workbench','/workbench/'].includes(previous.location.pathname)){
+            event?.preventDefault();
+            if(taskId)previous.location.hash=path.split('#')[1];
+            previous.focus();setWorkLink(null);return;
+          }
+        }catch{}
+      }
+      localWork.current=window.open(path,'opennova-workbench','popup,width=1080,height=800');
+      if(localWork.current){event?.preventDefault();localWork.current.focus();setWorkLink(null);}
+      else if(!event)setWorkLink({path,taskId});
+      return;
+    }
+    event?.preventDefault();
+    if(openingWork)return;
     setOpeningWork(true);setError('');
-    try{const result=await api.call('desktop-open');if(result.status!=='completed')throw Error(result.error||'browser_open_unknown');await refresh();}
-    catch(e){setError(errorText(e));}finally{setOpeningWork(false);}
+    try{
+      const result=await api.call('desktop-open',taskId?{taskId}:{});
+      if(result.status!=='completed')throw Error(result.error||'browser_open_unknown');
+      if(!result.windows?.workbench||(taskId&&result.windows.taskId!==taskId)){setWorkLink({path,taskId});return;}
+      await refresh();
+    }catch(e){setError(errorText(e));setWorkLink({path,taskId});}finally{setOpeningWork(false);}
   }
   async function reopen(fileId){
     setError('');
@@ -141,13 +167,12 @@ function App(){
   }
   return <main className="nova-app">
     <header className="nova-header">
-      <div className="window-heading"><span>OPENNOVA</span><button type="button" className="open-work" disabled={!online||openingWork} onClick={()=>void openWork()} title="打开浏览器工作窗口"><Icon name="open"/>{openingWork?'正在打开':'打开工作窗口'}</button><span className={'connection '+(online?'online':'')}><i/>{online?'已连接':'连接中'}</span></div>
+      <div className="window-heading"><span>OPENNOVA</span><a className="open-work" href="/workbench" target="opennova-workbench" onClick={openWork} title="打开 OpenNova 工作台"><Icon name="open"/>{openingWork?'正在打开':'打开工作窗口'}</a><span className={'connection '+(online?'online':'')}><i/>{online?'已连接':'连接中'}</span></div>
       <div className="nova-identity"><NovaRing state={novaState}/><h1>NOVA</h1><p role="status">{novaStatus}</p></div>
     </header>
+    {workLink&&<div className="connection-banner"><a href={workLink.path} target="opennova-workbench" onClick={event=>openWork(event,workLink.taskId)}>{workLink.taskId?'在工作台查看任务':'直接打开工作台'}</a></div>}
     {!online&&<div className="connection-banner" role="status">连接中断时可以继续编辑，草稿会保留。正在自动重连…</div>}
-    <nav className="workspace-tabs" aria-label="交流与任务"><button type="button" aria-pressed={view==='chat'} onClick={()=>setView('chat')}>对话</button><button type="button" aria-pressed={view==='tasks'} onClick={()=>setView('tasks')}>任务{snapshot?.tasks?.activeCount>0&&<span>{snapshot.tasks.activeCount} 项进行中</span>}{snapshot?.tasks?.unreadCount>0&&<i aria-label="有未读任务结果"/>}</button></nav>
-    {view==='tasks'&&<TaskPanel api={api} projects={snapshot?.projects} team={snapshot?.team} summary={snapshot?.tasks} selectedId={selectedTask} onSelect={setSelectedTask} online={online} busy={busy}/>}
-    <div hidden={view!=='chat'} className="chat-scroll" ref={scroll} onClickCapture={e=>{if(e.target.closest('summary'))stick.current=false;}} onScroll={()=>{const s=scroll.current;stick.current=s.scrollHeight-s.scrollTop-s.clientHeight<100;}}><div className="chat-content">
+    <div className="chat-scroll" ref={scroll} onClickCapture={e=>{if(e.target.closest('summary'))stick.current=false;}} onScroll={()=>{const s=scroll.current;stick.current=s.scrollHeight-s.scrollTop-s.clientHeight<100;}}><div className="chat-content">
       {!!snapshot?.tasks?.unreadCount&&<TaskNotices tasks={snapshot.tasks.tasks} messages={messages} onOpenTask={openTask}/>}
       {snapshot?.hasMore&&limit<500&&<Button className="history-more nova-secondary" onClick={()=>{stick.current=false;setLimit(Math.min(500,limit+50));}}>加载更早的对话</Button>}
       {snapshot&&!messages.length&&<div className="welcome"><span className="eyebrow">LET’S BUILD TOGETHER</span><h2>一起把想法变成现实</h2><p>聊聊你的想法，或从工作窗口里的一段内容开始。</p></div>}

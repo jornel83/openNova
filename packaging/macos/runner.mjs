@@ -21,6 +21,10 @@ export function runtimeLayout(root=resolve(HERE,'../..'),env=process.env,home=ho
     botHome:resolve(env.OPENNOVA_BOT_HOME||join(data,'bot')),settings:join(config,'voice.local.json'),secrets:join(config,'secrets.local.json'),
     node:join(bin,'node'),python:join(runtime,'python/bin/python3.11'),url:`http://127.0.0.1:${port}`};
 }
+export function candidateLayout(root=resolve(HERE,'../..'),home=homedir()){
+  return runtimeLayout(root,{OPENNOVA_APP_DATA:join(home,'Library/Application Support/OpenNova Workbench Candidate'),
+    OPENNOVA_BOT_PORT:'19760',OPENNOVA_BOT_WEB_PORT:'19761'},home);
+}
 const readJSON=(path,fallback={})=>{try{return JSON.parse(readFileSync(path,'utf8'));}catch(error){if(error.code==='ENOENT')return fallback;throw Error('配置文件无法读取，请查看配置目录。');}};
 function atomicJSON(path,value){
   const tmp=path+'.'+randomUUID()+'.tmp';
@@ -111,9 +115,11 @@ function acquireInstance(layout){
 }
 export async function main(args=process.argv.slice(2)){
   process.umask(0o077);
-  const layout=runtimeLayout();
+  const nativeWindows=args.includes('--native-windows');
+  const layout=nativeWindows?candidateLayout():runtimeLayout();
   if(args.includes('--diagnose')){
     const required={node:layout.node,python:layout.python,keychain:join(layout.root,'output/bin/siwc-keychain'),web:join(layout.root,'output/bot/web/index.html'),harness:join(layout.root,'engine/harness/apps/cli/lib/bin.js'),vad:join(layout.runtime,'models/silero_vad.onnx')};
+    if(nativeWindows)required.workbench=join(layout.root,'output/bot/web/workbench.html');
     const files=Object.fromEntries(Object.entries(required).map(([key,path])=>[key,{path,exists:existsSync(path)}]));
     console.log(JSON.stringify({type:'diagnostic',platform:process.platform,arch:process.arch,node:process.versions.node,data:layout.data,files},null,2));
     process.exitCode=Object.values(files).every(item=>item.exists)?0:1;return;
@@ -139,11 +145,13 @@ export async function main(args=process.argv.slice(2)){
   // Imported launch code may write console messages. Keep the controller wire valid JSON.
   console.log=(...values)=>log(values.join(' '));console.error=(...values)=>log(values.join(' '));console.warn=(...values)=>log(values.join(' '));
   process.stdout.on('error',()=>void quit());
-  const setStatus=(state,text)=>{const value=state+text;if(lastStatus===value)return;lastStatus=value;emit('status',{state,text,url:layout.url});};
+  let launchError='';
+  const setStatus=(state,text,runtimeId)=>{const value=state+text+(runtimeId||'');if(lastStatus===value)return;lastStatus=value;emit('status',{state,text,url:layout.url,runtimeId});};
   const checkStatus=async()=>{
     if(closing)return;
     const h=await health(layout);
-    if(h){setStatus('ready','服务已就绪；可在对话窗口控制语音。');}
+    if(h){setStatus('ready','服务已就绪；可在对话窗口控制语音。',h.runtimeId);}
+    else if(launchError)setStatus('failed',launchError);
     else if(launchTask)setStatus('starting','正在启动 OpenNova…');
     else setStatus('stopped','服务未启动。');
   };
@@ -151,14 +159,16 @@ export async function main(args=process.argv.slice(2)){
     if(launchTask||stopTask||closing)return;
     // Refresh non-secret network preferences only when starting a fresh launch.
     const next=appEnvironment(layout);for(const key of ['OPENNOVA_PROXY','HTTPS_PROXY','HTTP_PROXY','NODE_USE_ENV_PROXY'])delete process.env[key];Object.assign(process.env,next);
-    const controller=new AbortController();abort=controller;setStatus('starting','正在启动 OpenNova…');
+    const controller=new AbortController();abort=controller;launchError='';setStatus('starting','正在启动 OpenNova…');
     launchTask=(async()=>{
+      if(nativeWindows&&!['index','workbench'].every(name=>existsSync(join(layout.root,'output/bot/web',name+'.html'))))
+        throw Error('安装包缺少工作台或对话页面。');
       const {launch}=await import('../../tools/voice/start.mjs');
       controller.signal.throwIfAborted();
       return launch({voice:false,ui:false,ttsPort:18000},{root:layout.root,env:process.env,signal:controller.signal,input:null,
         onBotStarted:({child,health:startedHealth})=>{ownedBot=child;ownRuntime=startedHealth.runtimeId;},
         log:message=>{log(message);void checkStatus();}});
-    })().catch(error=>{if(!closing&&!controller.signal.aborted){log('启动未完成：'+error.message);emit('error',{text:'启动未完成，请查看下方日志。'});}})
+    })().catch(error=>{if(!closing&&!controller.signal.aborted){launchError='启动未完成，请打开设置与诊断查看日志。';log('启动未完成：'+error.message);emit('error',{text:launchError});}})
       .finally(()=>{launchTask=null;void checkStatus();});
   }
   async function stop(){
@@ -193,6 +203,7 @@ export async function main(args=process.argv.slice(2)){
   }
   async function open(){
     await start();
+    if(nativeWindows){await checkStatus();return;}
     for(let i=0;i<120;i++){
       const h=await health(layout);if(h){
         const {prepareDesktop}=await import('../../tools/desktop/start.mjs');
@@ -239,7 +250,8 @@ export async function main(args=process.argv.slice(2)){
   for(const sig of ['SIGINT','SIGTERM'])process.once(sig,()=>void quit());
   poll=setInterval(()=>void checkStatus(),2000);poll.unref();
   emit('settings',settingsSummary(layout));emit('paths',{data:layout.data,logs:layout.logs,workspace:layout.workspace});
-  setStatus('stopped','准备就绪。先登录 ChatGPT，再启动对话；语音可稍后配置。');
+  if(nativeWindows)await start();
+  else setStatus('stopped','准备就绪。先登录 ChatGPT，再启动对话；语音可稍后配置。');
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url))main().catch(error=>{
   process.stdout.write(JSON.stringify({type:'error',text:String(error.message||'应用控制器启动失败。').slice(0,500)})+'\n');process.exitCode=1;

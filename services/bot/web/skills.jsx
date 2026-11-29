@@ -106,8 +106,8 @@ export function ResultSkills({api,detail,report,review,latest,disabled=false}){
   return <details className="result-skills"><summary>复用这次工作方法{entries.length?` · ${entries.length} 项`:''}</summary>{entries.length?entries.map(candidate=><SkillCandidate key={candidate.id} api={api} candidate={candidate} disabled={disabled} onRefresh={refresh}/>):<><p className="subtle">整理适用条件、输入、步骤和检查方法，形成可复用的技能候选。</p><div className="task-actions"><button type="button" disabled={disabled||extraction.pending||!review.id} onClick={()=>void extraction.send({taskId:detail.task.id,runId:report.runId,reportId:report.id,reviewId:review.id},'已提交整理工作方法，不会重跑原任务。')}>{extraction.pending?'正在提交…':extraction.retry?'重试提交':'整理为技能'}</button></div></>}{extraction.error&&<p className="error" role="alert">{extraction.error}</p>}{extraction.notice&&<p className="subtle" role="status">{extraction.notice}</p>}</details>;
 }
 
-export function SkillLibrary({api,disabled=false}){
-  const [open,setOpen]=useState(false),catalog=useCatalog(api,open),[editing,setEditing]=useState(null),[history,setHistory]=useState(null),[loading,setLoading]=useState(''),[localError,setLocalError]=useState('');
+export function SkillLibrary({api,disabled=false,initiallyOpen=false}){
+  const [open,setOpen]=useState(initiallyOpen),catalog=useCatalog(api,open),[editing,setEditing]=useState(null),[history,setHistory]=useState(null),[loading,setLoading]=useState(''),[localError,setLocalError]=useState('');
   const operation=useSkillAction(api,result=>{setEditing(null);setHistory(null);if(result?.skills)catalog.setValue(result);else catalog.refresh();});
   async function load(skill,edit=false){
     setLoading(skill.name);setLocalError('');
@@ -116,7 +116,7 @@ export function SkillLibrary({api,disabled=false}){
       else{setHistory({skill,versions});setEditing(null);}
     }catch(error){setLocalError(errorText(error));}finally{setLoading('');}
   }
-  return <details className="skill-library" onToggle={event=>setOpen(event.currentTarget.open)}><summary>技能库{catalog.value?` · ${catalog.value.skills.length} 项`:''}</summary>
+  return <details className="skill-library" open={open} onToggle={event=>setOpen(event.currentTarget.open)}><summary>技能库{catalog.value?` · ${catalog.value.skills.length} 项`:''}</summary>
     <p className="subtle">内置技能与团队经验统一管理。也可以直接说“保存为技能”或“停用这个技能”。</p>
     <div className="task-actions"><button type="button" disabled={disabled||catalog.loading||operation.pending} onClick={catalog.refresh}>刷新技能</button><button type="button" disabled={disabled||operation.pending||operation.retry} onClick={()=>{setHistory(null);setEditing({});}}>新建技能</button></div>
     {catalog.loading&&<p className="subtle">正在读取技能…</p>}{(catalog.error||localError||operation.error)&&<p className="error" role="alert">{operation.error||localError||catalog.error}</p>}{operation.notice&&<p className="subtle" role="status">{operation.notice}</p>}<SkillCatalogProblems catalog={catalog.value}/>

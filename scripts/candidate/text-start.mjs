@@ -118,8 +118,9 @@ async function webChat({url,signal,receipt,running,secrets}){
   const session=await req('/web/session',{method:'POST',headers:origin,body:'{}'});
   requireProbe(session.ok,'web_session_failed');
   const cookie=session.headers.get('set-cookie')?.split(';')[0],{csrf}=await session.json();
-  requireProbe(cookie?.startsWith('opennova_web=')&&csrf,'web_session_invalid');
-  secrets.add(cookie.slice('opennova_web='.length));secrets.add(csrf);
+  const scopedPrefix=`opennova_web_${new URL(url).port}=`;
+  requireProbe((cookie?.startsWith(scopedPrefix)||cookie?.startsWith('opennova_web='))&&csrf,'web_session_invalid');
+  secrets.add(cookie.slice(cookie.indexOf('=')+1));secrets.add(csrf);
   const call=async(name,body)=>{
     const result=await req('/web/api/'+name,{method:'POST',headers:{...origin,Cookie:cookie,'X-OpenNova-CSRF':csrf},body:JSON.stringify(body)});
     requireProbe(result.ok,'web_'+name+'_failed');return result.json();

@@ -10,6 +10,7 @@ import {createEvents} from '../desktop/events.mjs';
 async function fixture(t,events) {
   const assets=mkdtempSync(join(tmpdir(),'nova-web-'));
   mkdirSync(join(assets,'assets'));writeFileSync(join(assets,'index.html'),'<!doctype html><title>OpenNova</title>');
+  writeFileSync(join(assets,'workbench.html'),'<!doctype html><title>工作台</title>');
   writeFileSync(join(assets,'assets','app.js'),'window.app=true;');
   const calls=[];
   const server=createBridge({token:'cli-only-secret',web:{assets,events},handle:async(path,body)=>{calls.push({path,body});return {path,body};}});
@@ -28,6 +29,21 @@ test('browser serves the local chat shell without exposing the CLI bearer creden
   assert.match(shell.headers.get('content-security-policy'),/frame-ancestors 'none'/);
   assert.equal((await fetch(origin+'/assets/app.js')).status,200);
   assert.notEqual((await fetch(origin+'/client.token')).status,200);
+});
+
+test('workbench has its own loopback shell and the same browser protections',async t=>{
+  const {origin}=await fixture(t);
+  for(const path of ['/workbench','/workbench/']){
+    const shell=await fetch(origin+path);
+    assert.equal(shell.status,200);assert.match(await shell.text(),/<title>工作台<\/title>/);
+    assert.match(shell.headers.get('content-security-policy'),/frame-ancestors 'none'/);
+  }
+  assert.notEqual((await fetch(origin+'/workbench/missing')).status,200);
+  const status=await new Promise((resolve,reject)=>{
+    const req=request(origin+'/workbench',{headers:{Host:'example.invalid'}},res=>{res.resume();resolve(res.statusCode);});
+    req.on('error',reject);req.end();
+  });
+  assert.equal(status,403);
 });
 
 test('browser session requires same origin, cookie and CSRF while CLI authentication still works',async t=>{
@@ -61,6 +77,20 @@ test('host rebinding and cross-site bootstrap are rejected before handling any o
   assert.equal((await post('/web/session',{}, {'Sec-Fetch-Site':'cross-site'})).status,403);
   assert.equal((await post('/web/session',{}, {'Content-Type':'text/plain'})).status,403);
   assert.equal(calls.length,0);
+});
+
+test('workbench and chat can share a browser across two Bot ports without expiring either session',async t=>{
+  const first=await fixture(t),second=await fixture(t);
+  const session=async bot=>{
+    const response=await bot.post('/web/session');
+    return {cookie:response.headers.get('set-cookie').split(';')[0],csrf:(await response.json()).csrf};
+  };
+  const a=await session(first),b=await session(second);
+  assert.notEqual(a.cookie.split('=')[0],b.cookie.split('=')[0]);
+  const cookies=[a.cookie,b.cookie].join('; ');
+  assert.equal((await first.post('/web/api/projects',{},{Cookie:cookies,'X-OpenNova-CSRF':a.csrf})).status,200);
+  assert.equal((await second.post('/web/api/snapshot',{},{Cookie:cookies,'X-OpenNova-CSRF':b.csrf})).status,200);
+  assert.equal((await first.post('/web/api/projects',{},{Cookie:b.cookie,'X-OpenNova-CSRF':a.csrf})).status,401);
 });
 
 test('Chinese input remains intact when UTF-8 characters cross HTTP chunks in either entry',async t=>{

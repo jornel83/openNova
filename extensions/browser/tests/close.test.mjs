@@ -19,6 +19,7 @@ async function fixture(){
    remove:async id=>{if(!wins.delete(id))throw Error('no window');for(const t of tabs.values())if(t.windowId===id)tabs.delete(t.id);},
   },
   tabs:{
+   create:async props=>{const t={id:++i,...props};tabs.set(t.id,t);return {...t};},
    get:async id=>{if(!tabs.has(id))throw Error('no tab');return {...tabs.get(id)};},
    query:async q=>[...tabs.values()].filter(t=>t.windowId===q.windowId),
    update:async(id,props)=>{const t=tabs.get(id);if(!t)throw Error('no tab');Object.assign(t,props);queueMicrotask(()=>void pages.navigation({tabId:id,frameId:0,loading:false}));return {...t};},
@@ -35,6 +36,22 @@ async function fixture(){
  const execute=(scope='tab',ref=page,cancel=()=>false)=>pages.execute({id:crypto.randomUUID(),method:'close',page:ref,args:{scope},deadlineAt:Date.now()+10000},base,cancel);
  return {chrome,windows,pages,pair,page,tabs,wins,published,execute,base};
 }
+test('opening the workbench reuses its window and route, keeps outside tabs and excludes the app from page collaboration',async()=>{
+ const f=await fixture(),args={workbench:true,activate:true,chatUrl:f.base+'/'};
+ const first=await f.windows.ensureWindows(args);
+ assert.equal(first.workWindowId,f.pair.workWindowId);assert.notEqual(first.workTabId,f.page.tabId);
+ assert.equal(f.tabs.get(first.workTabId).url,f.base+'/workbench');assert.equal(f.tabs.get(f.page.tabId).url,f.page.url);
+ f.tabs.get(first.workTabId).url+='/#/staff/skills';
+ assert.equal((await f.pages.refresh({activate:true})).page,null);
+ await assert.rejects(f.pages.execute({method:'read'},f.base),/work_page_unavailable/);
+ await assert.rejects(f.pages.execute({method:'open',args:{url:f.base+'/workbench/#/work'}},f.base),/chat_page/);
+ const opened=await f.pages.execute({method:'open',args:{url:'https://example.org/research'}},f.base);
+ assert.equal(opened.status,'completed');assert.notEqual(opened.page.tabId,first.workTabId);
+ await assert.rejects(f.execute('window',opened.page),/chat_page/);
+ const again=await f.windows.ensureWindows(args);
+ assert.deepEqual(again,first);assert.equal(f.wins.size,2);
+ assert.equal(f.tabs.get(first.workTabId).url,f.base+'/workbench/#/staff/skills');
+});
 test('close last work tab clears reference, preserves chat, then open rebuilds work window',async()=>{
  const f=await fixture();const r=await f.execute();
  assert.equal(r.status,'completed');assert.equal(r.scope,'tab');assert.equal(f.tabs.has(f.page.tabId),false);
@@ -42,6 +59,18 @@ test('close last work tab clears reference, preserves chat, then open rebuilds w
  const opened=await f.pages.execute({method:'open',args:{url:'https://example.com/'}},f.base);
  assert.equal(opened.status,'completed');assert.notEqual(opened.page.tabId,f.page.tabId);
  assert.equal((await f.windows.binding()).chatWindowId,f.pair.chatWindowId);assert.equal(f.wins.size,2);
+});
+test('chat task links open the selected task in the same workbench window',async()=>{
+ const f=await fixture(),args={workbench:true,activate:true,chatUrl:f.base+'/'};
+ const first=await f.windows.ensureWindows({...args,taskId:'task-1'});
+ assert.equal(f.tabs.get(first.workTabId).url,f.base+'/workbench#/tasks/all/task-1');
+ const second=await f.windows.ensureWindows({...args,taskId:'task-2'});
+ assert.equal(second.taskId,'task-2');
+ assert.equal(second.workTabId,first.workTabId);
+ assert.equal(f.tabs.get(first.workTabId).url,f.base+'/workbench#/tasks/all/task-2');
+ await f.windows.ensureWindows(args);
+ assert.equal(f.tabs.get(first.workTabId).url,f.base+'/workbench#/tasks/all/task-2');
+ assert.equal(f.tabs.get(f.page.tabId).url,f.page.url);
 });
 test('closing one work tab retains remaining tab and reuses same work window',async()=>{
  const f=await fixture();f.tabs.set(99,{id:99,windowId:f.pair.workWindowId,url:'https://example.com/other',title:'Other',active:false});

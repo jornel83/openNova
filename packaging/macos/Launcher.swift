@@ -1,10 +1,18 @@
 import AppKit
 import Foundation
 
-// This small native controller keeps the existing Chrome-based OpenNova interface.
-// Bundled code is immutable; the Node controller owns its per-user state and children.
+private let nativeWindows = Bundle.main.object(forInfoDictionaryKey: "OpenNovaNativeWindows") as? Bool == true
+
+private func runnerArguments(_ runner: URL, diagnose: Bool = false) -> [String] {
+    var arguments = [runner.path]
+    if nativeWindows { arguments.append("--native-windows") }
+    if diagnose { arguments.append("--diagnose") }
+    return arguments
+}
+
 final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow!
+    private var product: ProductWindows?
     private let statusLabel = NSTextField(wrappingLabelWithString: "正在准备 OpenNova…")
     private let asrKey = NSSecureTextField()
     private let ttsKey = NSSecureTextField()
@@ -15,17 +23,19 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var stdoutBuffer = Data()
     private let outputQueue = DispatchQueue(label: "local.opennova.controller-output")
     private var pendingTermination = false
-    private var logsURL: URL
-    private var dataURL: URL
+    private var logsURL: URL?
+    private var dataURL: URL?
     private var runnerURL: URL
     private var nodeURL: URL
     private var statusItem: NSStatusItem?
 
     override init() {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        dataURL = ProcessInfo.processInfo.environment["OPENNOVA_APP_DATA"].map { URL(fileURLWithPath: $0) }
-            ?? home.appendingPathComponent("Library/Application Support/OpenNova", isDirectory: true)
-        logsURL = dataURL.appendingPathComponent("logs", isDirectory: true)
+        if !nativeWindows {
+            let fallback = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/OpenNova")
+            let data = ProcessInfo.processInfo.environment["OPENNOVA_APP_DATA"].map { URL(fileURLWithPath: $0) } ?? fallback
+            dataURL = data
+            logsURL = data.appendingPathComponent("logs")
+        }
         let resources = Bundle.main.resourceURL!
         runnerURL = resources.appendingPathComponent("app/packaging/macos/runner.mjs")
         nodeURL = resources.appendingPathComponent("runtime/bin/node")
@@ -35,6 +45,11 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMenu()
         buildWindow()
+        if nativeWindows, let screen = NSScreen.main ?? NSScreen.screens.first {
+            product = ProductWindows(screen: screen, onRetry: { [weak self] in self?.startService() },
+                                     onSettings: { [weak self] in self?.showWindow() })
+            product?.showBoth()
+        }
         launchController()
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -43,7 +58,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let menu = NSMenu()
         let root = NSMenuItem()
         let app = NSMenu()
-        app.addItem(withTitle: "显示 OpenNova 控制面板", action: #selector(showWindow), keyEquivalent: "0").target = self
+        app.addItem(withTitle: nativeWindows ? "设置与诊断…" : "显示 OpenNova 控制面板", action: #selector(showWindow), keyEquivalent: nativeWindows ? "," : "0").target = self
         app.addItem(NSMenuItem.separator())
         app.addItem(withTitle: "隐藏 OpenNova", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(NSMenuItem.separator())
@@ -58,9 +73,20 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editRoot.submenu = edit
         menu.addItem(editRoot)
+        if nativeWindows {
+            let root = NSMenuItem(), windows = NSMenu(title: "窗口")
+            windows.addItem(withTitle: "显示工作台", action: #selector(openWorkbench), keyEquivalent: "1").target = self
+            windows.addItem(withTitle: "显示对话", action: #selector(openChat), keyEquivalent: "2").target = self
+            windows.addItem(NSMenuItem.separator())
+            windows.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+            windows.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+            root.submenu = windows
+            menu.addItem(root)
+            NSApp.windowsMenu = windows
+        }
         NSApp.mainMenu = menu
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem?.button?.title = "Nova"
+        statusItem?.button?.title = nativeWindows ? "Nova 候选" : "Nova"
         let statusMenu = NSMenu()
         statusMenu.addItem(withTitle: "显示控制面板", action: #selector(showWindow), keyEquivalent: "").target = self
         statusMenu.addItem(withTitle: "打开 OpenNova 对话", action: #selector(openChat), keyEquivalent: "").target = self
@@ -94,7 +120,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private func buildWindow() {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 760),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "OpenNova · 内部测试版"
+        window.title = nativeWindows ? "OpenNova 候选版 · 设置与诊断" : "OpenNova · 内部测试版"
         window.minSize = NSSize(width: 640, height: 720)
         window.delegate = self
         window.isReleasedWhenClosed = false
@@ -107,6 +133,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         statusLabel.font = .systemFont(ofSize: 13, weight: .medium)
         statusLabel.textColor = .secondaryLabelColor
         let instructions = NSTextField(wrappingLabelWithString: "首次使用：① 登录 ChatGPT  ② 启动服务并打开对话  ③ 配对 Chrome 扩展。\n需要语音时保存下方密钥，再到对话窗口点击“开启语音”。")
+        if nativeWindows { instructions.stringValue = "首次对话请先登录 ChatGPT。浏览器扩展用于外部网页协作，可按需配对。" }
         instructions.font = .systemFont(ofSize: 13)
         let voiceTitle = NSTextField(labelWithString: "语音与网络设置")
         voiceTitle.font = .systemFont(ofSize: 15, weight: .semibold)
@@ -117,6 +144,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         keyNote.font = .systemFont(ofSize: 11)
         keyNote.textColor = .secondaryLabelColor
         let footer = NSTextField(wrappingLabelWithString: "关闭此窗口会保留服务；使用“退出 OpenNova”停止本次启动的服务。浏览器需安装 Google Chrome。")
+        if nativeWindows { footer.stringValue = "候选版使用独立数据目录。按 ⌘Q 可关闭窗口并停止本次启动的服务。" }
         footer.font = .systemFont(ofSize: 11)
         footer.textColor = .secondaryLabelColor
         let logTitle = NSTextField(labelWithString: "运行状态")
@@ -158,18 +186,19 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             footer.widthAnchor.constraint(equalTo: stack.widthAnchor),
             keyNote.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
-        window.makeKeyAndOrderFront(nil)
+        if !nativeWindows { window.makeKeyAndOrderFront(nil) }
     }
 
     private func launchController() {
         guard FileManager.default.isExecutableFile(atPath: nodeURL.path), FileManager.default.fileExists(atPath: runnerURL.path) else {
             statusLabel.stringValue = "安装文件不完整，请重新复制 OpenNova.app。"
+            product?.unavailable(statusLabel.stringValue, canRetry: true)
             return
         }
         let process = Process()
         let input = Pipe(), output = Pipe(), errors = Pipe()
         process.executableURL = nodeURL
-        process.arguments = [runnerURL.path]
+        process.arguments = runnerArguments(runnerURL)
         process.standardInput = input
         process.standardOutput = output
         process.standardError = errors
@@ -192,7 +221,10 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 self.controller = nil
                 self.controllerInput = nil
                 if self.pendingTermination { NSApp.reply(toApplicationShouldTerminate: true) }
-                else { self.statusLabel.stringValue = "应用控制器已退出（\(child.terminationStatus)），请重新打开 OpenNova。" }
+                else {
+                    self.statusLabel.stringValue = "应用控制器已退出（\(child.terminationStatus)）。"
+                    self.product?.unavailable(self.statusLabel.stringValue, canRetry: true)
+                }
             }
         }
         do {
@@ -201,6 +233,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             controllerInput = input.fileHandleForWriting
         } catch {
             statusLabel.stringValue = "无法启动 OpenNova。"
+            product?.unavailable(statusLabel.stringValue, canRetry: true)
             appendLog(error.localizedDescription)
         }
     }
@@ -225,6 +258,12 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         case "status":
             statusLabel.stringValue = event["text"] as? String ?? ""
             statusLabel.textColor = (event["state"] as? String == "ready") ? .systemGreen : .secondaryLabelColor
+            if event["state"] as? String == "ready", let raw = event["url"] as? String,
+               let url = URL(string: raw), let runtime = event["runtimeId"] as? String {
+                product?.connect(url: url, runtime: runtime)
+            } else {
+                product?.unavailable(statusLabel.stringValue, canRetry: event["state"] as? String != "starting")
+            }
         case "settings":
             proxyField.stringValue = event["proxy"] as? String ?? ""
             asrKey.placeholderString = (event["hasAsrKey"] as? Bool == true) ? "已保存；留空保留" : "豆包 ASR API Key"
@@ -297,20 +336,28 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     @objc private func showWindow() { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
-    @objc private func startService() { send("start") }
-    @objc private func openChat() { send("open") }
+    @objc private func startService() {
+        if nativeWindows && controller == nil { launchController() } else { send("start") }
+    }
+    @objc private func openChat() {
+        if nativeWindows { product?.showChat(); NSApp.activate(ignoringOtherApps: true) } else { send("open") }
+    }
+    @objc private func openWorkbench() { product?.showWorkbench() }
     @objc private func stopService() { send("stop") }
     @objc private func authorize() { send("authorize") }
     @objc private func pairBrowser() { send("pair") }
-    @objc private func openData() { NSWorkspace.shared.open(dataURL) }
-    @objc private func openLogs() { NSWorkspace.shared.open(logsURL) }
+    @objc private func openData() { if let dataURL { NSWorkspace.shared.open(dataURL) } }
+    @objc private func openLogs() { if let logsURL { NSWorkspace.shared.open(logsURL) } }
     @objc private func saveSettings() {
         send("save-settings", extra: ["asrKey": asrKey.stringValue, "ttsKey": ttsKey.stringValue, "proxy": proxyField.stringValue])
         asrKey.stringValue = ""; ttsKey.stringValue = ""
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return true }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let product { product.reopen() } else { showWindow() }
+        return true
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard controller?.isRunning == true else { return .terminateNow }
         if pendingTermination { return .terminateLater }
@@ -326,18 +373,25 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 }
 
-if CommandLine.arguments.contains("--diagnose") {
-    let resources = Bundle.main.resourceURL!
-    let process = Process()
-    process.executableURL = resources.appendingPathComponent("runtime/bin/node")
-    process.arguments = [resources.appendingPathComponent("app/packaging/macos/runner.mjs").path, "--diagnose"]
-    process.standardOutput = FileHandle.standardOutput
-    process.standardError = FileHandle.standardError
-    do { try process.run(); process.waitUntilExit(); exit(process.terminationStatus) }
-    catch { FileHandle.standardError.write(Data("OpenNova 安装文件不完整：\(error.localizedDescription)\n".utf8)); exit(1) }
+@main
+enum OpenNovaApplication {
+    @MainActor static func main() {
+        if CommandLine.arguments.contains("--diagnose") { diagnose(); return }
+        let app = NSApplication.shared
+        let delegate = OpenNovaDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.regular)
+        withExtendedLifetime(delegate) { app.run() }
+    }
+
+    private static func diagnose() {
+        let resources = Bundle.main.resourceURL!
+        let process = Process()
+        process.executableURL = resources.appendingPathComponent("runtime/bin/node")
+        process.arguments = runnerArguments(resources.appendingPathComponent("app/packaging/macos/runner.mjs"), diagnose: true)
+        process.standardOutput = FileHandle.standardOutput
+        process.standardError = FileHandle.standardError
+        do { try process.run(); process.waitUntilExit(); exit(process.terminationStatus) }
+        catch { FileHandle.standardError.write(Data("OpenNova 安装文件不完整：\(error.localizedDescription)\n".utf8)); exit(1) }
+    }
 }
-let app = NSApplication.shared
-let delegate = OpenNovaDelegate()
-app.delegate = delegate
-app.setActivationPolicy(.regular)
-app.run()

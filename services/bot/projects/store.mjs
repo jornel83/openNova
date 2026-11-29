@@ -3,6 +3,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {mkdirSync,realpathSync,statSync} from 'node:fs';
 import {basename,extname,isAbsolute,join,resolve} from 'node:path';
 import {nativeFileMime} from '../desktop/file-types.mjs';
+import {projectScenes} from './scenes.mjs';
 
 export const DEFAULT_PROJECT_ID='project-opennova';
 const ident=value=>typeof value==='string'&&/^[\w-]{1,128}$/.test(value);
@@ -139,20 +140,22 @@ export class ProjectStore {
     });
   }
   mutate(input){
-    fields(input,['action','actionId','projectId','revision','name','goal','directory']);
+    fields(input,['action','actionId','projectId','revision','name','goal','directory','sceneId']);
     if(!['create','update','archive','restore'].includes(input.action))throw Error('invalid_project_action');
+    if(has(input,'sceneId')&&(!['create','update'].includes(input.action)||typeof input.sceneId!=='string'||!has(projectScenes,input.sceneId)))throw Error('invalid_project_scene');
     return this.action('project',input,()=>{
       if(input.action==='create'){
         if(input.projectId!==undefined||input.revision!==undefined&&input.revision!==0)throw Error('invalid_project_action');
         const id='project-'+randomUUID(),name=text(input.name,160,'invalid_project_name'),goal=text(input.goal??'',2000,'invalid_project_goal',{empty:true}),external=directory(input.directory??null),workspace=external??join(this.home,'projects',id,'workspace');
         if(!external)mkdirSync(workspace,{recursive:true,mode:0o700});
-        return this.put('opennova_project',{id,name,goal,directory:external,workspace,managedWorkspace:external===null,status:'active',revision:1,createdAt:this.now(),updatedAt:this.now()});
+        return this.put('opennova_project',{id,name,goal,...(input.sceneId?{sceneId:input.sceneId}:{}),directory:external,workspace,managedWorkspace:external===null,status:'active',revision:1,createdAt:this.now(),updatedAt:this.now()});
       }
       const project=this.expected(input.projectId,input.revision,{archived:true});
       if(input.action==='update'&&project.status!=='active')throw Error('project_archived');
       if(input.action==='archive'&&project.status!=='active'||input.action==='restore'&&project.status!=='archived')throw Error('invalid_project_status');
       let next={...project};
       if(input.action==='update'){
+        if(has(input,'sceneId'))next.sceneId=input.sceneId;
         if(has(input,'name'))next.name=text(input.name,160,'invalid_project_name');
         if(has(input,'goal'))next.goal=text(input.goal,2000,'invalid_project_goal',{empty:true});
         if(has(input,'directory')){
