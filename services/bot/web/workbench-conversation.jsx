@@ -416,19 +416,22 @@ export const conversationCatalog = defineCatalog(schema, {
 
 let sendPromptBridge = null;
 
+const storyboardFraming = new Map([
+  ['取景偏上', { transform: 'scale(1.12)', transformOrigin: '50% 15%' }],
+  ['取景偏下', { transform: 'scale(1.12)', transformOrigin: '50% 85%' }],
+  ['保留原图完整构图', { objectFit: 'contain' }],
+  ['头肩近景', { objectFit: 'cover', objectPosition: '50% 25%', transform: 'scale(1.35)', transformOrigin: '50% 25%' }],
+]);
+
 function MediaGrid({ items = [], projectId, columns = 3, orderOverride, framingOverride }) {
-  const imgTransform =
-    framingOverride === '取景偏上'
-      ? { transform: 'scale(1.12)', transformOrigin: '50% 15%' }
-      : framingOverride === '取景偏下'
-        ? { transform: 'scale(1.12)', transformOrigin: '50% 85%' }
-        : undefined;
+  const imageStyle = storyboardFraming.get(framingOverride);
+  const afterFirst = orderOverride === '后状态在上' || orderOverride === '上后下前';
 
   return (
     <div className="jr-media-grid" style={{ '--jr-cols': Math.min(Math.max(columns || items.length || 1, 1), 4) }}>
       {items.map((item, idx) => {
         const pair = Array.isArray(item.pairPaths) && item.pairPaths.length === 2
-          ? orderOverride === '后状态在上'
+          ? afterFirst
             ? [item.pairPaths[1], item.pairPaths[0]]
             : item.pairPaths
           : null;
@@ -439,7 +442,7 @@ function MediaGrid({ items = [], projectId, columns = 3, orderOverride, framingO
               {pair ? (
                 pair.map((p, pIdx) => (
                   <div className="jr-pair-half" key={`${p}-${pIdx}`}>
-                    <WorkspaceMediaPreview projectId={projectId} path={p} kind="image" alt={item.label} imgStyle={imgTransform} />
+                    <WorkspaceMediaPreview projectId={projectId} path={p} kind="image" alt={item.label} imgStyle={imageStyle} />
                   </div>
                 ))
               ) : (
@@ -448,7 +451,7 @@ function MediaGrid({ items = [], projectId, columns = 3, orderOverride, framingO
                   path={item.path}
                   kind={item.kind}
                   alt={item.label}
-                  imgStyle={imgTransform}
+                  imgStyle={imageStyle}
                 />
               )}
             </div>
@@ -497,7 +500,8 @@ function InteractiveFormCardView({ props, children }) {
         return `- ${f.label}：${formatted}`;
       })
       .filter(Boolean);
-    const prompt = lines.length ? `${prefix}：\n${lines.join('\n')}` : prefix;
+    const separator = /[:：]$/.test(prefix) ? '' : '：';
+    const prompt = lines.length ? `${prefix}${separator}\n${lines.join('\n')}` : prefix;
     setSubmitted(true);
     sendPromptBridge?.(prompt);
   }

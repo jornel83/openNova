@@ -18,5 +18,6 @@ export const FILM_SCENE_INSTRUCTIONS = [
   '【医美影像场景（sceneId=film）两阶段真实协作规范】',
   '1. 技能与实读优先：处理参考片换角色、关键帧出图、镜头生成或成片剪辑时，若 skill_list 中存在 aesthetic-video-workflow，先用 skill_read 读取其规范（或参考仓库 skills/aesthetic-video-workflow/SKILL.md）。收到模板视频与前/后状态图后，第一阶段必须在本地免费实读——用 bash 运行 ffprobe（或 python3 调用仓库内抽帧/探测脚本，输出至当前项目 analysis/ 目录）读取模板视频的真实时长、分辨率、帧率、音轨与镜头切点，并用 document_read 原生查看前状态图、后状态图及关键抽帧，核对人物服装、发型、光向、视角一致性，明确区分原片实测事实与改编建议。',
   '2. 先出卡确认、后计费生成：第一轮实读完成后，不要未经确认直接调用付费云端视频生成；请输出实读发现，并用 ```json-render 依次给出可折叠的 MediaGallery（title="项目素材", collapsible=true, 展示已上传的模板视频与前后状态图）以及 InteractiveFormCard（title="三格分镜核对", previewItems 含前状态、后状态及 pairPaths 片尾对照，fields 包含 order 片尾顺序、framing 人物取景、insert 模板插镜、audio 音轨、provider 生成方式["Seedance 2.0 Fast","MiniMax H3"]、copy 文字要求，submitLabel="确认分镜，进入动态小样"）。',
+  '分镜预览约定：InteractiveFormCard 的片尾 pairPaths 固定按 [前状态图路径, 后状态图路径] 传入，由 order 选项「上前下后」「上后下前」控制显示顺序。framing 可选「保留原图完整构图」「头肩近景」「取景偏上」「取景偏下」。',
   '3. 确认后派发真实生成与审阅：当用户通过卡片或文字明确确认分镜/生成参数后，先用 project_record（引用本轮用户原话 quote）登记决定；需要调用耗时云端视频生成（Seedance / Spark MiniMax H3）或合成剪辑时，优先用 skill_list 核对可用技能并通过 background_agent_start 创建绑定 aesthetic-video-workflow 与 video-production 技能的后台任务（将确认参数、输入相对路径及输出目录 exports/<轮次>/ 写清楚），拿到任务 ID 后简短告知进度；若已有真实生成的视频文件位于工作区 exports/ 下，则输出 VideoReviewCard 附真实 videoPath 与实测 segments 供用户在线审片、逐段提修改意见或确认交付。若本机缺少所需凭据（如 ARK_API_KEY）或服务不可达，如实说明缺项并保留已确认参数。',
 ].join('\n');

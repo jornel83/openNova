@@ -244,6 +244,50 @@ test('InteractiveFormCard and MediaGallery render inside ProjectConversationStre
   assert.ok(view.getByText('已提交确认'));
 });
 
+test('live storyboard options update the actual preview and keep the selected labels in the confirmation', async (t) => {
+  const project = { id: 'live-storyboard', name: '参考片换角色' };
+  const prompts = [];
+  t.mock.method(api, 'call', async (name, { projectId, path }) => {
+    assert.equal(name, 'project-media-preview');
+    assert.equal(projectId, project.id);
+    return new File([], path, { type: 'image/png' });
+  });
+  t.mock.method(URL, 'createObjectURL', (file) => 'blob:test/' + file.name);
+  const paths = ['inputs/before.png', 'inputs/after.png'];
+  const props = {
+    title: '三格分镜核对',
+    previewItems: [
+      { label: '前状态', path: paths[0] }, { label: '后状态', path: paths[1] },
+      { label: '片尾对照', pairPaths: paths },
+    ],
+    fields: [
+      { key: 'order', label: '片尾顺序', kind: 'segmented', options: ['上前下后', '上后下前'] },
+      { key: 'framing', label: '人物取景', kind: 'select', options: ['保留原图完整构图', '头肩近景'] },
+    ],
+    submitPrefix: '我确认以下分镜与制作参数：',
+    submitLabel: '确认分镜，进入动态小样',
+  };
+  const text = ['```json-render', JSON.stringify({ root: 'form', elements: { form: { type: 'InteractiveFormCard', props } } }), '```'].join('\n');
+  const view = render(React.createElement(ProjectConversationStream, {
+    project, messages: [{ id: 'live-form', kind: 'request', input: '开始分析', text, status: 'completed' }],
+    online: true, onSendPrompt: (prompt) => prompts.push(prompt),
+  }));
+  const pairSources = () => view.getAllByRole('img', { name: '片尾对照' }).map((image) => image.src);
+  await view.findAllByRole('img', { name: '片尾对照' });
+  assert.deepEqual(pairSources(), paths.map((path) => 'blob:test/' + path));
+  for (const image of view.getAllByRole('img')) assert.equal(image.style.objectFit, 'contain');
+
+  await act(async () => fireEvent.click(view.getByRole('button', { name: '上后下前' })));
+  assert.deepEqual(pairSources(), ['blob:test/inputs/after.png', 'blob:test/inputs/before.png']);
+  fireEvent.change(view.getByLabelText('人物取景'), { target: { value: '头肩近景' } });
+  for (const image of view.getAllByRole('img')) {
+    assert.equal(image.style.objectFit, 'cover');
+    assert.match(image.style.transform, /^scale\(1\.\d+\)$/);
+  }
+  fireEvent.click(view.getByRole('button', { name: props.submitLabel }));
+  assert.deepEqual(prompts, ['我确认以下分镜与制作参数：\n- 片尾顺序：上后下前\n- 人物取景：头肩近景']);
+});
+
 test('VideoReviewCard supports timestamped segment notes and direct approval submission', async () => {
   const sentPrompts = [];
   const replyText = [
