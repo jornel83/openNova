@@ -23,6 +23,8 @@ const bundle = await build({
     contents: [
       "export { ProjectConversationStream } from './services/bot/web/workbench-conversation.jsx';",
       "export { ConversationMessage } from './services/bot/web/conversation-message.jsx';",
+      "export { NewProject, ProjectPage } from './services/bot/web/workbench-projects.jsx';",
+      "export { api } from './services/bot/web/workbench-data.mjs';",
     ].join('\n'),
     resolveDir: root,
   },
@@ -49,12 +51,117 @@ const bundle = await build({
   ],
 });
 writeFileSync(join(directory, 'views.cjs'), bundle.outputFiles[0].text);
-const { ProjectConversationStream, ConversationMessage } = require(join(directory, 'views.cjs'));
+const { ProjectConversationStream, ConversationMessage, NewProject, ProjectPage, api } = require(join(directory, 'views.cjs'));
 
 afterEach(() => cleanup());
 after(() => {
   dom.window.close();
   rmSync(directory, { recursive: true, force: true });
+});
+
+test('recast retries only the original first message after losing its acknowledgement', async (t) => {
+  const project = { id: 'recast-retry', name: '分镜核对', sceneId: 'film' };
+  const state = { projectId: project.id, focus: 'work', revision: 4 };
+  const uploads = [], creates = [], asks = [], toasts = [], opened = [];
+  const storedAtSend = [], storageKey = 'opennova.workbench.kickoff.' + project.id;
+  const accepted = new Set();
+  t.mock.method(api, 'call', async (name, body) => {
+    switch (name) {
+      case 'project-action':
+        assert.equal(body.action, 'create');
+        creates.push(body);
+        return { result: project, state };
+      case 'ask':
+        storedAtSend.push(JSON.parse(window.sessionStorage.getItem(storageKey)));
+        asks.push(body);
+        if (!accepted.has(body.id)) {
+          accepted.add(body.id);
+          throw Object.assign(Error('连接中断'), { code: 'network' });
+        }
+        return { id: body.id, status: 'running', duplicate: true };
+      case 'project-detail': return { project };
+      case 'projects': return { state };
+      case 'snapshot': return { messages: [], projects: { state } };
+      default: throw Error(name);
+    }
+  });
+  t.mock.method(api, 'uploadProjectAsset', async ({ slot, file, projectId }) => {
+    assert.equal(projectId, project.id);
+    uploads.push(slot);
+    return { relativePath: 'inputs/' + file.name, originalName: file.name, state };
+  });
+  const view = render(React.createElement(NewProject, {
+    scene: 'film', mode: 'recast', onCreated: (id) => opened.push(id), onToast: (text) => toasts.push(text),
+  }));
+  for (const [label, fileName, type] of [
+    ['模板视频', 'reference.mp4', 'video/mp4'], ['前状态图', 'first.png', 'image/png'], ['后状态图', 'last.png', 'image/png'],
+  ]) {
+    fireEvent.change(view.getByLabelText('选择' + label), { target: { files: [new File(['fixture'], fileName, { type })] } });
+  }
+  fireEvent.change(view.getByLabelText('项目名称'), { target: { value: project.name } });
+  fireEvent.change(view.getByLabelText('素材来源'), { target: { value: '测试素材' } });
+  fireEvent.click(view.getByRole('checkbox'));
+  await act(async () => fireEvent.click(view.getByRole('button', { name: /创建项目/ })));
+  assert.deepEqual(opened, [project.id]);
+  assert.deepEqual(toasts, ['项目和三份素材已保存']);
+
+  await act(async () => view.rerender(React.createElement(ProjectPage, { id: project.id })));
+  assert.match(view.getByRole('alert').textContent, /送达状态待确认/);
+  await act(async () => fireEvent.click(view.getByRole('button', { name: '重试发送首条消息' })));
+  assert.equal(view.queryByRole('button', { name: '重试发送首条消息' }), null);
+  assert.equal(creates.length, 1);
+  assert.deepEqual(uploads, ['template', 'before', 'after']);
+  assert.equal(asks.length, 2);
+  assert.deepEqual(asks[1], asks[0]);
+  for (const saved of storedAtSend) {
+    assert.equal(saved.requestId, asks[0].id);
+    assert.equal(saved.text, asks[0].text);
+    assert.equal(saved.unconfirmed, true);
+  }
+  assert.equal(window.sessionStorage.getItem(storageKey), null);
+  assert.deepEqual(asks[0].expectedProject, { projectId: project.id, revision: state.revision });
+  assert.match(asks[0].text, /inputs\/reference\.mp4/);
+  assert.equal(accepted.size, 1);
+});
+
+test('a failed project-state read preserves the brief for retry and an accepted request clears its notice', async (t) => {
+  const project = { id: 'social-retry', name: '读书封面', sceneId: 'social' };
+  const state = { projectId: project.id, focus: 'work', revision: 5 };
+  let reads = 0, creates = 0, submitted = null, savedBeforeSelection = null;
+  const opened = [], toasts = [];
+  t.mock.method(api, 'call', async (name, body) => {
+    switch (name) {
+      case 'project-action':
+        creates++;
+        return { result: project };
+      case 'projects':
+        if (reads === 0) savedBeforeSelection = JSON.parse(window.sessionStorage.getItem('opennova.workbench.kickoff.' + project.id));
+        return ++reads === 1 ? {} : { state };
+      case 'ask':
+        submitted = body;
+        throw Object.assign(Error('连接中断'), { code: 'network' });
+      case 'snapshot':
+        return { messages: submitted ? [{ ...submitted, input: submitted.text, text: '已处理', status: 'completed', kind: 'request' }] : [] };
+      case 'project-detail': return { project };
+      default: throw Error(name);
+    }
+  });
+  const view = render(React.createElement(NewProject, {
+    scene: 'social', mode: 'cover', onCreated: (id) => opened.push(id), onToast: (text) => toasts.push(text),
+  }));
+  fireEvent.change(view.getByRole('textbox'), { target: { value: project.name } });
+  await act(async () => fireEvent.click(view.getByRole('button', { name: /创建项目/ })));
+  assert.deepEqual(opened, [project.id]);
+  assert.equal(submitted, null);
+  assert.deepEqual(toasts, ['已创建「封面设计」项目']);
+  await act(async () => view.rerender(React.createElement(ProjectPage, { id: project.id })));
+  assert.match(view.getByRole('alert').textContent, /首条消息未能提交/);
+  await act(async () => fireEvent.click(view.getByRole('button', { name: '重试发送首条消息' })));
+  assert.equal(creates, 1);
+  assert.equal(savedBeforeSelection.requestId, submitted.id);
+  assert.equal(savedBeforeSelection.text, submitted.text);
+  assert.match(submitted.text, /读书封面/);
+  assert.equal(view.queryByRole('button', { name: '重试发送首条消息' }), null);
 });
 
 test('InteractiveFormCard and MediaGallery render inside ProjectConversationStream and submit structured parameters', async () => {

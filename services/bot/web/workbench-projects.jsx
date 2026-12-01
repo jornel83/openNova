@@ -276,29 +276,56 @@ function NovaOpticalHalo() {
   );
 }
 
-async function selectAndAskProject({ projectId, text, initialState }) {
-  let state = initialState;
-  if (!Number.isSafeInteger(state?.revision)) {
-    try { state = (await api.call('projects', {})).state; } catch {}
-  }
-  if (!Number.isSafeInteger(state?.revision)) return;
-  let revision = state.revision;
-  if (state.projectId !== projectId || state.focus !== 'work') {
-    const selected = await api.call('project-action', {
-      action: 'select',
-      actionId: crypto.randomUUID(),
-      projectId,
-      revision,
-      focus: 'work',
-    });
-    revision = selected.state?.revision ?? revision + 1;
-  }
-  await api.call('ask', {
-    id: crypto.randomUUID(),
-    text,
-    source: 'web',
-    expectedProject: { projectId, revision },
+// Keep unacknowledged first messages with their project, including across a reload.
+const pendingKickoffs = new Map();
+const kickoffKey = (projectId) => 'opennova.workbench.kickoff.' + projectId;
+
+function readPendingKickoff(projectId) {
+  if (pendingKickoffs.has(projectId)) return pendingKickoffs.get(projectId);
+  try { return JSON.parse(window.sessionStorage.getItem(kickoffKey(projectId))); } catch { return null; }
+}
+
+function saveKickoff(projectId, request) {
+  if (request) pendingKickoffs.set(projectId, request);
+  else pendingKickoffs.delete(projectId);
+  try {
+    if (request) window.sessionStorage.setItem(kickoffKey(projectId), JSON.stringify(request));
+    else window.sessionStorage.removeItem(kickoffKey(projectId));
+  } catch {}
+}
+
+async function selectProjectForKickoff(projectId, initialState) {
+  const state = Number.isSafeInteger(initialState?.revision) ? initialState : (await api.call('projects', {})).state;
+  if (!Number.isSafeInteger(state?.revision)) throw Error('project_state_changed');
+  if (state.projectId === projectId && state.focus === 'work') return state.revision;
+  const selected = await api.call('project-action', {
+    action: 'select',
+    actionId: crypto.randomUUID(),
+    projectId,
+    revision: state.revision,
+    focus: 'work',
   });
+  if (!Number.isSafeInteger(selected.state?.revision)) throw Error('project_state_changed');
+  return selected.state.revision;
+}
+
+async function sendProjectKickoff({ projectId, text, initialState, requestId = crypto.randomUUID() }) {
+  const request = { text, requestId };
+  saveKickoff(projectId, { ...request, unconfirmed: true });
+  let submitting = false;
+  try {
+    const revision = await selectProjectForKickoff(projectId, initialState);
+    submitting = true;
+    await api.call('ask', { id: requestId, text, source: 'web', expectedProject: { projectId, revision } });
+  } catch (error) {
+    if (!readPendingKickoff(projectId)) return null;
+    const unconfirmed = submitting && (!error.code || error.code === 'network');
+    const pending = { ...request, unconfirmed, error: errorText(error) };
+    saveKickoff(projectId, pending);
+    return pending;
+  }
+  saveKickoff(projectId, null);
+  return null;
 }
 
 async function createAndAskProject({ sceneId, text, catalogState }) {
@@ -312,11 +339,7 @@ async function createAndAskProject({ sceneId, text, catalogState }) {
     goal: text.slice(0, 1950),
   });
   const projectId = created.result.id;
-  try {
-    await selectAndAskProject({ projectId, text, initialState: created.state ?? catalogState });
-  } catch {
-    // Project is already created cleanly; user can continue messaging inside the project page.
-  }
+  await sendProjectKickoff({ projectId, text, initialState: created.state ?? catalogState });
   return projectId;
 }
 
@@ -502,18 +525,14 @@ function RecastStudioForm({ onCreated, onToast }) {
         source: cleanSource,
         uploaded: uploadedMapRef.current,
       });
-      try {
-        await selectAndAskProject({ projectId: id, text: kickoffPrompt, initialState: latestState });
-      } catch {
-        // Project & assets are already durably saved; user can retry or message inside the project.
-      }
+      const pendingKickoff = await sendProjectKickoff({ projectId: id, text: kickoffPrompt, initialState: latestState });
 
       clearSessionMedia(draft.pool);
       recastDraftCache = null;
       submissionRef.current = null;
       createdIdRef.current = null;
       uploadedMapRef.current = {};
-      onToast?.('素材已落盘，Nova 正在实读分析分镜…');
+      onToast?.(pendingKickoff ? '项目和三份素材已保存' : '三份素材已保存，已提交分镜分析请求');
       onCreated(id);
     } catch (failure) {
       setError(errorText(failure));
@@ -783,14 +802,10 @@ function WorkflowBriefForm({ scene, modeKey, onCreated, onToast }) {
       const response = await api.call('project-action', submissionRef.current);
       const id = response.result.id;
       const kickoffPrompt = composeBriefKickoffPrompt(modeKey, brief, visibleChoices);
-      try {
-        await selectAndAskProject({ projectId: id, text: kickoffPrompt, initialState: response.state });
-      } catch {
-        // Project created cleanly; user can continue inside the conversation view.
-      }
+      const pendingKickoff = await sendProjectKickoff({ projectId: id, text: kickoffPrompt, initialState: response.state });
       briefDraftCache.delete(modeKey);
       submissionRef.current = null;
-      onToast?.(`已创建「${mode.title}」项目，Nova 正在生成方案…`);
+      onToast?.(pendingKickoff ? `已创建「${mode.title}」项目` : `已创建「${mode.title}」项目并提交首条消息`);
       onCreated(id);
     } catch (failure) {
       setError(errorText(failure));
@@ -965,6 +980,7 @@ export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange,
   const conv = useProjectConversation(id, { limit: 60 });
   const project = detail.value?.project;
   const [draft, setDraft] = useState('');
+  const [kickoff, setKickoff] = useState(() => readPendingKickoff(id));
   const [saving, setSaving] = useState(false);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -1063,12 +1079,30 @@ export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange,
   }
 
   const messages = conv.value?.messages || [];
+  const kickoffReceived = kickoff && messages.some((message) => message.id === kickoff.requestId);
+  useEffect(() => {
+    if (kickoffReceived) {
+      saveKickoff(id, null);
+      setKickoff(null);
+    }
+  }, [id, kickoffReceived]);
   const approvals = conv.value?.approvals || [];
   const busy = !!conv.value?.busy;
   const runningMessage = [...messages].reverse().find((m) => m.kind !== 'task_notification' && ['queued', 'running'].includes(m.status));
   const activeRequestId = runningMessage?.id || (busy ? conv.value?.activeId : null);
   const tasks = detail.value?.tasks || conv.value?.tasks?.tasks || [];
   const streamDraftText = conv.replyStream?.draft?.text || '';
+
+  async function retryKickoff() {
+    if (!kickoff || sending || busy) return;
+    setSending(true);
+    try {
+      setKickoff(await sendProjectKickoff({ projectId: id, ...kickoff }));
+      conv.reload();
+    } finally {
+      setSending(false);
+    }
+  }
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -1089,6 +1123,14 @@ export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange,
           <ReadState read={detail} />
           {conv.error && !detail.error && <p className="wb-error" role="alert" style={{ margin: 0 }}>{conv.error}</p>}
           {error && <p className="wb-error" role="alert" style={{ margin: 0 }}>{error}</p>}
+          {kickoff && !kickoffReceived && (
+            <div className="wb-alert" role="alert">
+              <span>项目已保存，{kickoff.unconfirmed ? '首条消息的送达状态待确认。' : '首条消息未能提交。'}{kickoff.error}</span>
+              <button type="button" className="wb-btn-secondary" disabled={sending || busy} onClick={retryKickoff}>
+                重试发送首条消息
+              </button>
+            </div>
+          )}
 
           {project && showInfo && (
             <div className="wb-project-drawer">
