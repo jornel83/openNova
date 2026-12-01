@@ -1,7 +1,9 @@
 # OpenNova App 开发进展与 Codex 工程交接文档
 
-> 更新时间：2026-12-01  
-> 当前分支：`codex/workbench`（基线提交 `f7b283e913`）  
+> 更新时间：2026-12-01
+>
+> 当前分支为 `codex/workbench`，修复前基线为 `9024ec0e82`。
+>
 > 适用对象：接手 OpenNova 继续迭代开发的 Codex / 研发工程师
 
 ---
@@ -17,8 +19,7 @@ OpenNova 是一款面向持续协同与专业内容生产的 macOS 双窗口 AI 
 3. **移除前端假状态机，打通真 LLM + `@json-render` 动态卡片管线**：彻底删除原先基于 `localStorage` 硬编码的 `RecastWorkflowCard` 与 `ProductionWorkflowCard`；保留新建项目初始表单，提交后流式上传真实素材至 `<project.workspace>/inputs/` 并触发首轮 `gpt-6.1-sol` 推理，在对话流内动态生成 `MediaGallery`、`InteractiveFormCard`、`VideoReviewCard` 卡片。
 4. **验证与候选包就绪**：后端、前端与 macOS 打包共 **16 个测试套件 / 119 项断言全部通过**；最新候选安装包已构建并通过本地签名校验，位于 `output/macos/workbench-candidate/stage/OpenNova.app`。
 
-> **⚠️ 工作区未提交改动提醒（重要）**：  
-> 当前 `codex/workbench` 工作树包含上述伴随窗重构与动态生成式工作流改造的 **28 个已跟踪文件修改 + 13 个新增文件**（尚未执行 `git commit`）。接手时**切勿执行 `git reset --hard` 或 `git clean` 清理源码**；建议先审阅 `git status` 并按模块提交基线，再继续后续开发（注意不要把 `.DS_Store` 提交进仓库）。
+> **基线已保存。** 原有 28 个已修改文件以及 14 个新增文件（含本文）已分四次提交，从 `f7b283e913` 到 `9024ec0e82`，排除了 `.DS_Store` 和构建产物。后续从当前分支 HEAD 继续，先检查工作树，保留本地改动。
 
 ---
 
@@ -96,13 +97,13 @@ OpenNova 是一款面向持续协同与专业内容生产的 macOS 双窗口 AI 
 
 ---
 
-## 4. 当前工作区改动文件清单（`codex/workbench`）
+## 4. 修复前基线包含的改动（`f7b283e913..9024ec0e82`）
 
 | 模块 | 涉及文件 | 说明 |
 | --- | --- | --- |
 | **素材上传与媒体预览后端** | `services/bot/projects/assets.mjs` *(新增)*<br>`services/bot/controls.mjs`<br>`services/bot/web-http.mjs`<br>`services/bot/web/api.mjs` | 流式安全上传 `POST /web/upload/project-asset`、`realpath` 受限媒体预览 `project-media-preview` 及前端上传封装 |
 | **Agent 动态卡片协议与上下文** | `services/bot/ui-protocol.mjs` *(新增)*<br>`services/bot/host.mjs`<br>`services/bot/projects/store.mjs`<br>`services/bot/projects/scenes.mjs`<br>`services/bot/team/notifications.mjs` | `@json-render` 输出规范、医美两阶段执行约束、`context()` 透传 `sceneId`、任务汇报跨窗联动 |
-| **工作台前端与动态卡片** | `services/bot/web/workbench.jsx`<br>`services/bot/web/workbench.css`<br>`services/bot/web/workbench-art.css` *(新增)*<br>`services/bot/web/workbench-navigation.mjs` *(新增)*<br>`services/bot/web/workbench-composer.jsx` *(新增)*<br>`services/bot/web/workbench-workflows.mjs` *(新增)*<br>`services/bot/web/workbench-projects.jsx`<br>`services/bot/web/workbench-data.mjs`<br>`services/bot/web/workbench-conversation-spec.mjs` *(新增)*<br>`services/bot/web/workbench-conversation.jsx` *(新增)* | Luminous Optical Studio 三栏工作台、真实素材上传 + 首轮 `ask` 启动（移除硬编码假卡片）、`MediaGallery` / `InteractiveFormCard` / `VideoReviewCard` / `CardSkeleton` |
+| **工作台前端与动态卡片** | `services/bot/web/workbench.jsx`<br>`services/bot/web/workbench.css`<br>`services/bot/web/workbench-art.css` *(新增)*<br>`services/bot/web/workbench-navigation.mjs`<br>`services/bot/web/workbench-composer.jsx` *(新增)*<br>`services/bot/web/workbench-workflows.mjs` *(新增)*<br>`services/bot/web/workbench-projects.jsx`<br>`services/bot/web/workbench-data.mjs`<br>`services/bot/web/workbench-conversation-spec.mjs` *(新增)*<br>`services/bot/web/workbench-conversation.jsx` *(新增)* | Luminous Optical Studio 三栏工作台、真实素材上传 + 首轮 `ask` 启动（移除硬编码假卡片）、`MediaGallery` / `InteractiveFormCard` / `VideoReviewCard` / `CardSkeleton` |
 | **伴随对话窗前端** | `services/bot/web/app.jsx`<br>`services/bot/web/app.css`<br>`services/bot/web/nova-ring.jsx`<br>`services/bot/web/projects.jsx`<br>`services/bot/web/voice-devices.jsx`<br>`services/bot/web/conversation-message.jsx`<br>`services/bot/web/icons.jsx` | 伴随窗双主题重构、可折叠声波环、顶部项目切换胶囊、弹窗音频设备面板、动态卡片跳转按钮 |
 | **macOS 原生窗口壳层** | `packaging/macos/Launcher.swift`<br>`packaging/macos/ProductWindows.swift` | 无缝透明标题栏双窗口、伴随窗尺寸与拖拽区适配、`NSOpenPanel` 目录选择、外观同步 |
 | **自动化测试** | `services/bot/tests/project-assets.test.mjs` *(新增)*<br>`services/bot/tests/workbench-generative-cards-view.test.mjs` *(新增)*<br>`services/bot/tests/workbench-conversation.test.mjs` *(新增)*<br>`services/bot/tests/workbench-navigation.test.mjs` *(新增)*<br>`services/bot/tests/chat-dock-view.test.mjs` *(新增)*<br>`services/bot/tests/projects-scopes.test.mjs`<br>`services/bot/tests/projects-store.test.mjs`<br>`services/bot/tests/web-controls.test.mjs`<br>`services/bot/tests/web.test.mjs` | 覆盖流式上传与路径穿越拦截、3 类动态生成卡片交互与回传、伴随窗视图渲染及路由状态 |
@@ -113,12 +114,23 @@ OpenNova 是一款面向持续协同与专业内容生产的 macOS 双窗口 AI 
 ## 5. 推荐 Codex 接手后的开发优先级（Backlog）
 
 ### P0：整理提交当前基线 & 真机全链路实测调优
-1. **分模块提交 Git 基线**：检查 `git status`，忽略 `.DS_Store`，将当前工作树已验证通过的伴随窗重构、素材上传管线与 `@json-render` 动态工作流改造提交到 `codex/workbench`。
-2. **医美「参考片换角色」真实模型端到端联调**：
-   - 在已登录 ChatGPT（`gpt-6.1-sol`）并配置好火山方舟 `ark.key` 的环境下启动候选版 `OpenNova.app`，实测新建「参考片换角色」项目：
-     - **核对首轮（Turn 1）**：确认 `gpt-6.1-sol` 能稳定读取 `<workspace>/inputs/` 下的模板视频与前后状态图（通过 `bash` 调用 `ffprobe` / `media_probe.py` 及 `document_read`），且输出的 ```` ```json-render ```` 代码块符合 `MediaGallery` 与 `InteractiveFormCard` 字段预期。
-     - **核对次轮（Turn 2+）**：点击卡片「确认分镜，进入动态小样」后，验证 `background_agent_start` 调起员工执行 `aesthetic-video-workflow` + `video-production` 生成 4 秒小样、写入项目目录并在对话中返回可播放/可逐段跳转的 `VideoReviewCard`。
-   - 若真实模型偶发输出字段别名（例如把 `items` 写成 `assets`、路径带 `./` 前缀等），在 `services/bot/web/workbench-conversation-spec.mjs` 的 `normalizeEmbeddedElement` 中补充容错归一化与对应单测。
+本轮从已安装候选版的工作台提交三份本地合成素材，实测订阅模型 `gpt-6.1-sol`。分镜确认和后台派工使用项目「P0 验收 · 合成参考片」。随后在独立的新项目中复测首轮。
+
+| 验收项 | 2026-12-01 结果 |
+| --- | --- |
+| 保存基线、首问错误处理 | 修复前基线为 `9024ec0e82`。修复 `8d6c59d497` 将首问送达状态保存在原项目中，刷新后重试复用原请求 ID 和已上传素材。 |
+| 上传与本地实读 | 模板和两张 PNG 上传后逐字节比对一致。工具实际读了前后图并探测模板，得到 360×640、24 fps、4 秒、无音轨。 |
+| 素材卡与分镜卡 | 前两次会话在工具阶段报 `network_error`。第三次在原项目沿用已有探测结果后，模型输出 `MediaGallery` 和 `InteractiveFormCard`，模板与三格预览在浏览器中成功加载。新项目的独立首问用时 166 秒，直接生成两张卡；三份素材、三格预览、六个确认字段均已核对。 |
+| 真实卡片选项 | 修复 `748bb97e6c` 使「上后下前」实际交换对照图，「保留原图完整构图 / 头肩近景」改变预览取景，确认消息保留原选项并避免重复冒号。使用最终候选包的 Web 产物在 Chrome 回放真实卡片，核对了换位、取景和提交正文。 |
+| 确认与派工 | 点击确认后，`project_record` 保存了一个 4 秒 Seedance 2.0 Fast 小样的决定。后台任务绑定了 `aesthetic-video-workflow` 和 `video-production`。 |
+| 云端生成与审片 | 候选版缺少方舟凭据。员工完成本地预检，将缺项写入项目的 `analysis/round-01-blockers.md`。云端提交次数为零，尚待生成样片及验收 `VideoReviewCard`。 |
+
+最终候选包位于 `output/macos/workbench-candidate/stage/OpenNova.app`。修复版通过严格签名校验和 7 项 macOS 冒烟。Node 24 下全量离线产品测试通过 1,402 项 Node 和 518 项 Python 用例，含图片 SDK 契约，零跳过。上游 Bot 回归通过 521 项。
+
+#### 后续 P0 验收
+
+1. 在候选版配置目录 `~/Library/Application Support/OpenNova Workbench Candidate/config/` 准备该环境的 `ark.key`，核对账号的模型与首帧准入，再在原项目生成已确认的单个 4 秒小样，验证实际文件、播放和逐段跳转。
+2. 首轮已经独立成功一次。后续复现 `network_error` 时保留请求 ID、工具完成阶段及诊断码，继续定位间歇性连接失败。对于影响显示的模型字段变体，将真实样例加入卡片回归。卡片解析入口为 `services/bot/web/workbench-conversation-spec.mjs` 中的 `validateEmbeddedSpec`。
 
 ### P1：扩展其余专业场景指令与后台进度闭环
 1. **细化其余 7 个场景快捷工作流的阶段提示词**：
