@@ -71,6 +71,7 @@ for(const kind of ['command','agent']){
   });
 }
 
-test('the application passes project snapshots into the task panel',()=>{
-  const app=readFileSync(join(root,'services/bot/web/app.jsx'),'utf8');assert.match(app,/<TaskPanel api=\{api\} projects=\{snapshot\?\.projects\}/);
+test('the workbench passes snapshot projects into the task panel',()=>{
+  const workbench=readFileSync(join(root,'services/bot/web/workbench.jsx'),'utf8');
+  assert.match(workbench,/<TaskPanel\b[^>]*?\bprojects=\{data\.projects\}/);
 });
