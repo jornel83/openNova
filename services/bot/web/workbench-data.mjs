@@ -1,5 +1,6 @@
-import {useEffect,useReducer,useState} from 'react';
+import {useCallback,useEffect,useReducer,useRef,useState} from 'react';
 import {WebApi,errorText} from './api.mjs';
+import {emptyReplyStream,receiveReplyEvent,receiveReplySnapshot} from './reply-stream.mjs';
 
 export const api=new WebApi();
 
@@ -30,4 +31,117 @@ export function useWorkbenchRead(name,body={}){
   },[name,query,key,version]);
   const current=record?.key===key?record:null;
   return {value:current?.value,error:current?.error,loading:!!name&&!current,reload};
+}
+
+/** Live project-scoped snapshot + SSE stream (mirrors app.jsx's real-time reply streaming). */
+export function useProjectConversation(projectId,{limit=60}={}){
+  const [state,setState]=useState(()=>({projectId,snapshot:null,replyStream:emptyReplyStream(),error:'',online:false}));
+  const [version,bump]=useReducer(n=>n+1,0);
+  const countRef=useRef(0),appliedRef=useRef(0);
+
+  const reload=useCallback(()=>{bump();},[]);
+
+  useEffect(()=>{
+    if(!projectId)return;
+    let stopped=false,pollTimer,retryTimer,eventTimer;
+    const controller=new AbortController();
+    countRef.current=0;appliedRef.current=0;
+    setState(prev=>prev.projectId===projectId?prev:{projectId,snapshot:null,replyStream:emptyReplyStream(),error:'',online:false});
+
+    async function refresh(){
+      const order=++countRef.current;
+      try{
+        const next=await api.call('snapshot',{limit,projectId,includeProjectEntries:true});
+        if(stopped||order<appliedRef.current)return null;
+        appliedRef.current=order;
+        setState(prev=>({
+          projectId,
+          snapshot:next,
+          replyStream:receiveReplySnapshot(prev.projectId===projectId?prev.replyStream:emptyReplyStream(),next),
+          error:'',
+          online:true,
+        }));
+        return next;
+      }catch(e){
+        if(!stopped&&order>=appliedRef.current){
+          appliedRef.current=order;
+          setState(prev=>({
+            projectId,
+            snapshot:prev.projectId===projectId?prev.snapshot:null,
+            replyStream:prev.projectId===projectId?prev.replyStream:emptyReplyStream(),
+            error:errorText(e),
+            online:false,
+          }));
+        }
+        return null;
+      }
+    }
+
+    const invalidate=()=>{
+      if(stopped||eventTimer)return;
+      eventTimer=setTimeout(()=>{eventTimer=null;if(!stopped)void refresh();},40);
+    };
+    const onEvent=event=>{
+      if(stopped)return;
+      if(event.type==='reply.stream'){
+        setState(prev=>prev.projectId===projectId?{...prev,replyStream:receiveReplyEvent(prev.replyStream,event)}:prev);
+      }else if(event.type!=='task.log'){
+        invalidate();
+      }
+    };
+    const poll=async()=>{
+      await refresh();
+      if(!stopped)pollTimer=setTimeout(poll,document.hidden?15000:5000);
+    };
+    const connect=async()=>{
+      try{
+        const next=await refresh();
+        if(!stopped&&next?.cursor)await api.events(next.cursor,onEvent,{signal:controller.signal});
+      }catch{}
+      if(!stopped)retryTimer=setTimeout(connect,2000);
+    };
+    const onVisible=()=>{if(!document.hidden)void refresh();};
+
+    void connect();
+    pollTimer=setTimeout(poll,5000);
+    document.addEventListener('visibilitychange',onVisible);
+    window.addEventListener('focus',onVisible);
+    return ()=>{
+      stopped=true;
+      controller.abort();
+      clearTimeout(pollTimer);
+      clearTimeout(retryTimer);
+      clearTimeout(eventTimer);
+      document.removeEventListener('visibilitychange',onVisible);
+      window.removeEventListener('focus',onVisible);
+    };
+  },[projectId,limit]);
+
+  useEffect(()=>{
+    if(!projectId||version===0)return;
+    let cancelled=false;
+    const order=++countRef.current;
+    api.call('snapshot',{limit,projectId,includeProjectEntries:true}).then(next=>{
+      if(cancelled||order<appliedRef.current)return;
+      appliedRef.current=order;
+      setState(prev=>({
+        projectId,
+        snapshot:next,
+        replyStream:receiveReplySnapshot(prev.projectId===projectId?prev.replyStream:emptyReplyStream(),next),
+        error:'',
+        online:true,
+      }));
+    }).catch(()=>{});
+    return ()=>{cancelled=true;};
+  },[projectId,limit,version]);
+
+  const current=state.projectId===projectId?state:{snapshot:null,replyStream:emptyReplyStream(),error:'',online:false};
+  return {
+    value:current.snapshot,
+    replyStream:current.replyStream,
+    error:current.error,
+    online:current.online,
+    loading:!!projectId&&!current.snapshot&&!current.error,
+    reload,
+  };
 }

@@ -1,104 +1,1189 @@
-import React,{useEffect,useRef,useState} from 'react';
-import {projectScenes} from '../projects/scenes.mjs';
-import {Icon} from './icons.jsx';
-import {errorText} from './api.mjs';
-import {api,useWorkbenchRead} from './workbench-data.mjs';
+import React, { useEffect, useRef, useState } from 'react';
+import { projectScenes } from '../projects/scenes.mjs';
+import { Icon } from './icons.jsx';
+import { errorText } from './api.mjs';
+import { api, useProjectConversation, useWorkbenchRead } from './workbench-data.mjs';
+import { ProjectSummary } from './project-summary.jsx';
+import { WorkbenchComposer } from './workbench-composer.jsx';
+import { ProjectConversationStream } from './workbench-conversation.jsx';
+import {
+  clearSessionMedia,
+  composeBriefKickoffPrompt,
+  composeProductionGoal,
+  composeRecastGoal,
+  composeRecastKickoffPrompt,
+  getSessionFile,
+  getSessionMedia,
+  recastSlots,
+  sceneMeta,
+  setSessionMedia,
+  workflowModes,
+} from './workbench-workflows.mjs';
 
-const scenes=Object.entries(projectScenes);
-const sceneNotes={film:'参考片换角色、关键帧与成片',social:'选题策划、图文与发布排期'};
-const projectLink=id=>'#/work/project/'+id;
+const orderedSceneIds = ['film', 'social', 'general'];
+const projectLink = (id) => '#/work/project/' + id;
 
-export function ReadState({read}){
-  if(read.error)return <div className="wb-alert" role="alert">{read.error}<button onClick={read.reload}>重试</button></div>;
-  return read.loading?<p className="wb-muted" role="status">正在读取…</p>:null;
-}
+// Preserve unsent card form drafts when navigating back to the 4-card grid.
+const briefDraftCache = new Map();
+let recastDraftCache = null;
 
-function ProjectLink({project,active}){
-  return <a className="wb-project-link" href={projectLink(project.id)} title={project.name} aria-current={active?'page':undefined}>
-    <Icon name="folder"/><span>{project.name}</span>
-  </a>;
-}
-
-export function ProjectNav({route,projects,pins,query}){
-  const [expanded,setExpanded]=useState({film:true,social:true});
-  const selected=projects.find(p=>p.id===route.id);
-  const currentScene=route.scene||selected?.sceneId;
-  useEffect(()=>{if(currentScene)setExpanded(old=>({...old,[currentScene]:true}));},[currentScene,route.id]);
-  const row=p=><ProjectLink key={p.id} project={p} active={route.id===p.id}/>;
-  if(query.trim()){
-    const matches=projects.filter(p=>p.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
-    return <><p className="wb-nav-label">搜索结果</p>{matches.length?matches.map(row):<p className="wb-nav-note">没有匹配的项目</p>}</>;
-  }
-  const pinned=pins.map(id=>projects.find(p=>p.id===id)).filter(Boolean);
-  return <>
-    {!!pinned.length&&<><p className="wb-nav-label">置顶</p>{pinned.map(row)}</>}
-    <p className="wb-nav-label">场景</p>
-    {scenes.map(([id,label])=><div className="wb-scene" key={id}>
-      <div className="wb-scene-head">
-        <button className="wb-disclosure" aria-expanded={expanded[id]} aria-controls={'projects-'+id} onClick={()=>setExpanded(old=>({...old,[id]:!old[id]}))}><Icon name="chevron"/>{label}</button>
-        <a className="wb-icon-button" href={'#/work/new/'+id} title={'新建'+label+'项目'} aria-label={'新建'+label+'项目'}><Icon name="plus"/></a>
+export function ReadState({ read }) {
+  if (read.error) {
+    return (
+      <div className="wb-alert" role="alert">
+        <span>{read.error}</span>
+        <button type="button" className="wb-btn-secondary" onClick={read.reload}>重试</button>
       </div>
-      <div id={'projects-'+id} className="wb-projects" hidden={!expanded[id]}>{projects.filter(p=>p.sceneId===id).map(row)}</div>
-    </div>)}
-  </>;
-}
-
-function SceneChoices({projects}){
-  return <div className="wb-scene-grid">{scenes.map(([id,label])=><a className="wb-scene-card" href={'#/work/new/'+id} key={id}>
-    <span className="wb-card-top"><Icon name={id} width="22" height="22"/><Icon name="plus"/></span>
-    <strong>{label}</strong><span className="wb-muted">{sceneNotes[id]}</span>
-    {projects&&<small>{projects.filter(p=>p.sceneId===id).length} 个项目</small>}
-  </a>)}</div>;
-}
-
-export function ProjectHome({projects}){
-  return <><h1>工作台</h1><h2 className="wb-section-title">工作场景</h2><SceneChoices projects={projects}/>
-    {projects&&<><h2 className="wb-section-title">项目列表</h2>{projects.length?<div className="wb-list">{projects.map(p=><a href={projectLink(p.id)} key={p.id}>
-      <Icon name="folder"/><span>{p.name}</span><small>{projectScenes[p.sceneId]||'未分类'}</small><Icon name="chevron"/>
-    </a>)}</div>:<p className="wb-muted">还没有项目。选择一个场景即可创建。</p>}</>}
-  </>;
-}
-
-export function NewProject({scene,onCreated}){
-  const [name,setName]=useState(''),[goal,setGoal]=useState(''),[pending,setPending]=useState(false),[error,setError]=useState('');
-  const submission=useRef(null),mounted=useRef(true);
-  useEffect(()=>{mounted.current=true;return ()=>{mounted.current=false;};},[]);
-  async function create(event){
-    event.preventDefault();if(pending||!name.trim())return;
-    submission.current??={action:'create',actionId:crypto.randomUUID(),sceneId:scene,name:name.trim(),goal:goal.trim()};
-    setPending(true);setError('');
-    try{
-      const response=await api.call('project-action',submission.current);
-      if(mounted.current)onCreated(response.result.id);
-    }catch(failure){
-      if(mounted.current){setError(errorText(failure));if(failure.code!=='network')submission.current=null;}
-    }finally{if(mounted.current)setPending(false);}
+    );
   }
-  if(!scene)return <><h1>新项目</h1><h2 className="wb-section-title">选择工作场景</h2><SceneChoices/></>;
-  return <><a className="wb-back" href="#/work/new">‹ 返回</a><h1>新建{projectScenes[scene]}项目</h1>
-    <form className="wb-form" onSubmit={create}>
-      <label>项目名称<input autoFocus required maxLength={160} value={name} disabled={!!submission.current} onChange={e=>setName(e.target.value)} placeholder="给这个项目起个名字"/></label>
-      <label>项目目标（选填）<textarea rows={3} maxLength={2000} value={goal} disabled={!!submission.current} onChange={e=>setGoal(e.target.value)}/></label>
-      {error&&<p className="error" role="alert">{error}</p>}
-      <button className="wb-primary" disabled={pending||!name.trim()}>{pending?'正在创建…':submission.current?'重试创建':'创建项目'}</button>
-    </form></>;
+  return read.loading ? <p className="wb-muted" role="status" style={{ padding: '12px 20px' }}>正在读取…</p> : null;
 }
 
-export function ProjectPage({id,pinned,onPin,onChange,onTask}){
-  const detail=useWorkbenchRead('project-detail',{projectId:id}),project=detail.value?.project;
-  const [saving,setSaving]=useState(false),[error,setError]=useState('');
-  async function classify(sceneId){
-    if(!sceneId||saving)return;
-    setSaving(true);setError('');
-    try{await api.call('project-action',{action:'update',actionId:crypto.randomUUID(),projectId:id,revision:project.revision,sceneId});onChange();}
-    catch(e){setError(errorText(e));}
-    finally{setSaving(false);detail.reload();}
+/* ================= SIDEBAR PROJECT TREE WITH INLINE HOVER ACTIONS ================= */
+function ProjectRow({ project, active, pinned, isPinSection, openMenuId, setOpenMenuId, onTogglePin, onArchive, onInspectInfo, onOpenTasks }) {
+  const menuOpen = openMenuId === (isPinSection ? 'pin:' : 'row:') + project.id;
+  const menuKey = (isPinSection ? 'pin:' : 'row:') + project.id;
+
+  return (
+    <div
+      className="wb-project-row"
+      aria-current={active ? 'page' : undefined}
+      data-menu-open={menuOpen ? 'true' : 'false'}
+    >
+      <a className="wb-project-main" href={projectLink(project.id)} title={project.name}>
+        <Icon name={isPinSection ? 'pin' : 'folder'} width="15" height="15" />
+        <span>{project.name}</span>
+      </a>
+      {pinned && !isPinSection && (
+        <span className="wb-row-tail" title="已置顶">
+          <Icon name="pin" width="13" height="13" />
+        </span>
+      )}
+      <div className="wb-row-actions">
+        <button
+          type="button"
+          className="wb-row-act"
+          title="归档项目"
+          aria-label="归档项目"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onArchive(project);
+          }}
+        >
+          <Icon name="archive" width="14" height="14" />
+        </button>
+        <button
+          type="button"
+          className="wb-row-act"
+          data-active={pinned ? 'true' : 'false'}
+          title={pinned ? '取消置顶' : '置顶项目'}
+          aria-label={pinned ? '取消置顶' : '置顶项目'}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onTogglePin(project.id);
+          }}
+        >
+          <Icon name="pin" width="14" height="14" />
+        </button>
+        <button
+          type="button"
+          className="wb-row-act"
+          title="更多操作"
+          aria-label="更多操作"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setOpenMenuId(menuOpen ? null : menuKey);
+          }}
+        >
+          <Icon name="more" width="14" height="14" />
+        </button>
+      </div>
+      {menuOpen && (
+        <div className="wb-row-menu" onClick={(e) => e.stopPropagation()}>
+          <button
+            type="button"
+            className="wb-row-menu-item"
+            onClick={() => {
+              setOpenMenuId(null);
+              onInspectInfo(project.id);
+            }}
+          >
+            <Icon name="file" width="14" height="14" />
+            <span>项目资料与摘要</span>
+          </button>
+          <button
+            type="button"
+            className="wb-row-menu-item"
+            onClick={() => {
+              setOpenMenuId(null);
+              onOpenTasks(project.id);
+            }}
+          >
+            <Icon name="tasks" width="14" height="14" />
+            <span>查看关联任务</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ProjectNav({ route, projects, pins, onTogglePin, onArchive, onInspectInfo, onOpenTasks }) {
+  const [expanded, setExpanded] = useState({ film: true, social: true, general: true, other: true });
+  const [openMenuId, setOpenMenuId] = useState(null);
+  const selected = projects.find((p) => p.id === route.id);
+  const currentScene = route.scene || selected?.sceneId;
+
+  useEffect(() => {
+    if (currentScene) setExpanded((old) => ({ ...old, [currentScene]: true }));
+  }, [currentScene, route.id]);
+
+  useEffect(() => {
+    if (!openMenuId) return;
+    const close = () => setOpenMenuId(null);
+    document.addEventListener('click', close);
+    return () => document.removeEventListener('click', close);
+  }, [openMenuId]);
+
+  const pinnedProjects = pins.map((id) => projects.find((p) => p.id === id)).filter(Boolean);
+  const unclassified = projects.filter((p) => !p.sceneId || !Object.hasOwn(projectScenes, p.sceneId));
+
+  return (
+    <>
+      {!!pinnedProjects.length && (
+        <>
+          <p className="wb-nav-label">置顶</p>
+          {pinnedProjects.map((p) => (
+            <ProjectRow
+              key={'pin-' + p.id}
+              project={p}
+              active={false}
+              pinned={true}
+              isPinSection={true}
+              openMenuId={openMenuId}
+              setOpenMenuId={setOpenMenuId}
+              onTogglePin={onTogglePin}
+              onArchive={onArchive}
+              onInspectInfo={onInspectInfo}
+              onOpenTasks={onOpenTasks}
+            />
+          ))}
+        </>
+      )}
+      <p className="wb-nav-label">场景</p>
+      {orderedSceneIds.map((sceneId) => {
+        const label = projectScenes[sceneId];
+        const items = projects.filter((p) => p.sceneId === sceneId || (sceneId === 'general' && !p.sceneId));
+        const creatingHere = route.menu === 'work' && route.view === 'new' && route.scene === sceneId;
+        return (
+          <div className="wb-scene" key={sceneId}>
+            <div className="wb-scene-head">
+              <button
+                type="button"
+                className="wb-disclosure"
+                aria-expanded={!!expanded[sceneId]}
+                aria-controls={'projects-' + sceneId}
+                onClick={() => setExpanded((old) => ({ ...old, [sceneId]: !old[sceneId] }))}
+              >
+                <Icon name="chevron" width="13" height="13" />
+                <span>{label}</span>
+              </button>
+              <a
+                className="wb-icon-btn"
+                data-active={creatingHere ? 'true' : 'false'}
+                href={sceneId === 'general' ? '#/work/new' : '#/work/new/' + sceneId}
+                title={`在「${label}」新建项目`}
+                aria-label={`在「${label}」新建项目`}
+              >
+                <Icon name="plus" width="15" height="15" />
+              </a>
+            </div>
+            <div id={'projects-' + sceneId} className="wb-projects" hidden={!expanded[sceneId]}>
+              {items.map((p) => (
+                <ProjectRow
+                  key={p.id}
+                  project={p}
+                  active={route.view === 'project' && route.id === p.id}
+                  pinned={pins.includes(p.id)}
+                  isPinSection={false}
+                  openMenuId={openMenuId}
+                  setOpenMenuId={setOpenMenuId}
+                  onTogglePin={onTogglePin}
+                  onArchive={onArchive}
+                  onInspectInfo={onInspectInfo}
+                  onOpenTasks={onOpenTasks}
+                />
+              ))}
+            </div>
+          </div>
+        );
+      })}
+      {unclassified.some((p) => p.sceneId && !Object.hasOwn(projectScenes, p.sceneId)) && (
+        <div className="wb-scene">
+          <p className="wb-nav-label">其他项目</p>
+          <div className="wb-projects">
+            {unclassified
+              .filter((p) => p.sceneId && !Object.hasOwn(projectScenes, p.sceneId))
+              .map((p) => (
+                <ProjectRow
+                  key={p.id}
+                  project={p}
+                  active={route.view === 'project' && route.id === p.id}
+                  pinned={pins.includes(p.id)}
+                  isPinSection={false}
+                  openMenuId={openMenuId}
+                  setOpenMenuId={setOpenMenuId}
+                  onTogglePin={onTogglePin}
+                  onArchive={onArchive}
+                  onInspectInfo={onInspectInfo}
+                  onOpenTasks={onOpenTasks}
+                />
+              ))}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+/* ================= WELCOME HERO HOME (NEW PROJECT ENTRY) ================= */
+function NovaOpticalHalo() {
+  return (
+    <div className="wb-halo-wrap" aria-hidden="true">
+      <div className="wb-ambient" />
+      <svg className="wb-halo-svg" viewBox="0 0 64 64" fill="none">
+        <defs>
+          <linearGradient id="wbRingOuter" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.85" />
+            <stop offset="55%" stopColor="#2563EB" stopOpacity="0.45" />
+            <stop offset="100%" stopColor="#6366F1" stopOpacity="0.75" />
+          </linearGradient>
+          <radialGradient id="wbCoreDrop" cx="42%" cy="36%" r="60%">
+            <stop offset="0%" stopColor="#BAE6FD" />
+            <stop offset="48%" stopColor="#38BDF8" />
+            <stop offset="100%" stopColor="#2563EB" />
+          </radialGradient>
+        </defs>
+        <circle cx="32" cy="32" r="28" stroke="url(#wbRingOuter)" strokeWidth="1.25" opacity="0.78" />
+        <circle className="wb-orbit" cx="32" cy="32" r="21.5" stroke="url(#wbRingOuter)" strokeWidth="1.4" strokeDasharray="6 5" strokeLinecap="round" opacity="0.85" />
+        <circle cx="32" cy="32" r="11.5" fill="url(#wbCoreDrop)" opacity="0.92" />
+        <circle cx="32" cy="32" r="11.5" stroke="#FFFFFF" strokeOpacity="0.55" strokeWidth="0.9" />
+      </svg>
+    </div>
+  );
+}
+
+async function selectAndAskProject({ projectId, text, initialState }) {
+  let state = initialState;
+  if (!Number.isSafeInteger(state?.revision)) {
+    try { state = (await api.call('projects', {})).state; } catch {}
   }
-  return <><ReadState read={detail}/>{project&&<>
-    <div className="wb-heading"><h1>{project.name}</h1><button onClick={onPin} aria-pressed={pinned}>{pinned?'取消置顶':'置顶项目'}</button></div>
-    <dl className="wb-meta"><dt>所属场景</dt><dd>{projectScenes[project.sceneId]||(project.status==='active'?<select aria-label="将项目归入场景" value="" disabled={saving} onChange={e=>void classify(e.target.value)}><option value="">未分类 · 选择场景</option>{scenes.map(([k,v])=><option key={k} value={k}>{v}</option>)}</select>:'未分类')}</dd>
-      {project.goal&&<><dt>项目目标</dt><dd>{project.goal}</dd></>}<dt>工作目录</dt><dd>{project.workspace}</dd></dl>
-    {error&&<p className="error" role="alert">{error}</p>}
-    <h2 className="wb-section-title">项目任务</h2>{detail.value.tasks.length?<div className="wb-list">{detail.value.tasks.map(t=><button key={t.id} onClick={()=>onTask(t.id)}><Icon name="tasks"/><span>{t.title}</span><Icon name="chevron"/></button>)}</div>:<p className="wb-muted">这个项目还没有任务。</p>}
-  </>}</>;
+  if (!Number.isSafeInteger(state?.revision)) return;
+  let revision = state.revision;
+  if (state.projectId !== projectId || state.focus !== 'work') {
+    const selected = await api.call('project-action', {
+      action: 'select',
+      actionId: crypto.randomUUID(),
+      projectId,
+      revision,
+      focus: 'work',
+    });
+    revision = selected.state?.revision ?? revision + 1;
+  }
+  await api.call('ask', {
+    id: crypto.randomUUID(),
+    text,
+    source: 'web',
+    expectedProject: { projectId, revision },
+  });
+}
+
+async function createAndAskProject({ sceneId, text, catalogState }) {
+  const firstLine = text.split(/\r?\n/)[0].trim();
+  const name = Array.from(firstLine).slice(0, 26).join('') + (Array.from(firstLine).length > 26 ? '…' : '');
+  const created = await api.call('project-action', {
+    action: 'create',
+    actionId: crypto.randomUUID(),
+    sceneId,
+    name: name || '新项目',
+    goal: text.slice(0, 1950),
+  });
+  const projectId = created.result.id;
+  try {
+    await selectAndAskProject({ projectId, text, initialState: created.state ?? catalogState });
+  } catch {
+    // Project is already created cleanly; user can continue messaging inside the project page.
+  }
+  return projectId;
+}
+
+export function ProjectHome({ catalogState, draftScene, setDraftScene, drafts, setDrafts, onCreated, onToast }) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const cfg = sceneMeta[draftScene] || sceneMeta.general;
+  const currentDraft = drafts[cfg.id] || '';
+
+  async function handleSubmit(text) {
+    setPending(true);
+    setError('');
+    try {
+      const id = await createAndAskProject({ sceneId: cfg.id, text, catalogState });
+      setDrafts((old) => ({ ...old, [cfg.id]: '' }));
+      onToast?.(`已在「${cfg.name}」创建新项目`);
+      onCreated(id);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <section className="wb-hero">
+      <div className="wb-hero-inner">
+        <NovaOpticalHalo />
+        <h1 className="wb-hero-title">你想和 Nova 一起做什么项目？</h1>
+        {error && <p className="wb-error" role="alert" style={{ marginTop: 12, marginBottom: 12 }}>{error}</p>}
+        <WorkbenchComposer
+          value={currentDraft}
+          onChange={(val) => setDrafts((old) => ({ ...old, [cfg.id]: val }))}
+          onSubmit={handleSubmit}
+          placeholder={cfg.placeholder}
+          pending={pending}
+          sceneId={cfg.id}
+          onSceneChange={(nextScene) => setDraftScene(nextScene)}
+        />
+        <div className="wb-starters">
+          {cfg.starters.map((s) => (
+            <button
+              key={s}
+              type="button"
+              className="wb-starter-chip"
+              onClick={() => setDrafts((old) => ({ ...old, [cfg.id]: s }))}
+            >
+              <Icon name="arrowUpRight" width="13" height="13" />
+              <span>{s}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/* ================= SCENE 4-CARD PICKER & CREATION FORMS ================= */
+function RecastStudioForm({ onCreated, onToast }) {
+  const [draft, setDraft] = useState(() => {
+    if (!recastDraftCache) {
+      recastDraftCache = {
+        pool: 'pool-' + crypto.randomUUID(),
+        title: '',
+        source: '',
+        directory: '',
+        rights: false,
+        assets: {},
+      };
+    }
+    return { ...recastDraftCache };
+  });
+  const [dragKey, setDragKey] = useState(null);
+  const [pickingDir, setPickingDir] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [statusStep, setStatusStep] = useState('');
+  const [error, setError] = useState('');
+  const submissionRef = useRef(null);
+  const createdIdRef = useRef(null);
+  const uploadedMapRef = useRef({});
+  const fileRefs = useRef({});
+  const dirNativeRef = useRef(null);
+
+  function patchDraft(patch) {
+    setDraft((prev) => {
+      const next = { ...prev, ...patch };
+      recastDraftCache = next;
+      return next;
+    });
+  }
+
+  function handleMediaFile(slotCfg, file) {
+    if (!file) return;
+    const prefix = slotCfg.key === 'template' ? 'video/' : 'image/';
+    if (!file.type.startsWith(prefix)) {
+      setError(`请放入${slotCfg.key === 'template' ? '视频' : '图片'}格式文件`);
+      return;
+    }
+    setError('');
+    const blobUrl = URL.createObjectURL(file);
+    setSessionMedia(draft.pool, slotCfg.key, blobUrl, file);
+    delete uploadedMapRef.current[slotCfg.key];
+    patchDraft({
+      assets: { ...draft.assets, [slotCfg.key]: file.name },
+      rights: false,
+    });
+  }
+
+  async function handlePickDirectory() {
+    if (pickingDir) return;
+    setPickingDir(true);
+    setError('');
+    try {
+      const nativePicker = window.webkit?.messageHandlers?.openNovaDirectoryPicker;
+      const res = nativePicker
+        ? await nativePicker.postMessage({})
+        : await api.call('project-directory-pick', {});
+      if (res?.directory) {
+        patchDraft({ directory: res.directory });
+        onToast?.(`已选择本地目录：${res.directory}`);
+      }
+    } catch (e) {
+      if (e?.code === 'directory_picker_unavailable' || e?.message === 'directory_picker_unavailable') {
+        dirNativeRef.current?.click();
+      } else {
+        setError(errorText(e));
+      }
+    } finally {
+      setPickingDir(false);
+    }
+  }
+
+  const missingAssets = recastSlots.filter((s) => !draft.assets[s.key] || !getSessionFile(draft.pool, s.key)).length;
+  const hasTitle = Boolean(draft.title.trim());
+  const hasSource = Boolean(draft.source.trim());
+  const allReady = missingAssets === 0 && hasTitle && hasSource && draft.rights;
+
+  async function handleCreate() {
+    if (!allReady || pending) return;
+    const dir = draft.directory.trim();
+    const cleanTitle = draft.title.trim();
+    const cleanSource = draft.source.trim();
+    submissionRef.current ??= {
+      action: 'create',
+      actionId: crypto.randomUUID(),
+      sceneId: 'film',
+      name: cleanTitle,
+      goal: composeRecastGoal({ assets: draft.assets, source: cleanSource }),
+      ...(dir ? { directory: dir } : {}),
+    };
+    setPending(true);
+    setStatusStep('正在创建项目…');
+    setError('');
+    try {
+      let id = createdIdRef.current;
+      let latestState = null;
+      if (!id) {
+        const response = await api.call('project-action', submissionRef.current);
+        id = response.result.id;
+        createdIdRef.current = id;
+        latestState = response.state;
+      }
+
+      for (let i = 0; i < recastSlots.length; i += 1) {
+        const slot = recastSlots[i];
+        if (uploadedMapRef.current[slot.key]) continue;
+        const file = getSessionFile(draft.pool, slot.key);
+        if (!file) throw Error(`请重新选择「${slot.label}」文件`);
+        setStatusStep(`正在落盘素材 (${i + 1}/${recastSlots.length}) · ${slot.label}…`);
+        const uploaded = await api.uploadProjectAsset({
+          projectId: id,
+          slot: slot.key,
+          file,
+          purpose: `${slot.label}（${slot.role}）`,
+        });
+        uploadedMapRef.current[slot.key] = uploaded;
+        latestState = uploaded.state ?? latestState;
+      }
+
+      setStatusStep('正在唤醒 Nova 实读素材…');
+      const kickoffPrompt = composeRecastKickoffPrompt({
+        title: cleanTitle,
+        source: cleanSource,
+        uploaded: uploadedMapRef.current,
+      });
+      try {
+        await selectAndAskProject({ projectId: id, text: kickoffPrompt, initialState: latestState });
+      } catch {
+        // Project & assets are already durably saved; user can retry or message inside the project.
+      }
+
+      clearSessionMedia(draft.pool);
+      recastDraftCache = null;
+      submissionRef.current = null;
+      createdIdRef.current = null;
+      uploadedMapRef.current = {};
+      onToast?.('素材已落盘，Nova 正在实读分析分镜…');
+      onCreated(id);
+    } catch (failure) {
+      setError(errorText(failure));
+      if (failure.code !== 'network' && !createdIdRef.current) submissionRef.current = null;
+    } finally {
+      setPending(false);
+      setStatusStep('');
+    }
+  }
+
+  return (
+    <section className="wb-page">
+      <div className="rc-studio-shell">
+        <a className="wb-back" href="#/work/new/film">‹ 返回</a>
+        <div>
+          <h1 className="wb-page-title">参考片换角色</h1>
+          <p className="wb-page-desc">提取参考片的镜头节奏、插镜与原声，用同一角色的前、后状态图生成高一致性成片。</p>
+        </div>
+
+        {/* 1. Optical Media Trio Bench */}
+        <div className="rc-bench-card">
+          <div className="rc-bench-head">
+            <div className="rc-bench-title">
+              <span>制作素材台</span>
+            </div>
+          </div>
+          <div className="rc-dropzone-grid">
+            {recastSlots.map((slot) => {
+              const src = getSessionMedia(draft.pool, slot.key);
+              const fileName = draft.assets[slot.key];
+              const filled = Boolean(src && fileName);
+              return (
+                <div
+                  key={slot.key}
+                  className="rc-dropzone"
+                  data-filled={filled ? 'true' : 'false'}
+                  data-drag={dragKey === slot.key ? 'true' : 'false'}
+                  onClick={() => {
+                    if (!filled) fileRefs.current[slot.key]?.click();
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragKey(slot.key);
+                  }}
+                  onDragLeave={() => setDragKey(null)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragKey(null);
+                    handleMediaFile(slot, e.dataTransfer?.files?.[0]);
+                  }}
+                >
+                  {filled ? (
+                    <>
+                      {slot.key === 'template' ? (
+                        <video className="rc-dz-media" src={src} controls playsInline preload="metadata" aria-label={slot.label} />
+                      ) : (
+                        <img className="rc-dz-media" src={src} alt={slot.label} />
+                      )}
+                      <div className="rc-dz-overlay-top">
+                        <span className="rc-ready-chip">
+                          <span className="rc-ready-dot" />
+                          {slot.label}
+                        </span>
+                        <button
+                          type="button"
+                          className="rc-replace-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            fileRefs.current[slot.key]?.click();
+                          }}
+                        >
+                          更换
+                        </button>
+                      </div>
+                      {slot.key !== 'template' && (
+                        <div className="rc-dz-overlay-bottom">{fileName}</div>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <span className="rc-reticle" aria-hidden="true" />
+                      <div className="rc-dz-top">
+                        <span className="rc-step-tag">{slot.step}</span>
+                        <span className="rc-role-tag">{slot.role}</span>
+                      </div>
+                      <div className="rc-dz-center">
+                        <span className="rc-lens-icon"><Icon name={slot.icon} width="18" height="18" /></span>
+                        <strong className="rc-dz-name">{slot.label}</strong>
+                        <span className="rc-dz-spec">{slot.spec}</span>
+                      </div>
+                      <div className="rc-dz-bottom">
+                        <span className="rc-pick-pill">{slot.btnText}</span>
+                      </div>
+                    </>
+                  )}
+                  <input
+                    ref={(el) => { fileRefs.current[slot.key] = el; }}
+                    type="file"
+                    accept={slot.accept}
+                    hidden
+                    aria-label={'选择' + slot.label}
+                    onChange={(e) => handleMediaFile(slot, e.target.files?.[0])}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* 2. Metadata, Optional Local Directory & Authorization Launch Card */}
+        <div className="rc-meta-card">
+          <div className="rc-meta-fields">
+            <label className="wb-field-label">
+              <span>项目名称</span>
+              <input
+                className="wb-field-control"
+                type="text"
+                maxLength={160}
+                value={draft.title}
+                disabled={pending}
+                placeholder="给这个项目起个名字"
+                onChange={(e) => patchDraft({ title: e.target.value })}
+              />
+            </label>
+            <label className="wb-field-label">
+              <span>素材来源</span>
+              <input
+                className="wb-field-control"
+                type="text"
+                maxLength={120}
+                value={draft.source}
+                disabled={pending}
+                placeholder="例如：机构自制模板与授权人物图"
+                onChange={(e) => patchDraft({ source: e.target.value })}
+              />
+            </label>
+            <div className="wb-field-label" style={{ gridColumn: '1 / -1' }}>
+              <span>项目地址 <small style={{ fontWeight: 450, color: 'var(--ink-muted)' }}>（可选）</small></span>
+              <div className="rc-dir-picker" data-has-value={draft.directory.trim() ? 'true' : 'false'}>
+                <span className="rc-dir-icon" aria-hidden="true"><Icon name="folder" width="15" height="15" /></span>
+                <input
+                  className="rc-dir-input"
+                  type="text"
+                  maxLength={500}
+                  value={draft.directory}
+                  disabled={pending}
+                  placeholder="未选择时使用默认工作区目录，可输入路径或选择本地目录"
+                  aria-label="项目地址（可选）"
+                  onChange={(e) => patchDraft({ directory: e.target.value })}
+                />
+                {draft.directory.trim() && (
+                  <button
+                    type="button"
+                    className="rc-dir-clear"
+                    title="清除目录"
+                    aria-label="清除目录"
+                    onClick={() => patchDraft({ directory: '' })}
+                  >
+                    ×
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="rc-dir-btn"
+                  disabled={pending || pickingDir}
+                  onClick={() => void handlePickDirectory()}
+                >
+                  {pickingDir ? '选择中…' : '选择目录'}
+                </button>
+                <input
+                  ref={dirNativeRef}
+                  type="file"
+                  webkitdirectory=""
+                  directory=""
+                  hidden
+                  onChange={(e) => {
+                    const first = e.target.files?.[0];
+                    if (first?.path) {
+                      patchDraft({ directory: first.path.replace(/\/[^/]+$/, '') });
+                    } else if (first?.webkitRelativePath) {
+                      const folder = first.webkitRelativePath.split('/')[0];
+                      setError(`浏览器仅返回文件夹名「${folder}」，请补全完整绝对路径（如 /Users/.../${folder}）或留空使用默认工作区。`);
+                    }
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {error && <p className="wb-error" role="alert" style={{ margin: '0 16px 12px' }}>{error}</p>}
+
+          <div className="rc-launch-bar">
+            <label
+              className="rc-auth-pill"
+              data-nudge={missingAssets === 0 && hasTitle && hasSource && !draft.rights ? 'true' : 'false'}
+            >
+              <input
+                type="checkbox"
+                checked={!!draft.rights}
+                disabled={pending}
+                onChange={(e) => patchDraft({ rights: e.target.checked })}
+              />
+              <span>已确认模板、音轨及人物图片可用于制作与宣传</span>
+            </label>
+            <div className="rc-launch-right">
+              <button
+                type="button"
+                className="wb-btn-primary"
+                disabled={!allReady || pending}
+                onClick={() => void handleCreate()}
+              >
+                {pending ? statusStep || '正在创建…' : createdIdRef.current || submissionRef.current ? '重试创建 →' : '创建项目 →'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function WorkflowBriefForm({ scene, modeKey, onCreated, onToast }) {
+  const mode = workflowModes[modeKey];
+  const [form, setForm] = useState(() => {
+    const saved = briefDraftCache.get(modeKey) || { brief: '' };
+    const init = { brief: saved.brief || '' };
+    for (const f of mode.fields || []) {
+      init[f.key] = saved[f.key] ?? f.initial ?? (f.values ? f.values[0] : '');
+    }
+    return init;
+  });
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const submissionRef = useRef(null);
+
+  function updateField(key, val) {
+    setForm((prev) => {
+      const next = { ...prev, [key]: val };
+      briefDraftCache.set(modeKey, next);
+      return next;
+    });
+  }
+
+  async function handleCreate(e) {
+    e.preventDefault();
+    const brief = form.brief.trim();
+    if (!brief || pending) return;
+
+    const visibleChoices = {};
+    for (const spec of mode.fields || []) {
+      const hidden = Boolean(spec.when && form[spec.when[0]] !== spec.when[1]);
+      if (!hidden) visibleChoices[spec.key] = form[spec.key];
+    }
+
+    const firstLine = brief.split(/\r?\n/)[0].trim();
+    const title = Array.from(firstLine).slice(0, 24).join('') + (Array.from(firstLine).length > 24 ? '…' : '');
+    submissionRef.current ??= {
+      action: 'create',
+      actionId: crypto.randomUUID(),
+      sceneId: scene,
+      name: title || mode.title,
+      goal: composeProductionGoal(modeKey, brief, visibleChoices),
+    };
+    setPending(true);
+    setError('');
+    try {
+      const response = await api.call('project-action', submissionRef.current);
+      const id = response.result.id;
+      const kickoffPrompt = composeBriefKickoffPrompt(modeKey, brief, visibleChoices);
+      try {
+        await selectAndAskProject({ projectId: id, text: kickoffPrompt, initialState: response.state });
+      } catch {
+        // Project created cleanly; user can continue inside the conversation view.
+      }
+      briefDraftCache.delete(modeKey);
+      submissionRef.current = null;
+      onToast?.(`已创建「${mode.title}」项目，Nova 正在生成方案…`);
+      onCreated(id);
+    } catch (failure) {
+      setError(errorText(failure));
+      if (failure.code !== 'network') submissionRef.current = null;
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <section className="wb-page">
+      <div className="wf-form-shell">
+        <a className="wb-back" href={`#/work/new/${scene}`}>‹ 返回</a>
+        <div>
+          <h1 className="wb-page-title">{mode.title}</h1>
+          {mode.output && <p className="wb-page-desc">预期产物 · {mode.output}</p>}
+        </div>
+        <form className="rc-meta-card" onSubmit={handleCreate}>
+          <div style={{ padding: '18px 20px', display: 'grid', gap: 14 }}>
+            <label className="wb-field-label">
+              <span>{mode.prompt}</span>
+              <textarea
+                className="wb-field-control"
+                rows={3}
+                maxLength={1000}
+                autoFocus
+                placeholder={mode.example}
+                value={form.brief}
+                disabled={pending}
+                onChange={(e) => updateField('brief', e.target.value)}
+              />
+            </label>
+            <div className="wb-form-row-2">
+              {(mode.fields || []).map((spec) => {
+                const hidden = Boolean(spec.when && form[spec.when[0]] !== spec.when[1]);
+                if (hidden) return null;
+                return (
+                  <label
+                    key={spec.key}
+                    className="wb-field-label"
+                    style={spec.values ? undefined : { gridColumn: '1 / -1' }}
+                  >
+                    <span>{spec.name}</span>
+                    {spec.values ? (
+                      <select
+                        className="wb-field-control"
+                        value={form[spec.key] || spec.values[0]}
+                        disabled={pending}
+                        onChange={(e) => updateField(spec.key, e.target.value)}
+                      >
+                        {spec.values.map((v) => <option key={v} value={v}>{v}</option>)}
+                      </select>
+                    ) : (
+                      <input
+                        className="wb-field-control"
+                        type="text"
+                        maxLength={400}
+                        placeholder={spec.placeholder || ''}
+                        value={form[spec.key] || ''}
+                        disabled={pending}
+                        onChange={(e) => updateField(spec.key, e.target.value)}
+                      />
+                    )}
+                  </label>
+                );
+              })}
+            </div>
+            {error && <p className="wb-error" role="alert" style={{ margin: 0 }}>{error}</p>}
+          </div>
+          <div className="rc-launch-bar">
+            <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>创建后将由 Nova 直接推理分析并生成交互方案卡</span>
+            <button type="submit" className="wb-btn-primary" disabled={pending || !form.brief.trim()}>
+              {pending ? '正在创建…' : submissionRef.current ? '重试创建 →' : '创建项目 →'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </section>
+  );
+}
+
+export function NewProject({ scene, mode, catalogState, draftScene, setDraftScene, drafts, setDrafts, onCreated, onToast }) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+
+  if (!scene || scene === 'general') {
+    return (
+      <ProjectHome
+        catalogState={catalogState}
+        draftScene={scene === 'general' ? 'general' : draftScene}
+        setDraftScene={setDraftScene}
+        drafts={drafts}
+        setDrafts={setDrafts}
+        onCreated={onCreated}
+        onToast={onToast}
+      />
+    );
+  }
+
+  if (mode === 'recast') {
+    return <RecastStudioForm onCreated={onCreated} onToast={onToast} />;
+  }
+
+  if (mode && workflowModes[mode]) {
+    return <WorkflowBriefForm scene={scene} modeKey={mode} onCreated={onCreated} onToast={onToast} />;
+  }
+
+  const cfg = sceneMeta[scene];
+  const currentDraft = drafts[scene] || '';
+
+  async function handleQuickSubmit(text) {
+    setPending(true);
+    setError('');
+    try {
+      const id = await createAndAskProject({ sceneId: scene, text, catalogState });
+      setDrafts((old) => ({ ...old, [scene]: '' }));
+      onToast?.(`已在「${cfg.name}」创建新项目`);
+      onCreated(id);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <section className="wb-hero">
+      <div className="wb-hero-inner">
+        <div className="wb-hero-eyebrow">{cfg.name}</div>
+        <h1 className="wb-hero-title">你想从哪一步开始？</h1>
+        <div className="wb-wf-grid">
+          {(cfg.cardKeys || []).map((key) => {
+            const m = workflowModes[key];
+            return (
+              <a
+                key={key}
+                className="wb-photo-card"
+                data-workflow-mode={key}
+                href={`#/work/new/${scene}/${key}`}
+                aria-label={`${m.title}，${m.caption}`}
+              >
+                <span className="wb-photo-copy">
+                  <Icon name={m.icon} width="17" height="17" />
+                  <strong>{m.title}</strong>
+                  <small>{m.caption}</small>
+                </span>
+              </a>
+            );
+          })}
+        </div>
+        {error && <p className="wb-error" role="alert" style={{ marginBottom: 10 }}>{error}</p>}
+        <WorkbenchComposer
+          value={currentDraft}
+          onChange={(val) => setDrafts((old) => ({ ...old, [scene]: val }))}
+          onSubmit={handleQuickSubmit}
+          placeholder={cfg.placeholder}
+          pending={pending}
+          sceneId={scene}
+          onSceneChange={(nextScene) => {
+            setDraftScene(nextScene);
+            location.hash = nextScene === 'general' ? '#/work/new' : `#/work/new/${nextScene}`;
+          }}
+        />
+      </div>
+    </section>
+  );
+}
+
+/* ================= PROJECT PAGE (CONVERSATION + DRAWER) ================= */
+export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange, onTask }) {
+  const detail = useWorkbenchRead('project-detail', { projectId: id });
+  const conv = useProjectConversation(id, { limit: 60 });
+  const project = detail.value?.project;
+  const [draft, setDraft] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [error, setError] = useState('');
+  const scrollRef = useRef(null);
+  const stickBottom = useRef(true);
+
+  useEffect(() => {
+    setError('');
+    stickBottom.current = true;
+  }, [id]);
+
+  async function classifyScene(sceneId) {
+    if (!sceneId || saving || !project) return;
+    setSaving(true);
+    setError('');
+    try {
+      await api.call('project-action', {
+        action: 'update',
+        actionId: crypto.randomUUID(),
+        projectId: id,
+        revision: project.revision,
+        sceneId,
+      });
+      onChange();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setSaving(false);
+      detail.reload();
+    }
+  }
+
+  async function sendProjectMessage(text) {
+    const clean = String(text || '').trim();
+    if (!clean || sending) return;
+    setSending(true);
+    setError('');
+    try {
+      let state = conv.value?.projects?.state ?? catalogState;
+      try {
+        const fresh = await api.call('projects', {});
+        if (fresh?.state) state = fresh.state;
+      } catch {}
+      let revision = state?.revision;
+      if (state?.projectId !== id || state?.focus !== 'work') {
+        const selected = await api.call('project-action', {
+          action: 'select',
+          actionId: crypto.randomUUID(),
+          projectId: id,
+          revision,
+          focus: 'work',
+        });
+        revision = selected.state?.revision;
+        onChange();
+      }
+      await api.call('ask', {
+        id: crypto.randomUUID(),
+        text: clean,
+        source: 'web',
+        ...(Number.isSafeInteger(revision) ? { expectedProject: { projectId: id, revision } } : {}),
+      });
+      setDraft('');
+      stickBottom.current = true;
+      conv.reload();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function cancelProjectRequest(requestId) {
+    if (!requestId || stopping) return;
+    setStopping(true);
+    setError('');
+    try {
+      await api.call('cancel', { id: requestId });
+      conv.reload();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setStopping(false);
+    }
+  }
+
+  async function decideOperation(actionName, approvalId) {
+    if (!approvalId) return;
+    setError('');
+    try {
+      await api.call(actionName, { id: approvalId });
+      conv.reload();
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }
+
+  const messages = conv.value?.messages || [];
+  const approvals = conv.value?.approvals || [];
+  const busy = !!conv.value?.busy;
+  const runningMessage = [...messages].reverse().find((m) => m.kind !== 'task_notification' && ['queued', 'running'].includes(m.status));
+  const activeRequestId = runningMessage?.id || (busy ? conv.value?.activeId : null);
+  const tasks = detail.value?.tasks || conv.value?.tasks?.tasks || [];
+  const streamDraftText = conv.replyStream?.draft?.text || '';
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && stickBottom.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages.length, messages.at(-1)?.status, messages.at(-1)?.text, streamDraftText]);
+
+  function handleScroll(e) {
+    const el = e.currentTarget;
+    stickBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 72;
+  }
+
+  return (
+    <section className="wb-chat-view">
+      <div className="wb-chat-scroll" ref={scrollRef} onScroll={handleScroll}>
+        <div className="wb-chat-col">
+          <ReadState read={detail} />
+          {conv.error && !detail.error && <p className="wb-error" role="alert" style={{ margin: 0 }}>{conv.error}</p>}
+          {error && <p className="wb-error" role="alert" style={{ margin: 0 }}>{error}</p>}
+
+          {project && showInfo && (
+            <div className="wb-project-drawer">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <strong style={{ fontSize: 14, color: 'var(--ink-strong)' }}>项目资料与接续摘要</strong>
+                <button type="button" className="wb-btn-secondary" style={{ padding: '4px 10px', fontSize: 12 }} onClick={onCloseInfo}>收起</button>
+              </div>
+              <dl className="wb-meta-grid">
+                <div>
+                  <dt>所属场景</dt>
+                  <dd>
+                    {projectScenes[project.sceneId] || (
+                      <select
+                        className="wb-field-control"
+                        aria-label="将项目归入场景"
+                        value=""
+                        disabled={saving}
+                        onChange={(e) => void classifyScene(e.target.value)}
+                      >
+                        <option value="">未分类 · 选择场景</option>
+                        {orderedSceneIds.map((k) => <option key={k} value={k}>{projectScenes[k]}</option>)}
+                      </select>
+                    )}
+                  </dd>
+                </div>
+                <div>
+                  <dt>工作目录</dt>
+                  <dd style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}>{project.workspace}</dd>
+                </div>
+                <div>
+                  <dt>关联资料</dt>
+                  <dd>{detail.value?.references?.length ? `${detail.value.references.length} 份已关联资料` : '暂未关联文件'}</dd>
+                </div>
+              </dl>
+              {project.goal && (
+                <div>
+                  <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink-muted)', marginBottom: 4 }}>项目目标</div>
+                  <div style={{ fontSize: 13, color: 'var(--ink-body)', whiteSpace: 'pre-wrap' }}>{project.goal}</div>
+                </div>
+              )}
+              {detail.value?.summary && (
+                <div className="wb-content" style={{ padding: 0, maxWidth: 'none' }}>
+                  <ProjectSummary summary={detail.value.summary} onOpenTask={onTask} />
+                </div>
+              )}
+              {!!tasks.length && (
+                <div>
+                  <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink-muted)', marginBottom: 6 }}>关联任务（{tasks.length}）</div>
+                  <div className="wb-list">
+                    {tasks.map((t) => (
+                      <button key={t.id} type="button" onClick={() => onTask(t.id)}>
+                        <Icon name="tasks" width="15" height="15" />
+                        <span>{t.title}</span>
+                        <Icon name="chevron" width="14" height="14" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <ProjectConversationStream
+            project={project}
+            sceneLabel={projectScenes[project?.sceneId] || '通用'}
+            messages={messages}
+            tasks={tasks}
+            approvals={approvals}
+            replyStream={conv.replyStream}
+            busy={busy || sending}
+            online={conv.online}
+            loading={conv.loading}
+            onOpenTask={onTask}
+            onSendPrompt={(text) => void sendProjectMessage(text)}
+            onFillDraft={(text) => setDraft(text)}
+            onCancelRequest={(requestId) => void cancelProjectRequest(requestId)}
+            onApproveOperation={(approvalId) => void decideOperation('approve', approvalId)}
+            onRejectOperation={(approvalId) => void decideOperation('reject', approvalId)}
+          />
+        </div>
+      </div>
+
+      <div className="wb-chat-dock">
+        <div className="wb-chat-dock-inner">
+          <WorkbenchComposer
+            value={draft}
+            onChange={setDraft}
+            onSubmit={(text) => void sendProjectMessage(text)}
+            onStop={activeRequestId && conv.online ? () => void cancelProjectRequest(activeRequestId) : null}
+            stopping={stopping}
+            placeholder="继续围绕当前项目提要求…"
+            pending={sending || busy}
+          />
+        </div>
+      </div>
+    </section>
+  );
 }
