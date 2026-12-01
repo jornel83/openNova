@@ -1,40 +1,43 @@
 # OpenNova 工作台原型与前端开发交接
 
-更新于 2026 年 11 月 29 日。本文用于在另一台设备继续工作台原型设计和前端开发。接手时先打开完整交互原型，再启动 React 前端对照实现进度。
+更新于 2026 年 12 月 1 日。本文用于在另一台设备或由其他工程师继续工作台原型设计和前端开发；**完整的全栈工程进展、模型门禁、工作区改动清单与后续优先级请一并参阅 [Codex 工程交接文档](opennova-codex-handoff.md)**。交互原型已与当前 OpenNova App 工作台及伴随对话窗界面保持同步。
 
 ## 接手入口
 
 | 资料 | 用途 |
 | --- | --- |
-| [工作台完整交互原型](opennova-workbench-navigation.html) | 在 Chrome 打开。包含三个一级入口、三个项目场景、项目对话、医美影像和自媒体创建流程、员工和任务详情示例。原型中的样片内嵌在页面里，状态和交付使用演示数据。 |
-| [MVP 产品需求文档](opennova-mvp-prd.md#665-多场景工作台与动态界面) | 查看功能范围、动态界面与项目制作流程。涉及新建入口和三类场景时，以本文记录的最新交互为准。 |
-| [macOS 双窗口方案与实测记录](../superpowers/specs/2026-11-29-macos-dual-window-app.md) | 查看双窗口、服务隔离、打包和候选版第一批验收。 |
+| [工作台完整交互原型](opennova-workbench-navigation.html) | 在 Chrome 直接打开（单文件自包含）。与当前 App 同步的 Luminous Optical Studio 视觉与交互，包含浅色/深空模式、三栏内嵌画布、可扩展场景选择器、实景场景卡片、参考片换角色素材台与本地目录选择、项目资料与摘要抽屉、`@json-render` 对话流（含流式停止生成、结构化卡片、改动审批与来源）、员工名册、任务详情及伴随窗预览。 |
+| [MVP 产品需求文档](opennova-mvp-prd.md#665-多场景工作台与动态界面) | 查看功能范围、动态界面与项目制作流程。涉及新建入口、三类场景与最新界面细节时，以本文和已同步原型为准。 |
+| [macOS 双窗口方案与实测记录](../superpowers/specs/2026-11-29-macos-dual-window-app.md) | 查看双窗口、服务隔离、打包和候选版验收。 |
 | [旧版深空工作台](archive/workbench/opennova-deep-space-ring.html) | 查阅早期工作窗口和环形 Nova 的设计背景。 |
 | [前端说明](../../services/bot/web/README.md) · [开发环境说明](../development.md) | 查阅 Web 构建、Bot 会话和授权流程。 |
 
 ## 已定的交互和视觉方向
 
-**两个窗口。** macOS 工作台在左，专用 Nova 对话窗在右。右窗直接显示聊天、输入、语音控制和必要的任务汇报。点击汇报中的「查看任务」，在工作台定位到对应的任务详情。工作台项目内的对话显示在左窗主区，围绕该项目呈现消息、成果和操作。
+**双窗口与启动体验。** macOS 应用采用无缝透明标题栏工作台主窗，启动默认打开工作台（`showWorkbench()`）；点击顶栏右侧「Nova 伴随窗已连接」胶囊（或按 `⌘2`）唤出或聚焦右侧专用 Nova 对话窗。伴随窗承载语音控制、实时转写、快捷文字交流与任务汇报；点击汇报中的「查看任务」在工作台定位到对应任务详情。工作台项目内的对话显示在主画布，围绕该项目呈现消息、成果、工作流卡片与操作确认。
 
-**工作台布局。** 保留原型的三栏结构。最左是「工作台」「员工」「任务」竖向主导航。中间侧栏随入口切换。右侧主区放项目、员工或任务内容。只有「工作台」入口显示「新项目」。项目按场景直接排列，每个项目行用文件夹样式，点击后接续该项目。搜索、置顶和返回位置按原型交互处理。
+**三栏内嵌画布与外观（Luminous Optical Studio）。** 保留三栏结构并采用浅色（默认浅蓝灰底 + 白色内嵌圆角画布）与「深空」双主题切换，通过顶栏右侧 `浅色 / 深空` 胶囊即时切换：
+- 最左 `66px` 主导航栏：展示「工作台」「员工」「任务」三个一级入口；侧栏收起时顶部显示蓝色水滴品牌点，底部放工作室标识。
+- 中间 `244px` 动态侧栏：顶部放水滴品牌与收起按钮。在「工作台」下显示无边框「＋ 新项目」行、`⌘K` 全局搜索触发条、「置顶」区以及「医美影像」「自媒体」「通用」三场景折叠树；项目行用文件夹样式，悬停或聚焦显示行内「归档」「置顶」「⋮ 更多操作（项目资料与摘要 / 查看关联任务）」。「员工」侧栏精简为「搜索员工… ⌘K」与「员工名册」，「任务」侧栏展示四个任务视图；两者底部均带「项目范围筛选」。
+- 右侧内嵌浮起圆角画布：顶栏左侧放展开侧栏按钮与面包屑，右侧放「Nova 伴随窗已连接」与「浅色 / 深空」切换。窄窗（`≤ 780px`）自动切为 `54px` 导航栏 + 抽屉式侧栏。
 
-**新建项目。** 点侧栏顶部「新项目」，右边进入空白对话，显示「你想和 Nova 一起做什么项目？」，光标落在底部输入框。底部可选「医美影像」「自媒体」「通用」。切换场景时保留草稿，发送第一条非空消息后，项目出现在所选场景下。点场景右边的「＋」走对应的快捷入口。
+**新建项目与场景入口。** 点击「新项目」进入干净的居中欢迎页：顶部展示呼吸旋转的蓝色光学 Nova 光环，标题为「你想和 Nova 一起做什么项目？」（不加多余副标题），下方直接承接圆角输入框与 3 条场景快捷示例。输入框左下角使用向上弹出的**可搜索场景选择器**（「场景 · 通用 / 医美影像 / 自媒体」），切换场景保留各自草稿；右下角在待机时为蓝色渐变发送钮，生成回复期间切换为圆形红方「停止生成」钮（输入框内不放「关联资料」按钮）。点场景右侧「＋」进入对应快捷入口：
 
 | 场景 | 点「＋」之后 |
 | --- | --- |
-| 医美影像 `film` | 显示「参考片换角色」「关键帧出图」「镜头生成」「剪辑成片」卡片。用「眼周恢复过程演示片」检查素材 → 分镜 → 4 秒小样 → 成片审阅 → 交付。 |
-| 自媒体 `social` | 显示「选题策划」「图文创作」「封面设计」「发布排期」卡片。 |
-| 通用 `general` | 直接打开空白项目对话，发送需求后归入「通用」。 |
+| 医美影像 `film` | 进入 2×2 实景摄影卡片页（「参考片换角色」「关键帧出图」「镜头生成」「剪辑成片」）并附带场景输入框。点「参考片换角色」进入三格光学取景器素材台（模板视频 / 前状态图 / 后状态图）、项目名称与素材来源、可选「项目地址」本地目录选择器（原生 `NSOpenPanel` / 路径输入）及授权确认条；创建后进入项目内的三格分镜 → 动态小样 → 成片审阅 → 交付工作流卡。 |
+| 自媒体 `social` | 进入 2×2 实景摄影卡片页（「选题策划」「图文创作」「封面设计」「发布排期」）并附带场景输入框；点任一卡片填写简报后生成可勾选制作步骤清单卡。 |
+| 通用 `general` | 直接进入空白项目对话，发送需求后归入「通用」。 |
 
-**首页视觉。** 已有一版浅蓝灰探索稿，方向是清晰的导航层级、淡蓝选中态、蓝色 Nova 光环和底部输入框。后续试色、调整字重和表面细节时，沿用原型的竖向导航、项目侧栏、右侧欢迎区和底部输入框位置。专用场景卡片的首屏沿用现有原型。
+**项目对话与 `@json-render` 动态界面。** 打开项目默认直接进入沉浸式项目对话与工作流卡片流；从侧栏项目行「⋮ → 项目资料与摘要」可展开顶部抽屉，集中查看场景归类、工作目录、关联资料、项目目标、由 `json-render` 渲染的接续摘要及关联任务。项目消息流统一由 `@json-render` 渲染：用户气泡带来源/时间与悬停「复用」回填，Nova 回合支持流式打字光标、Markdown 与代码块、状态条（思考中 / 已取消 / 报错详情）、`StructuredCard` 结构化对比卡、`ApprovalCard` 改动预览与确认/拒绝、`TaskResultCard` 关联任务卡、`SourceList` 参考来源胶囊以及 `QuickActions` 快捷操作按钮。
 
 ## 实现进度
 
-| 部分 | 候选版已有 | 后续工作 |
+| 部分 | 当前已有 | 后续工作 |
 | --- | --- | --- |
-| 窗口与导航 | AppKit 管理两个独立窗口，分别在 WebKit 载入 `/workbench` 和 `/`。工作台三个一级菜单可切换，右窗已去掉任务标签栏。 | 继续验证窄窗口、恢复上次路由、重连和前后台切换。 |
-| 项目 | React 工作台能创建和浏览 `film`、`social` 项目，列表和详情来自 Bot。项目详情显示目标、目录和任务，现有项目可归入场景。 | 增加 `general` 的前后端支持。现有 `#/work/new` 显示场景选择，场景内显示名称和目标表单。接入原型的空白对话、场景卡片、项目消息历史和可恢复的草稿。 |
-| Nova 与任务 | 右窗已用真实模型收发文字。左窗员工与任务菜单使用真实 Bot 数据。右窗按任务 ID 跳转到已有工作台窗口。 | 工作台项目内发送消息、保存真实回复、生成分镜和发布清单等卡片仍待接入。用真实任务完成一轮交付或返工验收。 |
+| 窗口、壳层与外观 | AppKit 无缝透明标题栏双窗（默认打开工作台，顶栏胶囊 / `⌘2` 呼出伴随窗），工作台与伴随对话窗均已统一升级为 Luminous Optical Studio 浅色/深空双主题并实时跨窗同步，支持原生目录选择、窄窗抽屉和 `⌘K` 全局搜索。 | 继续补充外接屏、重连恢复与长会话滚动性能验收。 |
+| 场景、项目与工作流 | 已支持 `film`、`social`、`general` 三场景、可搜索场景选择器、2×2 实景卡片、参考片换角色光学初始素材台与 7 类简报初始表单；已移除前端 `localStorage` 硬编码假卡片，接通素材流式安全落盘（`<workspace>/inputs/`）与首轮真实 `gpt-6.1-sol` 推理及两阶段协议。 | 在真实云端凭证下做医美全链路实测调优，并为其余 7 类专业入口补充更细化的分阶段卡片 Prompt 约定。 |
+| 项目对话、员工与任务 | 项目页已接入实时 SSE + `@json-render` 动态对话流（支持流式骨架屏、`MediaGallery`、`InteractiveFormCard`、`VideoReviewCard`、`StructuredCard`、`ApprovalCard`、`TaskResultCard`、`SourceList`），伴随窗自动将动态卡片折叠为工作台跳转入口。 | 优化耗时后台任务进行中的实时进度刷新与完成自动回卡体验，完成多轮交付端到端验收。 |
 
 第一批 macOS 候选版已在 Apple Silicon Mac 上验收。Finder 冷启动打开两窗，左窗实测三个一级菜单，右窗发送 `732 + 279` 得到真实回复 `1011`，Bot 与 Agent 会话记录一致。移除右窗任务页后，另测了工作台任务列表和任务汇报的跨窗口跳转。
 
@@ -42,12 +45,13 @@
 
 | 文件 | 从哪里改 |
 | --- | --- |
-| [workbench.jsx](../../services/bot/web/workbench.jsx) · [workbench.css](../../services/bot/web/workbench.css) | 三栏壳层、一级菜单、二级菜单、窄窗导航和工作台样式。浏览项目时打开概览。明确选择「当前项目」才更新 Bot 的选中项目。 |
-| [workbench-navigation.mjs](../../services/bot/web/workbench-navigation.mjs) · [workbench-projects.jsx](../../services/bot/web/workbench-projects.jsx) | Hash 路由、场景入口、项目列表和创建/详情组件。工作台常用路由有 `#/work/new`、`#/work/new/film`、`#/work/project/<id>`、`#/staff/roster`、`#/tasks/all/<id>`。 |
-| [scenes.mjs](../../services/bot/projects/scenes.mjs) · [项目存储](../../services/bot/projects/store.mjs) | 共享场景枚举、创建与更新校验。新增 `general` 时保留旧项目的未分类状态。 |
-| [workbench-data.mjs](../../services/bot/web/workbench-data.mjs) · [api.mjs](../../services/bot/web/api.mjs) · [web-http.mjs](../../services/bot/web-http.mjs) | 工作台读请求和同源 Web 会话。项目使用 `projects`、`project-detail`、`project-action`。右窗使用 `ask`、`result` 和 `snapshot`，`ask` 带选中项目 ID 和会话选中状态的修订号。工作台接入时需要验证消息写入其所属项目。 |
-| [app.jsx](../../services/bot/web/app.jsx) · [ProductWindows.swift](../../packaging/macos/ProductWindows.swift) | 专用 Nova 对话窗以及「打开工作窗口」和「查看任务」的原生跳转。 |
-| [build.mjs](../../services/bot/web/build.mjs) · [build.py](../../scripts/macos/build.py) | Web 共用 React 与 esbuild，产物在 `output/bot/web/`。macOS 打包把这两页带进候选 App。 |
+| [workbench.jsx](../../services/bot/web/workbench.jsx) · [workbench.css](../../services/bot/web/workbench.css) · [workbench-art.css](../../services/bot/web/workbench-art.css) | Luminous Optical Studio 三栏壳层、浅色/深空变量、顶栏伴随窗胶囊、窄窗抽屉、`⌘K` 搜索弹窗和实景卡片底图。 |
+| [workbench-navigation.mjs](../../services/bot/web/workbench-navigation.mjs) · [workbench-workflows.mjs](../../services/bot/web/workbench-workflows.mjs) · [workbench-composer.jsx](../../services/bot/web/workbench-composer.jsx) | Hash 路由（`#/work`、`#/work/new/<scene>[/<mode>]`、`#/work/project/<id>`、`#/staff/roster`、`#/tasks/<view>[/<id>]`）、8 种工作流卡片定义、可扩展搜索式场景选择器与停止生成输入框。 |
+| [workbench-projects.jsx](../../services/bot/web/workbench-projects.jsx) · [project-summary.jsx](../../services/bot/web/project-summary.jsx) | 侧栏项目树与行内归档/置顶/更多操作、光学光环欢迎页、2×2 实景卡片、参考片换角色素材台、项目资料与 `json-render` 接续摘要抽屉、项目内工作流卡。 |
+| [workbench-conversation.jsx](../../services/bot/web/workbench-conversation.jsx) · [workbench-conversation-spec.mjs](../../services/bot/web/workbench-conversation-spec.mjs) | `@json-render` 项目对话流组件目录与规格生成器（Markdown、流式草稿、状态提示、`StructuredCard`、`ApprovalCard`、`TaskResultCard`、`SourceList`）。 |
+| [scenes.mjs](../../services/bot/projects/scenes.mjs) · [项目存储](../../services/bot/projects/store.mjs) · [workbench-data.mjs](../../services/bot/web/workbench-data.mjs) · [web-http.mjs](../../services/bot/web-http.mjs) | `film` / `social` / `general` 场景枚举、项目级实时对话 SSE 流与目录选择接口（`project-directory-pick`）。 |
+| [app.jsx](../../services/bot/web/app.jsx) · [ProductWindows.swift](../../packaging/macos/ProductWindows.swift) · [Launcher.swift](../../packaging/macos/Launcher.swift) | 专用 Nova 伴随对话窗、无缝工作台窗口拖拽/缩放/主题同步、原生 `NSOpenPanel` 目录选择器与跨窗口跳转。 |
+| [build.mjs](../../services/bot/web/build.mjs) · [build.py](../../scripts/macos/build.py) | Web 共用 React、esbuild 与 `@json-render`，产物在 `output/bot/web/`；macOS 打包将两页带进候选 App。 |
 
 ## 换机、运行与验证
 

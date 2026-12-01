@@ -1,0 +1,2499 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenNova · 对话窗（伴随窗）交互设计稿（Luminous Optical Studio）</title>
+  <link rel="icon" href="data:," />
+  <style>
+    /* ================= SHARED LUMINOUS OPTICAL STUDIO TOKENS (1:1 WITH WORKBENCH) ================= */
+    :root {
+      color-scheme: light;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+      --desk-bg: radial-gradient(1200px 680px at 18% 0%, #dce8f8 0%, #e9eff6 44%, #e2e8f0 100%);
+      --shell-bg: #eef2f7;
+      --shell-glow: radial-gradient(760px 440px at 14% 0%, rgba(56, 189, 248, 0.12), transparent 64%);
+      --canvas-bg: #ffffff;
+      --canvas-glow: radial-gradient(560px 320px at 50% 18%, rgba(56, 189, 248, 0.08), rgba(99, 102, 241, 0.025) 48%, transparent 74%);
+      --canvas-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 14px 36px -14px rgba(15, 23, 42, 0.08);
+      --canvas-border: rgba(15, 23, 42, 0.065);
+      --win-shadow: 0 26px 70px -18px rgba(15, 23, 42, 0.22), 0 0 0 1px rgba(15, 23, 42, 0.08);
+
+      --surface-elevated: #ffffff;
+      --surface-soft: #f8fafc;
+      --surface-subtle: #f4f7fb;
+      --surface-muted: #eef2f6;
+      --surface-hover: rgba(15, 23, 42, 0.045);
+      --surface-picked: rgba(37, 99, 235, 0.09);
+      --surface-picked-border: rgba(37, 99, 235, 0.24);
+
+      --ink-strong: #0f172a;
+      --ink-body: #1e293b;
+      --ink-secondary: #475569;
+      --ink-muted: #64748b;
+
+      --line-soft: rgba(15, 23, 42, 0.065);
+      --line-strong: rgba(15, 23, 42, 0.12);
+
+      --accent: #2563eb;
+      --accent-cyan: #0ea5e9;
+      --accent-soft: rgba(37, 99, 235, 0.08);
+      --accent-ink: #1d4ed8;
+      --primary-btn: linear-gradient(135deg, #0ea5e9 0%, #2563eb 100%);
+
+      --amber-bg: rgba(245, 158, 11, 0.12);
+      --amber-ink: #b45309;
+      --emerald-bg: rgba(16, 185, 129, 0.12);
+      --emerald-ink: #047857;
+      --cyan-bg: rgba(14, 165, 233, 0.12);
+      --cyan-ink: #0369a1;
+      --danger-bg: rgba(239, 68, 68, 0.1);
+      --danger-ink: #b91c1c;
+
+      --composer-bg: rgba(255, 255, 255, 0.96);
+      --composer-border: rgba(15, 23, 42, 0.11);
+      --composer-shadow: 0 2px 6px rgba(15, 23, 42, 0.03), 0 18px 40px -16px rgba(15, 23, 42, 0.09);
+      --composer-focus-shadow: 0 0 0 3px rgba(59, 130, 246, 0.11), 0 18px 44px -16px rgba(37, 99, 235, 0.16);
+
+      --pill-track: #f1f5f9;
+      --pill-active-bg: #ffffff;
+      --pill-active-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.04);
+
+      --rail-active-bg: #ffffff;
+      --rail-active-shadow: 0 2px 8px rgba(15, 23, 42, 0.07), 0 0 0 1px rgba(15, 23, 42, 0.04);
+
+      --send-disabled: #e2e8f0;
+      --send-disabled-ink: #94a3b8;
+      --user-bubble: #eff6ff;
+      --user-bubble-border: rgba(37, 99, 235, 0.14);
+      --code-bg: #0f172a;
+      --code-ink: #e2e8f0;
+    }
+
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --desk-bg: radial-gradient(1200px 680px at 18% 0%, #0d1729 0%, #070b12 52%, #05080e 100%);
+      --shell-bg: #0a0f18;
+      --shell-glow: radial-gradient(760px 440px at 14% 0%, rgba(56, 189, 248, 0.13), transparent 64%);
+      --canvas-bg: #0f1623;
+      --canvas-glow: radial-gradient(560px 320px at 50% 18%, rgba(56, 189, 248, 0.11), rgba(99, 102, 241, 0.05) 48%, transparent 74%);
+      --canvas-shadow: 0 0 0 1px rgba(148, 163, 184, 0.1), 0 22px 54px -16px rgba(0, 0, 0, 0.55);
+      --canvas-border: rgba(148, 163, 184, 0.11);
+      --win-shadow: 0 32px 84px -16px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(148, 163, 184, 0.16);
+
+      --surface-elevated: #141d2e;
+      --surface-soft: #111927;
+      --surface-subtle: #162033;
+      --surface-muted: #1b273d;
+      --surface-hover: rgba(148, 163, 184, 0.08);
+      --surface-picked: rgba(56, 189, 248, 0.14);
+      --surface-picked-border: rgba(56, 189, 248, 0.32);
+
+      --ink-strong: #f8fafc;
+      --ink-body: #e2e8f0;
+      --ink-secondary: #94a3b8;
+      --ink-muted: #64748b;
+
+      --line-soft: rgba(148, 163, 184, 0.1);
+      --line-strong: rgba(148, 163, 184, 0.18);
+
+      --accent: #38bdf8;
+      --accent-cyan: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.13);
+      --accent-ink: #7dd3fc;
+      --primary-btn: linear-gradient(135deg, #38bdf8 0%, #3b82f6 100%);
+
+      --amber-bg: rgba(245, 158, 11, 0.16);
+      --amber-ink: #fbbf24;
+      --emerald-bg: rgba(16, 185, 129, 0.16);
+      --emerald-ink: #34d399;
+      --cyan-bg: rgba(56, 189, 248, 0.16);
+      --cyan-ink: #7dd3fc;
+      --danger-bg: rgba(239, 68, 68, 0.16);
+      --danger-ink: #f87171;
+
+      --composer-bg: rgba(20, 29, 46, 0.94);
+      --composer-border: rgba(148, 163, 184, 0.18);
+      --composer-shadow: 0 20px 44px -16px rgba(0, 0, 0, 0.55);
+      --composer-focus-shadow: 0 0 0 3px rgba(56, 189, 248, 0.16), 0 20px 46px -14px rgba(14, 165, 233, 0.22);
+
+      --pill-track: rgba(255, 255, 255, 0.05);
+      --pill-active-bg: rgba(56, 189, 248, 0.16);
+      --pill-active-shadow: 0 0 0 1px rgba(56, 189, 248, 0.34);
+
+      --rail-active-bg: rgba(56, 189, 248, 0.14);
+      --rail-active-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.28);
+
+      --send-disabled: rgba(148, 163, 184, 0.16);
+      --send-disabled-ink: #64748b;
+      --user-bubble: rgba(37, 99, 235, 0.18);
+      --user-bubble-border: rgba(56, 189, 248, 0.24);
+      --code-bg: #080d16;
+      --code-ink: #cbd5e1;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.55;
+      color: var(--ink-body);
+      background: var(--desk-bg);
+      -webkit-font-smoothing: antialiased;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    button, input, textarea, select { font: inherit; color: inherit; }
+    button, summary, select { cursor: pointer; }
+    button { background: transparent; border: 0; padding: 0; }
+    [hidden] { display: none !important; }
+    svg { flex: none; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    /* ================= DESIGN PROTOTYPE CONTROL RIBBON ================= */
+    .proto-bar {
+      flex: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px 14px;
+      padding: 10px 18px;
+      background: rgba(255, 255, 255, 0.72);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--line-soft);
+      z-index: 40;
+    }
+    html[data-theme="dark"] .proto-bar {
+      background: rgba(15, 22, 35, 0.78);
+    }
+    .proto-brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 13px;
+      font-weight: 620;
+      color: var(--ink-strong);
+      white-space: nowrap;
+    }
+    .proto-tag {
+      font-size: 11px;
+      font-weight: 560;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--surface-picked);
+      color: var(--accent-ink);
+      border: 1px solid var(--surface-picked-border);
+    }
+    .proto-controls {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .proto-group {
+      display: inline-flex;
+      align-items: center;
+      padding: 2.5px;
+      border-radius: 10px;
+      background: var(--pill-track);
+      border: 1px solid var(--line-soft);
+      gap: 2px;
+    }
+    .proto-group button {
+      padding: 4px 10px;
+      border-radius: 7.5px;
+      font-size: 12px;
+      font-weight: 520;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+      transition: all 0.15s ease;
+    }
+    .proto-group button:hover { color: var(--ink-strong); }
+    .proto-group button[aria-pressed="true"] {
+      background: var(--pill-active-bg);
+      color: var(--ink-strong);
+      box-shadow: var(--pill-active-shadow);
+      font-weight: 600;
+    }
+
+    /* ================= DESKTOP STAGE (DUAL WINDOW OR SOLO CHAT) ================= */
+    .desk-stage {
+      flex: 1;
+      min-height: 0;
+      padding: 18px 22px 22px;
+      display: flex;
+      align-items: stretch;
+      justify-content: center;
+      gap: 18px;
+      overflow: auto;
+    }
+    .desk-stage[data-layout="solo"] .wb-preview-win { display: none; }
+
+    /* Shared macOS Window Frame */
+    .mac-win {
+      border-radius: 18px;
+      background: var(--shell-bg);
+      background-image: var(--shell-glow);
+      box-shadow: var(--win-shadow);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      min-height: 540px;
+      position: relative;
+      transition: width 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .mac-dots {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      flex: none;
+    }
+    .mac-dots span { width: 11px; height: 11px; border-radius: 50%; }
+    .mac-dots span:nth-child(1) { background: #ff5f57; box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.12); }
+    .mac-dots span:nth-child(2) { background: #febc2e; box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.12); }
+    .mac-dots span:nth-child(3) { background: #28c840; box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.12); }
+
+    /* ================= LEFT WINDOW: WORKBENCH REFERENCE (COMPACT LIVE MIRROR) ================= */
+    .wb-preview-win {
+      flex: 1 1 760px;
+      max-width: 900px;
+      min-width: 600px;
+      display: grid;
+      grid-template-columns: 60px 214px minmax(0, 1fr);
+    }
+    .wbp-rail {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 14px 6px 14px;
+      gap: 7px;
+      border-right: 1px solid var(--line-soft);
+    }
+    .wbp-rail .mac-dots { margin-bottom: 10px; }
+    .wbp-rail-item {
+      width: 46px;
+      height: 48px;
+      border-radius: 12px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      font-size: 10.5px;
+      font-weight: 520;
+      color: var(--ink-secondary);
+    }
+    .wbp-rail-item[aria-current="page"] {
+      background: var(--rail-active-bg);
+      color: var(--accent-ink);
+      box-shadow: var(--rail-active-shadow);
+      font-weight: 600;
+    }
+    .wbp-rail-avatar {
+      margin-top: auto;
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, rgba(14, 165, 233, 0.2), rgba(37, 99, 235, 0.26));
+      border: 1px solid var(--surface-picked-border);
+      color: var(--accent-ink);
+      font-size: 11px;
+      font-weight: 650;
+      display: grid;
+      place-items: center;
+    }
+    .wbp-side {
+      padding: 12px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+    .wbp-brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 2px 4px 10px 6px;
+      font-size: 16px;
+      font-weight: 650;
+      letter-spacing: -0.04em;
+      color: var(--ink-strong);
+    }
+    .wbp-brand-l { display: inline-flex; align-items: center; gap: 7px; }
+    .wb-drop {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #7dd3fc, #2563eb 72%);
+      box-shadow: 0 0 10px rgba(14, 165, 233, 0.35), inset 0 1px 2px rgba(255, 255, 255, 0.65);
+    }
+    .wbp-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      text-align: left;
+    }
+    .wbp-row:hover { background: var(--surface-hover); color: var(--ink-strong); }
+    .wbp-row[aria-current="page"] {
+      background: var(--surface-picked);
+      color: var(--accent-ink);
+      font-weight: 600;
+    }
+    .wbp-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      padding: 10px 8px 3px;
+    }
+    .wbp-stage-wrap {
+      padding: 8px 8px 8px 3px;
+      display: flex;
+      min-width: 0;
+      min-height: 0;
+    }
+    .wbp-canvas {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      border-radius: 15px;
+      background: var(--canvas-bg);
+      background-image: var(--canvas-glow);
+      border: 1px solid var(--canvas-border);
+      box-shadow: var(--canvas-shadow);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .wbp-topbar {
+      height: 48px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--line-soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex: none;
+    }
+    .wbp-crumbs {
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .wbp-crumbs strong { color: var(--ink-strong); font-weight: 600; }
+    .wbp-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--line-soft);
+      font-size: 11.5px;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+    .wbp-pill-ring {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      border: 1.5px solid var(--accent-cyan);
+      box-shadow: 0 0 0 2.5px rgba(14, 165, 233, 0.14);
+    }
+    .wbp-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 20px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      scrollbar-width: thin;
+    }
+    .wbp-task-highlight {
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--surface-picked-border);
+      box-shadow: 0 8px 24px -12px rgba(37, 99, 235, 0.22);
+      display: grid;
+      gap: 8px;
+    }
+
+    /* ================= RIGHT WINDOW: REDESIGNED COMPANION CHAT WINDOW ================= */
+    .chat-win {
+      width: 420px;
+      flex: none;
+      max-width: 100%;
+    }
+    .chat-win[data-width="narrow"] { width: 360px; }
+    .chat-win[data-width="standard"] { width: 420px; }
+    .chat-win[data-width="wide"] { width: 480px; }
+
+    /* Seamless macOS Titlebar Strip (matches Workbench fullSizeContentView shell!) */
+    .cc-titlebar {
+      height: 36px;
+      flex: none;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      user-select: none;
+    }
+    .cc-titlebar-label {
+      font-size: 11.5px;
+      font-weight: 560;
+      color: var(--ink-muted);
+      letter-spacing: 0.01em;
+    }
+    .cc-open-wb-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3.5px 9px;
+      border-radius: 999px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--line-soft);
+      font-size: 11.5px;
+      font-weight: 540;
+      color: var(--ink-secondary);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      transition: all 0.14s ease;
+    }
+    .cc-open-wb-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent-ink);
+      background: var(--surface-picked);
+    }
+    .cc-open-wb-btn svg { width: 12.5px; height: 12.5px; stroke-width: 1.9; }
+
+    /* Inset Floating Canvas (Exact visual sibling of Workbench .wb-canvas) */
+    .cc-canvas-wrap {
+      flex: 1;
+      min-height: 0;
+      padding: 0 9px 9px;
+      display: flex;
+    }
+    .cc-canvas {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      border-radius: 16px;
+      background: var(--canvas-bg);
+      background-image: var(--canvas-glow);
+      border: 1px solid var(--canvas-border);
+      box-shadow: var(--canvas-shadow);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      position: relative;
+    }
+
+    /* Compact Living Presence Header (52px — matches Workbench .wb-topbar!) */
+    .cc-header {
+      height: 54px;
+      flex: none;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--line-soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .cc-presence {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    /* Unified Optical Nova Halo (Shared SVG language with Workbench Hero, scaled for 34px header & 64px welcome!) */
+    .cc-halo {
+      position: relative;
+      width: 34px;
+      height: 34px;
+      display: grid;
+      place-items: center;
+      flex: none;
+    }
+    .cc-halo.is-hero {
+      width: 68px;
+      height: 68px;
+      margin-bottom: 14px;
+    }
+    .cc-halo-glow {
+      position: absolute;
+      inset: -6px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(56, 189, 248, 0.34), rgba(37, 99, 235, 0.08) 58%, transparent 76%);
+      filter: blur(5px);
+      opacity: 0.65;
+      transition: all 0.25s ease;
+    }
+    .cc-halo.is-hero .cc-halo-glow { inset: -14px; filter: blur(9px); }
+    .cc-halo svg { width: 100%; height: 100%; position: relative; z-index: 1; }
+    .cc-halo-orbit { transform-origin: 32px 32px; animation: ccSpin 22s linear infinite; }
+    .cc-halo-arc { transform-origin: 32px 32px; opacity: 0.35; transition: opacity 0.2s ease; }
+
+    /* Dynamic Halo States matching voice-state.mjs */
+    .cc-halo[data-state="idle"] .cc-halo-glow { animation: ccBreathe 5.2s ease-in-out infinite; }
+    .cc-halo[data-state="listening"] .cc-halo-glow {
+      opacity: 1;
+      background: radial-gradient(circle, rgba(14, 165, 233, 0.48), rgba(37, 99, 235, 0.14) 58%, transparent 76%);
+      animation: ccBreathe 2.6s ease-in-out infinite;
+    }
+    .cc-halo[data-state="listening"] .cc-halo-orbit { animation-duration: 9s; }
+    .cc-halo[data-state="recognizing"] .cc-halo-orbit { animation-duration: 3.4s; }
+    .cc-halo[data-state="recognizing"] .cc-halo-arc { opacity: 0.95; animation: ccSpin 2.6s linear infinite reverse; }
+    .cc-halo[data-state="thinking"] .cc-halo-arc { opacity: 0.95; animation: ccSpin 3.2s linear infinite; }
+    .cc-halo[data-state="thinking"] .cc-halo-glow { animation: ccBreathe 1.8s ease-in-out infinite; }
+    .cc-halo[data-state="playing"] .cc-halo-core { animation: ccPulseCore 1.1s ease-in-out infinite; transform-origin: 32px 32px; }
+    .cc-halo[data-state="playing"] .cc-halo-glow { animation: ccBreathe 1.1s ease-in-out infinite; opacity: 1; }
+    .cc-halo[data-state="paused"] { filter: hue-rotate(-145deg) saturate(0.95); }
+    .cc-halo[data-state="error"] { filter: hue-rotate(140deg) saturate(1.1); }
+    .cc-halo[data-state="offline"] { opacity: 0.42; filter: saturate(0.2); }
+    .cc-halo[data-state="offline"] .cc-halo-orbit { animation: none; }
+
+    @keyframes ccSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    @keyframes ccBreathe { 0%, 100% { transform: scale(0.93); opacity: 0.65; } 50% { transform: scale(1.12); opacity: 1; } }
+    @keyframes ccPulseCore { 0%, 100% { transform: scale(0.95); } 50% { transform: scale(1.1); } }
+
+    .cc-presence-copy { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; }
+    .cc-presence-title {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 14px;
+      font-weight: 640;
+      letter-spacing: -0.02em;
+      color: var(--ink-strong);
+      line-height: 1.2;
+    }
+    .cc-conn-dot {
+      width: 6.5px;
+      height: 6.5px;
+      border-radius: 50%;
+      background: #10b981;
+      box-shadow: 0 0 0 2.5px rgba(16, 185, 129, 0.16);
+      flex: none;
+    }
+    .cc-conn-dot[data-online="false"] {
+      background: #f59e0b;
+      box-shadow: 0 0 0 2.5px rgba(245, 158, 11, 0.18);
+    }
+    .cc-presence-sub {
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .cc-presence-sub[data-tone="live"] { color: var(--accent-ink); font-weight: 540; }
+    .cc-presence-sub[data-tone="warn"] { color: var(--amber-ink); font-weight: 540; }
+    .cc-presence-sub[data-tone="error"] { color: var(--danger-ink); font-weight: 540; }
+
+    .cc-header-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex: none;
+    }
+    .cc-mode-mini {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 8px;
+      background: var(--pill-track);
+      border: 1px solid var(--line-soft);
+      gap: 1px;
+    }
+    .cc-mode-mini button {
+      padding: 2.5px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--ink-secondary);
+    }
+    .cc-mode-mini button[aria-pressed="true"] {
+      background: var(--pill-active-bg);
+      color: var(--ink-strong);
+      box-shadow: var(--pill-active-shadow);
+    }
+
+    /* Connection Banner */
+    .cc-offline-banner {
+      padding: 7px 14px;
+      background: var(--amber-bg);
+      color: var(--amber-ink);
+      font-size: 11.5px;
+      font-weight: 520;
+      border-bottom: 1px solid rgba(245, 158, 11, 0.2);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .cc-offline-banner[hidden] { display: none; }
+    .cc-offline-retry {
+      flex: none;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--amber-ink);
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.26);
+      transition: background 0.14s ease;
+    }
+    .cc-offline-retry:hover { background: rgba(245, 158, 11, 0.22); }
+
+    /* ================= CONVERSATION STREAM (UNIFIED WITH WORKBENCH) ================= */
+    .cc-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 18px 16px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      scrollbar-width: thin;
+      overscroll-behavior: contain;
+    }
+
+    /* Welcome Empty State */
+    .cc-welcome {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 16px 10px 24px;
+    }
+    .cc-welcome h2 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 640;
+      letter-spacing: -0.03em;
+      color: var(--ink-strong);
+    }
+    .cc-welcome p {
+      margin: 7px 0 18px;
+      font-size: 13px;
+      color: var(--ink-secondary);
+      max-width: 270px;
+      line-height: 1.6;
+    }
+    .cc-welcome-chips {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 7px;
+    }
+    .cc-starter {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--line-soft);
+      font-size: 12px;
+      color: var(--ink-secondary);
+      transition: all 0.14s ease;
+    }
+    .cc-starter:hover {
+      background: var(--surface-picked);
+      border-color: var(--surface-picked-border);
+      color: var(--accent-ink);
+    }
+    .cc-starter svg { width: 12px; height: 12px; color: var(--accent); }
+
+    /* Unified Turn Styles (Exact match with Workbench .wb-turn-user / .wb-turn-nova) */
+    .jr-user-wrap { display: flex; justify-content: flex-end; }
+    .wb-turn-user {
+      max-width: 86%;
+      padding: 10px 14px;
+      border-radius: 16px 16px 4px 16px;
+      background: var(--user-bubble);
+      border: 1px solid var(--user-bubble-border);
+      color: var(--ink-strong);
+      font-size: 13.5px;
+      line-height: 1.6;
+      overflow-wrap: anywhere;
+    }
+    .wb-turn-user-text {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .jr-turn-meta {
+      margin-top: 5px;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      font-size: 10.5px;
+      color: var(--ink-muted);
+    }
+    .jr-meta-btn {
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 10.5px;
+      color: var(--ink-secondary);
+      opacity: 0;
+      transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease;
+    }
+    .wb-turn-user:hover .jr-meta-btn,
+    .wb-turn-user:focus-within .jr-meta-btn { opacity: 1; }
+    .jr-meta-btn:hover { background: var(--surface-hover); color: var(--accent-ink); }
+
+    .wb-turn-nova { display: flex; flex-direction: column; gap: 7px; }
+    .wb-nova-speaker {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent-ink);
+    }
+    .wb-nova-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 35%, #7dd3fc, #2563eb);
+      box-shadow: 0 0 7px rgba(14, 165, 233, 0.38);
+      flex: none;
+    }
+    .wb-nova-dot.is-live { animation: jrPulse 1.3s ease-in-out infinite; }
+    @keyframes jrPulse { 0%, 100% { transform: scale(1); opacity: 0.95; } 50% { transform: scale(1.2); opacity: 0.6; } }
+    .wb-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1.5px 7px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 560;
+      white-space: nowrap;
+    }
+    .wb-badge-neutral { background: var(--surface-muted); color: var(--ink-secondary); }
+    .wb-badge-amber { background: var(--amber-bg); color: var(--amber-ink); }
+    .wb-badge-emerald { background: var(--emerald-bg); color: var(--emerald-ink); }
+    .wb-badge-cyan { background: var(--cyan-bg); color: var(--cyan-ink); }
+    .jr-speaker-time { font-size: 10.5px; font-weight: 450; color: var(--ink-muted); }
+
+    .jr-nova-body { display: flex; flex-direction: column; gap: 8px; padding-left: 18px; }
+    .jr-prose { font-size: 13.5px; color: var(--ink-body); line-height: 1.66; display: flex; flex-direction: column; gap: 6px; }
+    .jr-prose p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .jr-inline-code {
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--surface-muted);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink-strong);
+    }
+    .jr-cursor {
+      display: inline-block;
+      width: 6.5px;
+      height: 14px;
+      border-radius: 2px;
+      background: var(--accent);
+      vertical-align: -2px;
+      margin-left: 2px;
+      animation: jrBlink 1s steps(2, start) infinite;
+    }
+    @keyframes jrBlink { 0%, 100% { opacity: 1; } 50% { opacity: 0.15; } }
+
+    /* Status Pill (Same as Workbench) */
+    .jr-status {
+      padding: 7.5px 11px;
+      border-radius: 10px;
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .jr-status-working { background: var(--surface-soft); border: 1px solid var(--line-soft); color: var(--ink-secondary); }
+    .jr-status-interrupted { background: var(--amber-bg); color: var(--amber-ink); }
+    .jr-status-error { background: var(--danger-bg); color: var(--danger-ink); }
+    .jr-pulse-dot { width: 6.5px; height: 6.5px; border-radius: 50%; background: var(--accent); animation: jrPulse 1.2s ease-in-out infinite; }
+
+    /* Companion Operation Receipt Card */
+    .cc-op-card {
+      border-radius: 11px;
+      background: var(--surface-soft);
+      border: 1px solid var(--line-soft);
+      overflow: hidden;
+      font-size: 12px;
+    }
+    .cc-op-card summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 7.5px 10px;
+      color: var(--ink-body);
+      font-weight: 540;
+    }
+    .cc-op-card summary::-webkit-details-marker { display: none; }
+    .cc-op-card summary svg { width: 12px; height: 12px; color: var(--ink-muted); transition: transform 0.14s ease; }
+    .cc-op-card[open] summary svg { transform: rotate(90deg); }
+    .cc-op-status { margin-left: auto; font-size: 11px; font-weight: 560; color: var(--emerald-ink); }
+    .cc-op-body {
+      padding: 9px 11px;
+      border-top: 1px solid var(--line-soft);
+      color: var(--ink-secondary);
+      display: grid;
+      gap: 6px;
+    }
+    .cc-op-body pre {
+      margin: 0;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--code-bg);
+      color: var(--code-ink);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+    }
+
+    /* Task Result Card (Matches Workbench .jr-task-card) */
+    .jr-task-card {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 13px;
+      border: 1px solid var(--line-strong);
+      background: var(--surface-elevated);
+      text-align: left;
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+    .jr-task-card:hover { border-color: var(--accent); background: var(--surface-hover); }
+    .jr-task-card svg { color: var(--accent); }
+    .jr-task-copy { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+    .jr-task-copy strong { font-size: 12.5px; font-weight: 600; color: var(--ink-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .jr-task-copy small { font-size: 11px; color: var(--ink-secondary); }
+
+    /* Unread Task Notice Banner at Top of Stream */
+    .cc-unread-card {
+      padding: 11px 13px;
+      border-radius: 13px;
+      background: var(--surface-soft);
+      border: 1px solid var(--line-strong);
+      border-left: 3px solid var(--accent);
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 6px;
+      min-width: 0;
+    }
+    .cc-unread-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--accent-ink);
+    }
+    .cc-unread-title { font-size: 13px; font-weight: 620; color: var(--ink-strong); }
+    .cc-unread-sub { font-size: 12px; color: var(--ink-secondary); line-height: 1.5; }
+    .cc-unread-link {
+      justify-self: start;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 12px;
+      font-weight: 580;
+      color: var(--accent-ink);
+      padding: 2px 0;
+    }
+    .cc-unread-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+    /* Research Sources */
+    .jr-sources { display: flex; flex-wrap: wrap; gap: 6px; }
+    .jr-source-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3.5px 9px;
+      border-radius: 999px;
+      background: var(--surface-soft);
+      border: 1px solid var(--line-soft);
+      font-size: 11px;
+      color: var(--ink-body);
+    }
+    .jr-source-chip:hover { border-color: var(--accent); color: var(--accent-ink); }
+    .jr-source-chip small { color: var(--ink-muted); }
+
+    /* Live Speech ASR Draft Card */
+    .cc-speech-draft {
+      padding: 10px 13px;
+      border-radius: 13px;
+      background: var(--surface-picked);
+      border: 1px solid var(--surface-picked-border);
+      display: grid;
+      gap: 5px;
+    }
+    .cc-speech-head {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--accent-ink);
+    }
+    .cc-wave {
+      display: inline-flex;
+      align-items: center;
+      gap: 2.5px;
+      height: 12px;
+    }
+    .cc-wave i {
+      width: 2.5px;
+      border-radius: 2px;
+      background: var(--accent);
+      animation: ccWave 0.9s ease-in-out infinite;
+    }
+    .cc-wave i:nth-child(1) { height: 5px; animation-delay: 0s; }
+    .cc-wave i:nth-child(2) { height: 11px; animation-delay: 0.16s; }
+    .cc-wave i:nth-child(3) { height: 7px; animation-delay: 0.32s; }
+    .cc-wave i:nth-child(4) { height: 10px; animation-delay: 0.48s; }
+    @keyframes ccWave { 0%, 100% { transform: scaleY(0.45); } 50% { transform: scaleY(1.15); } }
+    .cc-speech-draft p { margin: 0; font-size: 13.5px; color: var(--ink-strong); line-height: 1.55; }
+
+    /* ================= UNIFIED BOTTOM DOCK (DE-CLUTTERED!) ================= */
+    .cc-dock {
+      flex: none;
+      min-width: 0;
+      max-width: 100%;
+      padding: 6px 12px 12px;
+      background: linear-gradient(to top, var(--canvas-bg) 82%, transparent);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    #ccContextMount,
+    #ccVoiceBarMount {
+      min-width: 0;
+      max-width: 100%;
+    }
+    #ccContextMount:empty,
+    #ccVoiceBarMount:empty {
+      display: none;
+    }
+
+    /* Active Context Chip (Compact Optical Surface) */
+    .cc-context-chip {
+      padding: 9px 11px;
+      border-radius: 13px;
+      background: var(--surface-soft);
+      border: 1px solid var(--line-strong);
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 5px;
+      font-size: 11.5px;
+      min-width: 0;
+      max-width: 100%;
+      overflow: hidden;
+    }
+    .cc-ctx-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--accent-ink);
+      font-size: 11px;
+      font-weight: 600;
+      min-width: 0;
+    }
+    .cc-ctx-head svg { width: 12.5px; height: 12.5px; flex: none; }
+    .cc-ctx-close {
+      margin-left: auto;
+      width: 20px;
+      height: 20px;
+      border-radius: 6px;
+      display: grid;
+      place-items: center;
+      color: var(--ink-muted);
+      flex: none;
+    }
+    .cc-ctx-close:hover { background: var(--surface-hover); color: var(--ink-strong); }
+    .cc-ctx-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12.5px;
+      color: var(--ink-strong);
+      min-width: 0;
+    }
+    .cc-ctx-title strong {
+      flex: 1;
+      min-width: 0;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .cc-ctx-open { font-size: 11px; color: var(--accent-ink); white-space: nowrap; flex: none; }
+    .cc-ctx-quote {
+      margin: 0;
+      padding: 4px 9px;
+      border-left: 2.5px solid var(--accent);
+      background: var(--surface-elevated);
+      border-radius: 0 7px 7px 0;
+      color: var(--ink-secondary);
+      font-size: 11.5px;
+      line-height: 1.5;
+      min-width: 0;
+      overflow-wrap: anywhere;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    /* Live Voice Control Strip (Only visible when voice is ON!) */
+    .cc-voice-bar {
+      padding: 7px 10px;
+      border-radius: 13px;
+      background: var(--surface-picked);
+      border: 1px solid var(--surface-picked-border);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .cc-voice-bar[data-muted="true"] {
+      background: var(--surface-soft);
+      border-color: var(--line-strong);
+    }
+    .cc-mic-toggle {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      background: var(--accent);
+      color: #ffffff;
+      flex: none;
+      box-shadow: 0 2px 8px rgba(37, 99, 235, 0.28);
+      transition: all 0.14s ease;
+    }
+    .cc-voice-bar[data-muted="true"] .cc-mic-toggle {
+      background: var(--surface-muted);
+      color: var(--ink-secondary);
+      box-shadow: none;
+    }
+    .cc-voice-meta {
+      flex: 1;
+      min-width: 90px;
+      display: grid;
+      line-height: 1.3;
+    }
+    .cc-voice-meta strong { font-size: 12px; font-weight: 600; color: var(--ink-strong); }
+    .cc-voice-meta small { font-size: 10.5px; color: var(--ink-secondary); }
+    .cc-voice-btns {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .cc-vbtn {
+      padding: 3.5px 8px;
+      border-radius: 7px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--line-strong);
+      font-size: 11px;
+      font-weight: 530;
+      color: var(--ink-body);
+    }
+    .cc-vbtn:hover { border-color: var(--accent); color: var(--accent-ink); }
+    .cc-vbtn.is-danger:hover { border-color: rgba(239, 68, 68, 0.4); color: var(--danger-ink); background: var(--danger-bg); }
+
+    /* Unified Optical Composer Card (Exact match with Workbench .wb-composer!) */
+    .wb-composer {
+      width: 100%;
+      border-radius: 18px;
+      background: var(--composer-bg);
+      border: 1px solid var(--composer-border);
+      box-shadow: var(--composer-shadow);
+      padding: 11px 13px 9px;
+      transition: border-color 0.18s ease, box-shadow 0.2s ease;
+      position: relative;
+    }
+    .wb-composer:focus-within {
+      border-color: var(--accent);
+      box-shadow: var(--composer-focus-shadow);
+    }
+    .wb-composer-input {
+      width: 100%;
+      border: 0;
+      outline: none;
+      resize: none;
+      background: transparent;
+      font-size: 14px;
+      line-height: 1.55;
+      color: var(--ink-strong);
+      min-height: 44px;
+      max-height: 132px;
+      display: block;
+    }
+    .wb-composer-input::placeholder { color: var(--ink-muted); }
+    .wb-composer-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 6px;
+      padding-top: 8px;
+      border-top: 1px solid var(--line-soft);
+    }
+    .wb-bar-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+    .wb-bar-right { display: flex; align-items: center; gap: 5px; flex: none; }
+
+    /* Unified Project Pill Trigger (Replaces 2 redundant controls!) */
+    .cc-proj-picker { position: relative; min-width: 0; max-width: 100%; }
+    .cc-proj-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 30px;
+      max-width: 100%;
+      padding: 0 9px 0 6px;
+      border-radius: 9px;
+      background: var(--pill-track);
+      border: 1px solid var(--line-soft);
+      font-size: 12px;
+      color: var(--ink-body);
+      transition: all 0.14s ease;
+    }
+    .cc-proj-trigger:hover { border-color: var(--line-strong); background: var(--surface-hover); }
+    .cc-proj-trigger[aria-expanded="true"] {
+      border-color: var(--accent);
+      background: var(--surface-picked);
+    }
+    .cc-proj-icon {
+      width: 19px;
+      height: 19px;
+      border-radius: 5.5px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: grid;
+      place-items: center;
+      flex: none;
+    }
+    .cc-proj-icon svg { width: 12px; height: 12px; }
+    .cc-proj-name {
+      font-weight: 580;
+      color: var(--ink-strong);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 148px;
+    }
+    .cc-proj-caret { width: 12px; height: 12px; color: var(--ink-muted); flex: none; transition: transform 0.15s ease; }
+    .cc-proj-trigger[aria-expanded="true"] .cc-proj-caret { transform: rotate(180deg); color: var(--accent); }
+
+    /* Right-side Compact Utility Buttons inside Composer */
+    .cc-tool-btn {
+      height: 30px;
+      min-width: 30px;
+      padding: 0 8px;
+      border-radius: 9px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 540;
+      color: var(--ink-secondary);
+      border: 1px solid transparent;
+      transition: all 0.14s ease;
+      white-space: nowrap;
+    }
+    .cc-tool-btn:hover:not(:disabled) { background: var(--surface-hover); color: var(--ink-strong); }
+    .cc-tool-btn:disabled { opacity: 0.44; cursor: not-allowed; }
+    .cc-tool-btn[aria-expanded="true"],
+    .cc-tool-btn[data-active="true"] {
+      background: var(--surface-picked);
+      border-color: var(--surface-picked-border);
+      color: var(--accent-ink);
+    }
+    .cc-tool-btn svg { width: 14.5px; height: 14.5px; stroke-width: 1.85; }
+
+    /* Send / Stop Buttons (1:1 with Workbench!) */
+    .wb-send-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: 10px;
+      display: grid;
+      place-items: center;
+      background: var(--primary-btn);
+      color: #ffffff;
+      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28);
+      transition: transform 0.14s ease, box-shadow 0.14s ease;
+      flex: none;
+    }
+    .wb-send-btn:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 6px 16px rgba(37, 99, 235, 0.36); }
+    .wb-send-btn:disabled { background: var(--send-disabled); color: var(--send-disabled-ink); box-shadow: none; cursor: default; }
+    .wb-send-btn svg { width: 15px; height: 15px; stroke-width: 2.2; }
+
+    .wb-stop-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: 999px;
+      display: grid;
+      place-items: center;
+      background: var(--surface-muted);
+      border: 1px solid var(--line-soft);
+      transition: background 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+      flex: none;
+    }
+    .wb-stop-btn:hover { background: var(--danger-bg); border-color: rgba(239, 68, 68, 0.34); transform: scale(1.04); }
+    .wb-stop-square { width: 9.5px; height: 9.5px; border-radius: 2.5px; background: #e14949; }
+    html[data-theme="dark"] .wb-stop-square { background: #f87171; }
+
+    /* ================= UPWARD POPOVERS (PROJECT OVERVIEW & AUDIO DEVICES) ================= */
+    .cc-popover {
+      position: absolute;
+      bottom: calc(100% + 10px);
+      left: 0;
+      right: 0;
+      border-radius: 15px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--line-strong);
+      box-shadow: 0 20px 48px -12px rgba(15, 23, 42, 0.24), 0 2px 8px rgba(15, 23, 42, 0.06);
+      padding: 8px;
+      z-index: 55;
+      display: grid;
+      gap: 8px;
+    }
+    .cc-pop-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      padding: 2.5px;
+      border-radius: 9px;
+      background: var(--pill-track);
+      gap: 2px;
+    }
+    .cc-pop-tabs button {
+      padding: 4.5px 8px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 530;
+      color: var(--ink-secondary);
+    }
+    .cc-pop-tabs button[aria-selected="true"] {
+      background: var(--pill-active-bg);
+      color: var(--ink-strong);
+      box-shadow: var(--pill-active-shadow);
+      font-weight: 600;
+    }
+    .cc-pop-search {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 9px;
+      border-radius: 9px;
+      background: var(--surface-soft);
+      border: 1px solid var(--line-soft);
+      color: var(--ink-muted);
+    }
+    .cc-pop-search input {
+      width: 100%;
+      border: 0;
+      outline: none;
+      background: transparent;
+      font-size: 12.5px;
+      color: var(--ink-strong);
+    }
+    .cc-pop-list { max-height: 210px; overflow-y: auto; display: grid; gap: 2px; }
+    .cc-pop-opt {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      width: 100%;
+      padding: 7.5px 9px;
+      border-radius: 9px;
+      text-align: left;
+      transition: background 0.13s ease;
+    }
+    .cc-pop-opt:hover { background: var(--surface-hover); }
+    .cc-pop-opt[aria-selected="true"] { background: var(--surface-picked); }
+    .cc-pop-opt-copy { flex: 1; min-width: 0; display: grid; gap: 1px; }
+    .cc-pop-opt-copy strong { font-size: 12.5px; font-weight: 600; color: var(--ink-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cc-pop-opt-copy small { font-size: 11px; color: var(--ink-secondary); }
+    .cc-pop-check { width: 14px; height: 14px; color: var(--accent); opacity: 0; }
+    .cc-pop-opt[aria-selected="true"] .cc-pop-check { opacity: 1; }
+
+    .cc-pop-overview {
+      max-height: 270px;
+      overflow-y: auto;
+      display: grid;
+      gap: 10px;
+      padding: 2px 4px;
+      font-size: 12px;
+    }
+    .cc-pop-section {
+      padding: 9px 10px;
+      border-radius: 10px;
+      background: var(--surface-soft);
+      border: 1px solid var(--line-soft);
+      display: grid;
+      gap: 5px;
+    }
+    .cc-pop-section h4 { margin: 0; font-size: 11px; font-weight: 600; color: var(--ink-muted); }
+    .cc-pop-section p { margin: 0; color: var(--ink-body); line-height: 1.5; }
+    .cc-pop-section ul { margin: 0; padding-left: 16px; display: grid; gap: 3px; color: var(--ink-body); }
+
+    .cc-audio-fields { display: grid; gap: 9px; padding: 2px 2px 0; }
+    .cc-field { display: grid; gap: 4px; font-size: 11.5px; font-weight: 560; color: var(--ink-secondary); }
+    .cc-field select {
+      width: 100%;
+      padding: 7px 9px;
+      border-radius: 9px;
+      border: 1px solid var(--line-strong);
+      background: var(--surface-soft);
+      color: var(--ink-strong);
+      font-size: 12.5px;
+    }
+    .cc-pop-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 6px;
+      border-top: 1px solid var(--line-soft);
+    }
+    .cc-btn-pri {
+      padding: 6px 12px;
+      border-radius: 8px;
+      background: var(--primary-btn);
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: 580;
+    }
+    .cc-btn-sec {
+      padding: 5.5px 10px;
+      border-radius: 8px;
+      background: var(--surface-soft);
+      border: 1px solid var(--line-strong);
+      color: var(--ink-body);
+      font-size: 12px;
+      font-weight: 530;
+    }
+    .cc-btn-sec:hover { border-color: var(--accent); color: var(--accent-ink); }
+
+    /* Toast inside Companion Canvas */
+    .cc-toast {
+      position: absolute;
+      bottom: 84px;
+      left: 50%;
+      transform: translate(-50%, 6px);
+      max-width: calc(100% - 32px);
+      padding: 7px 13px;
+      border-radius: 10px;
+      background: var(--ink-strong);
+      color: var(--canvas-bg);
+      font-size: 12px;
+      font-weight: 520;
+      box-shadow: 0 10px 24px rgba(15, 23, 42, 0.2);
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.16s ease;
+      z-index: 65;
+      white-space: nowrap;
+    }
+    .cc-toast[data-visible="true"] { opacity: 1; transform: translate(-50%, 0); }
+
+    @media (max-width: 1060px) {
+      .wb-preview-win { display: none; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <!-- Prototype Review Bar (Outside macOS Windows) -->
+  <div class="proto-bar">
+    <div class="proto-brand">
+      <span class="wb-drop" aria-hidden="true"></span>
+      <span>OpenNova 对话窗交互设计稿</span>
+      <span class="proto-tag">Luminous Optical Studio · 双窗统一视觉</span>
+    </div>
+
+    <div class="proto-controls">
+      <div class="proto-group" role="group" aria-label="预览布局">
+        <button type="button" data-layout-btn="dual" aria-pressed="true">双窗并排对照</button>
+        <button type="button" data-layout-btn="solo" aria-pressed="false">独立对话窗</button>
+      </div>
+
+      <div class="proto-group" id="widthGroup" role="group" aria-label="对话窗宽度" hidden>
+        <button type="button" data-width-btn="narrow" aria-pressed="false">360px</button>
+        <button type="button" data-width-btn="standard" aria-pressed="true">420px</button>
+        <button type="button" data-width-btn="wide" aria-pressed="false">480px</button>
+      </div>
+
+      <div class="proto-group" role="group" aria-label="场景状态演示">
+        <button type="button" data-preset="chat" aria-pressed="true">对话中</button>
+        <button type="button" data-preset="welcome" aria-pressed="false">欢迎态</button>
+        <button type="button" data-preset="voice" aria-pressed="false">语音聆听</button>
+        <button type="button" data-preset="context" aria-pressed="false">选区 + 任务汇报</button>
+        <button type="button" data-preset="offline" aria-pressed="false">断连态</button>
+      </div>
+
+      <div class="proto-group" role="group" aria-label="全局外观同步">
+        <button type="button" data-theme-btn="light" aria-pressed="true">浅色</button>
+        <button type="button" data-theme-btn="dark" aria-pressed="false">深空</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Simulated macOS Desktop Stage -->
+  <div class="desk-stage" id="deskStage" data-layout="dual">
+
+    <!-- LEFT: Existing Workbench Window (Visual Benchmark & Cross-Window Jump Target) -->
+    <section class="mac-win wb-preview-win" aria-label="OpenNova 工作台窗（视觉基准）">
+      <aside class="wbp-rail">
+        <div class="mac-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+        <button type="button" class="wbp-rail-item" id="wbpWorkTab" aria-current="page">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm11 0a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-3a2 2 0 0 1-2-2zm0 11a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-3a2 2 0 0 1-2-2zM3 16a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span>工作台</span>
+        </button>
+        <button type="button" class="wbp-rail-item" id="wbpStaffTab">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15 21v-2a5 5 0 0 0-5-5H8a5 5 0 0 0-5 5v2M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0m3-3a4 4 0 0 1 0 8m2 3a5 5 0 0 1 3 5"/></svg>
+          <span>员工</span>
+        </button>
+        <button type="button" class="wbp-rail-item" id="wbpTasksTab">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm6 6 2 2 4-4"/></svg>
+          <span>任务</span>
+        </button>
+        <div class="wbp-rail-avatar">N</div>
+      </aside>
+
+      <nav class="wbp-side" aria-label="工作台侧栏示例">
+        <div class="wbp-brand">
+          <span class="wbp-brand-l"><span class="wb-drop"></span>OpenNova</span>
+        </div>
+        <div class="wbp-row">＋ 新项目</div>
+        <div class="wbp-label">场景 · 通用</div>
+        <div id="wbpProjectList"></div>
+      </nav>
+
+      <div class="wbp-stage-wrap">
+        <div class="wbp-canvas">
+          <header class="wbp-topbar">
+            <div class="wbp-crumbs" id="wbpCrumbs">通用 / <strong>你好，简单的介绍下你自己</strong></div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span class="wbp-pill"><span class="wbp-pill-ring"></span>Nova 伴随窗已连接</span>
+            </div>
+          </header>
+          <div class="wbp-body" id="wbpBody"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT: REDESIGNED COMPANION CHAT WINDOW -->
+    <section class="mac-win chat-win" id="chatWin" data-width="standard" aria-label="OpenNova 伴随对话窗（新交互设计稿）">
+      <!-- 1. Seamless macOS Titlebar (No white/black seam!) -->
+      <div class="cc-titlebar">
+        <div class="mac-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+        <span class="cc-titlebar-label">OpenNova · 伴随窗</span>
+        <button type="button" class="cc-open-wb-btn" id="openWbBtn" title="聚焦或打开左侧 OpenNova 工作台 (⌘1)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3h7v7m0-7-10 10M10 5H4v15h15v-6"/></svg>
+          <span>工作台</span>
+        </button>
+      </div>
+
+      <!-- 2. Inset Floating Canvas (1:1 Material Language with Workbench) -->
+      <div class="cc-canvas-wrap">
+        <div class="cc-canvas">
+          <!-- Compact Optical Presence Bar -->
+          <header class="cc-header">
+            <div class="cc-presence">
+              <div class="cc-halo" id="ccHalo" data-state="idle" aria-hidden="true">
+                <div class="cc-halo-glow"></div>
+                <svg viewBox="0 0 64 64" fill="none">
+                  <defs>
+                    <linearGradient id="ccRingG" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+                      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.9" />
+                      <stop offset="55%" stop-color="#2563EB" stop-opacity="0.48" />
+                      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.82" />
+                    </linearGradient>
+                    <radialGradient id="ccCoreG" cx="42%" cy="36%" r="60%">
+                      <stop offset="0%" stop-color="#BAE6FD" />
+                      <stop offset="48%" stop-color="#38BDF8" />
+                      <stop offset="100%" stop-color="#2563EB" />
+                    </radialGradient>
+                  </defs>
+                  <circle cx="32" cy="32" r="28" stroke="url(#ccRingG)" stroke-width="1.3" opacity="0.72" />
+                  <circle class="cc-halo-orbit" cx="32" cy="32" r="21.5" stroke="url(#ccRingG)" stroke-width="1.5" stroke-dasharray="6 5" stroke-linecap="round" opacity="0.88" />
+                  <circle class="cc-halo-arc" cx="32" cy="32" r="28" stroke="#38BDF8" stroke-width="2" stroke-dasharray="28 148" stroke-linecap="round" />
+                  <circle class="cc-halo-core" cx="32" cy="32" r="11.5" fill="url(#ccCoreG)" opacity="0.94" />
+                  <circle cx="32" cy="32" r="11.5" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="0.9" />
+                </svg>
+              </div>
+              <div class="cc-presence-copy">
+                <div class="cc-presence-title">
+                  <span>Nova</span>
+                  <span class="cc-conn-dot" id="ccConnDot" data-online="true" title="本机服务已连接"></span>
+                </div>
+                <div class="cc-presence-sub" id="ccStatusText" role="status">文字对话已就绪</div>
+              </div>
+            </div>
+
+            <div class="cc-header-right">
+              <div class="cc-mode-mini" role="group" aria-label="外观模式">
+                <button type="button" id="ccLightBtn" aria-pressed="true">浅色</button>
+                <button type="button" id="ccDarkBtn" aria-pressed="false">深空</button>
+              </div>
+            </div>
+          </header>
+
+          <!-- Offline Reconnect Banner (Only when disconnected) -->
+          <div class="cc-offline-banner" id="ccOfflineBanner" hidden role="status">
+            <span>连接中断，草稿会继续保留，正在自动重连…</span>
+            <button type="button" class="cc-offline-retry" id="ccOfflineRetry">重新连接</button>
+          </div>
+
+          <!-- Unified Conversation Stream -->
+          <div class="cc-scroll" id="ccScroll"></div>
+
+          <!-- De-cluttered Bottom Dock -->
+          <div class="cc-dock">
+            <!-- Conditional Active Context Chip -->
+            <div id="ccContextMount"></div>
+
+            <!-- Conditional Live Voice Control Strip (Shown only when Voice is Active) -->
+            <div id="ccVoiceBarMount"></div>
+
+            <!-- Unified Smart Composer Card -->
+            <div class="wb-composer" id="ccComposer">
+              <!-- Upward Popovers anchored cleanly to composer top -->
+              <div class="cc-popover" id="projPopover" hidden role="dialog" aria-label="项目切换与概览"></div>
+              <div class="cc-popover" id="audioPopover" hidden role="dialog" aria-label="音频设备设置"></div>
+
+              <textarea class="wb-composer-input" id="ccInput" rows="2" placeholder="说说你的想法…（Enter 发送）" aria-label="发送给 OpenNova"></textarea>
+
+              <div class="wb-composer-bar">
+                <div class="wb-bar-left">
+                  <!-- Single Unified Project Context Pill -->
+                  <div class="cc-proj-picker">
+                    <button type="button" class="cc-proj-trigger" id="projTrigger" aria-haspopup="dialog" aria-expanded="false">
+                      <span class="cc-proj-icon" id="projIcon"></span>
+                      <span class="cc-proj-name" id="projLabel">你好，简单的介绍下你自己</span>
+                      <svg class="cc-proj-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="wb-bar-right">
+                  <!-- Compact Audio Device Popover Button -->
+                  <button type="button" class="cc-tool-btn" id="audioTrigger" aria-haspopup="dialog" aria-expanded="false" title="音频设备设置">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
+                  </button>
+
+                  <!-- Smart Voice Toggle Pill (Compact when off; active tint when on) -->
+                  <button type="button" class="cc-tool-btn" id="voiceQuickBtn" data-active="false" title="开启或管理语音交流">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0V4M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-4 0h8"/></svg>
+                    <span id="voiceQuickText">开启语音</span>
+                  </button>
+
+                  <!-- Send or Circular Red Stop Button -->
+                  <button type="button" class="wb-send-btn" id="ccSendBtn" disabled aria-label="发送" title="发送">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
+                  </button>
+                  <button type="button" class="wb-stop-btn" id="ccStopBtn" hidden aria-label="停止回复" title="停止回复">
+                    <span class="wb-stop-square" aria-hidden="true"></span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="cc-toast" id="ccToast" role="status" aria-live="polite" data-visible="false"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const ICONS = {
+        folder: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg>',
+        spark: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3z"/></svg>',
+        link: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 .1l3-3a5 5 0 0 0-7-7l-2 2m3 6a5 5 0 0 0-7-.1l-3 3a5 5 0 0 0 7 7l2-2"/></svg>',
+        tasks: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm6 6 2 2 4-4"/></svg>',
+        chevron: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg>',
+        arrowUpRight: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M7 7h10v10"/></svg>',
+        check: '<svg class="cc-pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>',
+        mic: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0V4M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-4 0h8"/></svg>',
+        micOff: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 3 18 18M9 5V4a3 3 0 0 1 6 0v7m-6-2v2a3 3 0 0 0 4.5 2.6M5 10v1a7 7 0 0 0 12 5m2-6v1a7 7 0 0 1-.2 1.7M12 18v4m-4 0h8"/></svg>',
+        search: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6"/></svg>',
+      };
+
+      const PROJECTS = [
+        {
+          id: 'p-intro',
+          scene: '通用',
+          name: '你好，简单的介绍下你自己',
+          workspace: '~/workspaces/general/intro',
+          goal: '日常能力问答与模型状态核对。',
+          summary: ['已确认当前运行模型为 gpt-6.1-sol（DeepSeek Harness）'],
+          refs: [],
+          tasks: [],
+        },
+        {
+          id: 'p-eye',
+          scene: '医美影像',
+          name: '眼周恢复过程演示片',
+          workspace: '~/workspaces/aesthetic-video-workflow',
+          goal: '完成两版 13.5 秒换角色成片对比与最终交付清单保存。',
+          summary: ['片尾对照采用「后状态在上」', 'Seedance 与 MiniMax H3 两版成片已就绪'],
+          refs: ['template.mp4', '01_前状态.png', '02_后状态.png'],
+          tasks: [{ id: 't-1', title: '审阅换角色双版本成片', status: '待我处理' }],
+        },
+        {
+          id: 'p-hw',
+          scene: '通用',
+          name: '水滴硬件播放链路选型',
+          workspace: '~/workspaces/水滴硬件/A5.5-播放链路',
+          goal: '对比 TAS2562 与 MAX98357A 在水滴体积下的功耗、封装与底噪表现。',
+          summary: ['主推 TAS2562（WCSP / 内置喇叭保护）', '保留 MAX98357A 供开发板飞线验证'],
+          refs: ['TAS2562-spec.pdf', 'MAX98357A-datasheet.pdf', '选型与接口.md'],
+          tasks: [],
+        },
+      ];
+
+      const PRESET_MESSAGES = {
+        chat: [
+          {
+            id: 'm1',
+            source: 'web',
+            time: '11/30 08:11',
+            input: '你好，简单的介绍下你自己',
+            badge: '日常对话',
+            status: 'completed',
+            text: '你好，我是 OpenNova，叫我 Nova 就好，是你的个人 AI 助手。\n\n我可以帮你整理资料、写文案、做计划、处理代码和项目任务，也能陪你聊聊日常。我会尽量简洁、可靠，不确定的事情会坦诚说明。',
+          },
+          {
+            id: 'm2',
+            source: 'web',
+            time: '11/30 11:47',
+            input: '你现在用的哪个模型',
+            badge: '日常对话',
+            status: 'completed',
+            text: '我现在使用的是 `gpt-6.1-sol`，运行在 DeepSeek Harness 环境中。',
+          },
+          {
+            id: 'm3',
+            source: 'web',
+            time: '11/30 11:48',
+            input: '帮我讲一下200字的笑话',
+            status: 'cancelled',
+            text: '',
+          },
+        ],
+        welcome: [],
+        voice: [
+          {
+            id: 'v1',
+            source: 'voice',
+            time: '11/30 11:52',
+            input: '把刚刚那两版眼周成片的区别用两句话念给我听。',
+            status: 'completed',
+            text: 'Seedance 云端版整体肤质光影更柔和，转头过渡更平滑；MiniMax H3 本地版睫毛与眼周纹理更锐利，两版都已保留原模板音轨。',
+          },
+        ],
+        context: [
+          {
+            id: 'c1',
+            source: 'web',
+            time: '11/30 11:36',
+            input: '解释一下选中的这段静默插话确认机制，顺便核对一下最新文档。',
+            status: 'completed',
+            operation: {
+              label: '读取文档 · 选型与接口.md',
+              status: '已完成',
+              output: '已核对第 4.2 节「语音插话与播放打断」：当检测到连续人声 ≥ 280ms 时立即暂停 TTS 缓冲并保留已播报位置。',
+            },
+            text: '你选中的这段机制会在语音播报期间持续监听麦克风能量与 VAD 触发；一旦确认你开口插话，Nova 会立刻停止播报并转入聆听，不会吞掉前半句话。',
+            sources: [
+              { title: 'voice-pipeline-design.md', domain: 'docs/research' },
+              { title: '选型与接口.md', domain: 'workspace' },
+            ],
+          },
+          {
+            id: 'c2',
+            kind: 'task_notification',
+            time: '11/30 11:45',
+            taskId: 't-1',
+            taskTitle: '审阅换角色双版本成片',
+            text: '小艺已完成 `Seedance` 与 `MiniMax H3` 两版 13.5 秒成片并通过总管自动核验，等你选定最终交付版本。',
+          },
+        ],
+      };
+
+      const state = {
+        theme: 'light',
+        layout: 'dual',
+        width: 'standard',
+        preset: 'chat',
+        online: true,
+        activeProjectId: 'p-intro', // or null for daily
+        wbView: 'project', // 'project' | 'task'
+        wbTaskId: null,
+        voiceMode: 'standby', // 'standby' | 'listening' | 'muted' | 'recognizing' | 'playing'
+        speechDraft: '',
+        context: null,
+        unreadNotice: null,
+        messages: structuredClone(PRESET_MESSAGES.chat),
+        openPopover: null, // null | 'project' | 'audio'
+        projPopTab: 'switch', // 'switch' | 'overview'
+        audioInput: 'MacBook Pro 麦克风（默认）',
+        audioOutput: 'AirPods Pro · 蓝牙立体声',
+        streaming: null,
+      };
+
+      const $ = (id) => document.getElementById(id);
+      const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      const mdInline = (line) => esc(line).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/`([^`]+)`/g, '<code class="jr-inline-code">$1</code>');
+
+      let toastTimer = null;
+      function showToast(msg) {
+        const el = $('ccToast');
+        el.textContent = msg;
+        el.dataset.visible = 'true';
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { el.dataset.visible = 'false'; }, 2400);
+      }
+
+      function applyTheme(mode) {
+        state.theme = mode;
+        document.documentElement.dataset.theme = mode;
+        document.querySelectorAll('[data-theme-btn]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.themeBtn === mode)));
+        $('ccLightBtn').setAttribute('aria-pressed', String(mode === 'light'));
+        $('ccDarkBtn').setAttribute('aria-pressed', String(mode === 'dark'));
+      }
+
+      function stopStream(cancelled = true) {
+        if (!state.streaming) return;
+        clearInterval(state.streaming.timer);
+        const msg = state.messages.find((m) => m.id === state.streaming.id);
+        state.streaming = null;
+        if (msg && cancelled) {
+          msg.status = 'cancelled';
+          showToast('已停止回复');
+        }
+        renderAll();
+      }
+
+      function sendChat(rawText, source = 'web') {
+        const text = rawText.trim();
+        if (!text || !state.online) return;
+        stopStream(false);
+        const id = 'm-' + Date.now();
+        const proj = PROJECTS.find((p) => p.id === state.activeProjectId);
+        const reply = proj
+          ? `收到，已围绕当前项目 **${proj.name}** 处理你的要求：「${text}」。\n\n伴随窗与左侧工作台共享同一会话与项目上下文；如需展开分镜或查看完整后台任务，点右上角「工作台」即可无缝接续。`
+          : `收到（日常对话）：「${text}」。我会保持简洁回答，不会打扰当前工作台中的后台项目进度。`;
+        const msg = {
+          id,
+          source,
+          time: '刚刚',
+          input: text,
+          badge: proj ? '' : '日常对话',
+          status: 'running',
+          text: '',
+          draft: '',
+        };
+        state.messages.push(msg);
+        $('ccInput').value = '';
+        syncSendBtn();
+
+        const chars = Array.from(reply);
+        let idx = 0;
+        const timer = setInterval(() => {
+          idx = Math.min(chars.length, idx + 4);
+          msg.draft = chars.slice(0, idx).join('');
+          if (idx >= chars.length) {
+            clearInterval(timer);
+            msg.status = 'completed';
+            msg.text = reply;
+            delete msg.draft;
+            state.streaming = null;
+          }
+          renderAll({ stickBottom: true });
+        }, 42);
+        state.streaming = { id, timer };
+        renderAll({ stickBottom: true });
+      }
+
+      function applyPreset(key) {
+        stopStream(false);
+        state.preset = key;
+        state.openPopover = null;
+        state.wbView = 'project';
+        state.wbTaskId = null;
+        state.online = key !== 'offline';
+        state.voiceMode = 'standby';
+        state.speechDraft = '';
+        state.context = null;
+        state.unreadNotice = null;
+
+        if (key === 'chat') {
+          state.activeProjectId = 'p-intro';
+          state.messages = structuredClone(PRESET_MESSAGES.chat);
+        } else if (key === 'welcome') {
+          state.activeProjectId = 'p-intro';
+          state.messages = [];
+        } else if (key === 'voice') {
+          state.activeProjectId = 'p-eye';
+          state.voiceMode = 'recognizing';
+          state.speechDraft = '帮我把第二版的片尾对照也改成后状态在上，然后准备交付…';
+          state.messages = structuredClone(PRESET_MESSAGES.voice);
+        } else if (key === 'context') {
+          state.activeProjectId = 'p-eye';
+          state.unreadNotice = {
+            taskId: 't-1',
+            title: '审阅换角色双版本成片',
+            summary: '两版 13.5 秒成片已交付并完成自动核验，等待你在工作台选定交付版。',
+          };
+          state.context = {
+            kind: 'browser',
+            title: 'OpenNova 语音管道设计 · docs/research/opennova-voice-pipeline-design.md',
+            quote: '插话确认：当检测到用户连续语音超过 280ms，立即暂停当前 TTS 播报并切换为聆听状态，保留已输出文本。',
+          };
+          state.messages = structuredClone(PRESET_MESSAGES.context);
+        } else if (key === 'offline') {
+          state.activeProjectId = 'p-intro';
+          state.messages = structuredClone(PRESET_MESSAGES.chat);
+          $('ccInput').value = '连接恢复后请继续帮我整理今天的会议要点';
+        }
+        document.querySelectorAll('[data-preset]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.preset === key)));
+        renderAll({ stickBottom: true });
+      }
+
+      function computePresence() {
+        if (!state.online) return { halo: 'offline', text: '正在重新连接本机服务…', tone: 'warn' };
+        if (state.streaming) return { halo: 'thinking', text: '正在思考并输出回复…', tone: 'live' };
+        if (state.voiceMode === 'recognizing') return { halo: 'recognizing', text: '正在识别你的语音…', tone: 'live' };
+        if (state.voiceMode === 'listening') return { halo: 'listening', text: '语音聆听中 · 可随时开口', tone: 'live' };
+        if (state.voiceMode === 'playing') return { halo: 'playing', text: '正在播报回复…', tone: 'live' };
+        if (state.voiceMode === 'muted') return { halo: 'paused', text: '麦克风已静音 · 播报保持开启', tone: 'warn' };
+        return { halo: 'idle', text: '文字对话已就绪', tone: '' };
+      }
+
+      function renderPresence() {
+        const p = computePresence();
+        $('ccHalo').dataset.state = p.halo;
+        $('ccConnDot').dataset.online = String(state.online);
+        $('ccStatusText').textContent = p.text;
+        $('ccStatusText').dataset.tone = p.tone;
+        $('ccOfflineBanner').hidden = state.online;
+      }
+
+      function renderStream({ stickBottom = false } = {}) {
+        const el = $('ccScroll');
+        el.innerHTML = '';
+
+        // Unread task notice card
+        if (state.unreadNotice) {
+          const u = state.unreadNotice;
+          const card = document.createElement('div');
+          card.className = 'cc-unread-card';
+          card.innerHTML = `
+            <div class="cc-unread-head">
+              <span>后台任务有新结果</span>
+              <span class="wb-badge wb-badge-amber">待我处理</span>
+            </div>
+            <div class="cc-unread-title">${esc(u.title)}</div>
+            <div class="cc-unread-sub">${esc(u.summary)}</div>
+            <button type="button" class="cc-unread-link" id="unreadJumpBtn">在工作台查看任务 →</button>
+          `;
+          card.querySelector('#unreadJumpBtn').onclick = () => focusWorkbenchTask(u.taskId);
+          el.appendChild(card);
+        }
+
+        // Welcome empty state
+        if (!state.messages.length) {
+          const w = document.createElement('div');
+          w.className = 'cc-welcome';
+          w.innerHTML = `
+            <div class="cc-halo is-hero" data-state="${computePresence().halo}" aria-hidden="true">
+              <div class="cc-halo-glow"></div>
+              <svg viewBox="0 0 64 64" fill="none">
+                <circle cx="32" cy="32" r="28" stroke="url(#ccRingG)" stroke-width="1.25" opacity="0.78" />
+                <circle class="cc-halo-orbit" cx="32" cy="32" r="21.5" stroke="url(#ccRingG)" stroke-width="1.4" stroke-dasharray="6 5" stroke-linecap="round" opacity="0.88" />
+                <circle cx="32" cy="32" r="11.5" fill="url(#ccCoreG)" opacity="0.94" />
+                <circle cx="32" cy="32" r="11.5" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="0.9" />
+              </svg>
+            </div>
+            <h2>一起把想法变成现实</h2>
+            <p>随时聊聊你的想法、开启语音交流，或引用左侧工作台里的内容继续推进。</p>
+            <div class="cc-welcome-chips">
+              <button type="button" class="cc-starter">${ICONS.arrowUpRight}<span>总结当前项目的下一步</span></button>
+              <button type="button" class="cc-starter">${ICONS.arrowUpRight}<span>检查后台任务最新进展</span></button>
+            </div>
+          `;
+          w.querySelectorAll('.cc-starter').forEach((btn) => {
+            btn.onclick = () => {
+              $('ccInput').value = btn.innerText.trim();
+              syncSendBtn();
+              $('ccInput').focus();
+            };
+          });
+          el.appendChild(w);
+          return;
+        }
+
+        // Messages
+        state.messages.forEach((m) => {
+          if (m.kind === 'task_notification') {
+            const turn = document.createElement('div');
+            turn.className = 'wb-turn-nova';
+            turn.innerHTML = `
+              <div class="wb-nova-speaker">
+                <span class="wb-nova-dot"></span>
+                <span>Nova</span>
+                <span class="wb-badge wb-badge-neutral">任务汇报</span>
+                <span class="jr-speaker-time">${esc(m.time)}</span>
+              </div>
+              <div class="jr-nova-body">
+                <div class="jr-prose"><p>${mdInline(m.text)}</p></div>
+                <button type="button" class="jr-task-card">
+                  ${ICONS.tasks}
+                  <span class="jr-task-copy">
+                    <strong>${esc(m.taskTitle)}</strong>
+                    <small>点击在左侧工作台定位详情</small>
+                  </span>
+                  ${ICONS.chevron}
+                </button>
+              </div>
+            `;
+            turn.querySelector('.jr-task-card').onclick = () => focusWorkbenchTask(m.taskId);
+            el.appendChild(turn);
+            return;
+          }
+
+          if (m.input) {
+            const uw = document.createElement('div');
+            uw.className = 'jr-user-wrap';
+            uw.innerHTML = `
+              <div class="wb-turn-user">
+                <div class="wb-turn-user-text">${esc(m.input)}</div>
+                <div class="jr-turn-meta">
+                  <span>${m.source === 'voice' ? '语音' : '文字'} · ${esc(m.time)}</span>
+                  <button type="button" class="jr-meta-btn" title="填入输入框重新编辑">复用</button>
+                </div>
+              </div>
+            `;
+            uw.querySelector('.jr-meta-btn').onclick = () => {
+              $('ccInput').value = m.input;
+              syncSendBtn();
+              $('ccInput').focus();
+            };
+            el.appendChild(uw);
+          }
+
+          const isLive = m.status === 'running';
+          const nt = document.createElement('div');
+          nt.className = 'wb-turn-nova';
+          nt.innerHTML = `
+            <div class="wb-nova-speaker">
+              <span class="wb-nova-dot${isLive ? ' is-live' : ''}"></span>
+              <span>Nova</span>
+              ${m.badge ? `<span class="wb-badge wb-badge-neutral">${esc(m.badge)}</span>` : ''}
+              <span class="jr-speaker-time">${esc(m.time)}</span>
+            </div>
+            <div class="jr-nova-body"></div>
+          `;
+          const body = nt.querySelector('.jr-nova-body');
+
+          if (m.operation) {
+            const op = document.createElement('details');
+            op.className = 'cc-op-card';
+            op.innerHTML = `
+              <summary>${ICONS.chevron}<span>${esc(m.operation.label)}</span><span class="cc-op-status">${esc(m.operation.status)}</span></summary>
+              <div class="cc-op-body"><pre>${esc(m.operation.output)}</pre></div>
+            `;
+            body.appendChild(op);
+          }
+
+          if (m.status === 'completed') {
+            const prose = document.createElement('div');
+            prose.className = 'jr-prose';
+            prose.innerHTML = m.text.split(/\n\n+/).map((p) => `<p>${mdInline(p)}</p>`).join('');
+            body.appendChild(prose);
+          } else if (isLive) {
+            if (m.draft) {
+              const prose = document.createElement('div');
+              prose.className = 'jr-prose';
+              prose.innerHTML = `<p>${mdInline(m.draft)}<span class="jr-cursor"></span></p>`;
+              body.appendChild(prose);
+            }
+            body.insertAdjacentHTML('beforeend', `<div class="jr-status jr-status-working"><span class="jr-pulse-dot"></span><span>${m.draft ? '正在输出回复…' : 'Nova 正在思考…'}</span></div>`);
+          } else if (m.status === 'cancelled') {
+            if (m.draft) {
+              const prose = document.createElement('div');
+              prose.className = 'jr-prose';
+              prose.innerHTML = `<p>${mdInline(m.draft)}</p>`;
+              body.appendChild(prose);
+            }
+            body.insertAdjacentHTML('beforeend', `<div class="jr-status jr-status-interrupted"><span>已取消本轮回答。</span></div>`);
+          }
+
+          if (m.sources?.length) {
+            const srcWrap = document.createElement('div');
+            srcWrap.className = 'jr-sources';
+            m.sources.forEach((s) => {
+              srcWrap.insertAdjacentHTML('beforeend', `<span class="jr-source-chip">${ICONS.arrowUpRight}<span>${esc(s.title)}</span><small>${esc(s.domain)}</small></span>`);
+            });
+            body.appendChild(srcWrap);
+          }
+
+          el.appendChild(nt);
+        });
+
+        // Live Speech ASR Draft
+        if (state.speechDraft) {
+          const sd = document.createElement('div');
+          sd.className = 'cc-speech-draft';
+          sd.innerHTML = `
+            <div class="cc-speech-head">
+              <span class="cc-wave" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+              <span>语音 · 实时识别中</span>
+            </div>
+            <p>${esc(state.speechDraft)}</p>
+          `;
+          el.appendChild(sd);
+        }
+
+        if (stickBottom) el.scrollTop = el.scrollHeight;
+      }
+
+      function renderDock() {
+        // 1. Context Chip
+        const ctxMount = $('ccContextMount');
+        ctxMount.innerHTML = '';
+        if (state.context && state.activeProjectId) {
+          const c = state.context;
+          const chip = document.createElement('section');
+          chip.className = 'cc-context-chip';
+          chip.innerHTML = `
+            <div class="cc-ctx-head">
+              ${ICONS.link}
+              <span>工作网页 · 已引用选区</span>
+              <button type="button" class="cc-ctx-close" title="清除选区引用" aria-label="清除选区引用">×</button>
+            </div>
+            <div class="cc-ctx-title">
+              <strong>${esc(c.title)}</strong>
+              <button type="button" class="cc-ctx-open">打开原页 ↗</button>
+            </div>
+            <blockquote class="cc-ctx-quote">${esc(c.quote)}</blockquote>
+          `;
+          chip.querySelector('.cc-ctx-close').onclick = () => { state.context = null; renderDock(); showToast('已清除选区引用'); };
+          chip.querySelector('.cc-ctx-open').onclick = () => showToast('已在工作窗口定位来源文档');
+          ctxMount.appendChild(chip);
+        }
+
+        // 2. Conditional Live Voice Bar (only when voiceMode !== 'standby')
+        const vbMount = $('ccVoiceBarMount');
+        vbMount.innerHTML = '';
+        const voiceOn = state.voiceMode !== 'standby';
+        $('voiceQuickBtn').dataset.active = String(voiceOn);
+        $('voiceQuickBtn').disabled = !state.online;
+        $('voiceQuickText').textContent = voiceOn ? '语音已开' : '开启语音';
+
+        if (voiceOn) {
+          const isMuted = state.voiceMode === 'muted';
+          const bar = document.createElement('div');
+          bar.className = 'cc-voice-bar';
+          bar.dataset.muted = String(isMuted);
+          bar.innerHTML = `
+            <button type="button" class="cc-mic-toggle" id="micMuteBtn" title="${isMuted ? '恢复麦克风' : '静音麦克风'}">
+              ${isMuted ? ICONS.micOff : ICONS.mic}
+            </button>
+            <div class="cc-voice-meta">
+              <strong>${isMuted ? '麦克风已静音' : state.voiceMode === 'recognizing' ? '正在识别语音…' : '麦克风聆听中'}</strong>
+              <small>${isMuted ? '仅暂停收音，任务汇报仍会播报' : esc(state.audioOutput)}</small>
+            </div>
+            <div class="cc-voice-btns">
+              <button type="button" class="cc-vbtn" id="simSpeakBtn">模拟说话</button>
+              <button type="button" class="cc-vbtn" id="reconnVoiceBtn">重连</button>
+              <button type="button" class="cc-vbtn is-danger" id="closeVoiceBtn">关闭语音</button>
+            </div>
+          `;
+          bar.querySelector('#micMuteBtn').onclick = () => {
+            state.voiceMode = isMuted ? 'listening' : 'muted';
+            state.speechDraft = '';
+            renderAll();
+          };
+          bar.querySelector('#simSpeakBtn').onclick = () => {
+            state.voiceMode = 'listening';
+            state.speechDraft = '';
+            sendChat('帮我把第二版眼周成片的片尾顺序改成后状态在上。', 'voice');
+          };
+          bar.querySelector('#reconnVoiceBtn').onclick = () => showToast('正在重连音频设备…');
+          bar.querySelector('#closeVoiceBtn').onclick = () => {
+            state.voiceMode = 'standby';
+            state.speechDraft = '';
+            showToast('已关闭语音并释放麦克风');
+            renderAll();
+          };
+          vbMount.appendChild(bar);
+        }
+
+        // 3. Project Pill Label
+        const proj = PROJECTS.find((p) => p.id === state.activeProjectId);
+        $('projIcon').innerHTML = proj ? ICONS.folder : ICONS.spark;
+        $('projLabel').textContent = proj ? proj.name : '日常对话';
+        $('projTrigger').setAttribute('aria-expanded', String(state.openPopover === 'project'));
+        $('audioTrigger').setAttribute('aria-expanded', String(state.openPopover === 'audio'));
+
+        // 4. Send vs Stop Button
+        const canStop = Boolean(state.streaming) || state.voiceMode === 'playing';
+        $('ccSendBtn').hidden = canStop;
+        $('ccStopBtn').hidden = !canStop;
+        syncSendBtn();
+
+        // 5. Popovers
+        renderProjectPopover();
+        renderAudioPopover();
+      }
+
+      function syncSendBtn() {
+        $('ccSendBtn').disabled = !state.online || !$('ccInput').value.trim();
+      }
+
+      function renderProjectPopover() {
+        const pop = $('projPopover');
+        const open = state.openPopover === 'project';
+        pop.hidden = !open;
+        if (!open) return;
+
+        const current = PROJECTS.find((p) => p.id === state.activeProjectId);
+        pop.innerHTML = `
+          <div class="cc-pop-tabs" role="tablist">
+            <button type="button" role="tab" data-ptab="switch" aria-selected="${state.projPopTab === 'switch'}">切换项目</button>
+            <button type="button" role="tab" data-ptab="overview" aria-selected="${state.projPopTab === 'overview'}">项目资料与摘要</button>
+          </div>
+          <div id="projPopBody"></div>
+        `;
+        pop.querySelectorAll('[data-ptab]').forEach((b) => {
+          b.onclick = (e) => { e.stopPropagation(); state.projPopTab = b.dataset.ptab; renderProjectPopover(); };
+        });
+
+        const body = pop.querySelector('#projPopBody');
+        if (state.projPopTab === 'switch') {
+          body.innerHTML = `
+            <div class="cc-pop-search">${ICONS.search}<input type="text" id="projSearchIn" placeholder="筛选项目或切回日常对话…" autocomplete="off" /></div>
+            <div class="cc-pop-list" id="projOptList" style="margin-top:5px"></div>
+          `;
+          const list = body.querySelector('#projOptList');
+          const renderList = (q = '') => {
+            const qq = q.trim().toLowerCase();
+            list.innerHTML = '';
+            const items = [
+              { id: null, name: '日常对话（不绑定项目）', sub: '临时问答与闲聊，不写入项目记录', icon: ICONS.spark },
+              ...PROJECTS.map((p) => ({ id: p.id, name: p.name, sub: `${p.scene} · ${p.workspace}`, icon: ICONS.folder })),
+            ].filter((it) => !qq || it.name.toLowerCase().includes(qq) || it.sub.toLowerCase().includes(qq));
+
+            items.forEach((it) => {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'cc-pop-opt';
+              btn.setAttribute('aria-selected', String(state.activeProjectId === it.id));
+              btn.innerHTML = `
+                <span class="cc-proj-icon">${it.icon}</span>
+                <span class="cc-pop-opt-copy"><strong>${esc(it.name)}</strong><small>${esc(it.sub)}</small></span>
+                ${ICONS.check}
+              `;
+              btn.onclick = (e) => {
+                e.stopPropagation();
+                state.activeProjectId = it.id;
+                state.openPopover = null;
+                showToast(it.id ? `已切换至项目：${it.name}` : '已切换为日常对话');
+                renderAll();
+              };
+              list.appendChild(btn);
+            });
+          };
+          renderList('');
+          const sin = body.querySelector('#projSearchIn');
+          sin.oninput = () => renderList(sin.value);
+          requestAnimationFrame(() => sin.focus());
+        } else {
+          if (!current) {
+            body.innerHTML = `<div class="cc-pop-overview"><p style="margin:6px;color:var(--ink-secondary)">当前处于「日常对话」模式，未绑定具体工作项目。切换到项目后可查看目标、摘要与关联资料。</p></div>`;
+          } else {
+            body.innerHTML = `
+              <div class="cc-pop-overview">
+                <div class="cc-pop-section">
+                  <h4>${esc(current.scene)} · 工作目录</h4>
+                  <p style="font-family:var(--font-mono);font-size:11px">${esc(current.workspace)}</p>
+                  <p>${esc(current.goal)}</p>
+                </div>
+                <div class="cc-pop-section">
+                  <h4>接续摘要</h4>
+                  <ul>${current.summary.map((s) => `<li>${esc(s)}</li>`).join('')}</ul>
+                </div>
+                <div class="cc-pop-section">
+                  <h4>关联资料（${current.refs.length}）</h4>
+                  <p>${current.refs.length ? esc(current.refs.join(' · ')) : '暂未关联文件'}</p>
+                </div>
+                ${current.tasks.length ? `
+                  <div class="cc-pop-section">
+                    <h4>关联任务</h4>
+                    ${current.tasks.map((t) => `<button type="button" class="cc-unread-link" data-pop-task="${esc(t.id)}">${esc(t.title)}（${esc(t.status)}）→</button>`).join('')}
+                  </div>
+                ` : ''}
+              </div>
+            `;
+            body.querySelectorAll('[data-pop-task]').forEach((b) => {
+              b.onclick = (e) => { e.stopPropagation(); state.openPopover = null; focusWorkbenchTask(b.dataset.popTask); };
+            });
+          }
+        }
+      }
+
+      function renderAudioPopover() {
+        const pop = $('audioPopover');
+        const open = state.openPopover === 'audio';
+        pop.hidden = !open;
+        if (!open) return;
+
+        pop.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;padding:2px 4px">
+            <strong style="font-size:12.5px;color:var(--ink-strong)">音频设备设置</strong>
+            <span class="wb-badge ${state.voiceMode === 'standby' ? 'wb-badge-neutral' : 'wb-badge-emerald'}">${state.voiceMode === 'standby' ? '待机' : '已连接'}</span>
+          </div>
+          <div class="cc-audio-fields">
+            <label class="cc-field">
+              <span>麦克风</span>
+              <select id="audInSel">
+                <option value="MacBook Pro 麦克风（默认）">MacBook Pro 麦克风（默认）</option>
+                <option value="AirPods Pro 麦克风">AirPods Pro 麦克风</option>
+                <option value="OpenNova 水滴底座麦克风阵列">OpenNova 水滴底座麦克风阵列</option>
+              </select>
+            </label>
+            <label class="cc-field">
+              <span>外放 / 耳机</span>
+              <select id="audOutSel">
+                <option value="AirPods Pro · 蓝牙立体声">AirPods Pro · 蓝牙立体声</option>
+                <option value="MacBook Pro 扬声器">MacBook Pro 扬声器</option>
+                <option value="OpenNova 水滴底座扬声器">OpenNova 水滴底座扬声器</option>
+              </select>
+            </label>
+          </div>
+          <div class="cc-pop-foot">
+            <button type="button" class="cc-btn-sec" id="audRefreshBtn">刷新设备</button>
+            <button type="button" class="cc-btn-pri" id="audSaveBtn">${state.voiceMode === 'standby' ? '保存选择' : '应用并重连'}</button>
+          </div>
+        `;
+        const inSel = pop.querySelector('#audInSel');
+        const outSel = pop.querySelector('#audOutSel');
+        inSel.value = state.audioInput;
+        outSel.value = state.audioOutput;
+        pop.querySelector('#audRefreshBtn').onclick = (e) => { e.stopPropagation(); showToast('已刷新系统音频设备列表'); };
+        pop.querySelector('#audSaveBtn').onclick = (e) => {
+          e.stopPropagation();
+          state.audioInput = inSel.value;
+          state.audioOutput = outSel.value;
+          state.openPopover = null;
+          showToast(state.voiceMode === 'standby' ? '设备选择已保存，下次开启语音生效' : '音频设备已应用并重连');
+          renderDock();
+        };
+      }
+
+      /* ================= LEFT WORKBENCH LIVE MIRROR ================= */
+      function focusWorkbenchTask(taskId) {
+        state.wbView = 'task';
+        state.wbTaskId = taskId;
+        state.unreadNotice = null;
+        showToast('已在左侧工作台定位到对应任务详情');
+        renderAll();
+      }
+
+      function renderWorkbenchMirror() {
+        const listEl = $('wbpProjectList');
+        listEl.innerHTML = '';
+        PROJECTS.forEach((p) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'wbp-row';
+          if (state.wbView === 'project' && state.activeProjectId === p.id) btn.setAttribute('aria-current', 'page');
+          btn.innerHTML = `${ICONS.folder}<span>${esc(p.name)}</span>`;
+          btn.onclick = () => { state.wbView = 'project'; state.activeProjectId = p.id; renderAll(); };
+          listEl.appendChild(btn);
+        });
+
+        $('wbpWorkTab').setAttribute('aria-current', state.wbView === 'project' ? 'page' : 'false');
+        $('wbpTasksTab').setAttribute('aria-current', state.wbView === 'task' ? 'page' : 'false');
+
+        const body = $('wbpBody');
+        body.innerHTML = '';
+        if (state.wbView === 'task') {
+          $('wbpCrumbs').innerHTML = `任务 / 全部任务 / <strong>审阅换角色双版本成片</strong>`;
+          body.innerHTML = `
+            <div class="wbp-task-highlight">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                <strong style="font-size:15px;color:var(--ink-strong)">审阅换角色双版本成片</strong>
+                <span class="wb-badge wb-badge-amber">待我处理</span>
+              </div>
+              <p style="margin:0;font-size:13px;color:var(--ink-secondary)">已由右侧伴随窗跨窗定位至此任务详情。Seedance 与 MiniMax H3 两版 13.5s 成片均已核验通过。</p>
+              <div style="display:flex;gap:8px;padding-top:4px">
+                <button type="button" class="cc-btn-pri" id="wbpBackProjBtn">回到当前项目对话</button>
+              </div>
+            </div>
+          `;
+          body.querySelector('#wbpBackProjBtn').onclick = () => { state.wbView = 'project'; renderWorkbenchMirror(); };
+          return;
+        }
+
+        const active = PROJECTS.find((p) => p.id === state.activeProjectId) || PROJECTS[0];
+        $('wbpCrumbs').innerHTML = `${esc(active.scene)} / <strong>${esc(active.name)}</strong>`;
+
+        const previewMsgs = state.messages.length ? state.messages : PRESET_MESSAGES.chat;
+        previewMsgs.forEach((m) => {
+          if (m.kind === 'task_notification') return;
+          if (m.input) {
+            body.insertAdjacentHTML('beforeend', `<div class="jr-user-wrap"><div class="wb-turn-user"><div class="wb-turn-user-text">${esc(m.input)}</div><div class="jr-turn-meta"><span>${m.source === 'voice' ? '语音' : '文字'} · ${esc(m.time)}</span></div></div></div>`);
+          }
+          body.insertAdjacentHTML('beforeend', `
+            <div class="wb-turn-nova">
+              <div class="wb-nova-speaker">
+                <span class="wb-nova-dot${m.status === 'running' ? ' is-live' : ''}"></span>
+                <span>Nova</span>
+                ${m.badge ? `<span class="wb-badge wb-badge-neutral">${esc(m.badge)}</span>` : ''}
+                <span class="jr-speaker-time">${esc(m.time)}</span>
+              </div>
+              <div class="jr-nova-body">
+                ${m.status === 'cancelled'
+                  ? `<div class="jr-status jr-status-interrupted"><span>已取消本轮回答。</span></div>`
+                  : `<div class="jr-prose"><p>${mdInline(m.status === 'running' ? (m.draft || 'Nova 正在思考…') : m.text)}</p></div>`}
+              </div>
+            </div>
+          `);
+        });
+      }
+
+      function renderAll(opts = {}) {
+        renderPresence();
+        renderStream(opts);
+        renderDock();
+        renderWorkbenchMirror();
+      }
+
+      /* ================= EVENT WIRING ================= */
+      document.querySelectorAll('[data-layout-btn]').forEach((b) => {
+        b.onclick = () => {
+          state.layout = b.dataset.layoutBtn;
+          $('deskStage').dataset.layout = state.layout;
+          $('widthGroup').hidden = state.layout !== 'solo';
+          document.querySelectorAll('[data-layout-btn]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+        };
+      });
+      document.querySelectorAll('[data-width-btn]').forEach((b) => {
+        b.onclick = () => {
+          state.width = b.dataset.widthBtn;
+          $('chatWin').dataset.width = state.width;
+          document.querySelectorAll('[data-width-btn]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+        };
+      });
+      document.querySelectorAll('[data-preset]').forEach((b) => {
+        b.onclick = () => applyPreset(b.dataset.preset);
+      });
+      document.querySelectorAll('[data-theme-btn]').forEach((b) => {
+        b.onclick = () => applyTheme(b.dataset.themeBtn);
+      });
+      $('ccLightBtn').onclick = () => applyTheme('light');
+      $('ccDarkBtn').onclick = () => applyTheme('dark');
+
+      $('openWbBtn').onclick = () => {
+        if (state.layout === 'solo') {
+          state.layout = 'dual';
+          $('deskStage').dataset.layout = 'dual';
+          $('widthGroup').hidden = true;
+          document.querySelectorAll('[data-layout-btn]').forEach((x) => x.setAttribute('aria-pressed', String(x.dataset.layoutBtn === 'dual')));
+        }
+        showToast('已聚焦 OpenNova 工作台窗口');
+      };
+
+      $('projTrigger').onclick = (e) => {
+        e.stopPropagation();
+        state.openPopover = state.openPopover === 'project' ? null : 'project';
+        renderDock();
+      };
+      $('audioTrigger').onclick = (e) => {
+        e.stopPropagation();
+        state.openPopover = state.openPopover === 'audio' ? null : 'audio';
+        renderDock();
+      };
+      $('ccOfflineRetry').onclick = () => {
+        state.online = true;
+        document.querySelectorAll('[data-preset]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.preset === 'chat')));
+        showToast('已重新连接本机 OpenNova 服务');
+        renderAll();
+      };
+
+      $('voiceQuickBtn').onclick = () => {
+        if (!state.online) return;
+        if (state.voiceMode === 'standby') {
+          state.voiceMode = 'listening';
+          showToast('已开启语音 · 麦克风聆听中');
+        } else {
+          state.voiceMode = 'standby';
+          state.speechDraft = '';
+          showToast('已关闭语音');
+        }
+        renderAll();
+      };
+
+      $('ccInput').oninput = syncSendBtn;
+      $('ccInput').onkeydown = (e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          if (!$('ccSendBtn').disabled && !state.streaming) sendChat($('ccInput').value);
+        }
+      };
+      $('ccSendBtn').onclick = () => sendChat($('ccInput').value);
+      $('ccStopBtn').onclick = () => stopStream(true);
+
+      document.addEventListener('click', (e) => {
+        if (state.openPopover && !$('ccComposer').contains(e.target)) {
+          state.openPopover = null;
+          renderDock();
+        }
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && state.openPopover) {
+          state.openPopover = null;
+          renderDock();
+        }
+      });
+
+      applyTheme('light');
+      renderAll();
+    })();
+  </script>
+</body>
+</html>

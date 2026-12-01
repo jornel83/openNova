@@ -1,8 +1,10 @@
 # OpenNova 产品文档
 
+- [Codex 工程交接与开发进展汇总](opennova-codex-handoff.md)汇总 OpenNova App 当前整体架构、已完成里程碑（含双窗口重构与动态 `@json-render` 对话流管线）、工作区改动清单、后续开发优先级与测试打包命令。
 - [MVP 产品需求文档](opennova-mvp-prd.md)记录功能范围、开发状态和验收要求。
 - [产品概念](opennova-product-concept.md)记录产品定位、核心使用场景和硬件形态。
-- [当前工作台原型](opennova-workbench-navigation.html)演示「工作台」「员工」「任务」三个一级入口，以及「医美影像」「自媒体」「通用」三个项目场景。可在 Chrome 中打开，查看新项目、项目对话和任务流程。原型使用示例数据和内嵌素材，展示的成片路径也是示例。
+- [当前工作台原型](opennova-workbench-navigation.html)已同步当前 OpenNova App 的 Luminous Optical Studio 界面与交互：包含「工作台」「员工」「任务」三栏内嵌画布、浅色/深空切换、可扩展搜索式场景选择器、2×2 实景工作流卡片与参考片换角色素材台（含可选本地目录）、侧栏行内归档/置顶/资料摘要抽屉、`@json-render` 对话流与流式停止生成、员工名册、任务详情及 Nova 伴随窗预览。可直接在 Chrome 中离线打开，原型内嵌样片与演示数据。
+- [伴随对话窗交互设计稿](opennova-chat-companion-design.html)展示与工作台统一为 Luminous Optical Studio 双主题的右侧 Nova 伴随对话窗交互原型（可折叠声波环、顶部项目胶囊、弹窗式语音设备与一体式输入坞）。
 - [工作台原型与前端开发交接](opennova-workbench-handoff.md)记录已定交互、当前实现、换机步骤和后续验收。
 
 ## 归档
