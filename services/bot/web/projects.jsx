@@ -1,5 +1,6 @@
 import React,{useEffect,useId,useRef,useState} from 'react';
 import {errorText} from './api.mjs';
+import {Icon} from './icons.jsx';
 import {ProjectExperiments} from './project-experiments.jsx';
 import {ProjectSummary} from './project-summary.jsx';
 import {projectTaskStatusLabel} from './task-view.mjs';
@@ -91,10 +92,17 @@ function ProjectDetail({detail,currentContext,disabled,mutate,onOpenTask,onSelec
   </div>;
 }
 
-export function ProjectContext({api,view,currentContext,onRefresh,onOpenTask,disabled=false}){
-  const [catalog,setCatalog]=useState(view),[open,setOpen]=useState(false),[inspectId,setInspectId]=useState(view?.state?.projectId||''),[creating,setCreating]=useState(false);
+export function ProjectContext({api,view,currentContext,onRefresh,onOpenTask,disabled=false,mode='legacy',open:controlledOpen,onOpenChange}){
+  const [catalog,setCatalog]=useState(view),[internalOpen,setInternalOpen]=useState(false),[tab,setTab]=useState('switch'),[query,setQuery]=useState(''),[inspectId,setInspectId]=useState(view?.state?.projectId||''),[creating,setCreating]=useState(false);
   const [detail,setDetail]=useState(null),[loading,setLoading]=useState(false),[pending,setPending]=useState(false),[error,setError]=useState(''),[retry,setRetry]=useState(null),[refreshVersion,setRefreshVersion]=useState(0);
-  const inflight=useRef(false),listOrder=useRef(0),detailOrder=useRef(0),panelId=useId();
+  const inflight=useRef(false),listOrder=useRef(0),detailOrder=useRef(0),panelId=useId(),triggerRef=useRef(),popoverRef=useRef(),searchRef=useRef();
+  const isControlled=typeof controlledOpen==='boolean';
+  const open=isControlled?controlledOpen:internalOpen;
+  const setOpen=next=>{
+    const value=typeof next==='function'?next(open):next;
+    if(!isControlled)setInternalOpen(value);
+    onOpenChange?.(value);
+  };
   useEffect(()=>{setCatalog(view);},[view]);
   const projects=catalog?.projects||[],state=catalog?.state,current=projects.find(project=>project.id===state?.projectId),inspected=projects.find(project=>project.id===inspectId);
   const locked=disabled||pending||!!retry;
@@ -105,12 +113,29 @@ export function ProjectContext({api,view,currentContext,onRefresh,onOpenTask,dis
     return()=>{stopped=true;listOrder.current++;};
   },[open,refreshVersion]);
   useEffect(()=>{
-    if(!open||!inspectId){setDetail(null);setLoading(false);return;}
+    if(!open||!inspectId||(mode==='dock'&&tab!=='overview')){setDetail(null);setLoading(false);return;}
     let stopped=false;const order=++detailOrder.current;setLoading(true);
     if(detail?.project?.id!==inspectId)setDetail(null);
     void api.call('project-detail',{id:inspectId}).then(value=>{if(!stopped&&order===detailOrder.current)setDetail(value);}).catch(cause=>{if(!stopped)setError(messageFor(cause));}).finally(()=>{if(!stopped)setLoading(false);});
     return()=>{stopped=true;};
-  },[open,inspectId,inspected?.revision,refreshVersion]);
+  },[open,inspectId,inspected?.revision,refreshVersion,mode,tab]);
+  useEffect(()=>{
+    if(mode!=='dock'||!open)return;
+    const onPointerDown=event=>{
+      if(popoverRef.current?.contains(event.target)||triggerRef.current?.contains(event.target))return;
+      setOpen(false);
+    };
+    const onKeyDown=event=>{
+      if(event.key==='Escape'){setOpen(false);triggerRef.current?.focus();}
+    };
+    document.addEventListener('mousedown',onPointerDown);
+    document.addEventListener('keydown',onKeyDown);
+    if(tab==='switch'){
+      if(typeof requestAnimationFrame==='function')requestAnimationFrame(()=>searchRef.current?.focus());
+      else searchRef.current?.focus();
+    }
+    return()=>{document.removeEventListener('mousedown',onPointerDown);document.removeEventListener('keydown',onKeyDown);};
+  },[mode,open,tab]);
   async function execute(request){
     if(inflight.current||disabled)return false;inflight.current=true;setPending(true);setError('');
     try{
@@ -125,6 +150,63 @@ export function ProjectContext({api,view,currentContext,onRefresh,onOpenTask,dis
   }
   const mutate=(name,body)=>locked?Promise.resolve(false):execute({name,body:{...body,actionId:crypto.randomUUID()}});
   if(!view?.state)return null;
+
+  if(mode==='dock'){
+    const needle=query.trim().toLowerCase();
+    const visibleProjects=projects.filter(project=>project.status!=='archived'||project.id===state?.projectId)
+      .filter(project=>!needle||project.name.toLowerCase().includes(needle)||(project.directory||'').toLowerCase().includes(needle)||(project.goal||'').toLowerCase().includes(needle));
+    const toggleLabel=state?.focus==='daily'?'可接续项目':'当前项目';
+    return <div className="cc-proj-picker">
+      <button ref={triggerRef} type="button" className="cc-proj-trigger" aria-haspopup="dialog" aria-expanded={open} aria-controls={panelId} title={`${toggleLabel}：${current?.name||'未选择'}`} onClick={event=>{
+        event.stopPropagation();
+        if(!open){setInspectId(state?.projectId||projects[0]?.id||'');setQuery('');}
+        setOpen(value=>!value);
+      }}>
+        <span className="cc-proj-icon"><Icon name={current?'folder':'spark'} width="13.5" height="13.5"/></span>
+        <span className="cc-proj-name">{current?.name||'选择项目'}</span>
+        <Icon name="caretDown" width="12.5" height="12.5" className="cc-proj-caret"/>
+      </button>
+      {open&&<section ref={popoverRef} id={panelId} className="cc-popover cc-proj-popover" role="dialog" aria-label="项目切换与概览" aria-busy={loading||pending}>
+        <div className="cc-pop-tabs" role="tablist">
+          <button type="button" role="tab" aria-selected={tab==='switch'} onClick={()=>setTab('switch')}>切换项目</button>
+          <button type="button" role="tab" aria-selected={tab==='overview'} onClick={()=>{if(!inspectId)setInspectId(state?.projectId||projects[0]?.id||'');setTab('overview');}}>项目资料与摘要</button>
+        </div>
+        {error&&<p className="error cc-pop-error" role="alert">{error}</p>}
+        {retry&&<button type="button" className="cc-pop-retry" disabled={pending||disabled} onClick={()=>void execute(retry)}>重试上次项目操作</button>}
+        {tab==='switch'?<div className="cc-pop-pane">
+          <div className="cc-pop-search-row">
+            <div className="cc-pop-search"><Icon name="search" width="13" height="13"/><input ref={searchRef} type="text" value={query} onChange={event=>setQuery(event.target.value)} placeholder="筛选项目…" autoComplete="off"/></div>
+            <button type="button" className="cc-pop-mini-btn" disabled={locked} onClick={()=>setCreating(value=>!value)}>{creating?'收起':'+ 新建'}</button>
+          </div>
+          {creating&&<div className="cc-pop-inline-form"><ProjectEditor disabled={locked} onSave={value=>mutate('project-action',{action:'create',...value})} onClose={()=>setCreating(false)}/></div>}
+          <div className="cc-pop-list" role="listbox" aria-label="切换项目">
+            {visibleProjects.map(project=>{
+              const selected=project.id===state?.projectId;
+              return <button key={project.id} type="button" role="option" className="cc-pop-opt" aria-selected={selected} disabled={locked} onClick={async()=>{
+                if(selected){setOpen(false);return;}
+                if(await mutate('project-action',{action:'select',projectId:project.id,revision:state.revision}))setOpen(false);
+              }}>
+                <span className="cc-proj-icon"><Icon name="folder" width="14" height="14"/></span>
+                <span className="cc-pop-opt-copy"><strong>{project.name}</strong><small>{project.directory||project.goal||'未关联外部目录'}</small></span>
+                <Icon name="check" width="14" height="14" className="cc-pop-check"/>
+              </button>;
+            })}
+            {!visibleProjects.length&&<p className="subtle cc-pop-empty">{projects.length?'没有匹配的项目':'暂无项目，可点击右上角新建项目'}</p>}
+          </div>
+        </div>:<div className="cc-pop-pane project-context cc-pop-overview">
+          <div className="project-section-heading"><h2>项目概览</h2><div className="project-actions"><button type="button" disabled={disabled||pending} onClick={()=>{setError('');setRefreshVersion(value=>value+1);}}>刷新项目</button><button type="button" disabled={locked} onClick={()=>setCreating(value=>!value)}>新建项目</button></div></div>
+          {creating&&<ProjectEditor disabled={locked} onSave={value=>mutate('project-action',{action:'create',...value})} onClose={()=>setCreating(false)}/>}
+          <label className="project-browse">查看项目<select value={inspectId} onChange={event=>setInspectId(event.target.value)}><option value="">选择要查看的项目</option>{projects.map(project=><option key={project.id} value={project.id}>{project.name}{project.status==='archived'?'（已归档）':''}</option>)}</select></label>
+          {loading&&<p className="subtle" role="status">正在加载项目…</p>}
+          {detail?.project?.id===inspectId&&<ProjectDetail key={inspectId} detail={detail} currentContext={currentContext} disabled={locked||loading} mutate={mutate} onOpenTask={id=>{setOpen(false);onOpenTask?.(id);}} onSelectProject={async id=>{if(await mutate('project-action',{action:'select',projectId:id,revision:state.revision}))setOpen(false);}}/>}
+          {detail?.project?.id===inspectId&&state?.focus==='work'&&state.projectId===inspectId&&
+            <ProjectExperiments key={state.projectId+'-'+state.revision} api={api} project={state} refreshKey={refreshVersion+'-'+disabled}/>}
+          {!inspectId&&!loading&&<p className="subtle">选择一个项目查看背景，也可以先创建没有外部目录的项目。</p>}
+        </div>}
+      </section>}
+    </div>;
+  }
+
   return <div className="project-context">
     <div className="project-context-row"><button type="button" className="project-toggle" aria-expanded={open} aria-controls={panelId} onClick={()=>{if(!open)setInspectId(state?.projectId||projects[0]?.id||'');setOpen(value=>!value);}}><span>{state?.focus==='daily'?'可接续项目':'当前项目'}</span><strong>{current?.name||'未选择'}</strong><span aria-hidden="true">{open?'⌃':'⌄'}</span></button>
       <select aria-label="切换项目" disabled={locked} value={state?.projectId||''} onChange={event=>void mutate('project-action',{action:'select',projectId:event.target.value,revision:state.revision})}><option value="" disabled>选择项目</option>{projects.filter(project=>project.status!=='archived'||project.id===state?.projectId).map(project=><option key={project.id} value={project.id}>{project.name}</option>)}</select>

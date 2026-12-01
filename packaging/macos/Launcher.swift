@@ -48,7 +48,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if nativeWindows, let screen = NSScreen.main ?? NSScreen.screens.first {
             product = ProductWindows(screen: screen, onRetry: { [weak self] in self?.startService() },
                                      onSettings: { [weak self] in self?.showWindow() })
-            product?.showBoth()
+            product?.showWorkbench()
         }
         launchController()
         NSApp.activate(ignoringOtherApps: true)
@@ -67,6 +67,10 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         menu.addItem(root)
         let editRoot = NSMenuItem()
         let edit = NSMenu(title: "编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(NSMenuItem.separator())
         edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
@@ -86,10 +90,13 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         NSApp.mainMenu = menu
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem?.button?.title = nativeWindows ? "Nova 候选" : "Nova"
+        statusItem?.button?.title = nativeWindows ? "OpenNova" : "Nova"
         let statusMenu = NSMenu()
-        statusMenu.addItem(withTitle: "显示控制面板", action: #selector(showWindow), keyEquivalent: "").target = self
+        if nativeWindows {
+            statusMenu.addItem(withTitle: "打开 OpenNova 工作台", action: #selector(openWorkbench), keyEquivalent: "").target = self
+        }
         statusMenu.addItem(withTitle: "打开 OpenNova 对话", action: #selector(openChat), keyEquivalent: "").target = self
+        statusMenu.addItem(withTitle: nativeWindows ? "设置与诊断…" : "显示控制面板", action: #selector(showWindow), keyEquivalent: "").target = self
         statusMenu.addItem(NSMenuItem.separator())
         statusMenu.addItem(withTitle: "退出 OpenNova", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         statusItem?.menu = statusMenu

@@ -1,8 +1,36 @@
 import AppKit
 @preconcurrency import WebKit
 
-/// The two product windows share a WebKit session and connect to one authenticated local Bot.
-final class ProductWindows: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+private final class DirectoryPickerHandler: NSObject, WKScriptMessageHandlerWithReply {
+    weak var owner: ProductWindows?
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        guard let owner, message.frameInfo.isMainFrame,
+              let url = message.frameInfo.request.url, owner.isLocalWorkbench(url) else {
+            replyHandler(nil, "unauthorized")
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.prompt = "选择"
+        panel.message = "选择项目本地目录"
+        panel.beginSheetModal(for: owner.workWindow) { response in
+            if response == .OK, let path = panel.url?.path {
+                replyHandler(["directory": path], nil)
+            } else {
+                replyHandler(["cancelled": true], nil)
+            }
+        }
+    }
+}
+
+/// Native AppKit product windows sharing one WebKit session and one authenticated local Bot.
+final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private final class Page {
         let window: NSWindow
         let web: WKWebView
@@ -12,15 +40,24 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         let placeholder = NSStackView()
         var url: URL?
 
-        init(title: String, frame: NSRect, configuration: WKWebViewConfiguration) {
-            window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
+        init(title: String, frame: NSRect, configuration: WKWebViewConfiguration, seamless: Bool = false, minSize: NSSize? = nil) {
+            var mask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+            if seamless { mask.insert(.fullSizeContentView) }
+            window = NSWindow(contentRect: .zero, styleMask: mask, backing: .buffered, defer: false)
             window.title = title
             window.tabbingMode = .disallowed
             window.isReleasedWhenClosed = false
-            window.minSize = NSSize(width: min(320, frame.width), height: min(320, frame.height))
+            if seamless {
+                window.titlebarAppearsTransparent = true
+                window.titleVisibility = .hidden
+                window.backgroundColor = NSColor(calibratedRed: 0.945, green: 0.961, blue: 0.988, alpha: 1.0)
+                window.minSize = minSize ?? NSSize(width: min(780, frame.width), height: min(560, frame.height))
+            } else {
+                window.minSize = minSize ?? NSSize(width: min(320, frame.width), height: min(320, frame.height))
+            }
             window.setFrame(frame, display: false)
             web = WKWebView(frame: .zero, configuration: configuration)
+            web.setValue(false, forKey: "drawsBackground")
             let content = NSView()
             window.contentView = content
             web.translatesAutoresizingMaskIntoConstraints = false
@@ -51,34 +88,74 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         func present() {
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
         }
     }
 
     private let work: Page
     private let chat: Page
+    private let directoryPicker = DirectoryPickerHandler()
     private var origin: URL?
     private var runtimeID: String?
     private let onRetry: () -> Void
     private let onSettings: () -> Void
 
+    var workWindow: NSWindow { work.window }
+
     init(screen: NSScreen, onRetry: @escaping () -> Void, onSettings: @escaping () -> Void) {
-        let frame = screen.visibleFrame.insetBy(dx: 6, dy: 6)
-        let gap: CGFloat = 8
-        let width = frame.width - gap
-        let right = min(max(360, floor(width * 0.31)), floor(width * 0.45), 560)
-        let left = width - right
+        let frame = screen.visibleFrame.insetBy(dx: 16, dy: 16)
+        let workWidth = min(1320, max(960, floor(frame.width * 0.84)))
+        let workHeight = min(860, max(660, floor(frame.height * 0.88)))
+        let workRect = NSRect(
+            x: frame.minX + floor((frame.width - workWidth) / 2),
+            y: frame.minY + floor((frame.height - workHeight) / 2),
+            width: workWidth,
+            height: workHeight
+        )
+        let chatWidth = min(max(400, floor(frame.width * 0.30)), 480)
+        let chatHeight = min(760, max(580, floor(frame.height * 0.82)))
+        let chatRect = NSRect(
+            x: frame.maxX - chatWidth - 12,
+            y: frame.minY + floor((frame.height - chatHeight) / 2),
+            width: chatWidth,
+            height: chatHeight
+        )
         let workConfig = WKWebViewConfiguration(), chatConfig = WKWebViewConfiguration()
         let store = WKWebsiteDataStore.default()
         workConfig.websiteDataStore = store
         chatConfig.websiteDataStore = store
-        work = Page(title: "OpenNova · 工作台", frame: NSRect(x: frame.minX, y: frame.minY, width: left, height: frame.height), configuration: workConfig)
-        chat = Page(title: "OpenNova · 对话", frame: NSRect(x: frame.minX + left + gap, y: frame.minY, width: right, height: frame.height), configuration: chatConfig)
+        let desktopMarker = WKUserScript(
+            source: "document.documentElement.dataset.desktopApp = 'macos';",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        workConfig.userContentController.addUserScript(desktopMarker)
+        chatConfig.userContentController.addUserScript(desktopMarker)
+        work = Page(
+            title: "OpenNova",
+            frame: workRect,
+            configuration: workConfig,
+            seamless: true,
+            minSize: NSSize(width: min(780, workRect.width), height: min(560, workRect.height))
+        )
+        chat = Page(
+            title: "OpenNova · 对话",
+            frame: chatRect,
+            configuration: chatConfig,
+            seamless: true,
+            minSize: NSSize(width: min(340, chatRect.width), height: min(460, chatRect.height))
+        )
         self.onRetry = onRetry
         self.onSettings = onSettings
         super.init()
+        directoryPicker.owner = self
+        work.web.configuration.userContentController.add(self, name: "openNovaWindow")
+        work.web.configuration.userContentController.addScriptMessageHandler(directoryPicker, contentWorld: .page, name: "openNovaDirectoryPicker")
+        chat.web.configuration.userContentController.add(self, name: "openNovaWindow")
         chat.web.configuration.userContentController.add(self, name: "openNovaWorkbench")
         for page in [work, chat] {
             page.web.navigationDelegate = self
+            page.web.uiDelegate = self
             page.retry.target = self
             page.retry.action = #selector(retryPage(_:))
             page.settings.target = self
@@ -92,7 +169,7 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     func reopen() {
         if let page = [work, chat].first(where: { $0.window.isKeyWindow || $0.window.isMainWindow }), page.window.isVisible { page.present() }
         else if let page = [work, chat].first(where: { $0.window.isVisible && !$0.window.isMiniaturized }) { page.present() }
-        else { showBoth() }
+        else { showWorkbench() }
     }
 
     func connect(url: URL, runtime: String) {
@@ -128,10 +205,58 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         guard let origin else { return false }
         return url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port && url.user == nil && url.password == nil
     }
+    func isLocalWorkbench(_ url: URL) -> Bool {
+        local(url) && (url.path == "/workbench" || url.path == "/workbench/")
+    }
+    private func isLocalChat(_ url: URL) -> Bool {
+        local(url) && (url.path == "/" || url.path.isEmpty)
+    }
+    private func applyWindowTheme(_ theme: String) {
+        let appearance: NSAppearance?
+        let background: NSColor
+        if theme == "dark" {
+            appearance = NSAppearance(named: .darkAqua)
+            background = NSColor(calibratedRed: 0.043, green: 0.067, blue: 0.114, alpha: 1.0)
+        } else if theme == "light" {
+            appearance = NSAppearance(named: .aqua)
+            background = NSColor(calibratedRed: 0.945, green: 0.961, blue: 0.988, alpha: 1.0)
+        } else {
+            return
+        }
+        for target in [work.window, chat.window] {
+            target.appearance = appearance
+            target.backgroundColor = background
+        }
+    }
     private func page(for webView: WKWebView) -> Page { webView === work.web ? work : chat }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.webView === chat.web, message.frameInfo.isMainFrame,
-              let url = message.frameInfo.request.url, local(url), url.path == "/" || url.path.isEmpty else { return }
+        guard message.frameInfo.isMainFrame, let url = message.frameInfo.request.url, local(url) else { return }
+        if message.name == "openNovaWindow",
+           let webView = message.webView,
+           (webView === work.web && isLocalWorkbench(url)) || (webView === chat.web && isLocalChat(url)) {
+            let targetWindow = page(for: webView).window
+            if let action = message.body as? String {
+                switch action {
+                case "drag":
+                    if let event = NSApp.currentEvent, event.type == .leftMouseDown {
+                        targetWindow.performDrag(with: event)
+                    }
+                case "zoom":
+                    targetWindow.performZoom(nil)
+                case "open-chat":
+                    if webView === work.web { showChat() }
+                case "open-settings":
+                    if webView === work.web { onSettings() }
+                default:
+                    break
+                }
+            } else if let payload = message.body as? [String: String], let theme = payload["theme"] {
+                applyWindowTheme(theme)
+            }
+            return
+        }
+        guard message.name == "openNovaWorkbench", message.webView === chat.web, isLocalChat(url) else { return }
         if let request = message.body as? [String: String], request.count == 1,
            let id = request["taskId"], id.range(of: #"\A[A-Za-z0-9_-]{1,128}\z"#, options: .regularExpression) != nil,
            let entry = work.url, var target = URLComponents(url: entry, resolvingAgainstBaseURL: false) {
@@ -141,16 +266,45 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         } else if (message.body as? String) != "open" { return }
         showWorkbench()
     }
+
+    func webView(_ webView: WKWebView,
+                 runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping ([URL]?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = !parameters.allowsDirectories
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.beginSheetModal(for: page(for: webView).window) { response in
+            completionHandler(response == .OK ? panel.urls : nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            if local(url) && (url.path == "/workbench" || url.path == "/workbench/") {
+                showWorkbench()
+            } else if ["https", "http"].contains(url.scheme ?? "") && !local(url) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        return nil
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { decisionHandler(.cancel); return }
         if local(url) && action.targetFrame != nil { decisionHandler(.allow); return }
-        if action.targetFrame == nil && local(url) && url.path == "/workbench" { showWorkbench() }
+        if action.targetFrame == nil && local(url) && (url.path == "/workbench" || url.path == "/workbench/") { showWorkbench() }
         else if action.navigationType == .linkActivated && ["https", "http"].contains(url.scheme ?? "") && !local(url) {
             NSWorkspace.shared.open(url)
         }
         decisionHandler(.cancel)
     }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let url = webView.url, local(url) else { return }
         let page = page(for: webView)
