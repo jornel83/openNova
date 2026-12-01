@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {execFile} from 'node:child_process';
 import {ProjectStore} from './projects/store.mjs';
 import {ProjectSessions} from './projects/sessions.mjs';
 import {recoverPackagedSessions} from './session-recovery.mjs';
@@ -66,6 +67,7 @@ import {admitText,withoutNativeChannel,ownResources} from './lifecycle.mjs';
 import {createBridge} from './http.mjs';
 import {createControls} from './controls.mjs';
 import {ALLOWED_TOOLS,INSTRUCTIONS} from './policy.mjs';
+import {UI_CARD_INSTRUCTIONS,FILM_SCENE_INSTRUCTIONS} from './ui-protocol.mjs';
 import {completedReply} from '../agent/result.mjs';
 import {errorEvent} from '../agent/errors.mjs';
 import {bindProject,settleBot,cancelBot,staleRequest,auditTool,recoverToolRuns,PROJECT_TOOLS,TURN_TIMEOUT_MS} from './project.mjs';
@@ -248,7 +250,20 @@ export async function apply(ctx,config) {
   ctx.tools.guard(exec=>allowed.has(exec.name)?undefined:'Tool is outside the OpenNova experiment scope.');
   ctx.on('agent/pre-step',(payload,next)=>staleRequest(payload.messages,requests.active)?{kind:'reject'}:next(),{prepend:true});
   ctx.on('system-prompt/assemble',async(assembly,context,next)=>{const result=await next(),binding=requests.active?.binding,focus=binding?.focus;return {...result,sections:result.sections.filter(s=>s.name!=='bot-memory'),tools:result.tools.filter(t=>allowed.has(t.name)&&(t.name!=='document_proposal_decide'||!!binding?.documentDecision)&&(focus!=='daily'||dailyTools.has(t.name))&&(focus!=='manage'||managementTools.has(t.name)))};});
-  ctx.systemPrompt.context({name:'opennova-experiment',order:9900,required:true,interpolate:false,text:()=>INSTRUCTIONS+'\n'+PROJECT_CONTEXT_INSTRUCTIONS+'\n'+GIF_GENERATION_INSTRUCTIONS+'\n'+NOTE_INSTRUCTIONS+'\n遇到项目生图、改图或 GIF 任务时，如 image-production 技能可用，先加载其说明。仅需提示词或审阅时不调用生成。按角色做图先用 project_media_characters 查询所在项目，再传 characterId。'});
+  ctx.systemPrompt.context({name:'opennova-experiment',order:9900,required:true,interpolate:false,text:()=>{
+    const binding=requests.active?.binding;
+    const isWork=binding?.focus==='work';
+    const isFilm=isWork&&binding?.projectContext?.project?.sceneId==='film';
+    return [
+      INSTRUCTIONS,
+      PROJECT_CONTEXT_INSTRUCTIONS,
+      GIF_GENERATION_INSTRUCTIONS,
+      NOTE_INSTRUCTIONS,
+      '遇到项目生图、改图或 GIF 任务时，如 image-production 技能可用，先加载其说明。仅需提示词或审阅时不调用生成。按角色做图先用 project_media_characters 查询所在项目，再传 characterId。',
+      ...(isWork?[UI_CARD_INSTRUCTIONS]:[]),
+      ...(isFilm?[FILM_SCENE_INSTRUCTIONS]:[]),
+    ].join('\n');
+  }});
   installModelGate(ctx,{rt,bot,getActive:()=>requests.active,isOwnedSession:id=>sessions.owns(id,{activeOnly:true}),onMaintenance:record=>console.log('Bot context maintenance',JSON.stringify(record))});
   const projectedMemory=new WeakSet();
   ctx.on('llm/stream',(options,next)=>{
@@ -337,7 +352,19 @@ export async function apply(ctx,config) {
   ops.recoverDirectFiles();
   await memory.recover();
   resources.assertOpen();
-  const handle=createControls({ops,requests,tasks,team,skills,notifications,memory,projects,context,documentGenerator,documents:{...documents,open:(...args)=>taskHostTools.foreground(()=>documents.open(...args))},events,voice,voiceDevices,research,replyStream,browserState:()=>desktop?.status()??{connected:false},
+  const pickDirectory=process.platform==='darwin'?()=>new Promise((resolve,reject)=>{
+    execFile('/usr/bin/osascript',['-e','POSIX path of (choose folder with prompt "选择项目本地目录")'],{timeout:120000},(err,stdout)=>{
+      if(err){
+        const msg=String(err.stderr||err.message||'');
+        if(msg.includes('-128')||/cancel/i.test(msg))return resolve({cancelled:true});
+        return reject(Error('directory_pick_failed'));
+      }
+      const raw=String(stdout||'').trim();
+      if(!raw)return resolve({cancelled:true});
+      resolve({directory:raw.length>1&&raw.endsWith('/')?raw.slice(0,-1):raw});
+    });
+  }):undefined;
+  const handle=createControls({ops,requests,tasks,team,skills,notifications,memory,projects,context,documentGenerator,documents:{...documents,open:(...args)=>taskHostTools.foreground(()=>documents.open(...args))},events,voice,voiceDevices,research,replyStream,pickDirectory,browserState:()=>desktop?.status()??{connected:false},
     desktopOpen:options=>desktop?taskHostTools.foreground(()=>desktop.handle('/desktop/open',{...options,activate:true,workbench:true})):Promise.reject(Error('browser_not_enabled')),
     health:()=>({taskNotifications:{version:1,text:true,voice:true,problem:notifications.lastError?'task_notification_failed':null},team:{version:4,enabled:team.enabled(),reports:true,supervisor:true,dependencies:true,watch:true,overview:true,taskClosure:true,skills:true,experience:true,video:true},backgroundTasks:{version:5,agentSessions:true,eventContinuation:true,activity:true,agentDefaults:{maxSteps:0,tokenBudget:0,timeoutMs:0},executionPolicy:2,permissions:['full','read-only'],templates:['general','code','documents'],concurrency:1,defaultTimeoutMs:1800000,maxTimeoutMs:7200000},research:research.health(),modelRetry:MODEL_RETRY_POLICY,runtimeId,desktopEnabled:!!desktop,ready:!requests.closed,model:bot.model,botId:bot.id,sessionId:rt.chatOf(bot.id),workspace:config.workspace,permission:bot.permission,projectTools:PROJECT_TOOLS,turnTimeoutMs:TURN_TIMEOUT_MS,outputMode:replyStream.enabled?'hybrid-stream':'settled-answer',replyStreaming:{version:1,enabled:replyStream.enabled,event:'reply.stream',endpoint:'/events'},executionMode:'direct',webUrl:config.webAssets?config.url:undefined}),
     memoryView:()=>scopedMemory.view(),

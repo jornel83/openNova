@@ -86,9 +86,22 @@ export class TaskNotifications {
     try{return this.current(this.tasks.row('task',record.taskId),{verify:true})?.id===record.id;}catch{return false;}
   }
   present(record){return {...record,notificationObsolete:!this.valid(record)};}
-  conversation(limit=50,{projectId,unclassified=false}={}){
-    const clause=unclassified?" AND json_type(body,'$.projectId') IS NULL":projectId===null?" AND json_type(body,'$.projectId')='null'":projectId!==undefined?" AND json_extract(body,'$.projectId')=?":'';
-    const rows=this.db.prepare("SELECT body FROM records WHERE kind IN ('request','task_notification')"+clause+" ORDER BY json_extract(body,'$.createdAt') DESC,rowid DESC LIMIT ?").all(...(!unclassified&&projectId!=null?[projectId]:[]),limit+1).map(r=>JSON.parse(r.body));
+  conversation(limit=50,{projectId,unclassified=false,includeProjectEntries=false}={}){
+    let clause='',params=[];
+    if(unclassified){
+      clause=" AND json_type(body,'$.projectId') IS NULL";
+    }else if(projectId===null){
+      clause=" AND json_type(body,'$.projectId')='null'";
+    }else if(projectId!==undefined){
+      if(includeProjectEntries){
+        clause=" AND (json_extract(body,'$.projectId')=? OR (kind='request' AND (json_type(body,'$.projectId') IS NULL OR json_type(body,'$.projectId')='null') AND json_extract(body,'$.entryProject.focus')='work' AND json_extract(body,'$.entryProject.projectId')=?))";
+        params=[projectId,projectId];
+      }else{
+        clause=" AND json_extract(body,'$.projectId')=?";
+        params=[projectId];
+      }
+    }
+    const rows=this.db.prepare("SELECT body FROM records WHERE kind IN ('request','task_notification')"+clause+" ORDER BY json_extract(body,'$.createdAt') DESC,rowid DESC LIMIT ?").all(...params,limit+1).map(r=>JSON.parse(r.body));
     return {messages:rows.slice(0,limit).reverse().map(r=>r.kind==='task_notification'?this.present(r):r),hasMore:rows.length>limit};
   }
   context(before=this.now(),projectId){

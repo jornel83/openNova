@@ -291,7 +291,7 @@ export class ProjectStore {
     const summary=this.summary(projectId),allRefs=this.references(projectId,{limit:13}),references=allRefs.slice(0,12).map(({id,kind,title,purpose,path,url,version,availability,readCapability,readStatus,revision})=>({id,kind,title:clip(title,160),purpose:clip(purpose,240),path,url,version,availability,readCapability,readStatus,revision}));
     for(const group of Object.values(recordGroups))summary[group]=summary[group].map(contextRecord);
     summary.tasks=summary.tasks.slice(0,10);summary.reports=summary.reports.slice(0,3).map(({artifacts,...report})=>({...report,summary:clip(report.summary,500),artifacts:artifacts.map(({id,name,status})=>({id,name,status}))}));
-    return fitContext({project:{id:project.id,name:project.name,goal:clip(project.goal,500),directory:project.directory,workspace:project.workspace,revision:project.revision},references,summary,truncated:summary.truncated||allRefs.length>references.length},maxChars);
+    return fitContext({project:{id:project.id,name:project.name,goal:clip(project.goal,500),...(project.sceneId?{sceneId:project.sceneId}:{}),directory:project.directory,workspace:project.workspace,revision:project.revision},references,summary,truncated:summary.truncated||allRefs.length>references.length},maxChars);
   }
   taskContext(requestId,context){
     if(!context?.summary)return context;

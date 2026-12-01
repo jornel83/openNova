@@ -88,3 +88,25 @@ test('entering daily talk retires pending and claimed audio permanently while ta
   f.focus(DEFAULT_PROJECT_ID,'daily');assert.equal(f.notifications.active({id:claimed.id,voiceInstanceId:'voice-1'}).valid,false);assert.equal(f.ops.get(pending.id).voiceStatus,'skipped');assert.equal(f.ops.get(claimed.id).voiceStatus,'skipped');
   f.focus(DEFAULT_PROJECT_ID);assert.equal(f.notifications.next({voiceInstanceId:'voice-1'}).notification,null);assert.equal(f.tasks.row('task','claimed').status,'completed');assert.equal(f.notifications.conversation().messages.length,2);
 });
+
+test('project conversation with includeProjectEntries shows project-initiated daily and in-flight turns without leaking foreign or casual daily chat',t=>{
+  const f=notices(t);
+  f.ops.put({id:'req-work',kind:'request',input:'项目工作',text:'工作回复',status:'completed',createdAt:1,projectId:DEFAULT_PROJECT_ID,entryProject:{focus:'work',projectId:DEFAULT_PROJECT_ID}});
+  f.ops.put({id:'req-inflight',kind:'request',input:'正在思考',status:'running',createdAt:2,entryProject:{focus:'work',projectId:DEFAULT_PROJECT_ID}});
+  f.ops.put({id:'req-daily-from-work',kind:'request',input:'简单介绍下你自己',text:'我是 Nova',status:'completed',createdAt:3,projectId:null,entryProject:{focus:'work',projectId:DEFAULT_PROJECT_ID},binding:{focus:'daily',projectId:null,resumableProjectId:DEFAULT_PROJECT_ID}});
+  f.ops.put({id:'req-foreign-rerouted',kind:'request',input:'切到 B 项目',text:'已切到 B',status:'completed',createdAt:4,projectId:f.b.id,entryProject:{focus:'work',projectId:DEFAULT_PROJECT_ID}});
+  f.ops.put({id:'req-casual-daily',kind:'request',input:'外面下雨了',text:'注意带伞',status:'completed',createdAt:5,projectId:null,entryProject:{focus:'daily',projectId:DEFAULT_PROJECT_ID}});
+
+  assert.deepEqual(
+    f.notifications.conversation(20,{projectId:DEFAULT_PROJECT_ID}).messages.map(m=>m.id),
+    ['req-work']
+  );
+  assert.deepEqual(
+    f.notifications.conversation(20,{projectId:DEFAULT_PROJECT_ID,includeProjectEntries:true}).messages.map(m=>m.id),
+    ['req-work','req-inflight','req-daily-from-work']
+  );
+  assert.deepEqual(
+    f.notifications.conversation(20,{projectId:f.b.id,includeProjectEntries:true}).messages.map(m=>m.id),
+    ['req-foreign-rerouted']
+  );
+});

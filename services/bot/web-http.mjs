@@ -7,8 +7,8 @@ const routes=new Set(['team','team-member','desktop-open','voice-control','snaps
 routes.add('document-proposal');
 routes.add('document-proposal-action');
 for(const name of ['voice-devices','voice-device-settings','voice-devices-select'])routes.add(name);
-for(const name of ['background-video-preview','image-preview','image-select','image-open','gif-open'])routes.add(name);
-for(const name of ['projects','project-detail','project-action','project-reference','project-record'])routes.add(name);
+for(const name of ['background-video-preview','image-preview','image-select','image-open','gif-open','project-media-preview'])routes.add(name);
+for(const name of ['projects','project-detail','project-action','project-reference','project-record','project-directory-pick'])routes.add(name);
 for(const name of ['project-edition','project-edition-file','project-experiments','experiment-evidence'])routes.add(name);
 for(const name of ['skills','skill-action','skill-history','skill-candidate'])routes.add(name);
 for(const name of ['team-overview','team-watch','team-watch-policy','team-watch-ack'])routes.add(name);
@@ -42,9 +42,11 @@ export function browserHandler({assets,events},handle) {
       catch{json(res,404,{error:'web_assets_unavailable'});}
       return true;
     }
+    const isUpload=path==='/web/upload/project-asset';
     if(req.method!=='POST'||req.headers.origin!==`http://${host}`||req.headers['x-opennova-web']!=='1'
       ||(req.headers['sec-fetch-site']&&req.headers['sec-fetch-site']!=='same-origin')
-      ||!/^application\/json(?:;|$)/i.test(req.headers['content-type']||'')){
+      ||(!isUpload&&!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))
+      ||(isUpload&&!/^(?:application\/octet-stream|image\/[\w.+-]+|video\/[\w.+-]+)(?:;|$)/i.test(req.headers['content-type']||''))){
       json(res,403,{error:'unauthorized'});return true;
     }
     // Browsers share cookies across ports. Each local Bot needs its own session.
@@ -56,6 +58,25 @@ export function browserHandler({assets,events},handle) {
     const supplied=req.headers.cookie?.split(';').map(s=>s.trim()).find(s=>s.startsWith(cookiePrefix))?.slice(cookiePrefix.length);
     if(!equal(supplied,cookie)){json(res,401,{error:'web_session_expired'});return true;}
     if(!equal(req.headers['x-opennova-csrf'],csrf)){json(res,403,{error:'unauthorized'});return true;}
+    if(isUpload){
+      try{
+        const decodeHeader=raw=>{if(typeof raw!=='string')return '';try{return decodeURIComponent(raw);}catch{throw Error('invalid_project_asset_name');}};
+        const result=await handle('/project-asset-upload',{
+          projectId:req.headers['x-opennova-project-id'],
+          actionId:req.headers['x-opennova-action-id'],
+          slot:req.headers['x-opennova-slot']||'asset',
+          filename:decodeHeader(req.headers['x-opennova-filename']),
+          purpose:decodeHeader(req.headers['x-opennova-purpose']),
+          stream:req,
+          webClient:true,
+        });
+        json(res,200,result);
+      }catch(error){
+        req.resume();
+        json(res,400,{error:String(error.message||'bot_error').slice(0,300)});
+      }
+      return true;
+    }
     const name=path.slice('/web/api/'.length);
     if(path!=='/web/events'&&(!path.startsWith('/web/api/')||!routes.has(name))){json(res,404,{error:'unknown_route'});return true;}
     try{
@@ -67,7 +88,7 @@ export function browserHandler({assets,events},handle) {
       if(name==='ask')body.source='web';
       if(['ask','background-task-start'].includes(name))body.webClient=true;
       const result=await handle('/'+name,body);
-      if(['background-video-preview','image-preview','project-edition-file','experiment-evidence'].includes(name))sendArtifactBytes(res,result);
+      if(['background-video-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview'].includes(name))sendArtifactBytes(res,result);
       else json(res,200,result);
     }catch(error){json(res,error.message==='cursor_reset'?409:400,{error:String(error.message||'bot_error').slice(0,300)});}
     return true;

@@ -97,3 +97,14 @@ test('web desktop-open accepts a task destination and rejects arbitrary navigati
  await assert.rejects(handle('/desktop-open',{taskId:'../other'}),/invalid_desktop_request/);
  assert.deepEqual(opened,[{},{taskId:'task-123'}]);
 });
+test('project-directory-pick returns chosen local directory, handles cancel, and rejects extra parameters',async t=>{
+ const {ops,requests}=fixture(t);
+ let next={directory:'/tmp/demo-project'};
+ const handle=createControls({ops,requests,pickDirectory:async()=>next});
+ assert.deepEqual(await handle('/project-directory-pick',{}),{directory:'/tmp/demo-project'});
+ next={cancelled:true};
+ assert.deepEqual(await handle('/project-directory-pick',{}),{cancelled:true});
+ await assert.rejects(handle('/project-directory-pick',{directory:'/etc'}),/invalid_project_action/);
+ const withoutPicker=createControls({ops,requests});
+ await assert.rejects(withoutPicker('/project-directory-pick',{}),/directory_picker_unavailable/);
+});

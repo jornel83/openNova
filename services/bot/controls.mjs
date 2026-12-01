@@ -4,6 +4,7 @@ import {generatedImageVersion} from './images/preview.mjs';
 import {readDocumentProposal} from './documents/proposals.mjs';
 import {documentUndoChoices} from './documents/decision-tool.mjs';
 import {readProjectEdition,readProjectEditionArtifact} from './projects/edition-export.mjs';
+import {uploadProjectAsset,readProjectMediaPreview} from './projects/assets.mjs';
 import {experimentControl} from './experiments/service.mjs';
 import {isProjectResult} from './operations.mjs';
 
@@ -24,13 +25,20 @@ function operationRecords(ops,state){
     .sort((a,b)=>b.createdAt-a.createdAt);
 }
 
-export function createControls({ops,requests,tasks,team,skills,notifications,memory,projects,health,memoryView,shutdown,desktopOpen,context,documents,documentGenerator,events,voice,voiceDevices,research,replyStream,browserState=()=>({connected:false}),voiceState=()=>({connected:false})}) {
+export function createControls({ops,requests,tasks,team,skills,notifications,memory,projects,health,memoryView,shutdown,desktopOpen,pickDirectory,context,documents,documentGenerator,events,voice,voiceDevices,research,replyStream,browserState=()=>({connected:false}),voiceState=()=>({connected:false})}) {
   return async(path,body)=>{
     if(path==='/projects')return projects.view();
     if(path==='/project-detail')return projects.detail(body.projectId??body.id);
     if(path==='/project-action')return requests.exclusive(()=>projects.action(body));
     if(path==='/project-reference')return requests.exclusive(()=>projects.reference(body));
     if(path==='/project-record')return requests.exclusive(()=>projects.record(body));
+    if(path==='/project-asset-upload')return uploadProjectAsset({projects,requests},body);
+    if(path==='/project-media-preview')return readProjectMediaPreview({projects},body);
+    if(path==='/project-directory-pick'){
+      if(Object.keys(body||{}).length>0)throw Error('invalid_project_action');
+      if(!pickDirectory)throw Error('directory_picker_unavailable');
+      return pickDirectory();
+    }
     if(path==='/project-edition'||path==='/project-edition-file'){
       if(!body.expectedProject||typeof body.sourceId!=='string'||body.sourceId.length>200)throw Error('invalid_project_edition');
       const state=projects.validateExpected(body.expectedProject);
@@ -126,7 +134,16 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
       const readState=()=>{const records=notifications?null:ops.list('request'),approvals=operationRecords(ops,projects?.state());
       const recentDecisions=new Set(approvals.slice(0,30).filter(r=>r.operation==='document_proposal_decide').map(r=>r.proposalId));
       const undoable=new Set(documentUndoChoices(ops,projects?.state()).map(row=>row.id));
-      const conversation=notifications?.conversation(limit,{projectId:body.projectId,unclassified:body.unclassified===true})??{messages:records.slice(0,limit).reverse(),hasMore:records.length>limit};
+      const filteredRecords=records?records.filter(r=>{
+        if(body.unclassified===true)return r.projectId===undefined;
+        if(body.projectId===null)return r.projectId===null;
+        if(body.projectId!==undefined){
+          if(r.projectId===body.projectId)return true;
+          return body.includeProjectEntries===true&&r.projectId==null&&r.entryProject?.focus==='work'&&r.entryProject?.projectId===body.projectId;
+        }
+        return true;
+      }):null;
+      const conversation=notifications?.conversation(limit,{projectId:body.projectId,unclassified:body.unclassified===true,includeProjectEntries:body.includeProjectEntries===true})??{messages:filteredRecords.slice(0,limit).reverse(),hasMore:filteredRecords.length>limit};
       const workContext=context?.capture()??{kind:'none'};
       return {projects:projects?.view()??null,team:team?.view()??null,tasks:tasks?.list({limit:50,...(projects?{projectId:projects.state().projectId}:{})})??null,replyStream:replyStream?.snapshot()??null,workContext,desktop:{context:workContext,browser:browserState(),voice:voice?.snapshot()??voiceState()},health:health(),busy:!!(requests.active||requests.mutation),activeId:requests.active?.id??null,
         messages:conversation.messages.map(r=>r.kind==='request'?(research?.refresh(r)??r):r),hasMore:conversation.hasMore,

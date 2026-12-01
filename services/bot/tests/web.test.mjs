@@ -172,6 +172,14 @@ test('desktop-open uses same-origin web session without exposing pairing or desk
  assert.equal((await post('/web/api/desktop-open')).status,401);
  assert.equal((await post('/web/api/desktop/pair',{},headers)).status,404);
 });
+test('project-directory-pick requires same-origin cookie and CSRF',async t=>{
+ const {post,calls}=await fixture(t);const login=await post('/web/session'),{csrf}=await login.json();
+ const headers={Cookie:login.headers.get('set-cookie').split(';')[0],'X-OpenNova-CSRF':csrf};
+ assert.equal((await post('/web/api/project-directory-pick',{})).status,401);
+ assert.equal((await post('/web/api/project-directory-pick',{},{Cookie:headers.Cookie})).status,403);
+ assert.equal((await post('/web/api/project-directory-pick',{},headers)).status,200);
+ assert.deepEqual(calls.at(-1),{path:'/project-directory-pick',body:{}});
+});
 test('audio inventory and device selection require same-origin cookie and CSRF',async t=>{
  const {post,calls}=await fixture(t);const login=await post('/web/session'),{csrf}=await login.json();
  const headers={Cookie:login.headers.get('set-cookie').split(';')[0],'X-OpenNova-CSRF':csrf};

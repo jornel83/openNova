@@ -82,8 +82,18 @@ Object.assign(labels,{
   project_required:'请先选择要使用的项目。',
   project_archived:'这个项目已归档，请恢复项目或选择其他项目后再操作。',
   invalid_project_directory:'项目目录不存在或无法使用，请选择已有目录，也可以留空。',
-  invalid_project_scene:'请选择医美影像或自媒体场景。',
+  invalid_project_scene:'请选择医美影像、自媒体或通用场景。',
+  directory_picker_unavailable:'当前环境暂不支持系统目录选择框，请直接输入本机绝对路径。',
+  directory_pick_failed:'未能读取所选本地目录，请重试或手动输入路径。',
   project_directory_unavailable:'项目目录暂时不可用，请在项目概览修正目录；原项目和后台任务记录仍保留。',
+  invalid_project_asset_name:'素材文件名无效，请重命名后重试。',
+  unsupported_project_asset_type:'仅支持 PNG/JPG/WebP/GIF 图片与 MP4/MOV/WebM 视频格式。',
+  project_asset_too_large:'素材文件超出上限（图片最大 30 MB，视频最大 200 MB）。',
+  invalid_project_asset_content:'素材文件内容无法识别或已损坏，请检查原文件格式。',
+  project_asset_write_failed:'素材写入项目目录失败，请检查磁盘空间与目录权限。',
+  invalid_project_media_request:'项目媒体路径无效。',
+  unsupported_project_media:'暂不支持在线预览该媒体格式。',
+  project_media_not_found:'项目目录中未找到该媒体文件，可能已被移动或尚未生成。',
 });
 export function errorText(error){
   if(error?.diagnostic)return diagnosticText(error.diagnostic);
@@ -155,10 +165,38 @@ export class WebApi {
     let response;
     try{response=await fetch(this.base+'/web/api/'+name,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-OpenNova-Web':'1','X-OpenNova-CSRF':this.csrf},body:JSON.stringify(body),signal:AbortSignal.timeout(30000)});}
     catch{throw Object.assign(Error('连接中断，请检查 Bot 服务；重新连接后可以继续查看结果。'),{code:'network'});}
-    if(response.ok&&['background-video-preview','image-preview','project-edition-file','experiment-evidence'].includes(name))return response.blob();
+    if(response.ok&&['background-video-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview'].includes(name))return response.blob();
     const value=await response.json();
     if(retry&&sessionExpired(response,value)){await this.session();return this.call(name,body,false);}
     if(!response.ok)throw Object.assign(Error(value.error||'请求失败'),{code:value.error||'request_failed'});
+    return value;
+  }
+  async uploadProjectAsset({projectId,slot='asset',file,purpose='',actionId=crypto.randomUUID()},retry=true){
+    if(!this.csrf)await this.session();
+    let response;
+    try{
+      response=await fetch(this.base+'/web/upload/project-asset',{
+        method:'POST',
+        credentials:'same-origin',
+        headers:{
+          'Content-Type':file?.type&&/^(?:image|video)\/[\w.+-]+$/i.test(file.type)?file.type:'application/octet-stream',
+          'X-OpenNova-Web':'1',
+          'X-OpenNova-CSRF':this.csrf,
+          'X-OpenNova-Project-Id':String(projectId||''),
+          'X-OpenNova-Action-Id':String(actionId||''),
+          'X-OpenNova-Slot':String(slot||'asset'),
+          'X-OpenNova-Filename':encodeURIComponent(file?.name||'asset'),
+          'X-OpenNova-Purpose':encodeURIComponent(purpose||''),
+        },
+        body:file,
+        signal:AbortSignal.timeout(180000),
+      });
+    }catch{
+      throw Object.assign(Error('素材上传中断，请检查本机 Bot 服务后重试。'),{code:'network'});
+    }
+    const value=await response.json();
+    if(retry&&sessionExpired(response,value)){await this.session();return this.uploadProjectAsset({projectId,slot,file,purpose,actionId},false);}
+    if(!response.ok)throw Object.assign(Error(value.error||'上传失败'),{code:value.error||'upload_failed'});
     return value;
   }
 }

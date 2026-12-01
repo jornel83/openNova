@@ -14,6 +14,8 @@ test('workbench scenes persist with a project and legacy projects stay unclassif
   assert.throws(()=>f.store.mutate({...input,sceneId:'social'}),/project_action_conflict/);
   assert.throws(()=>f.project({sceneId:'other'}),/invalid_project_scene/);
   assert.equal(f.reopen().get(film.id).sceneId,'film');
+  const general=f.project({sceneId:'general'});
+  assert.equal(f.reopen().get(general.id).sceneId,'general');
   assert.equal(f.store.get(legacy.id).sceneId,undefined);
   const edit={action:'update',projectId:legacy.id,revision:legacy.revision,sceneId:'social'};
   assert.equal(f.store.mutate({...edit,actionId:'classify'}).result.sceneId,'social');
