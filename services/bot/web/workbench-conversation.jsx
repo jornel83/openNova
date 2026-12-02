@@ -305,18 +305,18 @@ export const conversationCatalog = defineCatalog(schema, {
 let sendPromptBridge = null;
 
 const storyboardFraming = new Map([
-  ['取景偏上', { transform: 'scale(1.12)', transformOrigin: '50% 15%' }],
-  ['取景偏下', { transform: 'scale(1.12)', transformOrigin: '50% 85%' }],
+  ['取景偏上', { objectFit: 'cover', transform: 'scale(1.12)', transformOrigin: '50% 15%' }],
+  ['取景偏下', { objectFit: 'cover', transform: 'scale(1.12)', transformOrigin: '50% 85%' }],
   ['保留原图完整构图', { objectFit: 'contain' }],
   ['头肩近景', { objectFit: 'cover', objectPosition: '50% 25%', transform: 'scale(1.35)', transformOrigin: '50% 25%' }],
 ]);
 
-function MediaGrid({ items = [], projectId, columns = 3, orderOverride, framingOverride }) {
+function MediaGrid({ items = [], projectId, columns = 3, storyboard = false, orderOverride, framingOverride }) {
   const imageStyle = storyboardFraming.get(framingOverride);
   const afterFirst = orderOverride === '后状态在上' || orderOverride === '上后下前';
 
   return (
-    <div className="jr-media-grid" style={{ '--jr-cols': Math.min(Math.max(columns || items.length || 1, 1), 4) }}>
+    <div className={storyboard ? 'jr-media-grid jr-storyboard-grid' : 'jr-media-grid'} style={{ '--jr-cols': Math.min(Math.max(columns || items.length || 1, 1), 4) }}>
       {items.map((item, idx) => {
         const pair = Array.isArray(item.pairPaths) && item.pairPaths.length === 2
           ? afterFirst
@@ -407,6 +407,7 @@ function InteractiveFormCardView({ props, children }) {
         {props.description && <p className="jr-card-desc">{props.description}</p>}
         {!!props.previewItems?.length && (
           <MediaGrid
+            storyboard
             items={props.previewItems}
             projectId={props._projectId}
             columns={Math.min(props.previewItems.length, 3)}

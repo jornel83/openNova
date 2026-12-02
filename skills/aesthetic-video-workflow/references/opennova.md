@@ -1,6 +1,6 @@
 # OpenNova 接入与能力边界
 
-业务知识与媒体文件分开存放：技能快照只包含说明、辅助脚本、原始清单；224 个原始工作文件位于 `workspaces/aesthetic-video-workflow/data/`。所有相对路径以真实 OpenNova 项目根目录为基准，不能以技能归档根目录为基准。后续产出可写入本工作区 `exports/`、`analysis/`，进度写入 `data/current_task/STATE.md`。
+新项目从项目上下文取得工作目录，在其中读取上传素材、保存 `analysis/` 抽帧和 `exports/` 交付物。技能归档包含说明、辅助脚本和历史清单。接续迁移项目时，224 个历史工作文件位于对应项目的 `workspaces/aesthetic-video-workflow/data/`，其进度记录为该工作副本下的 `current_task/STATE.md`。
 
 ## 发现与分配
 
@@ -67,7 +67,7 @@ Spark 任务等待 GPU 时按原任务 ID 续查。P2 Turbo 的独立模型 ID �
 2. 用 `video_validate` 传 `config` 或 `config_path`。`generation_mode: first_frame` 表示选择了首帧模式，`asset_validation: not_checked` 明确没有核验云端资产。资产需为同账号同项目的已审核图片（Active）。本工具不办理入库，也不调用需独立 AK/SK 的 GetAsset；实际可用性由方舟鉴权与审核决定。
 3. 在已授权生成范围内调用 `video_submit`，为每一镜指定独立 `output_dir`。保存返回的 task ID；执行器会先保存 `config.json`、首帧 `request.json` 和提交标记，再发一次 POST。
 4. `video_status` / `video_wait` 续查同一 ID；等待超时不重新提交。`succeeded` 后 `video_download` 下载；`task.json` 保留真实 usage、错误和请求的尾帧 URL。`return_last_frame` 不会自动下载尾帧图片。
-5. 下载后检查画面、人物和动作，再通过 `video_edit` 的 dry run 和实际导出完成裁剪/拼接。核对实际返回规格与音轨；无声素材拼接时当前编辑器会补静音音轨。最终视频与费用证据写入 `data/current_task/STATE.md`。
+5. 下载后检查画面、人物和动作，再通过 `video_edit` 的 dry run 和实际导出完成裁剪/拼接。核对实际返回规格与音轨；无声素材拼接时当前编辑器会补静音音轨。最终视频与费用证据归入当前项目。
 
 先验证本地示例可运行：
 
@@ -83,7 +83,9 @@ python3 tools/video/tool.py --request tools/video/examples/asset-first-frame-val
 
 ## 导出成片
 
-普通拼接用 `video_edit.config.clips`；项目的 13.5 秒七段成片用 `video_edit.config.aesthetic_timeline`。传入模板、四条人物原片和静态对照图，可分别设置前状态、后状态、包扎与贴布的源片起始帧。片头上半屏会复用贴布原片。先 dry run 核对素材和时间线，再导出到新文件。完整请求见 [视频工具的导出示例](../../video-production/references/tool-contract.md)。
+新模板按已确认的时间线准备镜头，保留实际结尾。需要分屏、图文落版或转场时，先按目标版式在本地渲染相应片段，再通过 `video_edit.config.clips` 按序拼接。先 dry run 核对时间线，再导出新文件并抽取代表帧验收。
+
+`video_edit.config.aesthetic_timeline` 专用于复现已确认的历史 13.5 秒七段结构，内含固定片头合成和静态对照片尾。只有制作方案与整套结构一致时才选用；单独出现一处对照也可作为普通片段拼接。参数见[视频工具的导出示例](../../video-production/references/tool-contract.md)。
 
 角标设置位于导出配置。省略 `show_ai_badge` 或设为 `false` 时，导出画面没有“AI 角色演示”文字及其底板。设为 `true` 可加回。重导使用各镜原片；已有成片上烧录的像素属于输入画面。方舟生成配置的 `watermark` 只传给云端服务商，与剪辑角标独立。
 

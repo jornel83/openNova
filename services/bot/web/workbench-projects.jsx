@@ -549,7 +549,7 @@ function RecastStudioForm({ onCreated, onToast }) {
         <a className="wb-back" href="#/work/new/film">‹ 返回</a>
         <div>
           <h1 className="wb-page-title">参考片换角色</h1>
-          <p className="wb-page-desc">提取参考片的镜头节奏、插镜与原声，用同一角色的前、后状态图生成高一致性成片。</p>
+          <p className="wb-page-desc">上传模板视频和人物前后状态图，Nova 会先逐镜核对原片的构图、节奏与结尾，再和你确认换角色方案。</p>
         </div>
 
         {/* 1. Optical Media Trio Bench */}

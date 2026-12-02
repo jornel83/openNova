@@ -92,7 +92,7 @@ OpenNova 是一款面向持续协同与专业内容生产的 macOS 双窗口 AI 
   - `VideoReviewCard`：支持视频播放、分段秒数点击跳转（seek）、带当前时间戳的修改意见回传以及一键定稿确认。
 - **两阶段防误计费 Agent 协议（`services/bot/ui-protocol.mjs` + `host.mjs`）**：
   - 当 `focus === 'work'` 时自动注入 `UI_CARD_INSTRUCTIONS`；当 `sceneId === 'film'` 时额外注入 `FILM_SCENE_INSTRUCTIONS`：
-    - **阶段 1（首轮免费本地体检）**：新建项目上传素材后自动发送首轮 Prompt，Agent 仅对 `inputs/` 执行本地探测（如 `ffprobe` / `document_read`），输出真实分辨率/帧率/构图发现 + 折叠态 `MediaGallery`（项目素材）+ `InteractiveFormCard`（三格分镜核对），**严禁未获确认直接调用云端计费生视频接口**。
+    - **阶段 1（首轮免费本地体检）**：新建项目上传素材后自动发送首轮 Prompt，Agent 仅对 `inputs/` 执行本地探测（如 `ffprobe` / `document_read`），输出真实分辨率/帧率/构图发现 + 折叠态 `MediaGallery`（项目素材）+ `InteractiveFormCard`（按实测镜头核对分镜，按需展示对照），**严禁未获确认直接调用云端计费生视频接口**。
     - **阶段 2（确认后异步生成与审片）**：收到用户提交的分镜确认消息后，调用 `project_record` 落盘决策，并通过 `background_agent_start` 委派动态小样/成片生成任务；产物就绪后输出 `VideoReviewCard` 供用户逐段审阅或定稿。
 
 ---

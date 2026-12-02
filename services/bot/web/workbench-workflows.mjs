@@ -8,7 +8,7 @@ export const sceneMeta = Object.freeze({
     icon: 'film',
     placeholder: '也可以直接描述你想做的关键帧图片或视频…',
     starters: [
-      '用定稿人物替换这条参考片，先核对三格分镜',
+      '用定稿人物替换这条参考片，先核对原片的镜头和结尾',
       '生成一张柔和自然光的窗边术前/术后人物首帧',
       '给现有镜头做一个可标记重做的分镜审片表',
     ],
@@ -144,9 +144,9 @@ export const recastSlots = Object.freeze([
   {
     key: 'template',
     step: '01',
-    role: '动作与音轨基准',
+    role: '分镜与音轨参考',
     label: '模板视频',
-    spec: '保留分镜切点与原声',
+    spec: '读取实际镜头、片尾与音轨',
     btnText: '+ 选择',
     accept: 'video/*',
     icon: 'play',
@@ -154,7 +154,7 @@ export const recastSlots = Object.freeze([
   {
     key: 'before',
     step: '02',
-    role: '角色初态首帧',
+    role: '角色前状态参考',
     label: '前状态图',
     spec: '正视自然光近景',
     btnText: '+ 选择',
@@ -164,7 +164,7 @@ export const recastSlots = Object.freeze([
   {
     key: 'after',
     step: '03',
-    role: '角色恢复首帧',
+    role: '角色后状态参考',
     label: '后状态图',
     spec: '同人物同光向构图',
     btnText: '+ 选择',
@@ -232,14 +232,17 @@ export function composeProductionGoal(modeKey, brief, choices) {
 
 export function composeRecastKickoffPrompt({ title, source, uploaded }) {
   return [
-    `围绕当前项目「${title}」开始参考片换角色第一阶段（本地素材实读与三格分镜核对）：`,
-    `- 模板视频：${uploaded.template?.relativePath || 'inputs/template.mp4'}（原始文件名：${uploaded.template?.originalName || '模板视频'}，作为动作切点与音轨基准）`,
-    `- 前状态图：${uploaded.before?.relativePath || 'inputs/before.png'}（原始文件名：${uploaded.before?.originalName || '前状态图'}，角色初态首帧）`,
-    `- 后状态图：${uploaded.after?.relativePath || 'inputs/after.png'}（原始文件名：${uploaded.after?.originalName || '后状态图'}，角色恢复首帧）`,
+    `围绕当前项目「${title}」开始参考片换角色第一阶段，先实读模板并核对分镜。`,
+    ...recastSlots.map(({ key, label, role }) => {
+      const asset = uploaded?.[key];
+      const path = asset?.relativePath || '请在本项目已关联素材中核对实际路径';
+      return `- ${label}：${path}（${asset?.originalName ? '原始文件名：' + asset.originalName + '，' : ''}${role}）`;
+    }),
     `- 素材来源：${source}`,
     `- 授权确认：已确认模板、音轨及人物图片可用于制作与宣传`,
     '',
-    '请先在本地实读这三份已落盘素材（加载医美视频技能说明，用 ffprobe 或 media_probe 检查模板视频真实时长、分辨率、音轨与镜头切点，并用 document_read 查看前状态图与后状态图的人物服装、光向、构图一致性），本轮暂不提交付费云端视频生成；请输出实读分析结论，并生成包含三格分镜预览（前状态、后状态、片尾对照）与参数确认表单（片尾顺序、人物取景、模板插镜、音轨、生成方式、文字要求）的 json-render 交互卡片供我拍板确认。',
+    '请用 ffprobe 或 media_probe 检查模板时长、分辨率、帧率和音轨，抽取关键帧及末镜并用 document_read 核对实际画面。按时间顺序说明镜头、切点、构图以及原片如何结束，单独标出待核之处。前后状态图只作换角色的外观参考。',
+    '请在 json-render 素材卡里展示三份上传素材，并用模板关键帧生成分镜确认卡。只有模板实际出现上下同屏对照时，原片分镜才展示对应的双图和顺序选项。各段布局或顺序不同时，用各段真实抽帧。如果我明确要求新增对照，请单列为改编方案，待我确认。本轮不提交付费云端视频生成，待我确认制作参数并授权生成后再开始。',
   ].join('\n');
 }
 

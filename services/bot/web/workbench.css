@@ -2172,7 +2172,8 @@ video.rc-dz-media { object-fit: contain; background: #090e17; }
 .jr-media-frame.is-portrait { aspect-ratio: 3 / 4; }
 .jr-media-frame.is-landscape { aspect-ratio: 16 / 10; }
 .jr-media-frame.is-square { aspect-ratio: 1 / 1; }
-.jr-form-card .jr-media-grid:has(.is-pair) .jr-media-frame.is-portrait { aspect-ratio: 9 / 16; }
+.jr-storyboard-grid .jr-media-frame.is-portrait { aspect-ratio: 9 / 16; }
+.jr-storyboard-grid .jr-media-frame.is-landscape { aspect-ratio: 16 / 9; }
 .jr-media-frame.is-pair {
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: repeat(2, minmax(0, 1fr));
@@ -2196,7 +2197,9 @@ video.rc-dz-media { object-fit: contain; background: #090e17; }
   object-fit: cover;
   display: block;
 }
-.jr-pair-half img {
+.jr-pair-half img,
+.jr-storyboard-grid .jr-media-frame > img,
+.jr-storyboard-grid .jr-media-frame > video {
   position: absolute;
   inset: 0;
   object-fit: contain;

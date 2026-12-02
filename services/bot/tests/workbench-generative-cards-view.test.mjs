@@ -282,11 +282,68 @@ test('InteractiveFormCard and MediaGallery render inside ProjectConversationStre
   assert.ok(view.getByText('已提交确认'));
 });
 
-test('live storyboard options update the actual preview and keep the selected labels in the confirmation', async (t) => {
+function loadWorkbenchStyles(t) {
   const stylesheet = document.createElement('style');
   stylesheet.textContent = readFileSync(join(root, 'services/bot/web/workbench.css'), 'utf8');
   document.head.appendChild(stylesheet);
   t.after(() => stylesheet.remove());
+}
+
+test('a four-shot storyboard fits the complete frames and video through the subtitle ending', async (t) => {
+  loadWorkbenchStyles(t);
+  const project = { id: 'four-shot-recast', name: '片尾字幕模板' };
+  const prompts = [];
+  const previewItems = [
+    { label: '人物入画', path: 'analysis/establishing.mp4', kind: 'video', aspectRatio: 'landscape' },
+    { label: '人物近景', path: 'analysis/close-up.png' },
+    { label: '图形转场', path: 'analysis/graphic.png', aspectRatio: 'square' },
+    { label: '字幕片尾', path: 'analysis/end-title.png' },
+  ];
+  t.mock.method(api, 'call', async (name, { projectId, path }) => {
+    assert.equal(name, 'project-media-preview');
+    assert.equal(projectId, project.id);
+    return new File([], path, { type: path.endsWith('.mp4') ? 'video/mp4' : 'image/png' });
+  });
+  t.mock.method(URL, 'createObjectURL', (file) => 'blob:test/' + file.name);
+  const props = {
+    title: '参考片分镜核对', previewItems,
+    fields: [{ key: 'copy', label: '字幕要求', kind: 'text', defaultValue: '保留原字幕' }],
+    submitPrefix: '确认这四个镜头', submitLabel: '确认分镜',
+  };
+  const spec = { root: 'form', elements: { form: { type: 'InteractiveFormCard', props } } };
+  const gallery = { root: 'materials', elements: { materials: { type: 'MediaGallery', props: {
+    title: '项目素材', items: [{ label: '图库原图', path: 'inputs/portrait.png' }],
+  } } } };
+  const text = [gallery, spec].map((card) => ['```json-render', JSON.stringify(card), '```'].join('\n')).join('\n');
+  const view = render(React.createElement(ProjectConversationStream, {
+    project, messages: [{ id: 'four-shots', kind: 'request', input: '核对模板', text, status: 'completed' }],
+    online: true, onSendPrompt: (prompt) => prompts.push(prompt),
+  }));
+
+  await view.findByLabelText('人物入画');
+  await Promise.all(previewItems.slice(1).map(({ label }) => view.findByRole('img', { name: label })));
+  const confirm = view.getByRole('button', { name: '确认分镜' });
+  const frames = [...confirm.form.querySelectorAll('figure .jr-media-frame')];
+  assert.deepEqual(frames.map((frame) => [...frame.querySelectorAll('img, video')].map((media) => media.src)),
+    previewItems.map(({ path }) => ['blob:test/' + path]));
+  assert.deepEqual(frames.map((frame) => window.getComputedStyle(frame).aspectRatio), ['16 / 9', '9 / 16', '1 / 1', '9 / 16']);
+  for (const frame of frames) {
+    assert.equal(window.getComputedStyle(frame).position, 'relative');
+    const style = window.getComputedStyle(frame.querySelector('img, video'));
+    assert.equal(style.objectFit, 'contain');
+    assert.equal(style.position, 'absolute');
+  }
+  const thumbnail = await view.findByRole('img', { name: '图库原图' });
+  assert.equal(window.getComputedStyle(thumbnail).objectFit, 'cover');
+  assert.equal(window.getComputedStyle(thumbnail.parentElement).aspectRatio, '3 / 4');
+  const copy = view.getByRole('textbox', { name: '字幕要求' });
+  assert.deepEqual([...confirm.form.elements], [copy, confirm]);
+  fireEvent.click(confirm);
+  assert.deepEqual(prompts, ['确认这四个镜头：\n- 字幕要求：保留原字幕']);
+});
+
+test('live storyboard options update the actual preview and keep the selected labels in the confirmation', async (t) => {
+  loadWorkbenchStyles(t);
   const project = { id: 'live-storyboard', name: '参考片换角色' };
   const prompts = [];
   t.mock.method(api, 'call', async (name, { projectId, path }) => {
