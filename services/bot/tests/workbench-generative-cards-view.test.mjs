@@ -164,6 +164,44 @@ test('a failed project-state read preserves the brief for retry and an accepted 
   assert.equal(view.queryByRole('button', { name: '重试发送首条消息' }), null);
 });
 
+test('project replies render GFM tables during streaming and keep pipes in prose and fenced code literal', () => {
+  const source = [
+    '单独的 A | B 是正文。',
+    '',
+    '镜头 | 对照 | 时长 | 备注',
+    ':--- | :---: | ---: | ---',
+    '**近景** | 前\\|后 | 4 秒 | `a\\|b`',
+    '',
+    '~~~',
+    '| literal | code |',
+    '| --- | --- |',
+    '~~~',
+  ].join('\n');
+  function conversation(text, streaming) {
+    const message = { id: 'markdown', kind: 'request', input: '汇总', status: streaming ? 'running' : 'completed', text: streaming ? '' : text };
+    return React.createElement(ProjectConversationStream, {
+      project: { id: 'film-1', name: '分镜' }, messages: [message], tasks: [], approvals: [],
+      replyStream: { draft: streaming ? { requestId: message.id, status: 'streaming', text } : null },
+    });
+  }
+  const view = render(conversation('单独的 A | B 是正文。\n\n镜头 | 对照', true));
+  assert.equal(view.queryByRole('table'), null);
+  for (const streaming of [true, false]) {
+    view.rerender(conversation(source, streaming));
+    const table = view.getByRole('table');
+    assert.equal(table.parentElement.tabIndex, 0);
+    assert.deepEqual([...table.tHead.rows[0].cells].map((cell) => cell.textContent), ['镜头', '对照', '时长', '备注']);
+    const cells = table.tBodies[0].rows[0].cells;
+    assert.equal(cells[0].querySelector('strong').textContent, '近景');
+    assert.equal(cells[1].textContent, '前|后');
+    assert.equal(cells[1].style.textAlign, 'center');
+    assert.equal(cells[2].style.textAlign, 'right');
+    assert.equal(cells[3].querySelector('code').textContent, 'a|b');
+    assert.equal(view.getByText('单独的 A | B 是正文。').tagName, 'P');
+    assert.equal(view.container.querySelector('pre code').textContent.trim(), '| literal | code |\n| --- | --- |');
+  }
+});
+
 test('InteractiveFormCard and MediaGallery render inside ProjectConversationStream and submit structured parameters', async () => {
   const sentPrompts = [];
   const replyText = [

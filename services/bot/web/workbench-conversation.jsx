@@ -3,6 +3,7 @@ import { defineCatalog } from '@json-render/core';
 import { defineRegistry, JSONUIProvider, Renderer } from '@json-render/react';
 import { schema } from '@json-render/react/schema';
 import { z } from 'zod';
+import { MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives';
 import { Icon } from './icons.jsx';
 import { api } from './workbench-data.mjs';
 import { buildConversationSpec } from './workbench-conversation-spec.mjs';
@@ -90,125 +91,12 @@ function WorkspaceMediaPreview({ projectId, path, kind, alt, imgStyle, videoRef 
   return <img src={url} alt={alt || path} style={imgStyle} />;
 }
 
-function renderInlineMarkdown(line, keyPrefix) {
-  const parts = [];
-  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g;
-  let last = 0;
-  let match;
-  let idx = 0;
-  while ((match = pattern.exec(line)) !== null) {
-    if (match.index > last) parts.push(line.slice(last, match.index));
-    const token = match[0];
-    if (token.startsWith('**') && token.endsWith('**')) {
-      parts.push(<strong key={`${keyPrefix}-b-${idx++}`}>{token.slice(2, -2)}</strong>);
-    } else if (token.startsWith('`') && token.endsWith('`')) {
-      parts.push(<code key={`${keyPrefix}-c-${idx++}`} className="jr-inline-code">{token.slice(1, -1)}</code>);
-    } else if (token.startsWith('[')) {
-      const m = token.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/);
-      const href = m ? safeExternalUrl(m[2]) : '';
-      if (m && href) {
-        parts.push(
-          <a key={`${keyPrefix}-a-${idx++}`} className="jr-link" href={href} target="_blank" rel="noreferrer noopener">
-            {m[1]}
-          </a>
-        );
-      } else {
-        parts.push(token);
-      }
-    }
-    last = pattern.lastIndex;
-  }
-  if (last < line.length) parts.push(line.slice(last));
-  return parts;
-}
+const markdownLabels = { code: { copyLabel: '复制', copiedLabel: '已复制' }, footnotes: '脚注' };
 
 function MarkdownView({ text, streaming }) {
-  const blocks = useMemo(() => {
-    const raw = String(text || '');
-    const out = [];
-    const fenceRe = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
-    let cursor = 0;
-    let match;
-    while ((match = fenceRe.exec(raw)) !== null) {
-      if (match.index > cursor) out.push({ kind: 'prose', text: raw.slice(cursor, match.index) });
-      out.push({ kind: 'code', lang: match[1] || '', code: match[2].replace(/\n$/, '') });
-      cursor = fenceRe.lastIndex;
-    }
-    if (cursor < raw.length) out.push({ kind: 'prose', text: raw.slice(cursor) });
-    return out;
-  }, [text]);
-
   return (
     <div className={`wb-nova-prose jr-prose${streaming ? ' is-streaming' : ''}`}>
-      {blocks.map((block, bIdx) => {
-        if (block.kind === 'code') {
-          return (
-            <pre key={`code-${bIdx}`} className="jr-code-block">
-              {block.lang && <span className="jr-code-lang">{block.lang}</span>}
-              <code>{block.code}</code>
-            </pre>
-          );
-        }
-        const lines = block.text.split(/\r?\n/);
-        const nodes = [];
-        let listItems = [];
-        let listOrdered = false;
-        const flushList = (key) => {
-          if (!listItems.length) return;
-          const Tag = listOrdered ? 'ol' : 'ul';
-          nodes.push(
-            <Tag key={key} className="jr-list">
-              {listItems.map((item, li) => (
-                <li key={li}>{renderInlineMarkdown(item, `${key}-${li}`)}</li>
-              ))}
-            </Tag>
-          );
-          listItems = [];
-        };
-        lines.forEach((rawLine, lIdx) => {
-          const trimmed = rawLine.trim();
-          const ulMatch = trimmed.match(/^[-*•]\s+(.+)$/);
-          const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
-          if (ulMatch) {
-            if (listItems.length && listOrdered) flushList(`ol-${bIdx}-${lIdx}`);
-            listOrdered = false;
-            listItems.push(ulMatch[1]);
-            return;
-          }
-          if (olMatch) {
-            if (listItems.length && !listOrdered) flushList(`ul-${bIdx}-${lIdx}`);
-            listOrdered = true;
-            listItems.push(olMatch[1]);
-            return;
-          }
-          flushList(`list-${bIdx}-${lIdx}`);
-          if (!trimmed) return;
-          const hMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
-          if (hMatch) {
-            nodes.push(
-              <div key={`h-${bIdx}-${lIdx}`} className={`jr-heading jr-h${hMatch[1].length}`}>
-                {renderInlineMarkdown(hMatch[2], `h-${bIdx}-${lIdx}`)}
-              </div>
-            );
-            return;
-          }
-          if (trimmed.startsWith('> ')) {
-            nodes.push(
-              <blockquote key={`q-${bIdx}-${lIdx}`} className="jr-quote">
-                {renderInlineMarkdown(trimmed.slice(2), `q-${bIdx}-${lIdx}`)}
-              </blockquote>
-            );
-            return;
-          }
-          nodes.push(
-            <p key={`p-${bIdx}-${lIdx}`} className="jr-p">
-              {renderInlineMarkdown(rawLine, `p-${bIdx}-${lIdx}`)}
-            </p>
-          );
-        });
-        flushList(`list-${bIdx}-end`);
-        return <React.Fragment key={`prose-${bIdx}`}>{nodes}</React.Fragment>;
-      })}
+      <MarkdownText text={text} streaming={streaming} labels={markdownLabels} variant="compact" />
       {streaming && <span className="jr-cursor" aria-hidden="true" />}
     </div>
   );
