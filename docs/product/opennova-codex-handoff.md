@@ -87,6 +87,7 @@ OpenNova 是一款面向持续协同与专业内容生产的 macOS 双窗口 AI 
   - `POST /web/api/project-media-preview`：校验 `realpath` 严格位于 `project.workspace` 内后流式返回媒体字节；前端通过 LRU Blob URL 缓存渲染，重启 App 后历史卡片图片/视频持久有效。
 - **动态 `@json-render` 卡片目录升级（`workbench-conversation-spec.mjs` / `workbench-conversation.jsx`）**：
   - 流式输出未闭合 ```` ```json-render ```` 代码块时自动渲染脉冲骨架屏 `CardSkeleton`，闭合后平滑替换为真实交互卡片；伴随窗（`conversation-message.jsx`）自动剥离代码块并渲染「在工作台查看交互卡片」入口。
+  - 医美项目前台读图、排分镜时，当前请求的工具调用、回执和新增回复文本会刷新 10 分钟的空闲计时，单轮最长 30 分钟。中断后两窗保留正文及先前完整的卡片，未写完的卡片显示「交互卡片未生成完整」。接续时先查项目中已有的分镜图和复核记录。
   - `MediaGallery`：支持 `collapsible` 折叠回看与 `pairPaths` 上下双图对照排版。
   - `InteractiveFormCard`：支持下拉框/文本框联动实时改变上方分镜预览（如片尾上下顺序 `order`、居中/半身取景 `framing`）；点击确认后组装结构化自然语言指令调用 `sendPrompt` 发送给 Agent，并在后续产生新消息后自动标记 `_settled` 锁定表单防重复提交。
   - `VideoReviewCard`：支持视频播放、分段秒数点击跳转（seek）、带当前时间戳的修改意见回传以及一键定稿确认。

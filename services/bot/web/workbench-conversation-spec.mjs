@@ -126,8 +126,8 @@ export function summarizeEmbeddedSpec(spec) {
   return '交互卡片';
 }
 
-/** Split assistant markdown text into prose segments, validated embedded json-render blocks, and streaming skeletons. */
-export function extractEmbeddedJsonRender(text, { streaming = false } = {}) {
+/** Split assistant markdown into prose, complete cards and unfinished draft cards. */
+export function extractEmbeddedJsonRender(text, { streaming = false, interrupted = false } = {}) {
   const source = typeof text === 'string' ? text : '';
   const pattern = /```json-render\s*\n([\s\S]*?)```/g;
   const segments = [];
@@ -151,12 +151,23 @@ export function extractEmbeddedJsonRender(text, { streaming = false } = {}) {
   }
 
   const tail = source.slice(cursor);
-  if (streaming) {
-    const unclosed = tail.match(/```json-render(?:\s|\r|\n|$)[\s\S]*$/);
-    if (unclosed) {
-      const proseBefore = tail.slice(0, unclosed.index).trim();
+  if (streaming || interrupted) {
+    // Track the outer fence so examples inside a Markdown code block stay literal.
+    let fence = null;
+    for (const match of tail.matchAll(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)/gm)) {
+      const [, marker, info] = match;
+      if (fence) {
+        if (marker.startsWith(fence.marker) && !info.trim()) fence = null;
+      } else if (marker[0] !== '`' || !info.includes('`')) {
+        fence = { marker, info: info.trimEnd(), index: match.index };
+      }
+    }
+    if (fence?.marker === '```' && fence.info === 'json-render') {
+      const proseBefore = tail.slice(0, fence.index).trim();
       if (proseBefore) segments.push({ kind: 'text', text: proseBefore });
-      segments.push({ kind: 'pending_card' });
+      segments.push(interrupted
+        ? { kind: 'interrupted_card', label: '交互卡片未生成完整。' }
+        : { kind: 'pending_card' });
       return segments;
     }
   }
@@ -179,7 +190,7 @@ function graftEmbeddedSpec(elements, prefix, embedded, runtimeCtx = {}) {
       : {};
     elements[mapId(id)] = {
       ...node,
-      props: { ...node.props, ...extraProps },
+      props: { ...node.props, ...extraProps, ...(runtimeCtx.draft && node.type === 'ActionChip' ? { disabled: true } : {}) },
       ...(node.children ? { children: node.children.map(mapId) } : {}),
     };
   }
@@ -418,7 +429,7 @@ export function buildConversationSpec({
     } else {
       if (preview && preview.text) {
         const isLiveStream = !preview.interrupted;
-        const streamSegments = extractEmbeddedJsonRender(preview.text, { streaming: isLiveStream });
+        const streamSegments = extractEmbeddedJsonRender(preview.text, { streaming: isLiveStream, interrupted: preview.interrupted });
         if (streamSegments.length === 1 && streamSegments[0].kind === 'text') {
           const draftId = `${base}-draft`;
           elements[draftId] = {
@@ -440,6 +451,7 @@ export function buildConversationSpec({
                 projectId: activeProjectId,
                 settled: false,
                 disabled: true,
+                draft: true,
               });
               turnChildren.push(graftedId);
             } else if (seg.kind === 'pending_card') {
@@ -453,11 +465,12 @@ export function buildConversationSpec({
           });
         }
         const draftStatusId = `${base}-draft-status`;
+        const lastSegment = streamSegments.at(-1);
         elements[draftStatusId] = {
           type: 'TurnStatus',
           props: {
             tone: preview.interrupted ? 'interrupted' : 'working',
-            label: preview.label,
+            label: lastSegment?.kind === 'interrupted_card' ? lastSegment.label : preview.label,
             details: '',
           },
         };

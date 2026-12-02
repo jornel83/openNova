@@ -11,6 +11,43 @@ export const PROJECT_PLUGINS=[
   {id:'tool-bash',name:'@deepseek-ai/dsh-tool-bash',config:{enableRunInBackground:false,promoteOnTimeout:false}},
 ];
 export const TURN_TIMEOUT_MS=600000;
+export const FILM_TURN_MAX_MS=1800000;
+
+export function isFilmWork(binding){
+  return binding?.focus==='work'&&binding.projectContext?.project?.sceneId==='film';
+}
+
+export function watchTurnDeadline(active,onTimeout,now=()=>performance.now()){
+  const started=now(),hardDeadline=started+FILM_TURN_MAX_MS;
+  const calls=new Map();
+  let deadline=started+TURN_TIMEOUT_MS;
+  let timer=setTimeout(check,TURN_TIMEOUT_MS);
+  function close(){clearTimeout(timer);timer=undefined;}
+  function check(){
+    if(!timer||active.cancelled||active.signal.aborted){close();return;}
+    const remaining=deadline-now();
+    if(remaining>0){timer=setTimeout(check,Math.ceil(remaining));return;}
+    close();
+    onTimeout(isFilmWork(active.binding)&&deadline<hardDeadline?'idle':'total');
+  }
+  function progress(){
+    if(!timer||active.cancelled||active.signal.aborted||!active.started||!isFilmWork(active.binding))return;
+    const at=now();
+    if(at>=deadline){check();return;}
+    deadline=Math.min(at+TURN_TIMEOUT_MS,hardDeadline);
+  }
+  function observeTool(sessionId,{type,data}){
+    if(!timer||!active.started||sessionId!==active.sessionId||!isFilmWork(active.binding))return;
+    if(type!=='tool/call'&&type!=='tool/result')return;
+    const callId=type==='tool/call'?data?.callId:data?.message?.toolCallId;
+    if(!callId)return;
+    const key=JSON.stringify([sessionId,callId]),prior=calls.get(key);
+    if(type==='tool/call'?prior!==undefined:prior!=='tool/call')return;
+    calls.set(key,type);
+    progress();
+  }
+  return {progress,observeTool,close};
+}
 
 export async function bindProject(ctx,rt,bot,path){
   const cwd=realpathSync(path);
@@ -27,7 +64,8 @@ export async function bindProject(ctx,rt,bot,path){
 }
 
 export async function settleBot(rt,bot,signal){
-  const deadline=AbortSignal.any([AbortSignal.timeout(TURN_TIMEOUT_MS),...(signal?[signal]:[])]);
+  // Foreground requests already own a progress-aware deadline and cancellation.
+  const deadline=signal??AbortSignal.timeout(TURN_TIMEOUT_MS);
   for(;;){
     deadline.throwIfAborted();
     while([...rt.switchJobs()].some(job=>job.botId===bot.id))await delay(25,undefined,{signal:deadline});

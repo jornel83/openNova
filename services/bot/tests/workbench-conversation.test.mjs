@@ -204,3 +204,16 @@ test('generative MediaGallery, InteractiveFormCard, VideoReviewCard, and streami
   assert.equal(t1Vid.props._projectId, 'proj-film-1');
   assert.equal(t1Vid.props._settled, undefined);
 });
+
+test('an interrupted reply preserves ordinary Markdown and completed replies keep their original fallback', () => {
+  for (const ordinary of [
+    '普通草稿，\n最后一行仍未写完。',
+    '示例标记 ```json-render 出现在句子中。',
+    '```json\n{"incomplete":',
+    '~~~~markdown\n```json-render\n{"root":"example"',
+  ]) {
+    assert.deepEqual(extractEmbeddedJsonRender(ordinary, { interrupted: true }), [{ kind: 'text', text: ordinary }]);
+  }
+  const unfinished = '```json-render\n{"root":"f"';
+  assert.deepEqual(extractEmbeddedJsonRender(unfinished), [{ kind: 'text', text: unfinished }]);
+});

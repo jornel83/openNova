@@ -70,7 +70,7 @@ import {ALLOWED_TOOLS,INSTRUCTIONS} from './policy.mjs';
 import {UI_CARD_INSTRUCTIONS,FILM_SCENE_INSTRUCTIONS} from './ui-protocol.mjs';
 import {completedReply} from '../agent/result.mjs';
 import {errorEvent} from '../agent/errors.mjs';
-import {bindProject,settleBot,cancelBot,staleRequest,auditTool,recoverToolRuns,PROJECT_TOOLS,TURN_TIMEOUT_MS} from './project.mjs';
+import {bindProject,settleBot,cancelBot,staleRequest,auditTool,recoverToolRuns,isFilmWork,watchTurnDeadline,PROJECT_TOOLS,TURN_TIMEOUT_MS,FILM_TURN_MAX_MS} from './project.mjs';
 
 export const name='opennova-bot-spike';
 export const inject=['shell','fs','llm','tools','systemPrompt','sessionController','sessions','sessionTitle','workspaceRegistry','workingDirectory','permissionPresets','connection'];
@@ -253,7 +253,7 @@ export async function apply(ctx,config) {
   ctx.systemPrompt.context({name:'opennova-experiment',order:9900,required:true,interpolate:false,text:()=>{
     const binding=requests.active?.binding;
     const isWork=binding?.focus==='work';
-    const isFilm=isWork&&binding?.projectContext?.project?.sceneId==='film';
+    const isFilm=isFilmWork(binding);
     return [
       INSTRUCTIONS,
       PROJECT_CONTEXT_INSTRUCTIONS,
@@ -298,7 +298,10 @@ export async function apply(ctx,config) {
     if(!active||![active.sessionId,rt.chatOf(bot.id)].includes(session.id))return;
     if(session.id!==active.sessionId){active.sessionId=session.id;active.events=[];}
     if(event.type==='user/message'&&event.data?.source?.rpcId===active.id)active.started=true;
-    if(active.started)active.events.push(event);
+    if(active.started){
+      active.events.push(event);
+      if(session.id===rt.chatOf(bot.id))active.deadline?.observeTool(session.id,event);
+    }
   });
   installModelRetryObserver(ctx,{ops,requests,onRetry:record=>console.log('Bot model retry',JSON.stringify(record))});
   async function run(record,active) {
@@ -309,7 +312,10 @@ export async function apply(ctx,config) {
       await cancelBot(rt,bot);
     };
     active.cancel=cancel;
-    const timeout=setTimeout(()=>{active.timedOut=true;void requests.cancel(record.id).catch(()=>{});},TURN_TIMEOUT_MS);
+    active.deadline=watchTurnDeadline(active,reason=>{
+      active.timedOut=true;active.timeoutReason=reason;
+      void requests.cancel(record.id).catch(()=>{});
+    });
     try {
       const resolution=await projects.bind(record,active);
       if(resolution.question)return {text:resolution.question,speechText:resolution.question,elapsed_ms:Date.now()-record.createdAt};
@@ -347,7 +353,7 @@ export async function apply(ctx,config) {
       console.error('Bot turn failure',JSON.stringify({bridgeRequestId:record.id,sessionId:active.sessionId,elapsedMs:Date.now()-record.createdAt,reason:end?.data?.reason?.kind,diagnostic:errorEvent(error,error?.stage??'conversation')}));
       throw error;
     }
-    finally{clearTimeout(timeout);research.finish(record.id);if(active.projectChanged||active.managementSession)await projects.initialize();}
+    finally{active.deadline.close();research.finish(record.id);if(active.projectChanged||active.managementSession)await projects.initialize();}
   }
   ops.recoverDirectFiles();
   await memory.recover();
@@ -366,7 +372,7 @@ export async function apply(ctx,config) {
   }):undefined;
   const handle=createControls({ops,requests,tasks,team,skills,notifications,memory,projects,context,documentGenerator,documents:{...documents,open:(...args)=>taskHostTools.foreground(()=>documents.open(...args))},events,voice,voiceDevices,research,replyStream,pickDirectory,browserState:()=>desktop?.status()??{connected:false},
     desktopOpen:options=>desktop?taskHostTools.foreground(()=>desktop.handle('/desktop/open',{...options,activate:true,workbench:true})):Promise.reject(Error('browser_not_enabled')),
-    health:()=>({taskNotifications:{version:1,text:true,voice:true,problem:notifications.lastError?'task_notification_failed':null},team:{version:4,enabled:team.enabled(),reports:true,supervisor:true,dependencies:true,watch:true,overview:true,taskClosure:true,skills:true,experience:true,video:true},backgroundTasks:{version:5,agentSessions:true,eventContinuation:true,activity:true,agentDefaults:{maxSteps:0,tokenBudget:0,timeoutMs:0},executionPolicy:2,permissions:['full','read-only'],templates:['general','code','documents'],concurrency:1,defaultTimeoutMs:1800000,maxTimeoutMs:7200000},research:research.health(),modelRetry:MODEL_RETRY_POLICY,runtimeId,desktopEnabled:!!desktop,ready:!requests.closed,model:bot.model,botId:bot.id,sessionId:rt.chatOf(bot.id),workspace:config.workspace,permission:bot.permission,projectTools:PROJECT_TOOLS,turnTimeoutMs:TURN_TIMEOUT_MS,outputMode:replyStream.enabled?'hybrid-stream':'settled-answer',replyStreaming:{version:1,enabled:replyStream.enabled,event:'reply.stream',endpoint:'/events'},executionMode:'direct',webUrl:config.webAssets?config.url:undefined}),
+    health:()=>({taskNotifications:{version:1,text:true,voice:true,problem:notifications.lastError?'task_notification_failed':null},team:{version:4,enabled:team.enabled(),reports:true,supervisor:true,dependencies:true,watch:true,overview:true,taskClosure:true,skills:true,experience:true,video:true},backgroundTasks:{version:5,agentSessions:true,eventContinuation:true,activity:true,agentDefaults:{maxSteps:0,tokenBudget:0,timeoutMs:0},executionPolicy:2,permissions:['full','read-only'],templates:['general','code','documents'],concurrency:1,defaultTimeoutMs:1800000,maxTimeoutMs:7200000},research:research.health(),modelRetry:MODEL_RETRY_POLICY,runtimeId,desktopEnabled:!!desktop,ready:!requests.closed,model:bot.model,botId:bot.id,sessionId:rt.chatOf(bot.id),workspace:config.workspace,permission:bot.permission,projectTools:PROJECT_TOOLS,turnTimeoutMs:TURN_TIMEOUT_MS,filmTurnTimeout:{idleMs:TURN_TIMEOUT_MS,maxMs:FILM_TURN_MAX_MS},outputMode:replyStream.enabled?'hybrid-stream':'settled-answer',replyStreaming:{version:1,enabled:replyStream.enabled,event:'reply.stream',endpoint:'/events'},executionMode:'direct',webUrl:config.webAssets?config.url:undefined}),
     memoryView:()=>scopedMemory.view(),
     shutdown:()=>{setTimeout(()=>process.kill(process.pid,'SIGTERM'),100);return {stopping:true};},
   });

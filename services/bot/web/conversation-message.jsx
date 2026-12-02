@@ -13,12 +13,12 @@ import {GeneratedImage} from './generated-image.jsx';
 import {Icon} from './icons.jsx';
 import {extractEmbeddedJsonRender,summarizeEmbeddedSpec} from './workbench-conversation-spec.mjs';
 
-function RichTurnBody({text,streaming=false,roster,botId,sessionId,actions,onOpenWorkbench}){
+function RichTurnBody({text,preview,roster,botId,sessionId,actions,onOpenWorkbench}){
   const raw=text||'';
-  if(!raw.includes('```json-render')){
-    return <Bubbles texts={[raw]} roster={roster} selfId={botId} sessionId={sessionId} actions={actions}/>;
-  }
-  const segments=extractEmbeddedJsonRender(raw,{streaming});
+  const segments=raw.includes('```json-render')
+    ?extractEmbeddedJsonRender(raw,{streaming:!!preview&&!preview.interrupted,interrupted:preview?.interrupted})
+    :[{kind:'text',text:raw}];
+  const last=segments.at(-1);
   return <>
     {segments.map((seg,idx)=>{
       if(seg.kind==='text'){
@@ -27,6 +27,7 @@ function RichTurnBody({text,streaming=false,roster,botId,sessionId,actions,onOpe
       if(seg.kind==='pending_card'){
         return <p key={idx} className="turn-status working" role="status">正在工作台生成交互卡片…</p>;
       }
+      if(seg.kind==='interrupted_card')return null;
       const title=summarizeEmbeddedSpec(seg.spec);
       return <button key={idx} type="button" className="cc-embedded-card-link" onClick={e=>onOpenWorkbench?.(e)}>
         <Icon name="spark" width="14" height="14"/>
@@ -37,6 +38,7 @@ function RichTurnBody({text,streaming=false,roster,botId,sessionId,actions,onOpe
         <Icon name="open" width="12.5" height="12.5"/>
       </button>;
     })}
+    {preview&&<p className={'turn-status '+(preview.interrupted?'interrupted':'working')} role="status">{last?.kind==='interrupted_card'?last.label:preview.label}</p>}
   </>;
 }
 
@@ -70,8 +72,7 @@ export function ConversationMessage({message,replyStream,roster,botId,sessionId,
       {savedMedia('image_generate')}
       {message.status==='completed'&&!failure?<><RichTurnBody text={message.text||'本轮已完成。'} roster={roster} botId={botId} sessionId={sessionId} actions={actions} onOpenWorkbench={onOpenWorkbench}/><ResearchSources sources={message.sources} derivations={message.derivations}/></>:<>
         {preview&&<div className={'reply-draft'+(preview.interrupted?' interrupted':'')} aria-label={preview.interrupted?'未完成的回答':'生成中的回答'} aria-busy={!preview.interrupted}>
-          <RichTurnBody text={preview.text} streaming={!preview.interrupted} roster={roster} botId={botId} sessionId={sessionId} actions={actions} onOpenWorkbench={onOpenWorkbench}/>
-          <p className={'turn-status '+(preview.interrupted?'interrupted':'working')} role="status">{preview.label}</p>
+          <RichTurnBody text={preview.text} preview={preview} roster={roster} botId={botId} sessionId={sessionId} actions={actions} onOpenWorkbench={onOpenWorkbench}/>
         </div>}
         {(!preview||preview.interrupted)&&<p className={'turn-status '+(failure?'error':cancelled?'interrupted':live?'working':'')} role="status" aria-label={failure?'本轮失败':undefined}>{failure?failure.text:message.status==='queued'?'正在等待…':message.status==='running'?(modelRetryLabel(message)||researchPhaseLabel(message)||(message.phase==='tool'?'正在处理工作内容…':'正在思考…')):errorText({message:message.error||message.status,code:message.status,diagnostic:message.diagnostic})}</p>}
         {failure&&<details className="other-operations turn-diagnostic"><summary>错误详情</summary><p>{failure.details}</p></details>}

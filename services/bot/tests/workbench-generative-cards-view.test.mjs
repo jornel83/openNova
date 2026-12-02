@@ -554,3 +554,40 @@ test('Companion ConversationMessage strips raw json-render blocks and renders wo
   fireEvent.click(jumpBtn);
   assert.equal(openedWorkbench, 1);
 });
+
+test('workbench and companion retain complete content and identify a truncated card after the stream ends', () => {
+  const complete = {
+    root: 'form', elements: {
+      form: { type: 'InteractiveFormCard', props: { title: '已生成的分镜', submitLabel: '确认制作', fields: [] }, children: ['next'] },
+      next: { type: 'ActionChip', props: { label: '下一步' }, on: { press: { action: 'sendPrompt', params: { text: '开始制作' } } } },
+    },
+  };
+  const partialText = [
+    '本轮已完成抽帧。', '```json-render', JSON.stringify(complete), '```',
+    '```json-render', '{"root":"shots","elements":{"shots":{"type":"InteractiveFormCard","props":{"previewItems":[{"aspectRatio":"portrait',
+  ].join('\n');
+  const message = { id: 'ended', input: '整理分镜', status: 'failed', error: 'agent_timeout', partialText, createdAt: 1000 };
+  const replyStream = { draft: null };
+  const workbench = render(React.createElement(ProjectConversationStream, {
+    project: { id: 'p', name: '测试项目' }, messages: [message], online: true, replyStream,
+  }));
+  assert.ok(workbench.getByText('本轮已完成抽帧。'));
+  assert.ok(workbench.getByText('已生成的分镜'));
+  assert.ok(workbench.getByRole('button', { name: '确认制作' }).disabled);
+  assert.ok(workbench.getByRole('button', { name: '下一步' }).disabled);
+  assert.ok(workbench.getByText('交互卡片未生成完整。'));
+  assert.match(workbench.container.textContent, /超时/);
+  assert.doesNotMatch(workbench.container.textContent, /json-render|aspectRatio|正在生成交互卡片/);
+  workbench.unmount();
+
+  const bot = { id: 'chief', name: 'OpenNova' };
+  const companion = render(React.createElement(ConversationMessage, {
+    message: { ...message, status: 'cancelled', error: undefined }, replyStream,
+    roster: { bots: [bot], byId: { chief: bot }, roomsById: {} }, botId: bot.id, sessionId: 'conv',
+    actions: { openSession: () => {}, quote: () => {} },
+  }));
+  assert.ok(companion.getByText('本轮已完成抽帧。'));
+  assert.ok(companion.getByRole('button', { name: /已生成的分镜/ }));
+  assert.ok(companion.getByText('交互卡片未生成完整。'));
+  assert.doesNotMatch(companion.container.textContent, /json-render|aspectRatio|正在工作台生成/);
+});

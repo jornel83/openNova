@@ -20,11 +20,17 @@ export function createReplyStream({events,enabled=true,now=Date.now,delayMs=40}=
         frame.purpose==='compaction'||frame.sessionId!==active.sessionId)return;
       const state=states.get(active.id);if(!state||state.finished)return;
       if(frame.type==='start'){
+        if(state.attemptId!==frame.attemptId)state.outputChars=0;
         if(state.draft&&state.attemptId!==frame.attemptId)abandon(state,'attempt_replaced');
         state.attemptId=frame.attemptId;state.timings.modelRequestedAt??=frame.at;
       }
       if(frame.attemptId!==state.attemptId)return;
-      if(frame.type==='model-text')state.timings.firstModelTextAt??=frame.at;
+      if(frame.type==='model-text'){
+        state.timings.firstModelTextAt??=frame.at;
+        if(Number.isSafeInteger(frame.outputChars)&&frame.outputChars>state.outputChars){
+          state.outputChars=frame.outputChars;active.deadline?.progress();
+        }
+      }
       if(frame.type==='model-completed')state.timings.modelCompletedAt=frame.at;
       if(!enabled)return;
       if(frame.type==='answer-start'){

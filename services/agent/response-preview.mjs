@@ -1,6 +1,6 @@
 /** A provisional display channel. It never supplies executable tools or history. */
 export function createResponsePreview(emit=()=>{}, {now=Date.now,enabled=true}={}) {
-  let itemId, index, text='', started=false, ended=false, firstText=false, mixed=false;
+  let itemId, index, text='', started=false, ended=false, outputChars=0, mixed=false;
   const send=event=>{try{emit({...event,at:now()});}catch{/* A viewer cannot own inference. */}};
   const abandon=reason=>{if(ended)return;ended=true;send({type:'abandoned',reason});};
   const invalid=()=>{abandon('stream_changed');throw Error('incomplete_model_response');};
@@ -8,7 +8,9 @@ export function createResponsePreview(emit=()=>{}, {now=Date.now,enabled=true}={
   return {
     event(event) {
       if(ended)return;
-      if(event.type==='response.output_text.delta'&&!firstText){firstText=true;send({type:'model-text'});}
+      if(event.type==='response.output_text.delta'&&typeof event.delta==='string'&&event.delta.length){
+        outputChars+=event.delta.length;send({type:'model-text',outputChars});
+      }
       if(!enabled)return;
       if(event.type==='response.output_item.added'){
         const item=event.item;

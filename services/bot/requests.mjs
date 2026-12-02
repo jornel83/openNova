@@ -63,6 +63,7 @@ export class Requests {
   }
   settle(current){
     if(current.cancelled)this.ops.finish(current.id,{...this.replyStream?.finish(current.id,undefined,{cancelled:true}),status:current.timedOut?'failed':'cancelled',error:current.timedOut?'agent_timeout':undefined,
+      ...(current.timedOut?{timeoutReason:current.timeoutReason}:{}),
       diagnostic:current.timedOut?errorEvent(Error('agent_timeout'),'conversation'):undefined,
       userMessage:current.timedOut?diagnosticHint({code:'agent_timeout'}):undefined});
     if(this.active===current){this.active=undefined;this.events?.publish('request.updated',this.ops.request(current.id),current.id);}
