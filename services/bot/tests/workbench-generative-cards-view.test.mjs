@@ -391,6 +391,82 @@ test('live storyboard options update the actual preview and keep the selected la
   assert.deepEqual(prompts, ['我确认以下分镜与制作参数：\n- 片尾顺序：上后下前\n- 人物取景：头肩近景']);
 });
 
+test('composed storyboard frames stay intact until their own layout changes, and changed frames request another review', async (t) => {
+  const project = { id: 'composed-portraits', name: '人物分镜' };
+  const requests = [], prompts = [];
+  t.mock.method(api, 'call', async (name, { projectId, path }) => {
+    assert.equal(name, 'project-media-preview');
+    assert.equal(projectId, project.id);
+    requests.push(path);
+    return new File([], path, { type: 'image/png' });
+  });
+  t.mock.method(URL, 'createObjectURL', (file) => 'blob:test/' + file.name);
+  const single = { label: '人物', path: 'inputs/before.png', composedPath: 'analysis/r2/portrait.png' };
+  const pair = { label: '中段上下对照', pairPaths: ['inputs/before.png', 'inputs/after.png'], composedPath: 'analysis/r2/pair.png' };
+  const props = {
+    title: '分镜核对', previewItems: [single, pair],
+    fields: [
+      { key: 'order', label: '对照顺序', kind: 'segmented', options: ['上前下后', '上后下前'], defaultValue: '上后下前' },
+      { key: 'framing', label: '人物取景', kind: 'select', options: ['保留原图完整构图', '头肩近景'], defaultValue: '头肩近景' },
+      { key: 'subtitle', label: '画面字幕', kind: 'text', defaultValue: '第 2 天', affectsStoryboard: true },
+      { key: 'copy', label: '配音建议', kind: 'text' },
+    ],
+    submitLabel: '确认制作', submitPrefix: '请开始制作',
+  };
+  const spec = { root: 'form', elements: { form: { type: 'InteractiveFormCard', props } } };
+  const text = ['```json-render', JSON.stringify(spec), '```'].join('\n');
+  const view = render(React.createElement(ProjectConversationStream, {
+    project, messages: [{ id: 'r2', kind: 'request', input: '请核对', text, status: 'completed' }],
+    online: true, onSendPrompt: (prompt) => prompts.push(prompt),
+  }));
+  const imagePaths = (label) => view.getAllByRole('img', { name: label }).map((img) => img.src.replace('blob:test/', ''));
+  const selectOrder = (order) => act(async () => fireEvent.click(view.getByText(order, { selector: 'button' })));
+  const selectFraming = (value) => act(async () => fireEvent.change(view.getByLabelText('人物取景'), { target: { value } }));
+
+  await view.findByRole('img', { name: single.label });
+  await view.findByRole('img', { name: pair.label });
+  assert.deepEqual(requests.sort(), [pair.composedPath, single.composedPath]);
+  assert.deepEqual(imagePaths(pair.label), [pair.composedPath]);
+  assert.equal(view.getByRole('img', { name: single.label }).style.transform, '');
+  fireEvent.change(view.getByLabelText('配音建议'), { target: { value: '静音' } });
+  assert.ok(view.getByRole('button', { name: '确认制作' }));
+  const subtitle = view.getByLabelText('画面字幕');
+  fireEvent.change(subtitle, { target: { value: '第 7 天' } });
+  assert.ok(view.getByText('当前修改需重新出图复核。'));
+  assert.deepEqual(imagePaths(single.label), [single.composedPath]);
+  assert.deepEqual(imagePaths(pair.label), [pair.composedPath]);
+  fireEvent.change(subtitle, { target: { value: '第 2 天' } });
+  assert.ok(view.getByRole('button', { name: '确认制作' }));
+  assert.equal(view.queryByText('当前修改需重新出图复核。'), null);
+
+  await selectOrder('上前下后');
+  assert.deepEqual(imagePaths(single.label), [single.composedPath]);
+  assert.deepEqual(imagePaths(pair.label), pair.pairPaths);
+  assert.ok(view.getByRole('button', { name: '提交变更并复核' }));
+  await selectOrder('上后下前');
+  assert.deepEqual(imagePaths(pair.label), [pair.composedPath]);
+  assert.equal(view.queryByText('待重新复核'), null);
+
+  await selectFraming('保留原图完整构图');
+  assert.deepEqual(imagePaths(single.label), [single.path]);
+  assert.deepEqual(imagePaths(pair.label), [pair.composedPath]);
+  await selectFraming('头肩近景');
+  const restored = view.getByRole('img', { name: single.label });
+  assert.equal(restored.src, 'blob:test/' + single.composedPath);
+  assert.equal(restored.style.transform, '');
+  assert.ok(view.getByRole('button', { name: '确认制作' }));
+
+  fireEvent.change(subtitle, { target: { value: '' } });
+  assert.deepEqual(prompts, []);
+  fireEvent.click(view.getByRole('button', { name: '提交变更并复核' }));
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /重新看图复核后交给我确认制作/);
+  assert.match(prompts[0], /对照顺序：上后下前/);
+  assert.match(prompts[0], /画面字幕：（已清空）/);
+  assert.match(prompts[0], /配音建议：静音/);
+  assert.doesNotMatch(prompts[0], /请开始制作/);
+});
+
 test('VideoReviewCard supports timestamped segment notes and direct approval submission', async () => {
   const sentPrompts = [];
   const replyText = [

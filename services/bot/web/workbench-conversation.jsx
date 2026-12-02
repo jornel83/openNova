@@ -117,6 +117,7 @@ const formFieldSchema = z.object({
   kind: z.enum(['select', 'segmented', 'text', 'textarea', 'switch']).optional(),
   options: z.array(z.string()).optional(),
   defaultValue: z.union([z.string(), z.boolean()]).optional(),
+  affectsStoryboard: z.boolean().optional(),
   placeholder: z.string().optional(),
 });
 
@@ -254,7 +255,7 @@ export const conversationCatalog = defineCatalog(schema, {
         badge: z.string().optional(),
         badgeTone: z.enum(['neutral', 'amber', 'emerald', 'cyan']).optional(),
         description: z.string().optional(),
-        previewItems: z.array(mediaItemSchema).optional(),
+        previewItems: z.array(mediaItemSchema.extend({ composedPath: z.string().optional() })).optional(),
         fields: z.array(formFieldSchema),
         submitLabel: z.string().optional(),
         submitPrefix: z.string().optional(),
@@ -311,19 +312,28 @@ const storyboardFraming = new Map([
   ['头肩近景', { objectFit: 'cover', objectPosition: '50% 25%', transform: 'scale(1.35)', transformOrigin: '50% 25%' }],
 ]);
 
-function MediaGrid({ items = [], projectId, columns = 3, storyboard = false, orderOverride, framingOverride }) {
+function isStackedPair(item) {
+  return Array.isArray(item.pairPaths) && item.pairPaths.length === 2;
+}
+
+function afterImageOnTop(order) {
+  return order === '后状态在上' || order === '上后下前';
+}
+
+function MediaGrid({ items = [], projectId, columns = 3, storyboard = false, orderOverride, framingOverride, layoutChanged }) {
   const imageStyle = storyboardFraming.get(framingOverride);
-  const afterFirst = orderOverride === '后状态在上' || orderOverride === '上后下前';
+  const afterFirst = afterImageOnTop(orderOverride);
 
   return (
     <div className={storyboard ? 'jr-media-grid jr-storyboard-grid' : 'jr-media-grid'} style={{ '--jr-cols': Math.min(Math.max(columns || items.length || 1, 1), 4) }}>
       {items.map((item, idx) => {
-        const pair = Array.isArray(item.pairPaths) && item.pairPaths.length === 2
+        const composedPath = storyboard && !layoutChanged?.(item) ? item.composedPath : undefined;
+        const pair = !composedPath && isStackedPair(item)
           ? afterFirst
             ? [item.pairPaths[1], item.pairPaths[0]]
             : item.pairPaths
           : null;
-        const aspect = item.aspectRatio || (pair ? 'portrait' : isVideoPath(item.path, item.kind) ? 'landscape' : 'portrait');
+        const aspect = item.aspectRatio || (!isStackedPair(item) && isVideoPath(item.path, item.kind) ? 'landscape' : 'portrait');
         return (
           <figure className="jr-media-item" key={`${item.label}-${idx}`}>
             <div className={`jr-media-frame is-${aspect}${pair ? ' is-pair' : ''}`}>
@@ -335,11 +345,12 @@ function MediaGrid({ items = [], projectId, columns = 3, storyboard = false, ord
                 ))
               ) : (
                 <WorkspaceMediaPreview
+                  key={composedPath || item.path}
                   projectId={projectId}
-                  path={item.path}
-                  kind={item.kind}
+                  path={composedPath || item.path}
+                  kind={composedPath ? 'image' : item.kind}
                   alt={item.label}
-                  imgStyle={imageStyle}
+                  imgStyle={composedPath ? undefined : imageStyle}
                 />
               )}
             </div>
@@ -356,7 +367,7 @@ function MediaGrid({ items = [], projectId, columns = 3, storyboard = false, ord
 
 function InteractiveFormCardView({ props, children }) {
   const fields = Array.isArray(props.fields) ? props.fields : [];
-  const [values, setValues] = useState(() => {
+  const [initialValues] = useState(() => {
     const init = {};
     for (const f of fields) {
       if (f.defaultValue !== undefined) init[f.key] = f.defaultValue;
@@ -366,11 +377,21 @@ function InteractiveFormCardView({ props, children }) {
     }
     return init;
   });
+  const [values, setValues] = useState(initialValues);
   const [submitted, setSubmitted] = useState(false);
+  const previewItems = props.previewItems || [];
+  const orderChanged = afterImageOnTop(values.order) !== afterImageOnTop(initialValues.order);
+  const framingChanged = storyboardFraming.get(values.framing) !== storyboardFraming.get(initialValues.framing);
+  function layoutChanged(item) {
+    if (isStackedPair(item)) return orderChanged;
+    return framingChanged && Boolean(item.path) && !isVideoPath(item.path, item.kind);
+  }
+  const pictureFieldChanged = (field) => field.affectsStoryboard === true && values[field.key] !== initialValues[field.key];
+  const needsReview = previewItems.some((item) => item.composedPath) && (previewItems.some(layoutChanged) || fields.some(pictureFieldChanged));
   const locked = Boolean(props._settled || submitted);
   const disabled = Boolean(props._disabled || locked);
-  const tone = locked ? 'emerald' : props.badgeTone || 'amber';
-  const badgeText = locked ? '已提交确认' : props.badge || '待确认';
+  const tone = needsReview ? 'amber' : locked ? 'emerald' : props.badgeTone || 'amber';
+  const badgeText = needsReview ? (locked ? '已提交复核' : '待重新复核') : locked ? '已提交确认' : props.badge || '待确认';
 
   function updateField(key, val) {
     setValues((prev) => ({ ...prev, [key]: val }));
@@ -379,12 +400,14 @@ function InteractiveFormCardView({ props, children }) {
   function handleSubmit(e) {
     e.preventDefault();
     if (disabled) return;
-    const prefix = (props.submitPrefix || `已确认「${props.title}」参数`).trim();
+    const prefix = needsReview
+      ? `请按以下设置更新「${props.title}」的分镜图，重新看图复核后交给我确认制作`
+      : (props.submitPrefix || `已确认「${props.title}」参数`).trim();
     const lines = fields
       .map((f) => {
         const rawVal = values[f.key];
         const formatted = typeof rawVal === 'boolean' ? (rawVal ? '开启' : '关闭') : String(rawVal ?? '').trim();
-        if (!formatted) return null;
+        if (!formatted) return needsReview && pictureFieldChanged(f) ? `- ${f.label}：（已清空）` : null;
         return `- ${f.label}：${formatted}`;
       })
       .filter(Boolean);
@@ -405,16 +428,18 @@ function InteractiveFormCardView({ props, children }) {
       </div>
       <div className="wb-gen-body">
         {props.description && <p className="jr-card-desc">{props.description}</p>}
-        {!!props.previewItems?.length && (
+        {!!previewItems.length && (
           <MediaGrid
             storyboard
-            items={props.previewItems}
+            items={previewItems}
             projectId={props._projectId}
-            columns={Math.min(props.previewItems.length, 3)}
+            columns={Math.min(previewItems.length, 3)}
             orderOverride={values.order}
             framingOverride={values.framing}
+            layoutChanged={layoutChanged}
           />
         )}
+        {needsReview && <p className="jr-card-desc" role="status">当前修改需重新出图复核。</p>}
         <div className="wb-form-row-2 jr-form-grid">
           {fields.map((f) => {
             const kind = f.kind || (Array.isArray(f.options) && f.options.length ? 'select' : 'text');
@@ -484,7 +509,7 @@ function InteractiveFormCardView({ props, children }) {
         {!locked && (
           <div className="wb-card-actions">
             <button type="submit" className="wb-btn-primary" disabled={disabled}>
-              {props.submitLabel || '确认参数并继续'}
+              {needsReview ? '提交变更并复核' : props.submitLabel || '确认参数并继续'}
             </button>
           </div>
         )}
