@@ -2172,25 +2172,34 @@ video.rc-dz-media { object-fit: contain; background: #090e17; }
 .jr-media-frame.is-portrait { aspect-ratio: 3 / 4; }
 .jr-media-frame.is-landscape { aspect-ratio: 16 / 10; }
 .jr-media-frame.is-square { aspect-ratio: 1 / 1; }
+.jr-form-card .jr-media-grid:has(.is-pair) .jr-media-frame.is-portrait { aspect-ratio: 9 / 16; }
 .jr-media-frame.is-pair {
-  display: grid;
-  grid-template-rows: 1fr 1fr;
-  gap: 3px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  gap: 1px;
   place-items: stretch;
+  background: #373737;
 }
 .jr-pair-half {
+  position: relative;
+  min-height: 0;
   overflow: hidden;
-  background: var(--surface-muted);
+  background: #151515;
+  color: #c5c5c5;
   display: grid;
   place-items: center;
 }
 .jr-media-frame img,
-.jr-media-frame video,
-.jr-pair-half img {
+.jr-media-frame video {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+}
+.jr-pair-half img {
+  position: absolute;
+  inset: 0;
+  object-fit: contain;
 }
 .jr-media-placeholder {
   font-size: 11px;

@@ -1,7 +1,7 @@
 import test, { after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { build } from 'esbuild';
@@ -283,6 +283,10 @@ test('InteractiveFormCard and MediaGallery render inside ProjectConversationStre
 });
 
 test('live storyboard options update the actual preview and keep the selected labels in the confirmation', async (t) => {
+  const stylesheet = document.createElement('style');
+  stylesheet.textContent = readFileSync(join(root, 'services/bot/web/workbench.css'), 'utf8');
+  document.head.appendChild(stylesheet);
+  t.after(() => stylesheet.remove());
   const project = { id: 'live-storyboard', name: '参考片换角色' };
   const prompts = [];
   t.mock.method(api, 'call', async (name, { projectId, path }) => {
@@ -313,14 +317,18 @@ test('live storyboard options update the actual preview and keep the selected la
   const pairSources = () => view.getAllByRole('img', { name: '片尾对照' }).map((image) => image.src);
   await view.findAllByRole('img', { name: '片尾对照' });
   assert.deepEqual(pairSources(), paths.map((path) => 'blob:test/' + path));
-  for (const image of view.getAllByRole('img')) assert.equal(image.style.objectFit, 'contain');
+  for (const image of view.getAllByRole('img')) assert.equal(window.getComputedStyle(image).objectFit, 'contain');
 
   await act(async () => fireEvent.click(view.getByRole('button', { name: '上后下前' })));
   assert.deepEqual(pairSources(), ['blob:test/inputs/after.png', 'blob:test/inputs/before.png']);
   fireEvent.change(view.getByLabelText('人物取景'), { target: { value: '头肩近景' } });
-  for (const image of view.getAllByRole('img')) {
+  for (const image of ['前状态', '后状态'].map((name) => view.getByRole('img', { name }))) {
     assert.equal(image.style.objectFit, 'cover');
     assert.match(image.style.transform, /^scale\(1\.\d+\)$/);
+  }
+  for (const image of view.getAllByRole('img', { name: '片尾对照' })) {
+    assert.equal(window.getComputedStyle(image).objectFit, 'contain');
+    assert.equal(image.style.transform, '');
   }
   fireEvent.click(view.getByRole('button', { name: props.submitLabel }));
   assert.deepEqual(prompts, ['我确认以下分镜与制作参数：\n- 片尾顺序：上后下前\n- 人物取景：头肩近景']);

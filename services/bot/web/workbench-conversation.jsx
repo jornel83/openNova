@@ -330,7 +330,7 @@ function MediaGrid({ items = [], projectId, columns = 3, orderOverride, framingO
               {pair ? (
                 pair.map((p, pIdx) => (
                   <div className="jr-pair-half" key={`${p}-${pIdx}`}>
-                    <WorkspaceMediaPreview projectId={projectId} path={p} kind="image" alt={item.label} imgStyle={imageStyle} />
+                    <WorkspaceMediaPreview projectId={projectId} path={p} kind="image" alt={item.label} />
                   </div>
                 ))
               ) : (
