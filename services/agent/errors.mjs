@@ -21,6 +21,7 @@ const providerHints = {
   antigravity_location_unsupported:'Google Antigravity 暂不支持当前访问地区，未能生成回复。',
   antigravity_timeout:'Antigravity CLI 等待超时，请核对会话后重试。',
   antigravity_host_tools_unsupported:'此操作依赖 OpenNova 专用工具或任务预算，当前 Antigravity 模式无法执行。请手动选择支持该操作的模式。',
+  computer_image_unreadable:'本次屏幕图像格式无效或超出图片限额，未发送给模型。请重新获取屏幕图像。',
   chat_image_model_unsupported:'当前模型通道不支持图片分析，请切换到支持图片的 Gemini 或 ChatGPT 模型。',
   chat_image_request_rejected:'模型服务未接受含参考图的请求。请确认所选模型支持图片输入，或换用支持图片的模型重试。',
   chat_image_unreadable:'无法解码本轮参考图片，请重新选择图片后发送。',

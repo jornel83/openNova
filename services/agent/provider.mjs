@@ -68,8 +68,9 @@ export function createSubscriptionAdapter({LlmAdapter,LlmError},client,config,fi
         // Antigravity owns its agent loop. Internal model calls must never send its tasks to an API.
         if(selected.id==='antigravity')throw Error('antigravity_host_tools_unsupported');
         const filtered=filter(options,config,selected);
-        const request=await prepareVisionRequest(filtered,selected,getAttachments());
-        if(request.model!==NOVA_MODEL)throw Error('unsupported_model');
+        if(filtered.model!==NOVA_MODEL)throw Error('unsupported_model');
+        const computerVision=config.enableTools && config.allowedTools?.includes('computer_use');
+        const request=await prepareVisionRequest(filtered,selected,getAttachments(),{computerVision});
         const attemptId=randomUUID();
         const preview=onPreview?event=>onPreview({sessionId:options.sessionId,purpose:options.purpose,attemptId,...event}):undefined;
         if(selected.id!=='chatgpt') yield* chatCompletionChunks(selected,request,config,preview);

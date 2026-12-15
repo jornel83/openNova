@@ -24,6 +24,8 @@ export function projectToolRequest(options, allowedTools=DEFAULT_TOOLS, selected
     if (!allowed.has(t.name) || t.deferLoading) throw Error('unsupported_tools');
     return {type:'function',name:t.name,description:t.description,parameters:t.parameters,strict:false};
   });
+  // Historical tool exchanges must stay paired after disabling desktop tools.
+  const replayTools = new Set([...allowed, 'computer_use']);
   const input=[];
   for (const m of options.messages) {
     if (m.role==='tool') {
@@ -42,7 +44,7 @@ export function projectToolRequest(options, allowedTools=DEFAULT_TOOLS, selected
           if (b.type==='text') input.push({role:'assistant',content:b.text});
           else if (b.type==='tool-call') {
             const item={type:'function_call',call_id:b.id,name:b.name,namespace:'opennova',arguments:b.arguments};
-            toolCallBlock(item,allowed);input.push(item);
+            toolCallBlock(item,replayTools);input.push(item);
           } else throw Error('unsupported_content');
         }
       }

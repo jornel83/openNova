@@ -1,3 +1,5 @@
+import {withComputerVision} from './computer-vision.mjs';
+
 // Keep native attachment references in durable Harness history. Inline the pixels
 // only in the transient request built for the selected upstream model.
 const requestBudget = 16 * 1024 * 1024;
@@ -15,8 +17,15 @@ export function supportsChatImages(provider) {
 const hasImage = message => message.content.some(block => block.type === 'image');
 const placeholder = ref => ({type:'text', text:'[图片引用 '+(ref.name || '图片')+'，本次未附图像数据]'});
 
-export async function prepareVisionRequest(options, selected, attachments) {
-  if (!options.messages.some(hasImage)) return options;
+export async function prepareVisionRequest(options, selected, attachments, {computerVision=false}={}) {
+  const {messages, remaining} = await projectAttachments(options, selected, attachments);
+  // Even a text-only or disabled route must redact earlier desktop tool output.
+  const outgoing = await withComputerVision(options, selected, messages, Math.min(remaining, imageBudget), computerVision);
+  return outgoing === options.messages ? options : {...options, messages:outgoing};
+}
+
+async function projectAttachments(options, selected, attachments) {
+  if (!options.messages.some(hasImage)) return {messages:options.messages, remaining:requestBudget};
   const messages = options.messages.slice();
   const latestUser = messages.findLastIndex(message =>
     message.role === 'user' && (!message.source || message.source.kind === 'user'));
@@ -63,7 +72,7 @@ export async function prepareVisionRequest(options, selected, attachments) {
     }
     messages[i] = {...message, content};
   }
-  return {...options, messages};
+  return {messages, remaining};
 }
 
 export function visionUserContent(content, format) {
