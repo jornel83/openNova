@@ -1,3 +1,4 @@
+import {ComputerUse} from './computer-use.jsx';
 import { MarkdownDelegateProvider } from '@deepseek-ai/dsh-client-ui-primitives';
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -499,6 +500,7 @@ function Workbench() {
               </nav>
             </div>
             <div className="wb-topbar-right">
+              <ComputerUse api={api} />
               {nativeWindow ? (
                 <button
                   type="button"

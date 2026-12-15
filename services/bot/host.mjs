@@ -77,6 +77,10 @@ import {installModelGate} from './model-gate.mjs';
 import {installModelRetryObserver} from './model-retry.mjs';
 import {MODEL_RETRY_POLICY} from '../agent/model-retry.mjs';
 import {MemoryApprovals} from './memory.mjs';
+import {createComputerUse} from './desktop/computer-use.mjs';
+import {computerTool} from './desktop/computer-actions.mjs';
+import {createComputerNative} from './desktop/computer-native.mjs';
+import {registerComputerVision} from '../agent/computer-vision.mjs';
 import {installToolScope,executeTool} from './tool-scope.mjs';
 import {admitText,withoutNativeChannel,ownResources} from './lifecycle.mjs';
 import {createBridge} from './http.mjs';
@@ -266,6 +270,18 @@ export async function apply(ctx,config) {
     },
   });
   const scopedMemory=new ProjectMemory({ops,projects,getRequest:()=>requests.active});
+  const computerUse=createComputerUse({
+    native:config.desktop&&config.webAssets?createComputerNative(ctx,config.harnessRoot):{available:false},
+    requests,project:()=>projectStore.state(),session:()=>rt.chatOf(bot.id),models:modelProviders,
+  });
+  resources.add(()=>computerUse.close());
+  if(config.desktop&&config.webAssets){
+    resources.add(registerComputerVision(computerUse.readImage,computerUse.allowsReceipt));
+    ctx.effect(()=>ctx.tools.register(defineTool({...computerTool,
+      output:{schema:{type:'string'},render:(_,value)=>[{type:'text',text:value}]},
+      execute:computerUse.execute,
+    })));
+  }
   const moduleTools=[
     ...projectTools(projects,()=>requests.active),
     createHandoffTool(projects,()=>requests.active),
@@ -319,6 +335,8 @@ export async function apply(ctx,config) {
     }finally{actors.revoke(actor);}
   }})));
   const selectTools=await installToolScope(ctx,config.harnessRoot,(agent,name)=>{
+    if(name===computerTool.name)return computerUse.permits(agent)&&!isFixedRecast(projects,requests.active.binding);
+    if(requests.active?.computerOnly)return false;
     if(!allowed.has(name))return false;
     if(approved.get(agent)?.tool===name)return true;
     const active=requests.active,binding=active?.binding;
@@ -432,6 +450,7 @@ export async function apply(ctx,config) {
       if(active.cancelled)return;
       const sessionId=rt.chatOf(bot.id);
       active.sessionId=sessionId;
+      if(!isFixedRecast(projects,active.binding))computerUse.arm(active,record);
       const recent=recentChatTurns(ops.db,record);
       if(antigravity){
         const response=await runAntigravityChat({ops,record,active,memory:scopedMemory,recent});
@@ -505,6 +524,7 @@ export async function apply(ctx,config) {
     }
     finally{
       active.deadline.close();research.finish(record.id);
+      await computerUse.end(active);
       if(active.execution?.detached){
         active.restoringSelection=true;
         const selected=projectStore.state();
@@ -536,9 +556,9 @@ export async function apply(ctx,config) {
     shutdown:()=>{setTimeout(()=>process.kill(process.pid,'SIGTERM'),100);return {stopping:true};},
   });
   const server=createBridge({token:readFileSync(config.tokenPath,'utf8').trim(),events,taskRuntime,
-    handle:(path,body)=>path.startsWith('/desktop/')&&desktop?
-      ['/desktop/status','/desktop/context','/desktop/pair'].includes(path)?desktop.handle(path,body):taskHostTools.foreground(()=>desktop.handle(path,body)):handle(path,body),
-    extension:(req,res)=>desktop?.handleHttp(req,res),web:config.webAssets?{assets:config.webAssets,events}:undefined});
+    handle:(path,body,interactiveWeb)=>path.startsWith('/desktop/')&&desktop?
+      ['/desktop/status','/desktop/context','/desktop/pair'].includes(path)?desktop.handle(path,body):taskHostTools.foreground(()=>desktop.handle(path,body)):handle(path,body,interactiveWeb),
+    extension:(req,res)=>desktop?.handleHttp(req,res),web:config.webAssets?{assets:config.webAssets,events,computerUse}:undefined});
   if(config.desktop){
     const {createDesktop}=await import('./desktop/controller.mjs');
     desktop=createDesktop({server,home:config.home,chatUrl:config.url+'/',context:{...context,

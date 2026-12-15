@@ -239,7 +239,8 @@ export class WebApi {
   async call(name,body={},retry=true){
     if(!this.csrf)await this.session();
     let response;
-    const timeout=['recast-storyboard-prepare','recast-storyboard-confirm'].includes(name)?330000:
+    if(name==='computer-use'&&body.action==='status'&&globalThis.document?.hidden)return null;
+    const timeout=name==='computer-use'&&['status','stop'].includes(body.action)?3000:['recast-storyboard-prepare','recast-storyboard-confirm'].includes(name)?330000:
       name==='recast-storyboard-regenerate'?120000:30000;
     try{response=await fetch(this.base+'/web/api/'+name,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-OpenNova-Web':'1','X-OpenNova-CSRF':this.csrf},body:JSON.stringify(body),signal:AbortSignal.timeout(timeout)});}
     catch{throw Object.assign(Error('连接中断，请检查 Bot 服务；重新连接后可以继续查看结果。'),{code:'network'});}

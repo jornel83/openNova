@@ -77,7 +77,7 @@ git subtree pull --prefix=engine/siwc https://github.com/openai/sign-in-with-cha
 
 ## Harness 0.3 迁移验证
 
-开发环境使用 Node 24.22.3 以上的 24.x，CI 和内部 macOS 包固定为 24.24.0。启动器优先使用 `OPENNOVA_NODE`，随后检查 PATH 和 Homebrew。主机、SDK 任务、语音共用同一份引擎。工具可见范围按 Agent 和当前请求计算，执行时再次检查。Web 配置显式关闭 `ui-cua` 和 `cua-runtime`。本阶段不申请桌面操作权限。
+开发环境使用 Node 24.22.3 以上的 24.x，CI 和内部 macOS 包固定为 24.24.0。启动器优先使用 `OPENNOVA_NODE`，随后检查 PATH 和 Homebrew。主机、SDK 任务、语音共用同一份引擎。工具可见范围按 Agent 和当前请求计算，执行时再次检查。Web 配置显式关闭 `ui-cua` 和 `cua-runtime`。[电脑操作](computer-use.md)通过独立的前台工具接入原生通道。默认关闭，系统授权由用户在面板中主动发起。
 
 在已构建的新版工程中运行以下命令。参数是另一个已完成构建的升级前 OpenNova 工程根目录。工具使用独立的临时目录、本机临时端口和模拟模型，在退出时清理自己的测试数据。
 

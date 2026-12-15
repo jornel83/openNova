@@ -1,3 +1,4 @@
+import {ComputerUse} from './computer-use.jsx';
 import React,{useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {Button,MarkdownDelegateProvider} from '@deepseek-ai/dsh-client-ui-primitives';
@@ -238,8 +239,9 @@ function App(){
     <div className="cc-titlebar" onMouseDown={handleWindowDrag} onDoubleClick={handleWindowZoom}>
       <div className="cc-titlebar-lead">
         <span className="cc-brand-dot" aria-hidden="true"/>
-        <span className="cc-titlebar-label">OpenNova · 伴随窗</span>
+        <span className="cc-titlebar-label">OpenNova<span> · 伴随窗</span></span>
       </div>
+      <ComputerUse api={api}/>
       <a className="open-work" href="/workbench" target="opennova-workbench" onClick={openWork} title="打开 OpenNova 工作台">
         <Icon name="open" width="12.5" height="12.5"/>
         <span>{openingWork?'正在打开':'工作台'}</span>

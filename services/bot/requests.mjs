@@ -15,20 +15,20 @@ export class Requests {
       this.network?.restore(r);
     }
   }
-  submit(id,text,source='text',entry) {
+  submit(id,text,source='text',entry,interactiveWeb=false) {
     let prior;try{prior=this.ops.request(id);}catch(e){if(e.message!=='unknown_id')throw e;}
     if(this.closed)throw Error('host_stopping');
     if((this.active||this.mutation)&&!prior)throw Error('bot_busy');
     const admitted=prior?{}:this.admit?.({id,text,source,...entry})??{};
     const r=this.ops.submit(id,text,source,prior?.context??admitted.context??this.context?.capture(),admitted);
     if(r.duplicate)return r;
-    this.start(r,false);
+    this.start(r,false,undefined,interactiveWeb);
     return r;
   }
-  start(r,networkResume,desktopPin) {
+  start(r,networkResume,desktopPin,interactiveWeb=false) {
     const {id,input,source}=r,controller=new AbortController();
     const current={id,inputText:input,events:[],cancelled:false,controller,signal:controller.signal,
-      networkResume,sliceStartedAt:this.network?.now()??Date.now()};
+      interactiveWeb:interactiveWeb&&!networkResume,networkResume,sliceStartedAt:this.network?.now()??Date.now()};
     if(this.network){try{current.networkTarget=this.network.target();}catch{}}
     if(networkResume){
       current.checkpoint=r.networkWait;
@@ -60,7 +60,7 @@ export class Requests {
       const diagnostic=errorEvent(error,error?.stage??'conversation');
       if(current.checkpoint&&diagnostic.modelStep)diagnostic.modelStep+=current.checkpoint.step-1;
       const preview=this.replyStream?.finish(id,undefined,{error});
-      if(this.network?.park(this.ops.request(id),current,diagnostic,preview))return;
+      if(!current.computerOnly&&this.network?.park(this.ops.request(id),current,diagnostic,preview))return;
       this.ops.finish(id,{...preview,networkResumePhase:undefined,networkWait:undefined,status:'failed',
         error:diagnostic.code,diagnostic,userMessage:diagnosticHint(diagnostic)});
     })

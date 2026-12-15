@@ -4,6 +4,8 @@ OpenNova 是面向工作协同与持续交流的 AI 助手。当前包含网页�
 
 DeepSeek Harness、DeepSeek-Bot 和 SIWC DevKit 的完整工程源码已通过 **Git subtree** 纳入本仓库。普通 clone 或源码压缩包包含这三部分，无需相邻目录、私有 GitHub SSH 仓库、submodule 或源码软链接。安装 npm/Python 依赖仍需要网络；模型授权、语音服务与模型权重按需配置。
 
+macOS 工作台候选版支持可选的[电脑操作](docs/computer-use.md)。默认关闭，输入仅限随附的本地练习应用。
+
 ## 快速开始
 
 目前支持和验证的开发环境是 **macOS、Node 24.22.3 以上的 24.x（建议 24.24.0）、pnpm 11.28.5**。完整离线回归另需 Python 3.11、uv、FFmpeg；原生构建和语音需要 Xcode Command Line Tools。持续语音要求 macOS 15+，Studio 本地 TTS 要求 Apple Silicon。其他系统尚未完成产品验证。

@@ -18,7 +18,7 @@ return [
   {id:'preset-standard',config:{id:'standard',order:1,plugins:PROJECT_PLUGINS}},
   ...researchWebPatch({harnessRoot:s.harnessRoot,enabled:research.httpAvailable,searchAvailable:research.available,mode:research.mode,limits:research.limits}),
   {insert:[
-    {id:'opennova-chatgpt',name:join(root,'services/agent/provider.mjs'),config:{harnessRoot:s.harnessRoot,modelProviderHome:b.home,enableTools:true,replyMode:b.replyMode??'streaming',allowedTools:researchTools(ALLOWED_TOOLS,research),modelBudget:MODEL_BUDGET,requestFilter:join(root,'services/bot/model-policy.mjs'),retiredMemoryPath:join(b.home,'retired.json'),projectMemory:true}},
+    {id:'opennova-chatgpt',name:join(root,'services/agent/provider.mjs'),config:{harnessRoot:s.harnessRoot,modelProviderHome:b.home,enableTools:true,replyMode:b.replyMode??'streaming',allowedTools:researchTools(desktop&&webAssets?[...ALLOWED_TOOLS,'computer_use']:ALLOWED_TOOLS,research),modelBudget:MODEL_BUDGET,requestFilter:join(root,'services/bot/model-policy.mjs'),retiredMemoryPath:join(b.home,'retired.json'),projectMemory:true}},
     {id:'opennova-bot',name:join(root,'services/bot/host.mjs'),config:{...b,research:publicResearchConfig(research),harnessRoot:s.harnessRoot,webAssets,desktop}},
   ]},
 ];

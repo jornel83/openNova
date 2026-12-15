@@ -6,6 +6,7 @@ import {modelSettingsRoutes} from './model-settings-controls.mjs';
 import {mediaCredentialRoutes} from './images/ark-credentials.mjs';
 
 const routes=new Set(['team','team-member','desktop-open','voice-control','snapshot','context-clear','document-open','ask','result','cancel','approvals','approve','reject']);
+routes.add('computer-use');
 routes.add('project-delivery-inbox');
 routes.add('recast-storyboard');
 routes.add('recast-preparation-control');
@@ -40,7 +41,7 @@ export function sendArtifactBytes(res,result){
   res.end(result.bytes);
 }
 
-export function browserHandler({assets,events},handle) {
+export function browserHandler({assets,events,computerUse},handle) {
   const cookie=randomBytes(32).toString('hex'),csrf=randomBytes(32).toString('hex');
   const root=resolve(assets);
   return async(req,res)=>{
@@ -106,7 +107,13 @@ export function browserHandler({assets,events},handle) {
       if(path==='/web/events'){if(!events)throw Error('events_not_enabled');streamEvents(events,body.cursor,res);return true;}
       if(name==='ask')body.source='web';
       if(['ask','background-task-start'].includes(name))body.webClient=true;
-      const result=await handle('/'+name,body);
+      // Only a cookie + CSRF authenticated visible controller can answer a live prompt.
+      // Never accept an approval or a controller heartbeat from the generic bearer API.
+      if(name==='computer-use'){
+        if(!computerUse)throw Error('computer_unavailable');
+        json(res,200,await computerUse.control(body));return true;
+      }
+      const result=await handle('/'+name,body,name==='ask');
       if(['delivery-preview','background-video-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview','project-chat-image-preview','background-film-production-preview'].includes(name))sendArtifactBytes(res,result);
       else json(res,200,result);
     }catch(error){json(res,error.message==='cursor_reset'?409:400,{error:String(error.message||'bot_error').slice(0,300)});}

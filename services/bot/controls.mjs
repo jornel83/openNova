@@ -44,7 +44,7 @@ function operationRecords(ops,state){
 
 export function createControls({ops,requests,tasks,team,skills,notifications,memory,projects,health,memoryView,shutdown,desktopOpen,pickDirectory,context,documents,documentGenerator,events,voice,voiceDevices,research,replyStream,modelSettings,activeModelProvider,validateChatImage,browserState=()=>({connected:false}),voiceState=()=>({connected:false})}) {
   let deliveryInbox;
-  return async(path,body)=>{
+  return async(path,body,interactiveWeb=false)=>{
     if(path==='/project-delivery-inbox'||path==='/project-delivery-seen'){
       deliveryInbox??=createDeliveryInbox({ops,tasks,projects},listProjectDeliveries);
       return path==='/project-delivery-inbox'?deliveryInbox.read():deliveryInbox.seen(body);
@@ -324,7 +324,7 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
       const input=images&&typeof body.text==='string'&&!body.text.trim()?'请分析这些参考图片。':body.text;
       const feedback=deliveryRef===undefined?null:prepareDeliveryFeedback({ops,tasks,projects},{expectedProject,deliveryRef,prior,input});
       const text=filmShot===undefined?(feedback?.text??input):filmShotFeedback({tasks,projects,prior,expectedProject,filmShot,text:input});
-      const record=requests.submit(body.id,text,body.source||'text',{expectedProject,...projectScoped?{projectScoped}:{},...continuationOf?{continuationOf}:{},...filmShot?{filmShot}:{},...feedback?{deliveryRef:feedback.ref,deliveryTitle:feedback.title,deliveryContext:feedback.context}:{},...images?{images}:{}});
+      const record=requests.submit(body.id,text,body.source||'text',{expectedProject,...projectScoped?{projectScoped}:{},...continuationOf?{continuationOf}:{},...filmShot?{filmShot}:{},...feedback?{deliveryRef:feedback.ref,deliveryTitle:feedback.title,deliveryContext:feedback.context}:{},...images?{images}:{}},interactiveWeb===true);
       if(images){
         const retain=ops.db.prepare('UPDATE project_chat_image SET staged_at=NULL WHERE id=? AND project_id=?');
         for(const image of images)retain.run(image.id,image.projectId);
