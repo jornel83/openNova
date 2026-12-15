@@ -601,8 +601,10 @@ function MarkdownAnchor({ href, glyph, children }: {
   readonly glyph: boolean
   readonly children: ReactNode[]
 }): ReactNode {
-  const { openExternalLink, getTriggerProps } = useMarkdownDelegate()
-  const external = ['http:', 'https:'].includes(new URL(href).protocol)
+  const { openExternalLink, getTriggerProps, resolveFileAction } = useMarkdownDelegate()
+  const protocol = new URL(href).protocol
+  const external = ['http:', 'https:'].includes(protocol)
+  if (resolveFileAction && !external && protocol !== 'mailto:') return <>{children}</>
   const open = external ? openExternalLink : undefined
   return (
     <a
@@ -623,21 +625,34 @@ function MarkdownAnchor({ href, glyph, children }: {
 
 /** Local destinations use the scoped file delegate after settlement. */
 function renderAnchor(url: string, children: ReactNode[], key: Key, glyph = true, streaming = false): ReactNode {
-  const file = parseFileLink(url)
+  const fileUri = /^file:\/\/\/(?!\/)/i.test(url)
+  const file = parseFileLink(fileUri ? url.slice('file://'.length) : url)
   if (file !== undefined) {
     if (streaming) return <Fragment key={key}>{children}</Fragment>
-    return <MarkdownFileLink key={key} file={file} glyph={glyph}>{children}</MarkdownFileLink>
+    return <MarkdownFileLink key={key} file={file} fileUri={fileUri ? url : undefined} glyph={glyph}>{children}</MarkdownFileLink>
   }
   return renderSafeLink(normalizeUri(url), children, key, glyph)
 }
 
-function MarkdownFileLink({ file, glyph, children }: {
+function MarkdownFileLink({ file, fileUri, glyph, children }: {
+  readonly fileUri: string | undefined
   readonly file: { path: string; line?: number }
   readonly glyph: boolean
   readonly children: ReactNode[]
 }): ReactNode {
-  const { openFile, fileImages, getTriggerProps } = useMarkdownDelegate()
+  const { openFile, resolveFileAction, fileImages, getTriggerProps } = useMarkdownDelegate()
   const [load] = useState(nextImageLoad)
+  if (resolveFileAction !== undefined) {
+    const activate = resolveFileAction(file.path)
+    if (activate === undefined) return <>{children}</>
+    return (
+      <button type="button" className={clsx(css.fileMention, css.fileLink)} onClick={activate}>
+        {glyph && <LinkIconMedium kind={classifyLinkPath(file.path)} className={css.linkIcon} />}
+        {children}
+      </button>
+    )
+  }
+  if (fileUri !== undefined) return renderSafeLink(normalizeUri(fileUri), children, 'uri', glyph)
   if (openFile === undefined) return <>{children}</>
   // Pure-image anchors already contain their preview and keep one navigation target.
   const preview = glyph && classifyLinkPath(file.path) === 'image' ? fileImages : undefined

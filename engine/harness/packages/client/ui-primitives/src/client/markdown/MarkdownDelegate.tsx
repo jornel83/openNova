@@ -54,6 +54,12 @@ export interface MarkdownDelegate {
    */
   readonly openFile?: ((path: string, options?: { line?: number }) => void) | undefined
   /**
+   * Restrict settled file links to actions approved by their owner, overriding openFile.
+   * @param path - Decoded local destination, including a hostless file URI.
+   * @returns A callback for a recognized file or undefined to leave plain text.
+   */
+  readonly resolveFileAction?: ((path: string) => (() => void) | undefined) | undefined
+  /**
    * Render one fence whose language is final: it has a language and content.
    * Absent, the document renders fences with its built-in code and math blocks;
    * present, the owner renders every such fence, including `diff` and `math`.
@@ -80,12 +86,13 @@ export function MarkdownDelegateProvider({
   children,
   openExternalLink,
   openFile,
+  resolveFileAction,
   fileImages,
   getTriggerProps,
   renderCode,
 }: MarkdownDelegateProviderProps): ReactNode {
-  const delegate = useMemo(() => ({ openExternalLink, openFile, fileImages, getTriggerProps, renderCode }),
-    [openExternalLink, openFile, fileImages, getTriggerProps, renderCode])
+  const delegate = useMemo(() => ({ openExternalLink, openFile, resolveFileAction, fileImages, getTriggerProps, renderCode }),
+    [openExternalLink, openFile, resolveFileAction, fileImages, getTriggerProps, renderCode])
   return (
     <MarkdownDelegateContext.Provider value={delegate}>
       {children}
