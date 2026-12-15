@@ -85,7 +85,14 @@ git subtree pull --prefix=engine/siwc https://github.com/openai/sign-in-with-cha
 node scripts/verify-harness-migration.mjs /absolute/path/to/previous/openNova
 ```
 
-脚本用旧版创建聊天和暂停的 Agent 任务，停写并验证备份。新版在原路径续跑、重启并核对回执数量。最后保留新版测试状态，恢复原快照，并用旧版确认历史和任务未改变。日常数据的回退另按[团队恢复规程](research/opennova-team-recovery.md)操作，不让旧程序直接写入新版数据。
+脚本用旧版创建聊天、项目记忆、图片、交付文件和暂停的 Agent 任务，停写并验证备份。新版在原路径续跑、重启并核对任务回执、历史、文件内容和图片预览。回退时恢复原快照，用旧版确认历史和任务未改变。退出后删除临时数据。日常数据的回退另按[团队恢复规程](research/opennova-team-recovery.md)操作，不让旧程序直接写入新版数据。
+
+也可以把已签名候选包的代码目录作为第二个参数。脚本在隔离的本地服务中检查两个窗口的网页资源、电脑操作默认关闭及切换前后的数据。它不打开应用、不连接原生辅助程序，不需要模型授权。
+
+```sh
+node scripts/verify-harness-migration.mjs /absolute/path/to/previous/openNova \
+  "output/macos/workbench-candidate/stage/OpenNova.app/Contents/Resources/app"
+```
 
 用 `git archive` 导出的源码验证无 Git 构建。macOS 打包依赖 Git 文件清单，须在干净的 Git 工作区运行。候选包用 `scripts/macos/build.py --candidate`，完成后用 `scripts/macos/smoke.py` 在隔离目录验证冷启动。避免将已有候选目录当作空测试目录。
 

@@ -14,10 +14,11 @@ import {ROOT,requireBuiltHarness} from '../services/runtime/sources.mjs';
 import {git} from '../services/bot/tasks/workspace.mjs';
 import {backupState,verifyBackup,restoreState,assertRestoreLocation} from '../tools/bot/state-backup.mjs';
 
-if(process.argv.length!==3)throw Error('Usage: node scripts/verify-harness-migration.mjs <previous built OpenNova root>');
+if(![3,4].includes(process.argv.length))throw Error('Usage: node scripts/verify-harness-migration.mjs <previous built OpenNova root> [candidate Contents/Resources/app]');
 const previous=realpathSync(process.argv[2]);
+const candidate=process.argv[3]?realpathSync(process.argv[3]):ROOT;
 assert.notEqual(requireBuiltHarness(previous).manifest.components.harness.revision,
-  requireBuiltHarness().manifest.components.harness.revision,'Choose a different Harness revision');
+  requireBuiltHarness(candidate).manifest.components.harness.revision,'Choose a different Harness revision');
 const dir=realpathSync(mkdtempSync(join(tmpdir(),'nova-migration-')));
 const home=join(dir,'bot-state'),workspace=join(home,'workspace'),backup=join(dir,'backup');
 const token=randomUUID();
@@ -54,14 +55,16 @@ async function start(root){
   writeFileSync(bot.tokenPath,token,{mode:0o600});
   const patch=runtimePatch({bot,agent:{harnessRoot:sources.harnessRoot},webAssets:join(root,'output/bot/web'),desktop:true});
   const plugins=patch.flatMap(row=>row.insert??[]);
-  const fixture=name=>join(root,'services/bot/tests/fixtures',name+'.mjs');
+  // The packaged Host uses external offline providers. No test fixtures ship.
+  const fixture=name=>join(root===candidate?ROOT:root,'services/bot/tests/fixtures',name+'.mjs');
   plugins.find(p=>p.id==='opennova-chatgpt').name=fixture('mock-provider');
   plugins.find(p=>p.id==='opennova-bot').config.agentProviderModule=fixture('task-provider');
   const file=join(dir,'test.patch.json');writeFileSync(file,JSON.stringify(patch));
   logs='';
   child=spawn(process.execPath,[join(sources.harnessRoot,'apps/cli/lib/bin.js'),'--profile','web','--patch',file,
     '--host','127.0.0.1','--port',String(webPort),'--no-open'],{cwd:workspace,stdio:['ignore','pipe','pipe'],
-    env:{...env,OPENNOVA_BOT_PLUGIN:sources.botRoot,OPENNOVA_HARNESS_ROOT:sources.harnessRoot,
+    env:{...env,...(root===candidate&&process.argv[3]?{OPENNOVA_PACKAGED:'1'}:{}),
+      OPENNOVA_BOT_PLUGIN:sources.botRoot,OPENNOVA_HARNESS_ROOT:sources.harnessRoot,
       NODE_OPTIONS:'--import='+JSON.stringify(join(root,'services/bot/resolve.mjs'))}});
   for(const stream of [child.stdout,child.stderr])stream.on('data',data=>{logs=(logs+data).slice(-6000);});
   return waitFor(async()=>{const health=await api('/health').catch(()=>null);return health?.ready&&health;});
@@ -109,6 +112,35 @@ try{
   assert.equal(before[1].steps[0].status,'interrupted');
   assert.equal(paused.messages[0].delivery.status,'pending');
   await stop();
+  const {Operations}=await import(pathToFileURL(join(previous,'services/bot/operations.mjs')));
+  const {ProjectMemory}=await import(pathToFileURL(join(previous,'services/bot/projects/memory.mjs')));
+  const {uploadChatImage}=await import(pathToFileURL(join(previous,'services/bot/projects/chat-images.mjs')));
+  const {Readable}=await import('node:stream');
+  const {DatabaseSync}=await import('node:sqlite');
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOYebcDAAQRAf+GrCQkAAAAAElFTkSuQmCC','base64');
+  const projects={state:()=>({focus:'work',projectId:task.projectId})};
+  const ops=new Operations({home,workspace});
+  let mem,file,pic;
+  try{
+    const projectMemory=new ProjectMemory({ops,projects,getRequest:()=>({id:'old-task'})});
+    mem=projectMemory.mutate('remember',{scope:'own',text:'fixture project memory'});
+    assert.equal(mem.projectId,task.projectId);
+    file=ops.writeFile('delivered.md','fixture legacy delivery');
+    assert.equal(file.status,'applied');
+    pic=await uploadChatImage(ops,projects,{projectId:task.projectId,filename:'test.png',stream:Readable.from([png])});
+  }finally{ops.close();}
+  const recorded=()=>{
+    const db=new DatabaseSync(join(home,'bridge.sqlite'),{readOnly:true});
+    try {
+      const read=id=>JSON.parse(db.prepare('SELECT body FROM records WHERE id=?').get(id).body);
+      const bytes=db.prepare('SELECT data FROM project_chat_image WHERE id=? AND project_id=?').get(pic.id,task.projectId).data;
+      assert.ok(Buffer.from(bytes).equals(png));
+      assert.equal(readFileSync(join(workspace,'delivered.md'),'utf8'),'fixture legacy delivery');
+      return [read(mem.recordId),read(file.id)];
+    }finally{db.close();}
+  };
+  const baseline=recorded();
+  assert.equal(baseline[0].text,'fixture project memory');
   console.log('Previous version created project history, a paused command and a pending supplement.');
   await backupState({home,destination:backup,port,repository:previous});
   await verifyBackup({directory:backup});
@@ -133,12 +165,49 @@ try{
   };
   const check=async(root,status)=>{
     const health=await start(root);
+    const origin='http://127.0.0.1:'+port;
+    const headers={Origin:origin,'X-OpenNova-Web':'1','Content-Type':'application/json'};
+    const session=await fetch(origin+'/web/session',{method:'POST',headers,body:'{}'});
+    assert.equal(session.status,200);
+    headers.Cookie=session.headers.get('set-cookie').split(';')[0];
+    headers['X-OpenNova-CSRF']=(await session.json()).csrf;
+    const web=async(name,body)=>{
+      const response=await fetch(origin+'/web/api/'+name,{method:'POST',headers,body:JSON.stringify(body),signal:AbortSignal.timeout(8000)});
+      assert.equal(response.status,200,name);
+      return response;
+    };
+    const verifyHistory=async()=>{
+      assert.deepEqual(recorded(),baseline);
+      const preview=await web('project-chat-image-preview',{projectId:task.projectId,id:pic.id});
+      assert.ok(Buffer.from(await preview.arrayBuffer()).equals(png));
+      checkTask(await detail(),status);
+    };
+    await verifyHistory();
+    if(root===candidate){
+      for(const [path,file] of [['/','index.html'],['/workbench','workbench.html'],['/assets/app.js','assets/app.js'],['/assets/workbench.js','assets/workbench.js']]){
+        const response=await fetch(origin+path);
+        assert.equal(response.status,200,path);
+        assert.ok(Buffer.from(await response.arrayBuffer()).equals(readFileSync(join(root,'output/bot/web',file))),file);
+      }
+      const control=async action=>(await web('computer-use',{action})).json();
+      const initial=await control('status');
+      assert.equal(initial.enabled,false);
+      assert.equal(initial.question,null);
+      assert.equal(initial.review,null);
+      if(process.argv[3])assert.ok(initial.available&&initial.eligible,initial.reason);
+      if(initial.available&&initial.eligible){
+        // This switch is local to the isolated Host. No native connection or tool call.
+        assert.equal((await control('enable')).enabled,true);
+        await verifyHistory();
+        console.log('Computer Use default off, both web bundles and on/off history checks passed.');
+      }else console.log('Verified default off and both web bundles. Desktop switch unavailable in this configuration.');
+    }
+    console.log('Project memory, delivered file, receipt and original PNG preview verified.');
     assert.equal(health.botId,first.botId);assert.equal(health.sessionId,first.sessionId);
     assert.equal((await api('/result',{id:'old-request'})).text,'offline:hello');
     assert.equal((await api('/result',{id:'old-task'})).projectId,task.projectId);
-    checkTask(await detail(),status);
   };
-  await check(ROOT,'paused');
+  await check(candidate,'paused');
   assert.equal((await ask('new-request')).text,'offline:hello');
   const continuation={id:task.id,runId:old.task.runId,actionId:'migration-resume'};
   await api('/background-task-continue',continuation);
@@ -147,7 +216,7 @@ try{
     return d.task.status==='completed'&&d;
   });
   checkTask(resumed,'completed');
-  await stop();await check(ROOT,'completed');
+  await stop();await check(candidate,'completed');
   assert.equal((await api('/result',{id:'new-request'})).text,'offline:hello');
   const replay=await api('/background-task-continue',continuation);
   checkTask(replay,'completed');

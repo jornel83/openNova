@@ -43,6 +43,16 @@
 
 部分桌面编辑器把搜索框放在多层容器中。Build 35 最多读取 48 层、500 个节点。原生控件树不完整时禁用输入。给模型的树文本另有 12,000 字符上限，可能没有显示靠后的输入框。填写成功时，主机已从原生控件重新读取并比对完整值。点击后的页面效果仍需单独核对。
 
+## 两个窗口如何确认、停止和恢复
+
+从 Build 37 起，伴侣窗和工作台显示同一条审批。请检查应用路径、模型和操作范围。填入或点击前，还要确认窗口标题、窗口编号、控件名称和完整的拟输入文字。练习窗口也显示这些信息。任一窗口作出的首个有效决定生效后，另一窗口的旧按钮不能再触发同一操作。断线后先刷新状态，界面不会自动重发审批决定。
+
+从提交请求开始，开启电脑操作的工作项目对话就限制在本轮操作范围内。等待模型、选择项目或等待控件时都可以停止。拒绝本次操作、撤销本轮授权或关闭功能会使已有审批失效。两窗持续失联、重启或连接中断时，电脑操作请求不会通过网络恢复队列或「继续」自动执行。确需继续时请先检查原应用，再发起新请求。
+
+如果输入或点击可能已发出，但未能确认结果，两个窗口会提示**待核对**，电脑操作将关闭。请在原应用查看实际内容、预览计数或操作记录。确认后，在一个窗口点「已人工核对，清除提醒」。这只清除提醒，电脑操作保持关闭，已经生效的操作不会撤销或重做。
+
+待核对提醒会在重启后保留。为此新增的本地记录只保存随机编号和动作类型，不保存应用名、输入内容、截图、目标引用或授权。普通对话和模型请求仍遵循原有记录规则。恢复旧备份可能使该提醒回到备份时的状态，切换版本或回退前需单独核对原应用中的操作。
+
 ## 使用限制和排查
 
 - **找不到 DSH Computer Use 或无法拖入权限列表**。开发版从工程输出目录运行。打包版首次连接时由上游将辅助程序放在用户的 `~/Library/Application Support/DeepSeek Harness/Computer Use/` 版本子目录。点「在访达中显示辅助程序」，按 ⌥⌘C 复制选中应用的路径。在系统权限列表点「＋」，按 ⇧⌘G，粘贴路径并回车，选中应用并打开。无需把辅助程序移入「应用程序」目录。
@@ -62,7 +72,7 @@
 ```sh
 python3.11 -B scripts/macos/build.py --phase computer-use
 swift test --package-path engine/harness/packages/computer-use/cua-macos/native --scratch-path output/macos/computer-use/guard-tests -Xswiftc -swift-version -Xswiftc 5 --filter OpenNova
-node --test services/agent/tests/computer-vision.test.mjs services/bot/tests/computer-use*.test.mjs
+node --test services/agent/tests/computer-vision.test.mjs services/bot/tests/computer-*.test.mjs
 python3.11 -m unittest discover -s scripts/macos/tests
 ```
 
