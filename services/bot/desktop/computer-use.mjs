@@ -11,6 +11,8 @@ const providerLabels={chatgpt:'ChatGPT',openai:'OpenAI',google:'Google',deepseek
 const messages={
   computer_denied:'未获得授权，本次电脑操作已结束。',
   computer_timeout:'确认超时，本次电脑操作已停止。',
+  computer_invalid_wait:'仅普通应用的控件读取可指定等待目标，请填写 1 到 160 字的准确控件名称，首尾不留空格。',
+  computer_wait_timeout:'等待控件时辅助程序响应超时。请核对窗口后重新读取。',
   computer_locked:'无法确认桌面已解锁。请解锁 Mac 后重新发起请求。',
   computer_system_permission:'需要系统授权。请在电脑操作面板中打开系统权限，按提示为辅助程序授权。',
   computer_app_unavailable:'目标应用未打开或无法核验身份。请先打开应用并确认名称。',
@@ -37,7 +39,8 @@ const contextKey=({projectId,focus,revision})=>JSON.stringify([projectId,focus,r
 const routeKey=({id,model,baseUrl})=>JSON.stringify([id,model,baseUrl||'']);
 const publicReason=e=>messages[e?.code]||messages[e?.message]||'无法安全完成电脑操作，请检查目标窗口和系统权限后重新发起请求。';
 
-export function createComputerUse({native,requests,project,session,models,now=Date.now}){
+export function createComputerUse({native,requests,project,session,models,now=Date.now,
+  waitForPoll=(ms,signal)=>sleep(ms,undefined,{signal})}){
   let enabled=false,disposed=false,run=null,setup=null,guide=null,revision=0,notice='',lastSeen=0,armed=null;
   const closing=new Set();
   const available=Boolean(native.available);
@@ -143,13 +146,19 @@ export function createComputerUse({native,requests,project,session,models,now=Da
       clearImage(r);
       r.client??=native.connect(r.controller.signal);
       const client=await r.client;
-      const call=async(method,params)=>{
-        current(r);signal.throwIfAborted();
-        const result=await client.request(method,params,signal);
-        current(r);signal.throwIfAborted();
+      const call=async(method,params,scope=signal)=>{
+        current(r);scope.throwIfAborted();
+        const result=await client.request(method,params,scope);
+        current(r);scope.throwIfAborted();
         return result;
       };
-      const value=await performComputerAction({args,run:r,call,isPractice:native.isPractice,
+      const value=await performComputerAction({args,run:r,call,signal,isPractice:native.isPractice,
+        waitForPoll:(ms,scope)=>{
+          current(r);
+          const waiting='正在等待窗口控件加载并核对目标。';
+          if(notice!==waiting){notice=waiting;++revision;}
+          return waitForPoll(ms,scope);
+        },
         approve:(kind,summary,target)=>approve(r,kind,summary,target),
         saveImage:({data,mediaType})=>{
           current(r);
@@ -160,7 +169,8 @@ export function createComputerUse({native,requests,project,session,models,now=Da
         }});
       current(r);
       notice=value.dispatched?(value.message||'已在练习应用中操作并重读窗口。'):r.image?'已获取本次窗口截图。':
-        args.action==='windows'?'已读取可见窗口标题。':'已读取窗口控件。';
+        args.action==='windows'?'已读取可见窗口标题。':value.wait?.status==='timeout'?
+          '未等到稳定且可操作的目标，本次只读。请核对窗口和控件名称。':'已读取窗口控件。';
       const text=JSON.stringify(value);
       r.receipts.set(exec.callId,digest(text));
       return text;

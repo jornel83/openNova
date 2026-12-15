@@ -194,6 +194,7 @@ test('web Computer Use gates native reads, stops a pending run and transmits one
     assert.equal(capture.runId, read.runId);
     const readMessage = model.requests.at(-1).messages.find(m => m.tool_call_id === 'read-allow');
     assert.ok(readMessage.content.includes(tree));
+    assert.deepEqual(JSON.parse(readMessage.content).wait,{status:'ready',attempts:2});
     assert.ok(!calls().includes('screenshot'));
     await answer(capture, 'allow');
     assert.equal((await done('allow')).status, 'completed');
@@ -201,7 +202,7 @@ test('web Computer Use gates native reads, stops a pending run and transmits one
     assert.equal(complete.active, false);
     assert.equal(complete.previewId, null);
     assert.equal(calls().filter(m => m === 'closed').length, 3);
-    assert.equal(calls().filter(m => m === 'getState').length, 1);
+    assert.equal(calls().filter(m => m === 'getState').length, 2);
     assert.equal(calls().filter(m => m === 'screenshot').length, 1);
     const sent = model.requests.at(-1).messages;
     const receipt = sent.find(m => m.tool_call_id === 'capture-allow');

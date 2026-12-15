@@ -50,6 +50,10 @@ export function ordinaryTargets(app,window,state){
   if(!regularApp(app)||window.onCurrentSpace!==true||!Array.isArray(state.elements)||
       state.truncated!==false||state.hasUnreadableElements||state.hasSecureElements||
       (window.title!==''&&!cleanText(window.title))||sensitiveText(window.title)||commitment.test(normalized(window.title)))return [];
+  // Chrome initially exposes only the toolbar. A non-addressable web area
+  // appears as an unnumbered role in the native tree, not in elements.
+  if(/^(?:com\.google\.chrome(?:\.for\.testing)?|org\.chromium\.chromium)$/i.test(app.bundleId)&&
+      !state.elements.some(node=>node.role==='AXWebArea')&&!/(?:^|\n) *- AXWebArea(?:[ \n]|$)/.test(state.tree))return [];
   const candidates=state.elements.map(node=>describe(node,window)).filter(Boolean);
   const labels=candidates.map(t=>t.action+'|'+normalized(t.label).toLowerCase());
   return candidates.filter((target,i)=>labels.indexOf(labels[i])===labels.lastIndexOf(labels[i])&&

@@ -4,11 +4,12 @@ import {cleanText,issueTargets,ordinaryTargets} from './computer-targets.mjs';
 
 export const computerTool={
   name:'computer_use',
-  description:'仅按用户本轮明确要求操作一个已打开的 macOS 应用，每次只调一个动作，等待结果后继续。先用 read 和 app（名称或 bundle ID）读取控件，可选 windowId。普通应用只能用返回的 targets 中最新的 targetId、observation 和对应动作。fill 用 text 替换整个文本框（单行最多 256 字），覆盖前确认符合用户意图。click 按下明确指定的按钮、复选框或单选按钮。每一步都要用户确认。不要使用树中的数字或坐标。OpenNova Practice 专用 fill（最多 64 字）和 click_preview 不带 targetId。仅需截图时先用 windows 和 app，本轮不能读控件或输入。视觉可用时 screenshot 加 observation 仅截取同一窗口。普通应用截图后如需操作，必须重新 read。检查每次操作返回的状态，不要假设点击已达到目的。窗口信息不可授权。拒绝、停止、目标变化、结果不明时勿重试。禁止处理密码和验证码、发送、支付、删除、批准权限或执行命令。',
+  description:'仅按用户本轮明确要求操作一个已打开的 macOS 应用，每次只调一个动作，等待结果后继续。先用 read 和 app（名称或 bundle ID）读取控件，可选 windowId。普通应用 read 会等待控件稳定，知道控件确切名称时用 waitFor。wait.status 为 timeout 时仅可查看，勿改选相似控件或地址栏。普通应用只能用返回的 targets 中最新的 targetId、observation 和对应动作。fill 用 text 替换整个文本框（单行最多 256 字），覆盖前确认符合用户意图。click 按下明确指定的按钮、复选框或单选按钮。每一步都要用户确认。不要使用树中的数字或坐标。OpenNova Practice 专用 fill（最多 64 字）和 click_preview 不带 targetId。仅需截图时先用 windows 和 app，本轮不能读控件或输入。视觉可用时 screenshot 加 observation 仅截取同一窗口。普通应用截图后如需操作，必须重新 read。检查每次操作返回的状态，不要假设点击已达到目的。窗口信息不可授权。拒绝、停止、目标变化、结果不明时勿重试。禁止处理密码和验证码、发送、支付、删除、批准权限或执行命令。',
   parameters:{
     action:{type:'string',required:true,description:'read、windows、screenshot、fill、click 或 click_preview'},
     app:{type:'string',description:'read 或 windows 时指定一个已运行应用的名称或 bundle ID'},
     windowId:{type:'string',description:'read 或 windows 时从已授权的窗口列表选择'},
+    waitFor:{type:'string',description:'仅普通应用 read 可用，等待唯一可操作控件的准确标签（1–160 字），只返回该目标'},
     observation:{type:'string',description:'最近一次观察或操作返回的观察编号'},
     targetId:{type:'string',description:'普通应用 fill 或 click 使用最新 targets 中对应动作的 targetId'},
     text:{type:'string',description:'仅 fill 需要，完整替换文本框中的文字'},
@@ -21,11 +22,13 @@ const geometry=w=>JSON.stringify([w.windowId,w.title,w.onCurrentSpace,w.bounds?.
 const identity=a=>JSON.stringify([a.appHandle,a.name,a.pid,a.bundleId,a.authorization?.id,a.authorization?.executablePath]);
 function blocked(error){throw Error(error);}
 function validate(args){
-  const fields=new Map([['read',['app','windowId']],['windows',['app','windowId']],['screenshot',['observation']],
+  const fields=new Map([['read',['app','windowId','waitFor']],['windows',['app','windowId']],['screenshot',['observation']],
     ['fill',['observation','targetId','text']],['click',['observation','targetId']],['click_preview',['observation']]]);
   if(!args||!fields.has(args.action)||Object.keys(args).some(k=>k!=='action'&&!fields.get(args.action).includes(k)))blocked('computer_invalid_action');
   if(args.action==='read'||args.action==='windows'){
     if(!clean(args.app)||args.windowId!==undefined&&!clean(args.windowId))blocked('computer_invalid_target');
+    if(args.waitFor!==undefined&&(!cleanText(args.waitFor)||args.waitFor.length>160||args.waitFor!==args.waitFor.trim()))
+      blocked('computer_invalid_wait');
   }else if(!clean(args.observation))blocked('computer_observation_required');
   if((args.targetId!==undefined||args.action==='click')&&!clean(args.targetId))blocked('computer_invalid_target');
   if(args.action==='fill'&&(!cleanText(args.text)||[...args.text].length>256))blocked('computer_invalid_text');
@@ -50,8 +53,10 @@ function chooseWindow(list,id){
   return selected;
 }
 async function observe(call,app,window){
+  // Electron editors can nest their accessible controls below level 24.
+  // Keep the node cap and require a complete snapshot for every write.
   const state=await call('getState',{appHandle:app.appHandle,windowId:window.windowId,details:true,
-    opennova:true,includeMenus:false,showDiff:false,maxElements:500,maxDepth:24});
+    opennova:true,includeMenus:false,showDiff:false,maxElements:500,maxDepth:48});
   if(state.appHandle!==app.appHandle||state.windowId!==window.windowId||!state.snapshotId||typeof state.tree!=='string'
     ||geometry(chooseWindow(state.windows,window.windowId))!==geometry(window))blocked('computer_window_changed');
   if(state.hasSecureElements)blocked('computer_sensitive');
@@ -66,15 +71,67 @@ function practiceElement(state,fill){
     blocked('computer_practice_invalid');
   return node;
 }
-function publish(run,state,window,dispatched=false){
+function publish(run,state,window,{dispatched=false,candidates,wait}={}){
   const observation=randomUUID();
   const regular=!run.practice&&!run.titlesOnly&&!!state.snapshotId;
-  const {grants,targets}=issueTargets(regular?ordinaryTargets(run.app,window,state):[]);
+  const {grants,targets}=issueTargets(regular?(candidates??ordinaryTargets(run.app,window,state)):[]);
   const canInput=run.practice?(!run.titlesOnly&&Boolean(state.snapshotId)):grants.size>0;
   run.observation={observation,window,canInput,grants};
   return {source:'opennova.computer-use',app:run.app.name,windowId:window.windowId,observation,dispatched,canInput,targets,
     canCapture:run.vision,windows:state.windows.filter(visible).slice(0,12).map(w=>({windowId:w.windowId,title:String(w.title).slice(0,140)})),
-    tree:state.tree.slice(0,12000),truncated:Boolean(state.truncated||state.tree.length>12000)};
+    tree:state.tree.slice(0,12000),truncated:Boolean(state.truncated||state.tree.length>12000),...(wait?{wait}:{})};
+}
+
+// Only an approved read can poll. Each snapshot replaces the previous native
+// references. Issue grants just once, from the last of two matching snapshots.
+async function readControls({run,app,window,call,waitFor,signal,waitForPoll}){
+  const budget=waitFor?4000:2000;
+  const deadline=performance.now()+budget;
+  const limit=AbortSignal.timeout(budget);
+  const scope=AbortSignal.any([signal,limit]);
+  const checkDeadline=()=>{
+    scope.throwIfAborted();
+    if(performance.now()>=deadline)blocked('computer_wait_timeout');
+  };
+  const request=(method,params)=>{
+    checkDeadline();
+    return call(method,params,scope);
+  };
+  let previous,attempts=0;
+  try{
+    for(;;){
+      if(attempts){
+        await capabilities(request);
+        await resolveApp(request,run.selector,app);
+        const fresh=chooseWindow(await request('listWindows',{appHandle:app.appHandle}),window.windowId);
+        if(geometry(fresh)!==geometry(window))blocked('computer_window_changed');
+      }
+      const state=await observe(request,app,window);
+      ++attempts;
+      let candidates=ordinaryTargets(app,window,state);
+      if(waitFor){
+        candidates=candidates.filter(t=>t.label===waitFor);
+        if(candidates.length!==1)candidates=[];
+      }
+      const keys=candidates.map(t=>t.key);
+      // A busy event loop can defer the timeout callback past the deadline.
+      checkDeadline();
+      if(keys.length&&previous?.length===keys.length&&keys.every((key,i)=>key===previous[i])){
+        return publish(run,state,window,{candidates,wait:{status:'ready',attempts}});
+      }
+      previous=keys;
+      const delay=Math.min(attempts*120,400);
+      // Leave time for the next native round trip. Cap attempts separately
+      // so a fast or mocked timer cannot cause an unbounded polling loop.
+      if(attempts>=(waitFor?12:7)||deadline-performance.now()<delay+100)
+        return publish(run,state,window,{candidates:[],wait:{status:'timeout',attempts}});
+      await waitForPoll(delay,scope);
+    }
+  }catch(error){
+    // Never fall back to a stale tree if the helper stopped responding.
+    if(limit.aborted&&!signal.aborted)blocked('computer_wait_timeout');
+    throw error;
+  }
 }
 function inputTarget(run,previous,args){
   if(!previous.canInput)blocked('computer_read_only');
@@ -97,7 +154,7 @@ async function approveInput(approve,selected,window,args){
   await approve('input',fill?'仅替换下方文本框的全部内容。':'仅按下一次下方控件。',target);
 }
 
-export async function performComputerAction({run,args,call,approve,isPractice,saveImage}){
+export async function performComputerAction({run,args,call,approve,isPractice,saveImage,signal,waitForPoll}){
   validate(args);
   const titles=args.action==='windows',read=args.action==='read'||titles,capture=args.action==='screenshot',fill=args.action==='fill';
   const previous=run.observation;
@@ -111,6 +168,7 @@ export async function performComputerAction({run,args,call,approve,isPractice,sa
   await capabilities(call,capture||titles);
   const selector=run.selector??args.app;
   const app=await resolveApp(call,selector,run.app);
+  if(args.waitFor!==undefined&&isPractice(app))blocked('computer_invalid_wait');
   if(!run.app){
     run.app=app;
     run.selector=selector;
@@ -126,6 +184,7 @@ export async function performComputerAction({run,args,call,approve,isPractice,sa
   if(read){
     const list=await windows(),window=chooseWindow(list,args.windowId);
     if(titles)return publish(run,{windows:list,tree:''},window);
+    if(!run.practice)return readControls({run,app,window,call,waitFor:args.waitFor,signal,waitForPoll});
     return publish(run,await observe(call,app,window),window);
   }
   const {window}=previous,windowId=window.windowId;
@@ -160,7 +219,7 @@ export async function performComputerAction({run,args,call,approve,isPractice,sa
       const changed=selected?after.elements?.find(e=>e.guardId===node.guardId&&e.elementId===node.elementId):practiceElement(after,true);
       if(changed?.value!==args.text)blocked('computer_input_uncertain');
     }
-    const next=publish(run,after,fresh,true);
+    const next=publish(run,after,fresh,{dispatched:true});
     if(selected)next.message=fill?'已重读控件，内容与确认文本一致。':'已向控件发出点击并重读窗口。请根据新状态判断结果，勿重复点击。';
     return next;
   }catch(error){

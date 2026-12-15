@@ -61,7 +61,8 @@ function fixture(t,opts={}){
     },
   };
   const native={available:true,isPractice:()=>!opts.ordinary&&opts.practice!==false,async connect(){calls.push('connect');return client;}};
-  const service=createComputerUse({native,requests,project:()=>project,models,session:()=>'main',now:()=>time});
+  const service=createComputerUse({native,requests,project:()=>project,models,session:()=>'main',now:()=>time,
+    waitForPoll:opts.waitForPoll??(async()=>{})});
   t.after(()=>service.close());
   const exec={agent:{session:{id:'main'}},signal:owner.signal};
   const control=(action,args)=>service.control({action,...args});
@@ -79,7 +80,7 @@ function fixture(t,opts={}){
     await control('answer',await question(kind));
     return JSON.parse(await result);
   };
-  const read=()=>approved('read','read',{app:app.name});
+  const read=(args={})=>approved('read','read',{app:app.name,...args});
   return {service,control,arm,setup,execute,question,approved,read,calls,mutations,app,owner,controller,requests,
     project,selected,endpoint,window,caps,exec,input,button,data,extra,state,advance:ms=>{time+=ms;}};
 }
@@ -437,10 +438,230 @@ test('a screenshot invalidates ordinary target grants even when its observation 
 });
 
 test('lost post-action AX state never results in an automatic retry or a success report',async t=>{
-  let count=0;
-  const f=fixture(t,{ordinary:true,before:name=>{if(name==='getState'&&++count===3)throw Error('private');}});
+  const f=fixture(t,{ordinary:true,before:name=>{
+    if(name==='getState'&&f.mutations.length)throw Error('private');
+  }});
   await f.setup();const first=await f.read();
   await assert.rejects(f.approved('input','click',regularStep(first)),/请手动核对/);
   assert.deepEqual(f.mutations,['invoke']);
+  assert.equal(f.service.permits(f.exec.agent),false);
+});
+
+const reads=f=>f.calls.filter(name=>name==='getState').length;
+
+for(const loaded of [true,false])test('Chrome toolbar alone cannot make a cold read ready, loaded='+loaded,async t=>{
+  const f=fixture(t,{ordinary:true,before:name=>{
+    if(loaded&&name==='getState'&&reads(f)===3){
+      f.extra.push({role:'AXWebArea',actions:['AXShowMenu']},{...f.input,guardId:'page',elementId:'12',title:'正文'});
+    }
+  }});
+  f.app.bundleId='com.google.Chrome';
+  f.input.title='地址和搜索栏';
+  await f.setup();
+  const view=await f.read();
+  assert.equal(view.wait.status,loaded?'ready':'timeout');
+  assert.equal(view.canInput,loaded);
+  if(loaded){
+    assert.equal(view.wait.attempts,4);
+    assert(view.targets.some(target=>target.label==='正文'));
+  }else assert.deepEqual(view.targets,[]);
+  assert.deepEqual(f.mutations,[]);
+});
+
+test('Chrome also exposes non-addressable web areas as unnumbered roles, not as control labels',async t=>{
+  const f=fixture(t,{ordinary:true,before:name=>{
+    if(name==='getState')f.state.tree=reads(f)<3?'  - AXStaticText "AXWebArea"':'  - AXWebArea "Local page"';
+  }});
+  f.app.bundleId='com.google.Chrome';
+  await f.setup();
+  const view=await f.read();
+  assert.equal(view.wait.attempts,4);
+  assert.equal(view.canInput,true);
+});
+
+test('a delayed timer cannot issue a target after the read deadline',async t=>{
+  let elapsed=0;
+  t.mock.method(performance,'now',()=>elapsed);
+  const f=fixture(t,{ordinary:true,before:name=>{
+    if(name==='getState'&&reads(f)===2)elapsed=5000;
+  }});
+  await f.setup();
+  await assert.rejects(f.read({waitFor:'名称'}),/超时/);
+  assert.equal(reads(f),2);
+  assert.equal((await f.control('status')).active,false);
+  assert.deepEqual(f.mutations,[]);
+});
+
+test('ordinary reads issue controls only after two consecutive stable observations',async t=>{
+  const f=fixture(t,{ordinary:true,before:name=>{
+    if(name==='getState'&&reads(f)===2){
+      f.button.guardId='replacement';
+      f.input.value='changed';
+    }
+  }});
+  await f.setup();
+  const view=await f.read();
+  assert.equal(reads(f),3);
+  assert.deepEqual(view.targets.map(t=>t.label).sort(),['名称','预览']);
+  assert.equal(view.canInput,true);
+  assert.deepEqual(f.mutations,[]);
+});
+
+test('read waits for an exact unique label on consecutive frames and issues only that target',async t=>{
+  const f=fixture(t,{ordinary:true,before:name=>{
+    if(name!=='getState')return;
+    const n=reads(f);
+    f.button.title=n===1?'预览文档':'预览';
+    f.button.guardId=n<3?'original':'replacement';
+    f.state.tree='frame '+n;
+  }});
+  f.caps.permissions.screenRecording=false;
+  await f.setup();
+  const view=await f.read({waitFor:'预览'});
+  assert.equal(view.wait.status,'ready');
+  assert.equal(view.wait.attempts,reads(f));
+  assert.equal(reads(f),4);
+  assert.equal(view.tree,'frame 4');
+  assert.equal(view.canInput,true);
+  assert.equal(view.targets.length,1);
+  assert.equal(view.targets[0].label,'预览');
+  assert.equal(view.targets[0].action,'click');
+  assert.doesNotMatch(JSON.stringify(view),/replacement|native-field/);
+  assert.deepEqual(f.mutations,[]);
+  const next=await f.approved('input','click',regularStep(view));
+  assert.equal(next.dispatched,true);
+  assert.deepEqual(f.mutations,['invoke']);
+  assert.ok(!f.calls.includes('screenshot'));
+});
+
+test('waitFor accepts a 160-character label and reports the initial two matching observations',async t=>{
+  const f=fixture(t,{ordinary:true});
+  const waitFor='名'.repeat(160);
+  f.input.title=waitFor;
+  await f.setup();
+  const view=await f.read({waitFor});
+  assert.equal(view.wait.status,'ready');
+  assert.equal(view.wait.attempts,2);
+  assert.equal(reads(f),2);
+  assert.deepEqual(view.targets.map(t=>t.label),[waitFor]);
+  assert.deepEqual(f.mutations,[]);
+});
+
+for(const [scenario,change,waitFor='预览'] of [
+  ['a partial match',f=>f.button.title='预览内容'],
+  ['a different case',f=>f.button.title='Preview','preview'],
+  ['a duplicate visible label',f=>{f.extra[0]={...f.button,guardId:'second',elementId:'9'};}],
+  ['two actions with the same label',f=>f.input.title=f.button.title],
+  ['a changing native identity',f=>f.button.guardId='object-'+reads(f)],
+  ['intermittent matches',f=>f.button.enabled=reads(f)%2===1],
+  ['an incomplete window',f=>f.state.truncated=true],
+  ['an unreadable child',f=>f.state.hasUnreadableElements=true],
+])test('read wait timeout is read-only for '+scenario,async t=>{
+  const f=fixture(t,{ordinary:true,before:name=>{if(name==='getState')change(f);}});
+  await f.setup();
+  const view=await f.read({waitFor});
+  assert.equal(view.wait.status,'timeout');
+  assert.ok(view.wait.attempts>=2);
+  assert.equal(view.wait.attempts,reads(f));
+  assert.ok(view.tree);
+  assert.equal(view.canInput,false);
+  assert.deepEqual(view.targets,[]);
+  assert.deepEqual(f.mutations,[]);
+  assert.equal((await f.control('status')).question,null);
+});
+
+for(const [scenario,change] of [
+  ['process replaced',f=>f.app.pid++],
+  ['application identity changed',f=>f.app.authorization.id='d'.repeat(64)],
+  ['permission lost',f=>f.caps.permissions.accessibility=false],
+  ['screen locked',f=>f.caps.sessionLocked=true],
+  ['window changed',f=>f.window.title='Other window'],
+  ['window moved to another desktop',f=>f.window.onCurrentSpace=false],
+  ['secure field appeared',f=>f.state.hasSecureElements=true],
+  ['project changed',f=>f.project.revision++],
+])test('a pending read stops polling when '+scenario,async t=>{
+  let polls=0;
+  const f=fixture(t,{ordinary:true,waitForPoll:async()=>{polls++;change(f);}});
+  await f.setup();
+  await assert.rejects(f.read({waitFor:'尚未出现'}));
+  assert.equal(polls,1);
+  assert.ok(reads(f)<=2);
+  assert.equal((await f.control('status')).active,false);
+  assert.equal(f.service.permits(f.exec.agent),false);
+  assert.deepEqual(f.mutations,[]);
+});
+
+test('stopping a read aborts the in-flight wait before any further native observation',async t=>{
+  const waiting=Promise.withResolvers();
+  const f=fixture(t,{ordinary:true,waitForPoll:(_ms,signal)=>new Promise((resolve,reject)=>{
+    waiting.resolve(signal);
+    signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+  })});
+  await f.setup();
+  const pending=assert.rejects(f.read({waitFor:'预览'}));
+  const signal=await Promise.race([waiting.promise,pending.then(()=>null)]);
+  assert.ok(signal,'the read must poll before granting a target');
+  assert.equal(signal.aborted,false);
+  await f.control('stop');
+  await pending;
+  assert.equal(signal.aborted,true);
+  assert.equal(reads(f),1);
+  assert.equal((await f.control('status')).active,false);
+  assert.deepEqual(f.mutations,[]);
+});
+
+async function refusedWithoutQuestion(f,action,args){
+  const before=reads(f);
+  const operation=f.execute(action,args);
+  const outcome=operation.catch(()=>{});
+  await tick();
+  assert.equal((await f.control('status')).question,null);
+  await outcome;
+  await assert.rejects(operation);
+  assert.equal(reads(f),before);
+  assert.deepEqual(f.mutations,[]);
+}
+
+test('a timed-out read revokes all targets from the last successful observation',async t=>{
+  const f=fixture(t,{ordinary:true});
+  await f.setup();
+  const first=await f.read();
+  const view=JSON.parse(await f.execute('read',{app:f.app.name,waitFor:'未知控件'}));
+  assert.equal(view.wait.status,'timeout');
+  assert.equal(view.canInput,false);
+  assert.notEqual(view.observation,first.observation);
+  await refusedWithoutQuestion(f,'click',{...regularStep(first),observation:view.observation});
+});
+
+test('invalid wait labels and non-ordinary actions cannot start a wait',async t=>{
+  for(const waitFor of [null,42,'',' ',' 预览','预览 ','预\n览','预\u202E览','名'.repeat(161)]){
+    const f=fixture(t,{ordinary:true});
+    await f.setup();
+    await refusedWithoutQuestion(f,'read',{app:f.app.name,waitFor});
+  }
+  for(const action of ['windows','read','fill','click','screenshot','click_preview']){
+    const f=fixture(t,{ordinary:!['read','click_preview'].includes(action)});
+    await f.setup();
+    let args={app:f.app.name};
+    if(action!=='windows'&&action!=='read'){
+      const first=await f.read();
+      args=action==='fill'||action==='click'?regularStep(first,action):{observation:first.observation};
+    }
+    await refusedWithoutQuestion(f,action,{...args,waitFor:'预览'});
+  }
+});
+
+for(const action of ['fill','click'])test('a read wait cannot retry an uncertain '+action,async t=>{
+  let polls=0;
+  const method=action==='fill'?'setValue':'invoke';
+  const f=fixture(t,{ordinary:true,waitForPoll:async()=>{polls++;},before:name=>{
+    if(name===method)throw Error('unconfirmed native dispatch');
+  }});
+  await f.setup();
+  const first=await f.read({waitFor:action==='fill'?'名称':'预览'});
+  const before=polls;
+  await assert.rejects(f.approved('input',action,regularStep(first,action)),/请手动核对/);
+  assert.equal(f.calls.filter(name=>name===method).length,1);
+  assert.equal(polls,before);
   assert.equal(f.service.permits(f.exec.agent),false);
 });
