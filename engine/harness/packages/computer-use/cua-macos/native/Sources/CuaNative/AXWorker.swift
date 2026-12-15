@@ -641,8 +641,11 @@ actor AXWorker {
         case "invoke": change = .perform(selected, action: "AXPress")
         default: throw OpenNovaTarget.changed
         }
-        let current = try NativePlatform.ownedWindow(identity.pid, window)
-        guard current.isOnScreen, current.title == observed.title, current.bounds == observed.bounds,
+        // ownedWindow uses the all-layer list, which has no Space membership.
+        let current = try NativePlatform.requireOwnedWindow(identity.pid,
+            NativePlatform.applicationWindows(identity.pid).first { $0.windowID == window })
+        guard current.isOnScreen, observed.isOnScreen, current.onCurrentSpace == true, observed.onCurrentSpace == true,
+              current.title == observed.title, current.bounds == observed.bounds,
               try validateIdentity(handle) == identity else { throw OpenNovaTarget.changed }
         try NativePlatform.requireUnlocked(observeSession())
         try cancellation.check()

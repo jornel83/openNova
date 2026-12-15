@@ -17,7 +17,7 @@ export const computerTool={
 
 const clean=value=>cleanText(value)&&value.length<=256;
 const visible=w=>w.isOnScreen===true&&w.onCurrentSpace!==false&&clean(w.windowId);
-const geometry=w=>JSON.stringify([w.windowId,w.title,w.bounds?.x,w.bounds?.y,w.bounds?.width,w.bounds?.height]);
+const geometry=w=>JSON.stringify([w.windowId,w.title,w.onCurrentSpace,w.bounds?.x,w.bounds?.y,w.bounds?.width,w.bounds?.height]);
 const identity=a=>JSON.stringify([a.appHandle,a.name,a.pid,a.bundleId,a.authorization?.id,a.authorization?.executablePath]);
 function blocked(error){throw Error(error);}
 function validate(args){

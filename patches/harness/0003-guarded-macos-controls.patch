@@ -97,7 +97,7 @@ index d354947c6d..eb7c6053ab 100644
      }
  }
 diff --git a/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXWorker.swift b/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXWorker.swift
-index 369139f75c..f1a5580de5 100644
+index 369139f75c..3bb63410a3 100644
 --- a/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXWorker.swift
 +++ b/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXWorker.swift
 @@ -19,6 +19,9 @@ struct NativeSnapshot {
@@ -165,7 +165,7 @@ index 369139f75c..f1a5580de5 100644
          for observed in observedWindows where window == nil || observed.windowID == window {
              observedWindowBounds[handle, default: [:]][observed.windowID] = observed.bounds
          }
-@@ -605,10 +612,45 @@ actor AXWorker {
+@@ -605,10 +612,48 @@ actor AXWorker {
              "focusedWindowId": projection.focusedWindowID.map { .string(String($0)) } ?? .null,
              "snapshotId": .string(id), "tree": .string(projection.tree), "elements": .array(projection.elements),
              "windows": .array(observedWindows.map(\.json)), "truncated": .bool(projection.truncated)]
@@ -198,8 +198,11 @@ index 369139f75c..f1a5580de5 100644
 +        case "invoke": change = .perform(selected, action: "AXPress")
 +        default: throw OpenNovaTarget.changed
 +        }
-+        let current = try NativePlatform.ownedWindow(identity.pid, window)
-+        guard current.isOnScreen, current.title == observed.title, current.bounds == observed.bounds,
++        // ownedWindow uses the all-layer list, which has no Space membership.
++        let current = try NativePlatform.requireOwnedWindow(identity.pid,
++            NativePlatform.applicationWindows(identity.pid).first { $0.windowID == window })
++        guard current.isOnScreen, observed.isOnScreen, current.onCurrentSpace == true, observed.onCurrentSpace == true,
++              current.title == observed.title, current.bounds == observed.bounds,
 +              try validateIdentity(handle) == identity else { throw OpenNovaTarget.changed }
 +        try NativePlatform.requireUnlocked(observeSession())
 +        try cancellation.check()
@@ -211,7 +214,7 @@ index 369139f75c..f1a5580de5 100644
      // Each case makes every check that can fail before input is posted, and returns the step that posts it.
      private func resolveInput(_ method: String, handle: String, identity: ProcessIdentity, deadline: ContinuousClock.Instant,
                                params: RequestParameters, catalog: ApplicationCatalogSnapshot,
-@@ -617,6 +659,11 @@ actor AXWorker {
+@@ -617,6 +662,11 @@ actor AXWorker {
          func changing(_ change: AXAccess.ElementChange) -> () async throws -> DriverOutcome {
              { try self.ax().apply(change); return .result(Self.actionResult) }
          }

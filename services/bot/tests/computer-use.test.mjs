@@ -46,8 +46,8 @@ function fixture(t,opts={}){
       assert.equal(params.windowId,'42');
       if(name==='getState'){
         assert.equal(params.opennova,true);
-        return {appHandle:'handle',windowId:'42',snapshotId:'snapshot'+(++snapshot),...state,
-          elements:structuredClone([input,button,...extra]),windows:[structuredClone(window)],tree:'Preview '+preview};
+        return {appHandle:'handle',windowId:'42',snapshotId:'snapshot'+(++snapshot),
+          elements:structuredClone([input,button,...extra]),windows:[structuredClone(window)],tree:'Preview '+preview,...state};
       }
       if(name==='screenshot')return {mediaType:'image/png',data};
       assert.ok(['setValue','invoke'].includes(name));
@@ -354,6 +354,7 @@ for(const [name,mutate,action='click'] of [
   ['window changed',f=>f.window.title='Different'],
   ['window moved',f=>f.window.bounds.x++],
   ['inactive desktop',f=>f.window.onCurrentSpace=false],
+  ['unknown desktop on re-observation',f=>f.state.windows=[{...f.window,onCurrentSpace:null}]],
   ['identity replaced at same index',f=>f.button.guardId='second-object'],
   ['different title',f=>f.button.title='New label'],
   ['changed bounds',f=>f.button.bounds[0]++],

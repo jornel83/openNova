@@ -25,7 +25,7 @@
         },
         {
           "path": "patches/harness/0003-guarded-macos-controls.patch",
-          "sha256": "52cc5eab9dc606760dc1cbe4573c472c86834399a1f4bf705b74bc5b973b401a",
+          "sha256": "9b08d7d626a669fb889a145aca471f9e11049e5b52123f31e8a34d6ea100b928",
           "description": "Bind opt-in macOS UI actions to fresh native window controls and omit protected AX fields"
         }
       ]
