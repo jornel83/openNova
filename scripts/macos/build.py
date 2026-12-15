@@ -465,7 +465,7 @@ def assemble(candidate=False):
          ROOT / 'packaging/macos/Launcher.swift', ROOT / 'packaging/macos/ProductWindows.swift', '-o', executable])
     info = plistlib.loads((ROOT / 'packaging/macos/Info.plist').read_bytes())
     if candidate:
-        info.update(CFBundleIdentifier='local.opennova.workbench-candidate', CFBundleVersion='33', OpenNovaNativeWindows=True,
+        info.update(CFBundleIdentifier='local.opennova.workbench-candidate', CFBundleVersion='34', OpenNovaNativeWindows=True,
                     NSAppTransportSecurity={'NSAllowsLocalNetworking': True})
     (APP / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
     run(['/usr/bin/swift', ROOT / 'packaging/macos/make-icon.swift', RESOURCES / 'OpenNova.icns'])

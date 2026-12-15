@@ -25,7 +25,9 @@ Run `python3.11 scripts/macos/build.py --candidate` with the same build prerequi
 
 The candidate opens two AppKit windows containing the workbench and chat in WebKit. Its bundle identifier is `local.opennova.workbench-candidate`. The Bot, workspace, account and logs live under `~/Library/Application Support/OpenNova Workbench Candidate/`, with local ports 19760 and 19761. The app starts in text mode. Use **OpenNova → 设置与诊断… → 登录 ChatGPT** for the first account authorization. **窗口 → 显示工作台** and **窗口 → 显示对话** bring either window back.
 
-### Computer Use in candidate 33
+### Computer Use in candidate 34
+
+The OpenNova host requests a guarded macOS accessibility snapshot. The helper retains native references only for that client. Each ordinary application action requires a new confirmation. The helper checks the process, window, original control, role, state and geometry again before setting a text value or performing AXPress. The embedded helper changes the build identity from candidate 33. Use the Finder shortcut in the Computer Use panel to locate the running copy if macOS needs new permission.
 
 The candidate assembly builds the arm64 Harness helper, its capture companion and a separate local practice app. To prepare just these components for a source checkout, use the following commands from the repository root with Node 24 and a Swift 6 compiler available.
 
