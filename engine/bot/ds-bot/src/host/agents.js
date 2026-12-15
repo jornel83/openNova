@@ -21,8 +21,8 @@ export function install(rt) {
 
   // A DSH Agent Session must not offer the team tools: its agent sees only the
   // global dsh surface minus this plugin's registrations. A Session whose deny
-  // has not landed yet (schemas not up, restrict hook missing, a transient
-  // throw) stays on the retry list until it sticks or the Session leaves.
+  // has not landed yet (restrict hook missing or a transient error) stays on the
+  // retry list until it sticks or the Session leaves.
   const restricted = new WeakSet()
   const RETRY_MS = 5_000
   const pendingRestrict = new Set()
@@ -48,17 +48,13 @@ export function install(rt) {
       pendingRestrict.delete(agent)
       return
     }
-    // Unknown names make restrict() throw, so only deny what this profile serves.
-    const known = new Set(ctx.tools.schemas(agent).map(schema => schema.name))
-    const deny = TEAM_TOOLS.filter(name => known.has(name))
-    // An empty list can mean the schemas are not up yet, and a missing restrict
-    // hook means the Agent is still being put together; both retry.
-    if (deny.length === 0 || typeof agent.ctx?.tools?.restrict !== 'function') {
+    // DSH 0.3 accepts a deny mask before a preset loads its tools.
+    if (typeof agent.ctx?.tools?.restrict !== 'function') {
       scheduleRetry(agent)
       return
     }
     try {
-      agent.ctx.tools.restrict({ deny })
+      agent.ctx.tools.restrict({ deny: TEAM_TOOLS })
       restricted.add(agent)
       pendingRestrict.delete(agent)
     } catch (error) {
@@ -68,7 +64,7 @@ export function install(rt) {
   }
   // Fires when a root Session resolves its agent, including sessions saved earlier.
   ctx.on('agent/created', ({ agent }) => {
-    void rt.load()
+    return rt.load()
       .then(() => restrictTeamTools(agent))
       .catch(error => rt.warn('ds-bot: tool restrict on agent/created failed: %s', error))
   })

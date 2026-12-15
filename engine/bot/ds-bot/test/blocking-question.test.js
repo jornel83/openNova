@@ -25,7 +25,7 @@ const team = () => ({
 
 // dsh keeps one Agent per Session and fires agent/created, waiting for its listeners,
 // the first time a Session resolves one. restrict() calls are recorded per Session.
-async function setup({ served = ['read', 'ask_user', QUESTION] } = {}) {
+async function setup() {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-blocking-question-'))
   writeFileSync(join(home, 'state.json'), JSON.stringify(team()))
   const ctx = fakeContext()
@@ -49,7 +49,6 @@ async function setup({ served = ['read', 'ask_user', QUESTION] } = {}) {
     await created(agent)
     return agent
   }
-  ctx.tools.schemas = () => served.map(name => ({ name }))
   Object.assign(ctx, {
     llm: {
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
@@ -111,11 +110,11 @@ test('ds-bot resolving a Bot\'s Agent again does not hide the tool twice', async
   assert.equal(hiddenIn('writer').length, 1)
 })
 
-test('a profile without the tool gets no mask, which restrict() would refuse', async (t) => {
-  const { agentFor, hidden, guard, stop } = await setup({ served: ['read', 'ask_user'] })
+test('the deny mask is installed before the profile offers the blocking tool', async (t) => {
+  const { agentFor, hiddenIn, guard, stop } = await setup()
   t.after(stop)
   await agentFor('writer')
-  assert.deepEqual(hidden, [])
+  assert.deepEqual(hiddenIn('writer'), [['writer', [QUESTION]]])
   // The guard still holds should a later profile serve it.
   assert.match(guard(QUESTION, 'writer'), /Bots cannot use ask_user_question/)
 })

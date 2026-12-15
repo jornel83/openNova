@@ -22,7 +22,6 @@ function start(team, { config = {} } = {}) {
   const restricted = []
   const renamed = []
   let sessions = 0
-  ctx.tools.schemas = () => [...TEAM_TOOLS, 'read', 'write'].map(name => ({ name }))
   Object.assign(ctx, {
     workspaceRegistry: {
       get: id => workspaces.get(id),
@@ -254,7 +253,8 @@ test('team tools are restricted on DSH Agent Sessions but not on Bot Sessions', 
     },
   })
   await flush()
-  assert.equal(restricted.length, 0)
+  // The Bot masks only the blocking question, even before a preset serves it.
+  assert.deepEqual(restricted.splice(0), [{ sessionId: 'm1', filter: { deny: ['ask_user_question'] } }])
   // Creating the agent records the session, then restrict fires on its own agent.
   const agent = (await call('add-agent')).value
   assert.equal(restricted.length, 1)

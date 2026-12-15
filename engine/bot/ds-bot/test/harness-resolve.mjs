@@ -36,12 +36,15 @@ process.env.DSH_HARNESS = harness
 // A checkout links the packages into its base bundle; an npm install has them at its root.
 const base = resolve(harness, 'packages/bundle/base/package.json')
 const anchor = pathToFileURL(existsSync(base) ? base : resolve(harness, 'package.json')).href
+// The session mention API now belongs to the Web bundle.
+const web = resolve(harness, 'packages/bundle/web-app/package.json')
+const webAnchor = existsSync(web) ? pathToFileURL(web).href : anchor
 const pluginUrl = `${pathToFileURL(plugin).href}/`
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier.startsWith('@deepseek-ai/') && context.parentURL?.startsWith(pluginUrl)) {
-      return nextResolve(specifier, { ...context, parentURL: anchor })
+      return nextResolve(specifier, { ...context, parentURL: specifier === '@deepseek-ai/dsh-session-reference' ? webAnchor : anchor })
     }
     return nextResolve(specifier, context)
   },
