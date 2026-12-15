@@ -450,7 +450,8 @@ test('lost post-action AX state never results in an automatic retry or a success
 const reads=f=>f.calls.filter(name=>name==='getState').length;
 
 for(const loaded of [true,false])test('Chrome toolbar alone cannot make a cold read ready, loaded='+loaded,async t=>{
-  const f=fixture(t,{ordinary:true,before:name=>{
+  const delays=[];
+  const f=fixture(t,{ordinary:true,waitForPoll:async ms=>{delays.push(ms);},before:name=>{
     if(loaded&&name==='getState'&&reads(f)===3){
       f.extra.push({role:'AXWebArea',actions:['AXShowMenu']},{...f.input,guardId:'page',elementId:'12',title:'正文'});
     }
@@ -461,11 +462,62 @@ for(const loaded of [true,false])test('Chrome toolbar alone cannot make a cold r
   const view=await f.read();
   assert.equal(view.wait.status,loaded?'ready':'timeout');
   assert.equal(view.canInput,loaded);
+  assert.equal(view.wait.pageWaits,2);
+  assert.deepEqual(delays.slice(0,2),[2400,2400]);
+  assert.equal(f.calls.filter(name=>name==='connect').length,1);
   if(loaded){
     assert.equal(view.wait.attempts,4);
     assert(view.targets.some(target=>target.label==='正文'));
-  }else assert.deepEqual(view.targets,[]);
+  }else{
+    assert.equal(view.wait.reason,'chrome_page_pending');
+    assert.equal(reads(f),3);
+    assert.equal(delays.length,2);
+    assert.deepEqual(view.targets,[]);
+  }
   assert.deepEqual(f.mutations,[]);
+});
+
+test('Chrome for Testing needs a quiet interval before two stable reads of the requested page control',async t=>{
+  let now=0,lastRead=0,loaded=false;
+  const times=[];
+  t.mock.method(performance,'now',()=>now);
+  const f=fixture(t,{ordinary:true,waitForPoll:async ms=>{now+=ms;f.advance(ms);},before:name=>{
+    if(name!=='getState')return;
+    // Every early observation restarts the browser's two-second loading interval.
+    if(!loaded&&now-lastRead>=2000){
+      loaded=true;
+      f.extra.push({role:'AXWebArea'},{...f.input,guardId:'page-field',elementId:'12',title:'正文'});
+    }
+    times.push(now);
+    lastRead=now;
+  }});
+  f.app.bundleId='com.google.Chrome.for.testing';
+  f.input.title='地址和搜索栏';
+  await f.setup();
+  const view=await f.read({waitFor:'正文'});
+  assert.equal(view.wait.status,'ready');
+  assert.equal(view.wait.pageWaits,1);
+  assert.equal(view.wait.attempts,3);
+  assert.deepEqual(times.slice(0,2),[0,2400]);
+  assert.ok(times[2]>times[1]&&times[2]-times[1]<2000);
+  assert.deepEqual(view.targets.map(t=>t.label),['正文']);
+  assert.equal(f.calls.filter(name=>name==='connect').length,1);
+  assert.deepEqual(f.mutations,[]);
+});
+
+for(const chrome of [true,false])test('ordinary stabilization skips the cold delay for '+(chrome?'loaded Chrome':'another app'),async t=>{
+  const delays=[];
+  const f=fixture(t,{ordinary:true,waitForPoll:async ms=>{delays.push(ms);}});
+  if(chrome){
+    f.app.bundleId='com.google.Chrome';
+    f.state.tree='  - AXWebArea "Local page"';
+  }
+  await f.setup();
+  const view=await f.read();
+  assert.equal(view.wait.status,'ready');
+  assert.equal(view.wait.pageWaits,undefined);
+  assert.equal(delays.length,1);
+  assert.ok(delays[0]<2000);
 });
 
 test('Chrome also exposes non-addressable web areas as unnumbered roles, not as control labels',async t=>{
@@ -477,6 +529,39 @@ test('Chrome also exposes non-addressable web areas as unnumbered roles, not as 
   const view=await f.read();
   assert.equal(view.wait.attempts,4);
   assert.equal(view.canInput,true);
+});
+
+test('Chrome cannot reuse a window or permission that changed during the quiet interval',async t=>{
+  for(const change of [f=>f.window.bounds.x++,f=>f.caps.permissions.accessibility=false,f=>f.app.pid++]){
+    const f=fixture(t,{ordinary:true,waitForPoll:async ms=>{
+      assert.equal(ms,2400);
+      change(f);
+    }});
+    f.app.bundleId='org.chromium.Chromium';
+    await f.setup();
+    await assert.rejects(f.read(),/窗口发生变化|系统授权|应用身份/);
+    assert.equal(reads(f),1);
+    assert.deepEqual(f.mutations,[]);
+  }
+});
+
+test('the Chrome pause cannot reset a spent read budget or mask an incomplete snapshot',async t=>{
+  let now=0;
+  t.mock.method(performance,'now',()=>now);
+  const f=fixture(t,{ordinary:true,waitForPoll:async ms=>{now+=ms+2001;}});
+  f.app.bundleId='com.google.Chrome';
+  await f.setup();
+  await assert.rejects(f.read(),/超时/);
+  assert.equal(now,4401);
+  assert.equal(reads(f),1);
+  const partial=fixture(t,{ordinary:true});
+  partial.app.bundleId='com.google.Chrome';
+  partial.state.truncated=true;
+  await partial.setup();
+  const result=await partial.read();
+  assert.equal(result.wait.pageWaits,undefined);
+  assert.equal(result.canInput,false);
+  assert.deepEqual(result.targets,[]);
 });
 
 test('a delayed timer cannot issue a target after the read deadline',async t=>{
@@ -591,16 +676,18 @@ for(const [scenario,change] of [
   assert.deepEqual(f.mutations,[]);
 });
 
-test('stopping a read aborts the in-flight wait before any further native observation',async t=>{
+for(const cold of [false,true])test('stop aborts a pending '+(cold?'Chrome page wait':'control wait')+' before another observation',async t=>{
   const waiting=Promise.withResolvers();
-  const f=fixture(t,{ordinary:true,waitForPoll:(_ms,signal)=>new Promise((resolve,reject)=>{
-    waiting.resolve(signal);
+  const f=fixture(t,{ordinary:true,waitForPoll:(ms,signal)=>new Promise((resolve,reject)=>{
+    waiting.resolve({ms,signal});
     signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
   })});
+  if(cold)f.app.bundleId='com.google.Chrome';
   await f.setup();
   const pending=assert.rejects(f.read({waitFor:'预览'}));
-  const signal=await Promise.race([waiting.promise,pending.then(()=>null)]);
+  const {ms,signal}=await Promise.race([waiting.promise,pending.then(()=>({}))]);
   assert.ok(signal,'the read must poll before granting a target');
+  if(cold)assert.equal(ms,2400);
   assert.equal(signal.aborted,false);
   await f.control('stop');
   await pending;

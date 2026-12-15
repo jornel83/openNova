@@ -46,18 +46,23 @@ function describe(node,window){
   return {label,role,action,key,elementId,guardId,...(fill?{previousLength:[...value].length}:{})};
 }
 
-export function ordinaryTargets(app,window,state){
+export function inspectTargets(app,window,state){
   if(!regularApp(app)||window.onCurrentSpace!==true||!Array.isArray(state.elements)||
       state.truncated!==false||state.hasUnreadableElements||state.hasSecureElements||
-      (window.title!==''&&!cleanText(window.title))||sensitiveText(window.title)||commitment.test(normalized(window.title)))return [];
+      (window.title!==''&&!cleanText(window.title))||sensitiveText(window.title)||commitment.test(normalized(window.title)))return {candidates:[]};
   // Chrome initially exposes only the toolbar. A non-addressable web area
   // appears as an unnumbered role in the native tree, not in elements.
   if(/^(?:com\.google\.chrome(?:\.for\.testing)?|org\.chromium\.chromium)$/i.test(app.bundleId)&&
-      !state.elements.some(node=>node.role==='AXWebArea')&&!/(?:^|\n) *- AXWebArea(?:[ \n]|$)/.test(state.tree))return [];
+      !state.elements.some(node=>node.role==='AXWebArea')&&!/(?:^|\n) *- AXWebArea(?:[ \n]|$)/.test(state.tree))
+    return {candidates:[],pagePending:true};
   const candidates=state.elements.map(node=>describe(node,window)).filter(Boolean);
   const labels=candidates.map(t=>t.action+'|'+normalized(t.label).toLowerCase());
-  return candidates.filter((target,i)=>labels.indexOf(labels[i])===labels.lastIndexOf(labels[i])&&
-    state.elements.filter(n=>n.elementId===target.elementId||n.guardId===target.guardId).length===1);
+  return {candidates:candidates.filter((target,i)=>labels.indexOf(labels[i])===labels.lastIndexOf(labels[i])&&
+    state.elements.filter(n=>n.elementId===target.elementId||n.guardId===target.guardId).length===1)};
+}
+
+export function ordinaryTargets(app,window,state){
+  return inspectTargets(app,window,state).candidates;
 }
 
 export function issueTargets(candidates){

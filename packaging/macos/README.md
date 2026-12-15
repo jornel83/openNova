@@ -25,11 +25,13 @@ Run `python3.11 scripts/macos/build.py --candidate` with the same build prerequi
 
 The candidate opens two AppKit windows containing the workbench and chat in WebKit. Its bundle identifier is `local.opennova.workbench-candidate`. The Bot, workspace, account and logs live under `~/Library/Application Support/OpenNova Workbench Candidate/`, with local ports 19760 and 19761. The app starts in text mode. Use **OpenNova → 设置与诊断… → 登录 ChatGPT** for the first account authorization. **窗口 → 显示工作台** and **窗口 → 显示对话** bring either window back.
 
-### Computer Use in candidate 35
+### Computer Use in candidate 36
 
 The OpenNova host requests a guarded macOS accessibility snapshot. The helper retains native references only for that client. Each ordinary application action requires a new confirmation. The helper checks the process, window, original control, role, state and geometry again before setting a text value or performing AXPress. Candidate 34 changed the embedded helper's build identity from candidate 33. Use the Finder shortcut in the Computer Use panel to locate the running copy if macOS needs new permission.
 
 Build 35 adds a short wait to `read` for ordinary applications. By default, the host allows about two seconds for two consecutive observations to agree on the identities and key properties of the eligible controls. On a cold Chrome launch, the address bar can appear before page controls. An optional `waitFor` value specifies the exact accessibility label (1–160 characters). The host then waits up to about four seconds for a unique, stable match and issues only that control's `targetId`.
+
+Build 36 adds a 2.4-second pause when an approved read finds a complete Chrome or Chromium window tree without a web area. Chromium can [defer accessibility activation](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/browser/chrome_browser_application_mac.mm) while it receives repeated requests. The host pauses at most twice per read, keeps the same native connection and verifies the application and window again before continuing. The receipt records the number of pauses in `wait.pageWaits` when applicable. If the web area is still missing after both pauses, `wait.reason` is `chrome_page_pending` and no control IDs are issued.
 
 The receipt reports `wait.status` (`ready` or `timeout`) and `wait.attempts`. A timeout leaves a read-only observation with no actionable targets. Verify the window and label before starting another `read`. An unresponsive application can also cause the native request to time out and abort. The practice app, title-only observations and screenshots skip this wait. After approval, the helper rechecks the original target without waiting for a replacement or retrying a write or click. See the [Computer Use guide](../../docs/computer-use.md) for an example.
 

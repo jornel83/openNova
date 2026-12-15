@@ -153,9 +153,9 @@ export function createComputerUse({native,requests,project,session,models,now=Da
         return result;
       };
       const value=await performComputerAction({args,run:r,call,signal,isPractice:native.isPractice,
-        waitForPoll:(ms,scope)=>{
+        waitForPoll:(ms,scope,phase)=>{
           current(r);
-          const waiting='正在等待窗口控件加载并核对目标。';
+          const waiting=phase==='chrome'?'Chrome 暂时只显示浏览器外框，正在等待网页控件。':'正在等待窗口控件加载并核对目标。';
           if(notice!==waiting){notice=waiting;++revision;}
           return waitForPoll(ms,scope);
         },
@@ -169,7 +169,8 @@ export function createComputerUse({native,requests,project,session,models,now=Da
         }});
       current(r);
       notice=value.dispatched?(value.message||'已在练习应用中操作并重读窗口。'):r.image?'已获取本次窗口截图。':
-        args.action==='windows'?'已读取可见窗口标题。':value.wait?.status==='timeout'?
+        args.action==='windows'?'已读取可见窗口标题。':value.wait?.reason==='chrome_page_pending'?
+          'Chrome 仍未提供网页控件，本次只读。请核对网页是否已显示，再重新读取。':value.wait?.status==='timeout'?
           '未等到稳定且可操作的目标，本次只读。请核对窗口和控件名称。':'已读取窗口控件。';
       const text=JSON.stringify(value);
       r.receipts.set(exec.callId,digest(text));

@@ -1,6 +1,6 @@
 /** One application and one narrow native action per foreground tool call. */
 import {randomUUID} from 'node:crypto';
-import {cleanText,issueTargets,ordinaryTargets} from './computer-targets.mjs';
+import {cleanText,inspectTargets,issueTargets,ordinaryTargets} from './computer-targets.mjs';
 
 export const computerTool={
   name:'computer_use',
@@ -82,13 +82,18 @@ function publish(run,state,window,{dispatched=false,candidates,wait}={}){
     tree:state.tree.slice(0,12000),truncated:Boolean(state.truncated||state.tree.length>12000),...(wait?{wait}:{})};
 }
 
+// Chromium debounces AXEnhancedUserInterface requests for two seconds on macOS.
+// Give it an uninterrupted interval if it has exposed only the browser shell.
+const chromeQuietMs=2400;
+const maxPageWaits=2;
+
 // Only an approved read can poll. Each snapshot replaces the previous native
 // references. Issue grants just once, from the last of two matching snapshots.
 async function readControls({run,app,window,call,waitFor,signal,waitForPoll}){
   const budget=waitFor?4000:2000;
-  const deadline=performance.now()+budget;
-  const limit=AbortSignal.timeout(budget);
-  const scope=AbortSignal.any([signal,limit]);
+  let deadline=performance.now()+budget;
+  const timedScope=()=>AbortSignal.any([signal,AbortSignal.timeout(Math.max(1,Math.ceil(deadline-performance.now())))]);
+  let scope=timedScope();
   const checkDeadline=()=>{
     scope.throwIfAborted();
     if(performance.now()>=deadline)blocked('computer_wait_timeout');
@@ -97,7 +102,8 @@ async function readControls({run,app,window,call,waitFor,signal,waitForPoll}){
     checkDeadline();
     return call(method,params,scope);
   };
-  let previous,attempts=0;
+  let previous,attempts=0,pageWaits=0;
+  const receipt=status=>({status,attempts,...(pageWaits?{pageWaits}:{})});
   try{
     for(;;){
       if(attempts){
@@ -108,7 +114,23 @@ async function readControls({run,app,window,call,waitFor,signal,waitForPoll}){
       }
       const state=await observe(request,app,window);
       ++attempts;
-      let candidates=ordinaryTargets(app,window,state);
+      const observed=inspectTargets(app,window,state);
+      if(observed.pagePending){
+        checkDeadline();
+        if(pageWaits===maxPageWaits){
+          const wait={...receipt('timeout'),reason:'chrome_page_pending'};
+          return publish(run,state,window,{candidates:[],wait});
+        }
+        previous=undefined;
+        ++pageWaits;
+        // Extend only by the quiet interval, never reset the control budget.
+        // The next iteration revalidates this same connection, app and window.
+        deadline+=chromeQuietMs;
+        scope=timedScope();
+        await waitForPoll(chromeQuietMs,scope,'chrome');
+        continue;
+      }
+      let {candidates}=observed;
       if(waitFor){
         candidates=candidates.filter(t=>t.label===waitFor);
         if(candidates.length!==1)candidates=[];
@@ -117,19 +139,20 @@ async function readControls({run,app,window,call,waitFor,signal,waitForPoll}){
       // A busy event loop can defer the timeout callback past the deadline.
       checkDeadline();
       if(keys.length&&previous?.length===keys.length&&keys.every((key,i)=>key===previous[i])){
-        return publish(run,state,window,{candidates,wait:{status:'ready',attempts}});
+        return publish(run,state,window,{candidates,wait:receipt('ready')});
       }
       previous=keys;
-      const delay=Math.min(attempts*120,400);
+      const controlReads=attempts-pageWaits;
+      const delay=Math.min(controlReads*120,400);
       // Leave time for the next native round trip. Cap attempts separately
       // so a fast or mocked timer cannot cause an unbounded polling loop.
-      if(attempts>=(waitFor?12:7)||deadline-performance.now()<delay+100)
-        return publish(run,state,window,{candidates:[],wait:{status:'timeout',attempts}});
+      if(controlReads>=(waitFor?12:7)||deadline-performance.now()<delay+100)
+        return publish(run,state,window,{candidates:[],wait:receipt('timeout')});
       await waitForPoll(delay,scope);
     }
   }catch(error){
     // Never fall back to a stale tree if the helper stopped responding.
-    if(limit.aborted&&!signal.aborted)blocked('computer_wait_timeout');
+    if(scope.aborted&&!signal.aborted)blocked('computer_wait_timeout');
     throw error;
   }
 }
