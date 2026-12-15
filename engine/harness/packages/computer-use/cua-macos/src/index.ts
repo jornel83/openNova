@@ -119,3 +119,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   ctx.provide('cuaCompanionLauncher', companions)
   ctx.effect(() => () => companions.dispose(), 'cua-macos.companions')
 }
+
+/** Native transport for hosts that expose a restricted set of actions without the code evaluator. */
+export { createSharedNativeChannel, createPermissionParameters }
+export { nativeExecutablePath } from './native-build.ts'

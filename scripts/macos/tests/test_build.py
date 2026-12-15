@@ -2,6 +2,10 @@
 import importlib.util
 import json
 from pathlib import Path
+import plistlib
+import runpy
+import shutil
+import sys
 import tempfile
 import unittest
 
@@ -49,6 +53,71 @@ class SystemArtifactTests(unittest.TestCase):
         binary.symlink_to(actual)
         with self.assertRaisesRegex(RuntimeError, 'native lock binary missing/invalid'):
             builder.system_artifact(self.root)
+
+
+class ComputerUseTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.receipt = self.root / 'current.json'
+
+    def test_malformed_and_untrusted_generation(self):
+        with self.assertRaisesRegex(RuntimeError, 'receipt'):
+            builder.cua_application(self.root)
+        for record in ({'bundle': '../bad'}, {'bundle': 'a' * 64, 'path': 'alt'}, {'bundle': 2}):
+            self.receipt.write_text(json.dumps(record))
+            with self.assertRaisesRegex(RuntimeError, 'Invalid Computer Use generation'):
+                builder.cua_application(self.root)
+        key = 'a' * 64
+        self.receipt.write_text(json.dumps({'bundle': key}))
+        (self.root / key).symlink_to(self.root)
+        with self.assertRaisesRegex(RuntimeError, 'unsafe Computer Use application'):
+            builder.cua_application(self.root)
+
+    def test_generation_covers_contents_and_executable_bit(self):
+        app = self.root / 'DSH Computer Use.app'
+        app.mkdir()
+        (app / 'binary').write_bytes(b'fixture')
+        key = runpy.run_path(str(builder.ROOT / builder.CUA_NATIVE / 'build_app.py'))['bundle_digest'](app)
+        generation = self.root / key
+        generation.mkdir()
+        app = app.rename(generation / app.name)
+        self.receipt.write_text(json.dumps({'bundle': key}))
+        self.assertEqual(builder.cua_application(self.root), app)
+        (app / 'binary').chmod(0o755)
+        with self.assertRaisesRegex(RuntimeError, 'digest mismatch'):
+            builder.cua_application(self.root)
+        (app / 'binary').chmod(0o644)
+        (app / 'binary').write_bytes(b'changed')
+        with self.assertRaisesRegex(RuntimeError, 'digest mismatch'):
+            builder.cua_application(self.root)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and (builder.CUA_OUTPUT / builder.PRACTICE).is_dir(),
+                         'Run build.py --phase computer-use first on Apple Silicon.')
+    def test_real_nested_signatures_survive_parent_signing(self):
+        # A small, inert code-signing fixture. No component is launched.
+        outer = self.root / 'Parent.app'
+        resources = outer / 'Contents/Resources'
+        code = resources / 'app'
+        builder.stage_computer_use(code, outer)
+        native = code / builder.CUA_NATIVE / 'bin' / builder.CUA_PLATFORM
+        helper = builder.cua_application(native)
+        self.assertEqual({p.name for p in native.iterdir()}, {helper.parent.name, 'current.json'})
+        practice = outer / 'Contents/Helpers' / builder.PRACTICE
+        child = practice / 'Contents/MacOS/OpenNovaPractice'
+        executable = outer / 'Contents/MacOS/Fixture'
+        executable.parent.mkdir(parents=True)
+        shutil.copy2(child, executable)
+        (outer / 'Contents/Info.plist').write_bytes(plistlib.dumps(dict(
+            CFBundleExecutable='Fixture', CFBundlePackageType='APPL', CFBundleIdentifier='local.opennova.test')))
+        (resources / 'release.json').write_text(json.dumps({'computerUse': {
+            'helperBundle': helper.parent.name, 'practiceBundleId': builder.PRACTICE_ID, 'signing': 'ad-hoc'}}))
+        builder.run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none', outer])
+        builder.run(['/usr/bin/codesign', '--verify', '--strict', '--deep', outer])
+        self.assertEqual(builder.sha(child), builder.sha(builder.CUA_OUTPUT / builder.PRACTICE / 'Contents/MacOS/OpenNovaPractice'))
+        probe = runpy.run_path(str(builder.ROOT / 'scripts/macos/smoke.py'))['computer_use_probe']
+        self.assertFalse(probe(outer)['launched'])
 
 
 if __name__ == '__main__':

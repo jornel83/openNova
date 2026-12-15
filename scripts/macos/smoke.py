@@ -11,8 +11,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import queue
 import re
+import runpy
 import shutil
 import signal
 import socket
@@ -23,6 +25,19 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
+
+COMPUTER_USE_PROBE = r'''
+import assert from 'node:assert/strict';
+import {realpathSync} from 'node:fs';
+import {join,resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+const code=process.env.SMOKE_CODE;
+const {resolveNativeTransport}=await import(pathToFileURL(join(code,'services/bot/desktop/computer-native.mjs')));
+const {helperPath,layout}=await resolveNativeTransport(join(code,'engine/harness'),true);
+assert.equal(realpathSync(layout.executable),realpathSync(resolve(code,'../../Helpers/OpenNova Practice.app/Contents/MacOS/OpenNovaPractice')));
+assert.equal(realpathSync(helperPath),realpathSync(process.env.SMOKE_EXPECTED_HELPER));
+console.log(JSON.stringify({providerResolved:true}));
+'''
 
 PYTHON_PROBE = r'''
 import json, os, sys, urllib.request
@@ -140,6 +155,21 @@ def tree_snapshot(root):
             result[str(path.relative_to(root))] = (stat.st_mode, stat.st_size, stat.st_mtime_ns,
                                                   os.readlink(path) if path.is_symlink() else None)
     return result
+
+
+def computer_use_probe(bundle):
+    """Verify installed lookup and signatures without launching GUI applications or checking TCC."""
+    build = runpy.run_path(str(ROOT / 'scripts/macos/build.py'))
+    resources = bundle / 'Contents/Resources'
+    release = json.loads((resources / 'release.json').read_text())
+    helper, practice = build['verify_computer_use'](
+        resources / 'app' / build['CUA_NATIVE'] / 'bin' / build['CUA_PLATFORM'],
+        bundle / 'Contents/Helpers' / build['PRACTICE'])
+    if release['computerUse']['helperBundle'] != helper.parent.name or \
+            release['computerUse']['practiceBundleId'] != build['PRACTICE_ID']:
+        raise RuntimeError('Computer Use release metadata mismatch')
+    return {'helper': str(helper.relative_to(bundle)), 'practice': str(practice.relative_to(bundle)),
+            'signing': release['computerUse']['signing'], 'launched': False}
 
 
 def free_ports():
@@ -445,6 +475,15 @@ def main():
         if 'native' in selected or 'controller' in selected:
             check('harness-native-session-lock', lambda: json.loads(execute(
                 [binary / 'node', ROOT / 'scripts/macos/probe-system-lock.mjs', '--code', code], env, work, 30)))
+            info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
+            if info.get('OpenNovaNativeWindows') and int(info['CFBundleVersion']) >= 33:
+                def computer_use():
+                    result = computer_use_probe(bundle)
+                    expected = bundle / result['helper'] / 'Contents/MacOS/dsh-cua-native'
+                    probe_env = {**env, 'SMOKE_EXPECTED_HELPER': str(expected)}
+                    resolved = execute([binary / 'node', '--input-type=module', '-e', COMPUTER_USE_PROBE], probe_env, work, 30)
+                    return {**result, **json.loads(resolved)}
+                check('signed-computer-use-and-practice', computer_use)
         if 'python' in selected:
             check('bundled-python-and-local-vad', python_probe)
         if 'media' in selected:

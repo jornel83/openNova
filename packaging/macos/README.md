@@ -24,3 +24,18 @@ Use the included Chinese installation guide for first launch, Chrome extension p
 Run `python3.11 scripts/macos/build.py --candidate` with the same build prerequisites. The signed app is written to `output/macos/workbench-candidate/stage/OpenNova.app`. To use it alongside the installed edition, place it in a different folder, such as `~/Applications/OpenNova 候选版/`, and double-click it in Finder.
 
 The candidate opens two AppKit windows containing the workbench and chat in WebKit. Its bundle identifier is `local.opennova.workbench-candidate`. The Bot, workspace, account and logs live under `~/Library/Application Support/OpenNova Workbench Candidate/`, with local ports 19760 and 19761. The app starts in text mode. Use **OpenNova → 设置与诊断… → 登录 ChatGPT** for the first account authorization. **窗口 → 显示工作台** and **窗口 → 显示对话** bring either window back.
+
+### Computer Use in candidate 33
+
+The candidate assembly builds the arm64 Harness helper, its capture companion and a separate local practice app. To prepare just these components for a source checkout, use the following commands from the repository root with Node 24 and a Swift 6 compiler available.
+
+```sh
+python3.11 -B scripts/macos/build.py --phase computer-use
+python3.11 -B -m unittest discover -s scripts/macos/tests -v
+```
+
+Development uses `output/macos/computer-use/darwin-arm64/current.json` and `output/macos/computer-use/OpenNova Practice.app`. A candidate carries only the selected generation under `Contents/Resources/app/engine/harness/packages/computer-use/cua-macos/native/bin/darwin-arm64/`. The helper executable is `<bundle>/DSH Computer Use.app/Contents/MacOS/dsh-cua-native`, where `<bundle>` is the content digest from `current.json`. The builder checks the digest, architecture, executable bits and nested signatures before and after signing OpenNova. The native smoke check resolves the installed path through the packaged provider without launching either application.
+
+`Contents/Helpers/OpenNova Practice.app` has bundle identifier `local.opennova.computer-practice`. Its single window exposes `practice.window`, a 64-character field `practice.input`, the local preview button `practice.preview` and the result label `practice.result`. The preview stays in memory until the window closes.
+
+This is a local development build. Swift 6 language mode rejects upstream actor-isolation code on the tested Xcode 16 and Command Line Tools 6.2.4 installations. The candidate uses Swift 5 language mode with warnings visible. The upstream publisher signs both native components ad hoc. macOS may ask for permission again after a code change. The helper manages its own standalone copy when launched from an outer bundle. Desktop authorization, actual AX input and capture require separate interactive testing. No Developer ID or notarization is included.

@@ -1,0 +1,12 @@
+diff --git a/engine/harness/packages/computer-use/cua-macos/src/index.ts b/engine/harness/packages/computer-use/cua-macos/src/index.ts
+index 787b65de0e..2656e1e11f 100644
+--- a/engine/harness/packages/computer-use/cua-macos/src/index.ts
++++ b/engine/harness/packages/computer-use/cua-macos/src/index.ts
+@@ -119,3 +119,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
+   ctx.provide('cuaCompanionLauncher', companions)
+   ctx.effect(() => () => companions.dispose(), 'cua-macos.companions')
+ }
++
++/** Native transport for hosts that expose a restricted set of actions without the code evaluator. */
++export { createSharedNativeChannel, createPermissionParameters }
++export { nativeExecutablePath } from './native-build.ts'

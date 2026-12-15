@@ -17,6 +17,11 @@
           "path": "patches/harness/0001-verified-file-links.patch",
           "sha256": "fb6f04490f3c12f5e3034d8d0c117a9ac678b4272dd11971c579d1e5499a4477",
           "description": "Let the Markdown owner restrict file links to verified delivery actions"
+        },
+        {
+          "path": "patches/harness/0002-native-computer-transport.patch",
+          "sha256": "82937454ee169be050463739c9de6d12d407c99b553d98aa8b461965d46abd57",
+          "description": "Expose the built macOS channel, helper resolver and permission guide to the scoped OpenNova host"
         }
       ]
     },
