@@ -1,7 +1,7 @@
 /**
- * Safe HTTP(S) retrieval for `ctx.web`: validates and pins public IP destinations, follows
- * only same-origin redirects, enforces time and size limits, classifies and decodes text,
- * and leaves presentation to `@deepseek-ai/dsh-tool-web`. Requests carry no browser cookies
+ * Bounded HTTP(S) retrieval for `ctx.web`: validates URLs, follows only same-origin redirects,
+ * enforces time and size limits, classifies and decodes text, and leaves presentation to
+ * `@deepseek-ai/dsh-tool-web`. Requests carry no browser cookies
  * or ambient credentials.
  * @module @deepseek-ai/dsh-web-fetch-http/provider
  */
@@ -10,10 +10,8 @@ import { WebError } from '@deepseek-ai/dsh-web'
 import type { WebFetchBody, WebFetchProvider, WebFetchRequest, WebFetchResult } from '@deepseek-ai/dsh-web'
 import { deadline, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import type { Response } from 'undici'
-import { proxyRouteFor } from '@deepseek-ai/dsh-http-proxy'
-import { isNonPublicIpLiteral, publicHttpNetwork } from './network.ts'
-import type { PublicAddress } from './network.ts'
-import { classifyContentType, decoderForCharset, isSameOrigin, parseCharset, validateFetchUrl, responseEncoding, publicHeaders } from './policy.ts'
+import { classifyTransportFailure } from './transport-failure.ts'
+import { classifyContentType, decoderForCharset, isSameOrigin, parseCharset, validateFetchUrl } from './policy.ts'
 
 /** Resolved provider limits (the plugin's schemastery Config supplies defaults). */
 export interface HttpFetchLimits {
@@ -29,175 +27,132 @@ export interface HttpFetchLimits {
   userAgent: string
 }
 
-/** Explicit anonymous request options; script responses remain inert text. */
-export interface HttpFetchOptions {
-  /** Non-credential request headers accepted by publicHeaders. */
-  headers?: Record<string, string>
-  /** Explicit TextDecoder charset override. */
-  encoding?: string
-  /** Accept application/javascript as inert text. */
-  allowScriptText?: boolean
-}
-
-/** Decoded response with diagnostics for downstream extraction. */
-export interface HttpFetchResponse extends WebFetchResult {
-  /** Original response Content-Type when present. */
-  contentType?: string
-  /** Effective decoder encoding. */
-  encoding: string
-  /** Replacement characters in the decoded response. */
-  replacementCount: number
-}
-
-/** Resolve one hostname to an already policy-validated address set. */
-export type HttpFetchResolver = (hostname: string, signal: AbortSignal) => Promise<PublicAddress[]>
-
 /** Stable id this provider registers under. */
 export const LOCAL_FETCH_PROVIDER_ID = 'http'
 
-/** The anonymous public HTTP(S) fetch provider. */
+/** The anonymous HTTP(S) fetch provider. */
 export class HttpFetchProvider implements WebFetchProvider {
   readonly id = LOCAL_FETCH_PROVIDER_ID
+  /** Picker description: what this provider suits and what it costs or cannot do. */
+  readonly description: NonNullable<WebFetchProvider['description']> = {
+    en: 'Free, and can reach intranet and local addresses. Does not support pages that need JavaScript or sign-in, or PDFs.',
+    zh: '免费，可访问内网和本机。不支持需要 JavaScript 或登录的页面，也不支持 PDF。',
+    ja: '無料で、イントラネットやローカルのアドレスにもアクセスできます。JavaScript やログインが必要なページ、PDF には対応しません。',
+    es: 'Gratis y puede acceder a direcciones de la intranet y locales. No admite páginas que requieran JavaScript o inicio de sesión, ni PDF.',
+    fr: 'Gratuit, et accède aux adresses intranet et locales. Ne prend pas en charge les pages nécessitant JavaScript ou une connexion, ni les PDF.',
+    de: 'Kostenlos und erreicht auch Intranet- und lokale Adressen. Keine Seiten, die JavaScript oder eine Anmeldung erfordern, und keine PDFs.',
+    ru: 'Бесплатно, доступны адреса интрасети и локальные адреса. Не поддерживает страницы, требующие JavaScript или входа, а также PDF.',
+    pt: 'Gratuito e acessa endereços da intranet e locais. Não oferece suporte a páginas que exigem JavaScript ou login, nem a PDFs.',
+  }
 
-  /**
-   * @param limits - resolved transport and response limits.
-   * @param resolveAddresses - resolver that rejects non-public destinations before returning.
-   */
-  constructor(
-    private readonly limits: HttpFetchLimits,
-    private readonly resolveAddresses: HttpFetchResolver = publicHttpNetwork.resolve,
-  ) {}
+  /** @param limits - resolved transport and response limits. */
+  constructor(private readonly limits: HttpFetchLimits) {}
 
-  /** No credentials to check — an anonymous public fetcher is always usable. */
+  /** No credentials to check — an anonymous fetcher is always usable. */
   available(): boolean {
     return true
   }
 
   async fetch(request: WebFetchRequest, signal?: AbortSignal): Promise<WebFetchResult> {
-    return this.fetchWithOptions(request, {}, signal)
-  }
-
-  /**
-   * Retrieve an anonymous response with explicit decoding and header options.
-   * @param request - public HTTP URL.
-   * @param options - non-credential headers and decoding choices.
-   * @param signal - caller cancellation.
-   * @returns bounded decoded response and transport diagnostics.
-   */
-  async fetchWithOptions(request: WebFetchRequest, options: HttpFetchOptions, signal?: AbortSignal): Promise<HttpFetchResponse> {
-    publicHeaders(options.headers)
-    if (options.encoding !== undefined) decoderForCharset(options.encoding)
     if (signal?.aborted) throw new WebError('web fetch aborted', 'WEB_ABORTED')
 
     // One signal stops both the request and body read. The deadline's TimeoutReason later
     // distinguishes this provider's timeout from caller or outer-deadline cancellation.
     using d = deadline(signal, this.limits.timeoutMs, 'WEB_FETCH_TIMEOUT')
-    return await this.followAndRead(request.url, d.signal, options)
+    return await this.followAndRead(request.url, d.signal)
   }
 
   /** Follow same-origin redirects up to the hop cap, then read the final response. */
-  private async followAndRead(initialUrl: string, signal: AbortSignal, options: HttpFetchOptions): Promise<HttpFetchResponse> {
+  private async followAndRead(initialUrl: string, signal: AbortSignal): Promise<WebFetchResult> {
     let currentUrl = validateFetchUrl(initialUrl)
     let redirectsFollowed = 0
 
     for (;;) {
-      const request = await this.requestOnce(currentUrl, signal, options)
-      const { response } = request
-      try {
-        if (isRedirectStatus(response.status)) {
-          // Enforce the redirect budget before resolving or validating the next hop.
-          if (redirectsFollowed >= this.limits.maxRedirects) {
-            await response.body?.cancel()
-            throw new WebError(`exceeded the maximum of ${this.limits.maxRedirects} redirects`, 'WEB_REDIRECT_BLOCKED')
-          }
-          const location = response.headers.get('location')
-          if (location === null) {
-            // A redirect status with no Location is not a usable resource. Cancel
-            // the (possibly streaming) body before throwing so no socket leaks.
-            await response.body?.cancel()
-            throw new WebError(`redirect response (HTTP ${response.status}) without a Location header`, 'WEB_PROVIDER_ERROR')
-          }
-          const target = resolveRedirect(location, currentUrl)
-          // Re-validate the target against the same transport hygiene a direct request gets: a
-          // redirect must not be a back door to a credentialed, non-http(s), or over-long URL
-          // that validateFetchUrl would reject.
-          let validatedTarget: URL
-          try {
-            validatedTarget = validateFetchUrl(target.toString())
-            if (!isSameOrigin(validatedTarget, currentUrl)) {
-              throw new WebError(
-                `cross-origin redirect to ${validatedTarget.origin} is not followed automatically; retry against that URL directly`,
-                'WEB_REDIRECT_BLOCKED',
-              )
-            }
-          } catch (error: unknown) {
-            await response.body?.cancel()
-            throw error
-          }
+      const response = await this.requestOnce(currentUrl, signal)
+      if (isRedirectStatus(response.status)) {
+        // Enforce the redirect budget before validating the next hop.
+        if (redirectsFollowed >= this.limits.maxRedirects) {
           await response.body?.cancel()
-          currentUrl = validatedTarget
-          redirectsFollowed++
-          continue
+          throw new WebError(`exceeded the maximum of ${this.limits.maxRedirects} redirects`, 'WEB_REDIRECT_BLOCKED')
         }
-
-        return await this.readBody(response, currentUrl, signal, options)
-      } finally {
-        await request.close()
+        const location = response.headers.get('location')
+        if (location === null) {
+          // A redirect status with no Location is not a usable resource. Cancel
+          // the (possibly streaming) body before throwing so no socket leaks.
+          await response.body?.cancel()
+          throw new WebError(`redirect response (HTTP ${response.status}) without a Location header`, 'WEB_PROVIDER_ERROR')
+        }
+        const target = resolveRedirect(location, currentUrl)
+        // Re-validate the target against the same transport hygiene a direct request gets: a
+        // redirect must not be a back door to a credentialed, non-http(s), or over-long URL
+        // that validateFetchUrl would reject.
+        let validatedTarget: URL
+        try {
+          validatedTarget = validateFetchUrl(target.toString())
+          if (!isSameOrigin(validatedTarget, currentUrl)) {
+            throw new WebError(
+              `cross-origin redirect to ${validatedTarget.origin} is not followed automatically; retry against that URL directly`,
+              'WEB_REDIRECT_BLOCKED',
+            )
+          }
+        } catch (error: unknown) {
+          await response.body?.cancel()
+          throw error
+        }
+        await response.body?.cancel()
+        currentUrl = validatedTarget
+        redirectsFollowed++
+        continue
       }
+
+      return await this.readBody(response, currentUrl, signal)
     }
   }
 
-  private async requestOnce(url: URL, signal: AbortSignal, options: HttpFetchOptions) {
+  /** Send one GET through the process-wide dispatcher, which applies the installed proxy policy. */
+  private async requestOnce(url: URL, signal: AbortSignal): Promise<Response> {
     const headers = {
       'user-agent': this.limits.userAgent,
       'accept': 'text/html,application/xhtml+xml,text/*;q=0.9,application/json;q=0.8',
-      ...publicHeaders(options.headers),
     }
     try {
-      // A proxied hop skips public-address resolution and pinning: the proxy performs the origin's
-      // DNS, so there is no local address to validate, and pinning one would connect directly and
-      // bypass the proxy. A hop the policy bypasses — every loopback and every `NO_PROXY` entry —
-      // still takes the resolved-and-pinned path unchanged.
-      //
-      // One route decides both the branch and the dispatcher, so a mount or disposal between two
-      // reads cannot return a direct, unpinned agent for a URL this branch cleared as proxied.
-      //
-      // An IP literal the address checks would refuse never takes it. The proxy would resolve
-      // nothing — the address is already stated — so the shortcut would spend the checks for
-      // nothing and let a proxy on this machine reach the very service they keep out of reach.
-      const route = proxyRouteFor(url)
-      if (route.proxied && !isNonPublicIpLiteral(url.hostname)) {
-        return await publicHttpNetwork.requestVia(route.dispatcher, url, headers, signal)
-      }
-      const addresses = await this.resolveAddresses(url.hostname, signal)
-      return await publicHttpNetwork.request(url, addresses, headers, signal)
+      // Keep the Node-only transport out of browser-worker startup; a real request loads it here.
+      const { fetch } = await import('undici')
+      return await fetch(url, { method: 'GET', redirect: 'manual', headers, signal })
     } catch (error: unknown) {
-      if (error instanceof WebError) throw error
       throw translateAbortOrNetwork(error, signal)
     }
   }
 
   /** Read, byte-cap, classify, and decode the final response body. */
-  private async readBody(response: Response, finalUrl: URL, signal: AbortSignal, options: HttpFetchOptions): Promise<HttpFetchResponse> {
+  private async readBody(response: Response, finalUrl: URL, signal: AbortSignal): Promise<WebFetchResult> {
     const contentType = response.headers.get('content-type')
-    const success = response.status >= 200 && response.status < 300
-    const script = options.allowScriptText && /^application\/(?:x-)?(?:java|ecma)script(?:;|$)/i.test(contentType ?? '')
-    const kind = classifyContentType(contentType) ?? (script || !success ? 'text' : undefined)
+    const kind = classifyContentType(contentType)
     if (kind === undefined) {
       await response.body?.cancel()
       throw new WebError(`unsupported content type "${contentType ?? 'unknown'}"`, 'WEB_UNSUPPORTED_CONTENT_TYPE')
     }
 
-    // Reject unsupported declared encodings without consuming the stream.
+    // Reject unsupported declarations before reading, releasing the response stream.
+    let decoder: TextDecoder
     try {
-      if (success) decoderForCharset(options.encoding ?? parseCharset(contentType))
+      decoder = decoderForCharset(parseCharset(contentType))
     } catch (error: unknown) {
       await response.body?.cancel()
       throw error
     }
     const { bytes, truncatedByBytes } = await this.readCapped(response, signal)
-    const decoder = responseEncoding(bytes, kind, contentType, options.encoding, success)
-    const decoded = decoder.decode(bytes)
+    let decoded: string
+    try {
+      // Only a real byte-cap truncation permits an incomplete UTF-8 suffix.
+      decoded = decoder.decode(bytes, { stream: decoder.fatal && truncatedByBytes })
+    } catch (error: unknown) {
+      throw new WebError(
+        'response body is not valid UTF-8 for the malformed charset declaration',
+        'WEB_UNSUPPORTED_CONTENT_TYPE',
+        { cause: error },
+      )
+    }
     const truncatedByChars = decoded.length > this.limits.maxBodyChars
     const content = truncatedByChars ? decoded.slice(0, this.limits.maxBodyChars) : decoded
     const body: WebFetchBody = kind === 'html' ? { kind: 'html', content } : { kind: 'text', content }
@@ -205,9 +160,6 @@ export class HttpFetchProvider implements WebFetchProvider {
     return {
       url: finalUrl.toString(),
       statusCode: response.status,
-      ...(contentType === null ? {} : { contentType }),
-      encoding: decoder.encoding,
-      replacementCount: decoded.split('\uFFFD').length - 1,
       body,
       truncated: truncatedByBytes || truncatedByChars,
     }
@@ -298,11 +250,12 @@ function resolveRedirect(location: string, base: URL): URL {
  * recovering OUR reason means our timeout fired (`WEB_FETCH_TIMEOUT`); any other
  * abort — an upstream cancel, or a foreign/outer deadline's timeout under
  * nesting — is `WEB_ABORTED`; a throw with the signal NOT aborted is a
- * transport/network failure (`WEB_PROVIDER_ERROR`).
+ * transport failure, classified by {@link classifyTransportFailure}.
  */
 function translateAbortOrNetwork(error: unknown, signal: AbortSignal): WebError {
   const timeout = timeoutOf(signal, 'WEB_FETCH_TIMEOUT')
   if (timeout !== undefined) return new WebError('web fetch timed out', 'WEB_FETCH_TIMEOUT', { cause: timeout })
   if (signal.aborted) return new WebError('web fetch aborted', 'WEB_ABORTED', { cause: error })
-  return new WebError(`web fetch failed: ${String(error)}`, 'WEB_PROVIDER_ERROR', { cause: error })
+  const failure = classifyTransportFailure(error)
+  return new WebError(`web fetch failed: ${failure.message}`, failure.code, { cause: error })
 }

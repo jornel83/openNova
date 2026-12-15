@@ -12,9 +12,11 @@ Run `pnpm run gen-cli-help` to regenerate; run `pnpm run verify-cli-help` to che
 - [`dsh`](#dsh)
 - [`dsh plugin`](#dsh-plugin)
 - [`dsh acp`](#dsh-acp)
+- [`dsh cua-mcp`](#dsh-cua-mcp)
 - [`dsh headless`](#dsh-headless)
 - [`dsh sdk`](#dsh-sdk)
 - [`dsh sdk-minimal`](#dsh-sdk-minimal)
+- [`dsh sdk-preset`](#dsh-sdk-preset)
 - [`dsh web`](#dsh-web)
 
 <a id="dsh"></a>
@@ -36,8 +38,8 @@ Arguments:
 Options:
   -V, --version                  output the version number
   --profile <name>               the profile under $DSH_HOME/profiles to boot
-  --from-default-profile <name>  initialize a new custom profile from a shipped
-                                 profile template
+  --from-default-profile <name>  replace a custom profile with a fresh copy of a
+                                 shipped profile template
   --patch <path>                 extra patch-list overlay applied after the
                                  profile layer (repeatable)
   --dump-config                  print the composed profile tree and exit
@@ -49,7 +51,7 @@ Options:
 Examples:
   dsh web                                   boot the web profile (same as: dsh --profile web)
   dsh rescue --from-default-profile web
-                                            create rescue from the shipped web template, then boot it
+                                            recreate rescue from the shipped web template, then boot it
   dsh headless "run the tests"              answer one task, print the result, and exit
   dsh tui --patch ./extra.yml               boot a custom profile with one extra overlay
   dsh tui --resume <session>                arguments after the launcher flags reach the app
@@ -97,6 +99,26 @@ Example:
 
 ```
 
+<a id="dsh-cua-mcp"></a>
+## `dsh cua-mcp`
+
+Invocations: `dsh cua-mcp --help`, `dsh --profile cua-mcp --help`
+
+```text
+Usage: dsh --profile cua-mcp [options]
+
+Serve DeepSeek Harness Computer Use to an MCP client over stdio.
+
+Options:
+  -h, --help  display help for command
+
+Examples:
+  dsh --profile cua-mcp                          serve one MCP client until it closes stdin
+  DSH_CUA_CONSENT=allow dsh --profile cua-mcp    grant application access without a human
+  DSH_CUA_WORKSPACE=/work dsh --profile cua-mcp  start programs in /work and let them write there
+
+```
+
 <a id="dsh-headless"></a>
 ## `dsh headless`
 
@@ -108,21 +130,29 @@ Usage: dsh --profile headless [options] [task...]
 Answer one task and exit; the answer goes to stdout and diagnostics to stderr.
 
 Arguments:
-  task               the task text; multiple words are joined by spaces, and `-`
-                     reads stdin
+  task                        the task text; multiple words are joined by
+                              spaces, and `-` reads stdin
 
 Options:
-  --json             write newline-delimited run events to stdout instead of the
-                     final message
-  --session-id <id>  adopt the persisted Session with this id; an unknown id is
-                     an error
-  -h, --help         show this help
+  --json                      write newline-delimited run events to stdout
+                              instead of the final message
+  --session-id <id>           adopt the persisted Session with this id; an
+                              unknown id is an error
+  --permission-mode <preset>  select a configured permission preset for this
+                              task, including on resume
+  --approval-policy <policy>  set approval behavior after selecting the
+                              permission preset (choices: "ask", "never")
+  --add-dir <path>            allow an additional physical absolute directory
+                              under workspace-write (repeatable)
+  -h, --help                  show this help
 
 Examples:
   dsh --profile headless "run the tests"          answer one task and exit
   echo "run the tests" | dsh --profile headless   read the task from stdin
   dsh --profile headless --json "run the tests"   emit machine-readable run events
   dsh --profile headless --session-id session-… "continue"   resume an existing Session
+  dsh --profile headless --permission-mode workspace-write --add-dir /repo/.git "commit the fix"
+                                                        grant shared Git metadata for this task
 
 ```
 
@@ -162,6 +192,24 @@ Example:
 
 ```
 
+<a id="dsh-sdk-preset"></a>
+## `dsh sdk-preset`
+
+Invocations: `dsh sdk-preset --help`, `dsh --profile sdk-preset --help`
+
+```text
+Usage: dsh --profile sdk-preset [options]
+
+Serve DeepSeek Harness SDK clients over stdio JSON-RPC.
+
+Options:
+  -h, --help  show this help
+
+Example:
+  dsh --profile sdk-preset     serve one SDK runtime until its client disconnects
+
+```
+
 <a id="dsh-web"></a>
 ## `dsh web`
 
@@ -180,7 +228,7 @@ Options:
   --port <port>                  listen port; pass 0 to let the OS pick a free
                                  one
   --public-url <url>             advertise this HTTP(S) root in the printed,
-                                 opened, web-surface, and DSH_WEB_URL forms;
+                                 opened, runtime-context, and DSH_WEB_URL forms;
                                  grants no trust
   --trusted-host <authority...>  extra authority the /api browser-trust fence
                                  accepts (host or host:port; repeatable)
