@@ -1,4 +1,5 @@
 /** Scene definitions, initial creation card schemas, and kickoff prompt builders. */
+import { aestheticVideoModelLabels, sparkVeda } from '../aesthetic-video-models.mjs';
 
 export const sceneMeta = Object.freeze({
   film: {
@@ -74,7 +75,7 @@ export const workflowModes = Object.freeze({
       { key: 'startFrom', name: '镜头起点', values: ['文字描述', '已有首帧'] },
       { key: 'firstFrame', name: '首帧图片', placeholder: '项目中的人物首帧文件名或路径', when: ['startFrom', '已有首帧'] },
       { key: 'duration', name: '单镜时长', values: Array.from({ length: 12 }, (_, i) => `${i + 4} 秒`) },
-      { key: 'model', name: '生成模型', values: ['Seedance 2.0 Fast', 'MiniMax H3'] },
+      { key: 'model', name: '生成模型', values: aestheticVideoModelLabels },
     ],
   },
   cut: {
@@ -208,13 +209,14 @@ export function clearSessionMedia(poolId) {
   sessionMediaFiles.delete(poolId);
 }
 
-export function composeRecastGoal({ assets, source }) {
+export function composeRecastGoal({ assets, source, brief = '' }) {
   const lines = [
     '参考片换角色制作项目：',
     `- 模板视频：${assets.template || '未指定'}`,
     `- 前状态图：${assets.before || '未指定'}`,
     `- 后状态图：${assets.after || '未指定'}`,
     `- 素材来源：${source}`,
+    ...(brief.trim() ? [`- 制作要求：${brief.trim()}`] : []),
     '- 授权确认：已确认模板、音轨及人物图片可用于制作与宣传',
   ];
   return lines.join('\n').slice(0, 1950);
@@ -230,7 +232,7 @@ export function composeProductionGoal(modeKey, brief, choices) {
   return `[${mode.title}] ${brief}${meta ? `\n${meta}` : ''}`.slice(0, 1950);
 }
 
-export function composeRecastKickoffPrompt({ title, source, uploaded }) {
+export function composeRecastKickoffPrompt({ title, source, uploaded, brief }) {
   return [
     `围绕当前项目「${title}」开始参考片换角色第一阶段，先实读模板并核对分镜。`,
     ...recastSlots.map(({ key, label, role }) => {
@@ -239,11 +241,13 @@ export function composeRecastKickoffPrompt({ title, source, uploaded }) {
       return `- ${label}：${path}（${asset?.originalName ? '原始文件名：' + asset.originalName + '，' : ''}${role}）`;
     }),
     `- 素材来源：${source}`,
+    ...(brief?.trim() ? [`- 本次制作要求：${brief.trim()}`] : []),
     `- 授权确认：已确认模板、音轨及人物图片可用于制作与宣传`,
     '',
     '请用 ffprobe 或 media_probe 检查模板时长、分辨率、帧率和音轨，抽取关键帧及末镜并用 document_read 核对实际画面。按时间顺序说明镜头、切点、构图以及原片如何结束，单独标出待核之处。前后状态图只作换角色的外观参考。',
-    '请在 json-render 素材卡里展示三份上传素材。只有模板实际出现上下同屏对照时，原片分镜才展示对应的双图和顺序选项。各段布局或顺序不同时，用各段真实抽帧。如果我明确要求新增对照，请单列为改编方案，待我确认。',
-    '分镜排好后，请先让视觉模型看每一格的实际完成图，按各镜意图找明显问题。能本地修正的先修再看，把这版复核结果和对应分镜卡一起交给我。尚未看清或需要我决定的请注明镜号。本轮不提交付费云端视频生成，待我确认制作参数并授权生成后再开始。',
+    '沿用上传模板的单一制作方案。实景、衣服、图解和操作画面原段、片尾顺序及全段音轨都按模板保留。每个换角镜只制作一张对应状态图的首帧，动作限于原图的可用视角。跳过场景路线选择、不同角度候选图和图片选版。',
+    '用 recast_plan 先 inspect，再看抽帧表，按实际镜序 prepare。普通人物用原图，需要换装或特殊造型时用本地 Spark MiniMax H3 Image 按镜头拟词。画面和动作一致时优先复用同版动态素材。仅在发布前需要单独制作特殊布局时调用 recast_first_frame({shotId, frameIndex, portrait, purpose})，原照选 before 或 after，换装选 wardrobe，特殊造型选 state。',
+    '核对每格实际完成图后用 publish 发布时间线和 analysis/recast-storyboard.json。工作台显示一张分镜卡。我确认后，由主模型按模板和修改意见逐镜判断，用 '+sparkVeda.label+' 生成人物动态，按需在本地跟踪人脸并叠加图形，最后自动合成。只有具体素材问题影响成片时再问我。',
   ].join('\n');
 }
 

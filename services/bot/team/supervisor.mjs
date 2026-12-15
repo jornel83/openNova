@@ -7,6 +7,8 @@ import {normalizeReviewDecision,prepareReviewEvidence} from './review.mjs';
 import {validBudget,remainingBudget,capBudget} from '../tasks/budgets.mjs';
 import {assertTaskOpen,taskIsClosed} from '../tasks/closure.mjs';
 import {recoverableModelFailure} from '../tasks/failure.mjs';
+import {filmNativeSpecChoice} from '../tasks/film-production.mjs';
+import {isFilmNativeSpecAnswer} from '../film-spec-answer.mjs';
 const assertOpen=(tasks,task)=>tasks.assertOpen?tasks.assertOpen(task):assertTaskOpen(task);
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const idOk=value=>typeof value==='string'&&/^[\w-]{1,100}$/.test(value);
@@ -119,7 +121,7 @@ export class TeamSupervisor {
       failedAttempts:[...(review.failedAttempts??[]),{runId:run.id,diagnostic:job.agentResult?.diagnostic,error:job.agentResult?.error,finishedAt:run.finishedAt}].slice(-20)});
     this.tasks.changed(task);queueMicrotask(()=>this.tick());return this.view(task);
   }
-  userDecision(body){
+  userDecision(body,{trustedNativeSpecAnswer=false}={}){
     if(!idOk(body.actionId))throw Error('invalid_review_action_id');
     const id='user-review-'+hash(body.actionId),fingerprint=JSON.stringify(body),old=this.get(id);
     if(old){if(old.fingerprint!==fingerprint)throw Error('review_action_conflict');return old;}
@@ -127,14 +129,14 @@ export class TeamSupervisor {
     assertOpen(this.tasks,task);
     const report=this.reports.assertCurrent(task,body.reportId,{verifyCandidate:false})??this.reports.get(body.reportId);
     const review={id,fingerprint,taskId:task.id,projectId:task.projectId,runId:task.runId,assignmentVersion:task.assignmentVersion,reportId:report.id,source:'user',createdAt:this.now()};
-    const result=this.apply(review,normalizeReviewDecision(body,report,{manual:true}),true);
+    const result=this.apply(review,normalizeReviewDecision(body,report,{manual:true}),true,{trustedNativeSpecAnswer});
     for(const other of this.history(task.id))if(other.id!==id&&other.reportId===report.id&&['queued','reviewing'].includes(other.status)){
       this.put({...other,status:'stale',error:'superseded_by_user_decision',finishedAt:this.now()});
       try{const child=this.tasks.row('task',other.managementTaskId);if(live.has(child.status))this.tasks.pause({id:child.id,runId:child.runId});}catch{}
     }
     return result;
   }
-  apply(review,decision,manual=false){
+  apply(review,decision,manual=false,{trustedNativeSpecAnswer=false}={}){
     const {task,report}=this.current(review,{verifyCandidate:false}),settings=this.management(task),usage=this.usage(task);
     decision=normalizeReviewDecision(decision,report,{manual});
     if(!manual&&(!settings.enabled||settings.paused))return this.put({...review,status:'paused',decision,finishedAt:this.now()});
@@ -148,9 +150,12 @@ export class TeamSupervisor {
       if(job.cleanupConfirmed!==true)throw Error('review_cleanup_unconfirmed');
       this.tasks.atomic(()=>{
         this.current(review);delete task.stopIntent;task.management={...settings,usedReworks:settings.usedReworks+(!manual&&decision.action==='request_changes'?1:0)};
+        const filmSpecConfirmation=trustedNativeSpecAnswer===true&&manual&&review.source==='user'&&decision.action==='answer'&&
+          decision.instruction===decision.summary&&isFilmNativeSpecAnswer(decision.instruction)&&filmNativeSpecChoice(task,oldRun,report);
         this.tasks.newRun(task,oldRun.number+1,decision.instruction,{managementTrigger:{reviewId:review.id,reportId:report.id},
+          ...(filmSpecConfirmation?{filmSpecConfirmation}:{}),
           ...(!manual?{executionBudget:{tokenBudget:capBudget(task.tokenBudget,remainingTokens),timeoutMs:capBudget(task.timeoutMs,remainingTime)}}:{})});
-        this.put({...review,decision,status:decision.action==='answer'?'answered':'changes_requested',nextRunId:task.runId,finishedAt:this.now()});
+        this.put({...review,decision,...(filmSpecConfirmation?{nativeSpecAnswer:true}:{}),status:decision.action==='answer'?'answered':'changes_requested',nextRunId:task.runId,finishedAt:this.now()});
       });
     }else this.tasks.atomic(()=>{this.current(review);this.put({...review,decision,status:decision.action==='accept'?'accepted':'needs_user',finishedAt:this.now()});});
     this.tasks.changed(task);return this.get(review.id);

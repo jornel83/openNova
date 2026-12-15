@@ -64,7 +64,7 @@ export async function applyWorkspace(home,{revision,actionId}){
   if(Object.values(applications).some(r=>r.status==='applied'&&r.revision===revision))return Object.values(applications).find(r=>r.status==='applied'&&r.revision===revision);
   const patchPath=join(home,'apply-'+randomUUID()+'.patch');
   const {writeFileSync}=await import('node:fs');writeFileSync(patchPath,diff.patch,{mode:0o600});
-  const record={actionId,revision,tree:diff.tree,status:'applying',createdAt:Date.now()};
+  const record={actionId,revision,tree:diff.tree,patchSha256:digest(diff.patch),status:'applying',createdAt:Date.now()};
   try{
     // Reject changed base files, even when git could apply using nearby context.
     for(const name of diff.files){

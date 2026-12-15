@@ -1,4 +1,5 @@
 /** JSON-lines bridge: one owned Harness session, serialized turns, no credential output. */
+import {NOVA_MODEL,NOVA_MODEL_UNAVAILABLE,NOVA_PROVIDER} from './model.mjs';
 import { createInterface } from 'node:readline';
 import { dirname, resolve, join } from 'node:path';
 import { homedir } from 'node:os';
@@ -28,16 +29,16 @@ try {
   if (session.status !== 'connected' || !session.sharing) throw new Error('chatgpt_authorization_required');
   stage = 'model_catalog';
   const models = await chatgpt.listModels({signal:AbortSignal.timeout(30000)});
-  if (!models.some(model => model.slug === 'gpt-6.1-sol')) throw new Error('gpt_6_1_sol_unavailable');
+  if (!models.some(model => model.slug === NOVA_MODEL)) throw new Error(NOVA_MODEL_UNAVAILABLE);
   if (process.argv.includes('--check')) {
-    send({type:'ready', authorized:true, model:'gpt-6.1-sol'});
+    send({type:'ready', authorized:true, model:NOVA_MODEL});
   } else {
     stage = 'harness_start';
     const {DeepSeekHarness} = await import(pathToFileURL(join(harnessRoot, 'packages/sdk/client/lib/index.js')).href);
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/KEY|TOKEN|SECRET|PASSWORD/.test(key)));
     harness = new DeepSeekHarness({
       profile:'sdk-minimal', patches:[join(here, 'voice.patch.yml')],
-      provider:'opennova-chatgpt', model:'gpt-6.1-sol',
+      provider:NOVA_PROVIDER, model:NOVA_MODEL,
       dshHome:join(homedir(), '.local/share/opennova/harness-home'),
       processCwd:root, cwd:root, initializeTimeoutMs:30000, requestTimeoutMs:180000,
       env:{...env, OPENNOVA_HARNESS_ROOT:harnessRoot,
@@ -45,7 +46,7 @@ try {
         OPENNOVA_KEYCHAIN_HELPER:settings.keychainPath},
     });
     await harness.start();
-    send({type:'ready', authorized:true, model:'gpt-6.1-sol', harness:'DeepSeek Harness', tools:false});
+    send({type:'ready', authorized:true, model:NOVA_MODEL, harness:'DeepSeek Harness', tools:false});
     stage = 'conversation';
     let sessionId;
     const input = createInterface({input:process.stdin, crlfDelay:Infinity});

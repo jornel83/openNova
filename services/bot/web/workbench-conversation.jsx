@@ -1,12 +1,175 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {ReviewVideo} from './review-video.jsx';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { defineCatalog } from '@json-render/core';
 import { defineRegistry, JSONUIProvider, Renderer } from '@json-render/react';
 import { schema } from '@json-render/react/schema';
 import { z } from 'zod';
-import { MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives';
+import { MarkdownView } from './workbench-markdown.jsx';
 import { Icon } from './icons.jsx';
+import { FilmReviewContext, FilmReviewCard } from './film-review-card.jsx';
+import { DeliveryContext, DeliveryGroupView, DeliveryLink, DeliveryPreview } from './workbench-deliveries.jsx';
+import { ImagePreviewButton } from './image-preview-button.jsx';
+import { ArkCredentialNotice } from './ark-credential-notice.jsx';
 import { api } from './workbench-data.mjs';
-import { buildConversationSpec } from './workbench-conversation-spec.mjs';
+import { errorText } from './api.mjs';
+import { buildConversationSpec, filmReviewKey } from './workbench-conversation-spec.mjs';
+import { resolveAestheticVideoModelField } from '../aesthetic-video-models.mjs';
+import { filmEditionButton, filmEditionConfirmation } from '../film-edition-confirmation.mjs';
+
+import {RecastStoryboardContext, RecastStoryboardSession, matchesRecastEdition} from './recast-storyboard.jsx';
+
+const CardVisibility = createContext(null);
+
+function readHiddenCards(storageKey) {
+  try {
+    const ids = JSON.parse(window.localStorage.getItem(storageKey));
+    return new Set(Array.isArray(ids) ? ids.filter(id => typeof id === 'string') : []);
+  } catch {
+    return null;
+  }
+}
+
+function ConversationCardPreferences({ projectId, children }) {
+  const storageKey = 'opennova.workbench.hiddenCards.' + projectId;
+  const [hidden, setHidden] = useState(() => readHiddenCards(storageKey) ?? new Set());
+  const localOnly = useRef(false);
+  useEffect(() => {
+    const refresh = event => {
+      if (!localOnly.current && (!event.key || event.key === storageKey)) setHidden(readHiddenCards(storageKey) ?? new Set());
+    };
+    window.addEventListener('storage', refresh);
+    return () => window.removeEventListener('storage', refresh);
+  }, [storageKey]);
+  function change(cardId, hide) {
+    const latest = localOnly.current ? null : readHiddenCards(storageKey);
+    const next = latest ?? new Set(hidden);
+    if (hide) next.add(cardId);
+    else next.delete(cardId);
+    try {
+      if (next.size) window.localStorage.setItem(storageKey, JSON.stringify([...next]));
+      else window.localStorage.removeItem(storageKey);
+      localOnly.current = false;
+    } catch {
+      localOnly.current = true;
+    }
+    setHidden(next);
+  }
+  return <CardVisibility.Provider value={projectId ? { hidden, change } : null}>{children}</CardVisibility.Provider>;
+}
+
+function CardVisibilityButton({ restoring = false, kind, title, onClick }) {
+  const action = (restoring ? '展开' : '关闭') + kind + '卡片';
+  return (
+    <button type="button" className={restoring ? 'jr-card-restore' : 'jr-card-dismiss'}
+      aria-label={action + '：' + title} title={action} onClick={onClick}>
+      <Icon name={restoring ? 'chevron' : 'close'} width="15" height="15" />
+      {restoring && action}
+    </button>
+  );
+}
+
+export function ImageGenerationCardView({ props, dismissButton }) {
+  return (
+    <section className="wb-gen-card jr-image-generation" aria-label={props.title} data-operation-id={props.operationId}>
+      <div className="wb-gen-head">
+        <div className="wb-gen-title"><Icon name="image" width="15" height="15" /><span>{props.title}</span></div>
+        <span className={`wb-badge wb-badge-${props.status === 'failed' ? 'danger' : props.status === 'completed' ? 'emerald' : 'neutral'}`}>{props.statusLabel}</span>
+        {dismissButton}
+      </div>
+      <div className="wb-gen-body">
+        {props.saved && props.projectId && (
+          <ImageThumbnail key={JSON.stringify([props.projectId, props.operationId])}
+            projectId={props.projectId} imageId={props.operationId} name={props.path.split('/').pop()} generated />
+        )}
+        {props.path && <p>{props.saved ? '已保存' : '目标文件'}　<code>{props.path}</code></p>}
+        {props.notice && <p>{props.notice}</p>}
+        <details className="jr-status-details"><summary>查看生成记录</summary><pre>{props.diagnostics}</pre></details>
+      </div>
+    </section>
+  );
+}
+
+function FilmArtifactReview({props,delivery}) {
+  const {feedbackVersions} = useContext(DeliveryContext);
+  const visibility = useContext(CardVisibility);
+  const key = 'film:' + filmReviewKey(props);
+  const title = [props.version, props.shotId || '成片'].join(' · ');
+  if (visibility?.hidden.has(key)) {
+    return <CardVisibilityButton restoring kind="审阅" title={title} onClick={() => visibility.change(key, false)} />;
+  }
+  const dismiss = visibility && <CardVisibilityButton kind="审阅" title={title} onClick={() => visibility.change(key, true)} />;
+  return <FilmReviewCard key={key} id={'film-review-player-' + filmReviewKey(props)} review={props} dismissButton={dismiss}
+    readOnlyPreview={delivery?.capabilities?.preview && <DeliveryPreview item={delivery}/>}
+    versionLinks={delivery?.previousId && <DeliveryLink props={{id:delivery.previousId,title:'回看上一版'}}/>}
+    feedbackSent={delivery && (delivery.feedbackAt || feedbackVersions?.has(JSON.stringify([delivery.id,delivery.version])))}/>;
+}
+
+function RecastFeedbackAction({props}) {
+  const session = useContext(RecastStoryboardContext);
+  const {shotId,sha256,feedbackId,blocked} = props;
+  const button = session?.retakes.button(shotId, {
+    sha256,feedbackId,blocked,label:'带入意见重做 '+shotId,className:'wb-btn-primary',
+  });
+  if (!button) return null;
+  return <section className="wb-gen-card jr-recast-feedback" aria-label={shotId+' 样片修改'}>
+    <div>
+      <strong>{shotId} 修改意见已保存</strong>
+      <small>{session.retakes.pendingShot === shotId ? '只重做这一镜，原成片保留。无需重复提交。' : '可先核对和编辑意见。确认后只重做这一镜，原成片保留。'}</small>
+    </div>
+    {button}
+  </section>;
+}
+
+function DeliveryGroup({props}) {
+  const visibility=useContext(CardVisibility);
+  return <DeliveryGroupView ids={props.ids} technicalCount={props.technicalCount} visibility={visibility} VisibilityButton={CardVisibilityButton}
+    renderFilm={item => <div id={'delivery-'+item.id} tabIndex={-1}>
+      <FilmArtifactReview delivery={item} props={{projectId:item.projectId,taskId:item.taskId ?? item.source.taskId,version:item.source.edition,
+        shotId:item.source.shotId,sha256:item.version,createdAt:item.createdAt,accepted:!!item.accepted}}/>
+    </div>}/>;
+}
+
+function FilmReviewLink({props}) {
+  const visibility = useContext(CardVisibility);
+  function reveal(event) {
+    const key = filmReviewKey(props);
+    if (visibility?.hidden.has('film:' + key)) flushSync(() => visibility.change('film:' + key, false));
+    const card = document.getElementById('film-review-player-' + key);
+    if (!card || !event.currentTarget.closest('.jr-stream')?.contains(card)) return;
+    card.focus({preventScroll:true});
+    card.scrollIntoView?.({block:'center'});
+  }
+  return <button className="wb-btn-secondary jr-film-review-link" type="button" onClick={reveal}>
+    <Icon name="film" width="15" height="15" />审阅{props.shotId ? ' '+props.shotId+' 样片' : '成片'}
+  </button>;
+}
+
+function ConversationResultCard({ props, emit }) {
+  const visibility = useContext(CardVisibility);
+  const image = Boolean(props.operationId);
+  const kind = image ? '图片' : '任务';
+  const cardId = image ? 'image:' + props.operationId : 'task:' + props.taskId;
+  if (visibility?.hidden.has(cardId)) {
+    if (props.repeated) return null;
+    return <CardVisibilityButton restoring kind={kind} title={props.title} onClick={() => visibility.change(cardId, false)} />;
+  }
+  const dismissButton = visibility && <CardVisibilityButton kind={kind} title={props.title} onClick={() => visibility.change(cardId, true)} />;
+  if (image) return <ImageGenerationCardView props={props} dismissButton={dismissButton} />;
+  return (
+    <div className="jr-task-card-row">
+      <button type="button" className={`jr-task-card${props.obsolete ? ' is-obsolete' : ''}${props.filmProgress ? ' is-film-progress' : ''}`} onClick={() => emit('open')}>
+        <Icon name="tasks" width="15" height="15" />
+        <span className="jr-task-copy">
+          <strong>{props.title}</strong>
+          <small>{props.statusLabel}{props.summary ? ` · ${props.summary}` : ''}</small>
+        </span>
+        <Icon name="chevron" width="14" height="14" />
+      </button>
+      {dismissButton}
+    </div>
+  );
+}
 
 function safeExternalUrl(raw) {
   try {
@@ -21,57 +184,52 @@ function safeExternalUrl(raw) {
 const mediaUrlCache = new Map();
 const MAX_CACHE_ENTRIES = 60;
 
-function fetchWorkspaceMediaUrl(projectId, relPath) {
-  const key = `${projectId}::${relPath}`;
-  const hit = mediaUrlCache.get(key);
-  if (hit) return hit;
-
-  const promise = api
-    .call('project-media-preview', { projectId, path: relPath })
-    .then((blob) => {
-      const objectUrl = URL.createObjectURL(blob);
-      if (mediaUrlCache.size >= MAX_CACHE_ENTRIES) {
-        const oldestKey = mediaUrlCache.keys().next().value;
-        const oldest = mediaUrlCache.get(oldestKey);
-        mediaUrlCache.delete(oldestKey);
-        Promise.resolve(oldest).then((url) => {
-          if (url) try { URL.revokeObjectURL(url); } catch {}
-        });
-      }
-      return objectUrl;
-    })
-    .catch((err) => {
-      mediaUrlCache.delete(key);
-      throw err;
-    });
-
-  mediaUrlCache.set(key, promise);
-  return promise;
+// Keep URLs valid for mounted thumbnails, their open viewers and active players.
+// Retain recently used previews for switching between storyboard compositions.
+function trimMediaCache() {
+  if (mediaUrlCache.size <= MAX_CACHE_ENTRIES) return;
+  for (const [key, entry] of mediaUrlCache) {
+    if (entry.readers) continue;
+    mediaUrlCache.delete(key);
+    entry.promise.then(url => URL.revokeObjectURL(url), () => {});
+    if (mediaUrlCache.size <= MAX_CACHE_ENTRIES) break;
+  }
 }
 
-function useWorkspaceMediaUrl(projectId, relPath) {
-  const [state, setState] = useState({ url: '', loading: Boolean(projectId && relPath), error: false });
+function useWorkspaceMediaUrl(projectId, relPath, revision) {
+  const key = projectId && relPath ? JSON.stringify([projectId, relPath, revision]) : null;
+  const [state, setState] = useState(null);
 
   useEffect(() => {
-    if (!projectId || !relPath) {
-      setState({ url: '', loading: false, error: false });
-      return;
+    if (!key) return;
+    let entry = mediaUrlCache.get(key);
+    if (entry) {
+      mediaUrlCache.delete(key);
+    } else {
+      entry = {
+        readers: 0,
+        promise: api.call('project-media-preview', { projectId, path: relPath }).then(blob => URL.createObjectURL(blob)),
+      };
     }
-    let alive = true;
-    setState((prev) => ({ ...prev, loading: true, error: false }));
-    fetchWorkspaceMediaUrl(projectId, relPath)
-      .then((url) => {
-        if (alive) setState({ url, loading: false, error: false });
-      })
-      .catch(() => {
-        if (alive) setState({ url: '', loading: false, error: true });
-      });
+    mediaUrlCache.set(key, entry);
+    entry.readers++;
+    trimMediaCache();
+    let mounted = true;
+    entry.promise.then(
+      url => { if (mounted) setState({ key, url, loading: false, error: false }); },
+      () => {
+        if (mediaUrlCache.get(key) === entry) mediaUrlCache.delete(key);
+        if (mounted) setState({ key, url: '', loading: false, error: true });
+      }
+    );
     return () => {
-      alive = false;
+      mounted = false;
+      entry.readers--;
+      trimMediaCache();
     };
-  }, [projectId, relPath]);
+  }, [key, projectId, relPath]);
 
-  return state;
+  return state && state.key === key ? state : { url: '', loading: Boolean(key), error: false };
 }
 
 function isVideoPath(path, explicitKind) {
@@ -80,26 +238,44 @@ function isVideoPath(path, explicitKind) {
   return /\.(mp4|m4v|mov|webm)$/i.test(String(path || ''));
 }
 
-function WorkspaceMediaPreview({ projectId, path, kind, alt, imgStyle, videoRef }) {
-  const { url, loading, error } = useWorkspaceMediaUrl(projectId, path);
+function ImageThumbnail({projectId,imageId,name,generated=false}) {
+  const item=useRef(null);
+  const [visible,setVisible]=useState(false),[url,setUrl]=useState(''),[error,setError]=useState('');
+  useEffect(()=>{
+    if(typeof IntersectionObserver==='undefined'){setVisible(true);return;}
+    const observer=new IntersectionObserver(entries=>{
+      if(entries.some(e=>e.isIntersecting)){setVisible(true);observer.disconnect();}
+    },{rootMargin:'120px'});
+    observer.observe(item.current);
+    return ()=>observer.disconnect();
+  },[]);
+  useEffect(()=>{
+    if(!visible)return;
+    let active=true,localUrl;
+    const read = generated
+      ? api.call('image-preview', {projectId,operationId:imageId})
+      : api.call('project-chat-image-preview', {projectId,id:imageId});
+    read.then(blob=>{
+      if(active){localUrl=URL.createObjectURL(blob);setUrl(localUrl);}
+    }).catch(e=>{if(active)setError(errorText(e));});
+    return ()=>{active=false;if(localUrl)URL.revokeObjectURL(localUrl);};
+  },[visible,projectId,imageId,generated]);
+  return <div ref={item} className={generated?'jr-chat-image jr-output-image':'jr-chat-image'}>
+    <ImagePreviewButton src={url} title={name} label={(generated?'放大生成图片 ':'查看参考图 ')+name}
+      placeholder={<span>{error?'图片读取失败':generated?'正在加载图片…':name}</span>}/>
+    {generated&&error&&<p role="status">{error}</p>}
+  </div>;
+}
+
+function WorkspaceMediaPreview({ projectId, path, revision, kind, alt, imgStyle, videoRef, imageLabel }) {
+  const { url, loading, error } = useWorkspaceMediaUrl(projectId, path, revision);
   if (!path) return <small className="jr-media-placeholder">未指定文件</small>;
   if (loading) return <div className="jr-media-shimmer" aria-label="加载媒体中" />;
   if (error || !url) return <small className="jr-media-placeholder">{path.split('/').pop()}</small>;
   if (isVideoPath(path, kind)) {
-    return <video ref={videoRef} src={url} controls playsInline preload="metadata" aria-label={alt || path} />;
+    return <ReviewVideo videoRef={videoRef} src={url} label={alt || path}/>;
   }
-  return <img src={url} alt={alt || path} style={imgStyle} />;
-}
-
-const markdownLabels = { code: { copyLabel: '复制', copiedLabel: '已复制' }, footnotes: '脚注' };
-
-function MarkdownView({ text, streaming }) {
-  return (
-    <div className={`wb-nova-prose jr-prose${streaming ? ' is-streaming' : ''}`}>
-      <MarkdownText text={text} streaming={streaming} labels={markdownLabels} variant="compact" />
-      {streaming && <span className="jr-cursor" aria-hidden="true" />}
-    </div>
-  );
+  return <ImagePreviewButton className="jr-gallery-image" src={url} title={alt || path} label={imageLabel} imgStyle={imgStyle}/>;
 }
 
 const mediaItemSchema = z.object({
@@ -116,8 +292,10 @@ const formFieldSchema = z.object({
   label: z.string(),
   kind: z.enum(['select', 'segmented', 'text', 'textarea', 'switch']).optional(),
   options: z.array(z.string()).optional(),
+  optionsSource: z.literal('aestheticVideoModels').optional(),
   defaultValue: z.union([z.string(), z.boolean()]).optional(),
   affectsStoryboard: z.boolean().optional(),
+  storyboardRevisionOptions: z.array(z.string()).optional(),
   placeholder: z.string().optional(),
 });
 
@@ -126,6 +304,11 @@ export const conversationCatalog = defineCatalog(schema, {
     ConversationStream: {
       props: z.object({}),
       description: 'Root container for the project conversation stream',
+    },
+    RecastWorkflow: {props:z.object({}), description:'Native storyboard and its production controls'},
+    RecastFeedbackAction: {
+      props:z.object({shotId:z.string(),sha256:z.string(),feedbackId:z.string(),blocked:z.boolean()}),
+      description:'Open a native confirmation dialog for this saved shot note',
     },
     ProjectIntroCard: {
       props: z.object({
@@ -138,6 +321,10 @@ export const conversationCatalog = defineCatalog(schema, {
     UserTurn: {
       props: z.object({
         text: z.string(),
+        quoteDisabled: z.boolean().optional(),
+        projectId: z.string().optional(),
+        images: z.array(z.object({id:z.string(),name:z.string()})).optional(),
+        feedbackId: z.string().optional(),
         sourceLabel: z.string().optional(),
         timeLabel: z.string().optional(),
       }),
@@ -182,11 +369,25 @@ export const conversationCatalog = defineCatalog(schema, {
     ActionChip: {
       props: z.object({
         label: z.string(),
+        _draftAction: z.boolean().optional(),
         variant: z.enum(['primary', 'secondary', 'ghost', 'danger']).optional(),
         disabled: z.boolean().optional(),
       }),
       events: ['press'],
       description: 'Interactive action button inside a conversation card',
+    },
+    DeliveryGroup: {props:z.object({ids:z.array(z.string()),technicalCount:z.number().int().nonnegative().optional()}),description:'Verified delivery versions grouped by their original request'},
+    DeliveryLink: {props:z.object({id:z.string(),title:z.string().optional()}),description:'Return to a delivered version'},
+    FilmReviewLink: {
+      props: z.object({taskId:z.string(), shotId:z.string().optional(), sha256:z.string()}),
+      description: 'Jump to the matching review in this conversation',
+    },
+    FilmArtifactReview: {
+      props: z.object({
+        taskId:z.string(), projectId:z.string(), version:z.string(), shotId:z.string().optional(),
+        sha256:z.string(), createdAt:z.number(), accepted:z.boolean(),
+      }),
+      description: 'Review a verified project film artifact',
     },
     TaskResultCard: {
       props: z.object({
@@ -195,6 +396,8 @@ export const conversationCatalog = defineCatalog(schema, {
         statusLabel: z.string(),
         summary: z.string().optional(),
         obsolete: z.boolean().optional(),
+        filmProgress: z.boolean().optional(),
+        repeated: z.boolean().optional(),
       }),
       events: ['open'],
       description: 'Clickable card linking to a background task',
@@ -211,17 +414,40 @@ export const conversationCatalog = defineCatalog(schema, {
       }),
       description: 'Reference source links attached to a response',
     },
+    ArkCredentialNotice: {
+      props: z.object({ title: z.string(), summary: z.string() }),
+      description: 'Open the media settings for a failed Ark credential check',
+    },
+    ImageGenerationCard: {
+      props: z.object({
+        operationId: z.string(),
+        projectId: z.string().optional(),
+        title: z.string(),
+        status: z.string(),
+        statusLabel: z.string(),
+        path: z.string().optional(),
+        saved: z.boolean().optional(),
+        repeated: z.boolean().optional(),
+        notice: z.string().optional(),
+        diagnostics: z.string(),
+      }),
+      description: 'Current status and provider receipt for one image operation',
+    },
     ApprovalCard: {
       props: z.object({
         approvalId: z.string(),
         title: z.string(),
         summary: z.string(),
         status: z.string(),
+        statusLabel: z.string(),
+        awaitingApproval: z.boolean(),
+        readFailure: z.string().optional(),
+        readResult: z.object({ content: z.string(), scope: z.string(), limitation: z.string() }).optional(),
         diffPreview: z.string().optional(),
         disabled: z.boolean().optional(),
       }),
       events: ['approve', 'reject'],
-      description: 'Interactive approval card for pending file or memory actions',
+      description: 'Operation receipt with controls for pending manual approvals',
     },
     StructuredCard: {
       props: z.object({
@@ -257,6 +483,7 @@ export const conversationCatalog = defineCatalog(schema, {
         description: z.string().optional(),
         previewItems: z.array(mediaItemSchema.extend({ composedPath: z.string().optional() })).optional(),
         fields: z.array(formFieldSchema),
+        filmEdition: z.object({version:z.string(),generateShots:z.array(z.string()),timelineSha256:z.string()}).optional(),
         submitLabel: z.string().optional(),
         submitPrefix: z.string().optional(),
         _projectId: z.string().optional(),
@@ -297,7 +524,8 @@ export const conversationCatalog = defineCatalog(schema, {
     sendPrompt: { params: z.object({ text: z.string() }), description: 'Send a prompt message in the current project' },
     fillDraft: { params: z.object({ text: z.string() }), description: 'Populate the project composer draft' },
     cancelRequest: { params: z.object({ requestId: z.string() }), description: 'Cancel an active Nova response' },
-    retryRequest: { params: z.object({ text: z.string() }), description: 'Retry sending a failed message' },
+    activateProject: { params: z.object({}), description: 'Select the project for a waiting request' },
+    continueRequest: { params: z.object({ requestId: z.string() }), description: 'Continue the latest timed-out project request' },
     approveOperation: { params: z.object({ approvalId: z.string() }), description: 'Approve a pending operation' },
     rejectOperation: { params: z.object({ approvalId: z.string() }), description: 'Reject a pending operation' },
   },
@@ -340,7 +568,7 @@ function MediaGrid({ items = [], projectId, columns = 3, storyboard = false, ord
               {pair ? (
                 pair.map((p, pIdx) => (
                   <div className="jr-pair-half" key={`${p}-${pIdx}`}>
-                    <WorkspaceMediaPreview projectId={projectId} path={p} kind="image" alt={item.label} />
+                    <WorkspaceMediaPreview projectId={projectId} path={p} kind="image" alt={item.label} imageLabel={'放大 '+item.label+(pIdx===0?' 上图':' 下图')} />
                   </div>
                 ))
               ) : (
@@ -365,8 +593,25 @@ function MediaGrid({ items = [], projectId, columns = 3, storyboard = false, ord
   );
 }
 
+// Older cards marked these approval choices and their edit alternatives alike.
+// Only waive review for an unambiguous acceptance of the existing drawing.
+const legacyStoryboardApprovals = new Set([
+  '确认本版方案', '确认当前方案', '确认本轮修订', '确认本版方案，保留已注明待核项',
+  '同意保持前状态外观，仅用自然微动作区分，不演绎恢复进度', '同意本版暂不移植白线',
+]);
+
+function requestsStoryboardRevision(field, value, previous) {
+  if (value === previous) return false;
+  const isChoice = Array.isArray(field.options) && field.options.includes(value);
+  if (isChoice && Array.isArray(field.storyboardRevisionOptions)) return field.storyboardRevisionOptions.includes(value);
+  if (field.affectsStoryboard !== true) return false;
+  return !(isChoice && ['待确认', '待审阅'].includes(previous) && legacyStoryboardApprovals.has(value));
+}
+
 function InteractiveFormCardView({ props, children }) {
-  const fields = Array.isArray(props.fields) ? props.fields : [];
+  const recast = useContext(RecastStoryboardContext);
+  const originalFields = Array.isArray(props.fields) ? props.fields : [];
+  const fields = originalFields.map((field) => resolveAestheticVideoModelField(field, { settled: props._settled }));
   const [initialValues] = useState(() => {
     const init = {};
     for (const f of fields) {
@@ -380,16 +625,18 @@ function InteractiveFormCardView({ props, children }) {
   const [values, setValues] = useState(initialValues);
   const [submitted, setSubmitted] = useState(false);
   const previewItems = props.previewItems || [];
+  const editionConfirmation = filmEditionConfirmation(props.filmEdition);
   const orderChanged = afterImageOnTop(values.order) !== afterImageOnTop(initialValues.order);
   const framingChanged = storyboardFraming.get(values.framing) !== storyboardFraming.get(initialValues.framing);
   function layoutChanged(item) {
     if (isStackedPair(item)) return orderChanged;
     return framingChanged && Boolean(item.path) && !isVideoPath(item.path, item.kind);
   }
-  const pictureFieldChanged = (field) => field.affectsStoryboard === true && values[field.key] !== initialValues[field.key];
+  const pictureFieldChanged = (field) => requestsStoryboardRevision(field, values[field.key], initialValues[field.key]);
   const needsReview = previewItems.some((item) => item.composedPath) && (previewItems.some(layoutChanged) || fields.some(pictureFieldChanged));
+  const localEdition = matchesRecastEdition(recast?.board, props.filmEdition);
   const locked = Boolean(props._settled || submitted);
-  const disabled = Boolean(props._disabled || locked);
+  const disabled = Boolean(props._disabled || locked || (props.filmEdition && !editionConfirmation));
   const tone = needsReview ? 'amber' : locked ? 'emerald' : props.badgeTone || 'amber';
   const badgeText = needsReview ? (locked ? '已提交复核' : '待重新复核') : locked ? '已提交确认' : props.badge || '待确认';
 
@@ -399,10 +646,10 @@ function InteractiveFormCardView({ props, children }) {
 
   function handleSubmit(e) {
     e.preventDefault();
-    if (disabled) return;
+    if (disabled || (props.filmEdition && !needsReview && (localEdition || recast?.checking))) return;
     const prefix = needsReview
       ? `请按以下设置更新「${props.title}」的分镜图，重新看图复核后交给我确认制作`
-      : (props.submitPrefix || `已确认「${props.title}」参数`).trim();
+      : (editionConfirmation || props.submitPrefix || `已确认「${props.title}」参数`).trim();
     const lines = fields
       .map((f) => {
         const rawVal = values[f.key];
@@ -417,6 +664,7 @@ function InteractiveFormCardView({ props, children }) {
     sendPromptBridge?.(prompt);
   }
 
+  if (localEdition && !props._settled && !fields.length) return null;
   return (
     <form className="wb-gen-card jr-form-card" onSubmit={handleSubmit}>
       <div className="wb-gen-head">
@@ -428,6 +676,7 @@ function InteractiveFormCardView({ props, children }) {
       </div>
       <div className="wb-gen-body">
         {props.description && <p className="jr-card-desc">{props.description}</p>}
+        {editionConfirmation && <p className="jr-card-desc">{editionConfirmation.split('（').at(0)}</p>}
         {!!previewItems.length && (
           <MediaGrid
             storyboard
@@ -506,10 +755,10 @@ function InteractiveFormCardView({ props, children }) {
           })}
         </div>
         {children}
-        {!locked && (
+        {!locked && (!localEdition || needsReview) && (
           <div className="wb-card-actions">
-            <button type="submit" className="wb-btn-primary" disabled={disabled}>
-              {needsReview ? '提交变更并复核' : props.submitLabel || '确认参数并继续'}
+            <button type="submit" className="wb-btn-primary" disabled={disabled || Boolean(props.filmEdition && !needsReview && recast?.checking)}>
+              {needsReview ? '提交变更并复核' : props.filmEdition ? filmEditionButton : props.submitLabel || '确认参数并继续'}
             </button>
           </div>
         )}
@@ -564,7 +813,7 @@ function VideoReviewCardView({ props, children }) {
   function approveVideo() {
     if (disabled) return;
     setSubmitted(true);
-    sendPromptBridge?.(props.approvePrompt || `已确认「${props.title}」效果通过，请继续下一步。`);
+    sendPromptBridge?.(`「${props.title}」：${props.approveLabel || '认可这版样片'}`);
   }
 
   return (
@@ -637,7 +886,7 @@ function VideoReviewCardView({ props, children }) {
             )}
             <div className="wb-card-actions">
               <button type="button" className="wb-btn-primary" disabled={disabled} onClick={approveVideo}>
-                {props.approveLabel || '确认通过，继续下一步'}
+                {props.approveLabel || '认可这版样片'}
               </button>
               {(notes.length > 0 || noteInput.trim().length > 0) && (
                 <button type="button" className="wb-btn-secondary" disabled={disabled} onClick={submitNotes}>
@@ -656,6 +905,8 @@ function VideoReviewCardView({ props, children }) {
 const { registry } = defineRegistry(conversationCatalog, {
   components: {
     ConversationStream: ({ children }) => <div className="jr-stream">{children}</div>,
+    RecastWorkflow: () => useContext(RecastStoryboardContext)?.workflow ?? null,
+    RecastFeedbackAction,
     ProjectIntroCard: ({ props, children }) => (
       <div className="wb-gen-card">
         <div className="wb-gen-head">
@@ -674,11 +925,16 @@ const { registry } = defineRegistry(conversationCatalog, {
     UserTurn: ({ props, emit }) => (
       <div className="jr-user-wrap">
         <div className="wb-turn-user">
+          {props.images?.length>0&&<div className="jr-chat-images">
+            {props.images.map(image=><ImageThumbnail key={JSON.stringify([props.projectId,image.id])}
+              projectId={props.projectId} imageId={image.id} name={image.name}/>)}
+          </div>}
           <div className="jr-user-text">{props.text}</div>
+          {props.feedbackId && <DeliveryLink props={{id:props.feedbackId,title:"回看反馈对象"}}/>}
           <div className="jr-turn-meta">
             <span>{[props.sourceLabel, props.timeLabel].filter(Boolean).join(' · ')}</span>
-            <button type="button" className="jr-meta-btn" title="填入输入框重新编辑" onClick={() => emit('quote')}>
-              复用
+            <button type="button" className="jr-meta-btn" title="填入输入框重新编辑" disabled={props.quoteDisabled} onClick={() => emit('quote')}>
+              {props.images?.length?'复用文字':'复用'}
             </button>
           </div>
         </div>
@@ -735,20 +991,14 @@ const { registry } = defineRegistry(conversationCatalog, {
               : 'wb-btn-secondary jr-chip-btn';
       return (
         <button type="button" className={cls} disabled={!!props.disabled} onClick={() => emit('press')}>
-          {props.label}
+          {props._draftAction && !props.disabled ? '拟写：' : ''}{props.label}
         </button>
       );
     },
-    TaskResultCard: ({ props, emit }) => (
-      <button type="button" className={`jr-task-card${props.obsolete ? ' is-obsolete' : ''}`} onClick={() => emit('open')}>
-        <Icon name="tasks" width="15" height="15" />
-        <span className="jr-task-copy">
-          <strong>{props.title}</strong>
-          <small>{props.statusLabel}{props.summary ? ` · ${props.summary}` : ''}</small>
-        </span>
-        <Icon name="chevron" width="14" height="14" />
-      </button>
-    ),
+    TaskResultCard: ConversationResultCard,
+    DeliveryGroup, DeliveryLink,
+    FilmArtifactReview,
+    FilmReviewLink,
     SourceList: ({ props }) => {
       const valid = (props.items || []).filter((item) => safeExternalUrl(item.url));
       if (!valid.length) return null;
@@ -764,6 +1014,8 @@ const { registry } = defineRegistry(conversationCatalog, {
         </div>
       );
     },
+    ArkCredentialNotice: ({ props }) => <ArkCredentialNotice {...props} />,
+    ImageGenerationCard: ConversationResultCard,
     ApprovalCard: ({ props, emit }) => (
       <div className="wb-gen-card jr-approval-card">
         <div className="wb-gen-head">
@@ -771,19 +1023,28 @@ const { registry } = defineRegistry(conversationCatalog, {
             <Icon name="spark" width="15" height="15" />
             <span>{props.title}</span>
           </div>
-          <span className={`wb-badge ${props.status === 'pending' ? 'wb-badge-amber' : props.status === 'completed' || props.status === 'approved' ? 'wb-badge-emerald' : 'wb-badge-neutral'}`}>
-            {props.status === 'pending' ? '待确认' : props.status === 'rejected' ? '已拒绝' : '已处理'}
+          <span className={`wb-badge ${props.awaitingApproval ? 'wb-badge-amber' : ['completed', 'applied', 'approved'].includes(props.status) ? 'wb-badge-emerald' : 'wb-badge-neutral'}`}>
+            {props.statusLabel}
           </span>
         </div>
-        <div className="wb-gen-body">
-          <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)' }}>{props.summary}</p>
+        {(props.summary || props.diffPreview || props.readResult || props.readFailure || props.awaitingApproval) && <div className="wb-gen-body">
+          {props.summary && <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)' }}>{props.summary}</p>}
+          {props.readFailure && <p className="error">{props.readFailure}</p>}
+          {props.readResult && (
+            <details className="jr-status-details">
+              <summary>查看读取结果</summary>
+              {props.readResult.scope && <p>{props.readResult.scope}</p>}
+              <pre>{props.readResult.content}</pre>
+              {props.readResult.limitation && <p>读取限制　{props.readResult.limitation}</p>}
+            </details>
+          )}
           {props.diffPreview && (
             <details className="jr-status-details">
               <summary>查看改动预览</summary>
               <pre>{props.diffPreview}</pre>
             </details>
           )}
-          {props.status === 'pending' && (
+          {props.awaitingApproval && (
             <div className="jr-quick-actions">
               <button type="button" className="wb-btn-primary jr-chip-btn" disabled={!!props.disabled} onClick={() => emit('approve')}>
                 确认执行
@@ -793,7 +1054,7 @@ const { registry } = defineRegistry(conversationCatalog, {
               </button>
             </div>
           )}
-        </div>
+        </div>}
       </div>
     ),
     StructuredCard: ({ props, children }) => {
@@ -869,6 +1130,21 @@ const { registry } = defineRegistry(conversationCatalog, {
   },
 });
 
+// The session owns the live controls. Only its verified edition participates in
+// ordering. Model-supplied cards cannot create workflow nodes or pass actions.
+function ConversationRenderer({project, sceneLabel, messages, tasks, approvals, deliveries,
+  replyStream, busy, messageLocked, stopping, online, loading}) {
+  const session = useContext(RecastStoryboardContext);
+  const hasWorkflow = Boolean(session?.workflow);
+  const started = session?.started;
+  const spec = useMemo(() => buildConversationSpec({
+    project, sceneLabel, messages, tasks, approvals, deliveries, replyStream, busy, messageLocked, stopping, online, loading,
+    recast: hasWorkflow ? started ?? {projectId:project.id} : null,
+  }), [project, sceneLabel, messages, tasks, approvals, deliveries, replyStream, busy, messageLocked,
+    stopping, online, loading, hasWorkflow, started]);
+  return spec && <Renderer spec={spec} registry={registry} />;
+}
+
 export function ProjectConversationStream({
   project,
   sceneLabel,
@@ -877,12 +1153,19 @@ export function ProjectConversationStream({
   approvals,
   replyStream,
   busy,
+  stopping,
   online,
   loading,
+  filmReview,
+  deliveries = [],
+  onDeliveryFeedback,
+  onFocusDelivery,
   onOpenTask,
   onSendPrompt,
   onFillDraft,
   onCancelRequest,
+  onActivateProject,
+  onContinueRequest,
   onApproveOperation,
   onRejectOperation,
 }) {
@@ -893,6 +1176,8 @@ export function ProjectConversationStream({
       onSendPrompt,
       onFillDraft,
       onCancelRequest,
+      onActivateProject,
+      onContinueRequest,
       onApproveOperation,
       onRejectOperation,
     };
@@ -900,41 +1185,52 @@ export function ProjectConversationStream({
     return () => {
       if (sendPromptBridge) sendPromptBridge = null;
     };
-  }, [onOpenTask, onSendPrompt, onFillDraft, onCancelRequest, onApproveOperation, onRejectOperation]);
+  }, [onOpenTask, onSendPrompt, onFillDraft, onCancelRequest, onActivateProject, onContinueRequest, onApproveOperation, onRejectOperation]);
 
-  const spec = useMemo(
-    () =>
-      buildConversationSpec({
-        project,
-        sceneLabel,
-        messages,
-        tasks,
-        approvals,
-        replyStream,
-        busy,
-        online,
-        loading,
-      }),
-    [project, sceneLabel, messages, tasks, approvals, replyStream, busy, online, loading]
-  );
-
+  const messageLocked = filmReview?.productionBusy;
   const handlers = useMemo(
     () => ({
       openTask: ({ taskId }) => callbacksRef.current.onOpenTask?.(taskId),
       sendPrompt: ({ text }) => callbacksRef.current.onSendPrompt?.(text),
       fillDraft: ({ text }) => callbacksRef.current.onFillDraft?.(text),
+      activateProject: () => callbacksRef.current.onActivateProject?.(),
       cancelRequest: ({ requestId }) => callbacksRef.current.onCancelRequest?.(requestId),
-      retryRequest: ({ text }) => callbacksRef.current.onSendPrompt?.(text),
+      continueRequest: ({ requestId }) => callbacksRef.current.onContinueRequest?.(requestId),
       approveOperation: ({ approvalId }) => callbacksRef.current.onApproveOperation?.(approvalId),
       rejectOperation: ({ approvalId }) => callbacksRef.current.onRejectOperation?.(approvalId),
     }),
     []
   );
 
-  if (!spec) return null;
+  const byId=useMemo(()=>new Map(deliveries.filter(item=>item.projectId===project?.id).map(item=>[item.id,item])),[deliveries,project?.id]);
+  const proposalIds=useMemo(()=>new Set([...byId.values()].map(item=>item.source?.proposalId).filter(Boolean)),[byId]);
+  const records=useMemo(()=>new Map((approvals??[]).filter(record=>record.projectId===project?.id).map(record=>[record.id,record])),[approvals,project?.id]);
+  const feedbackVersions=useMemo(()=>{
+    const versions=new Set();
+    const shots=new Map([...byId.values()].filter(item=>item.source?.type==='film').map(item=>
+      [filmReviewKey({taskId:item.taskId,shotId:item.source.shotId,sha256:item.version}),item]));
+    for(const message of messages??[]){
+      const linked=message.deliveryRef || (message.filmShot && shots.get(filmReviewKey(message.filmShot)));
+      if(linked)versions.add(JSON.stringify([linked.id,linked.version]));
+    }
+    return versions;
+  },[messages,byId]);
   return (
-    <JSONUIProvider handlers={handlers}>
-      <Renderer spec={spec} registry={registry} />
-    </JSONUIProvider>
+    <ConversationCardPreferences key={project?.id} projectId={project?.id}>
+      <RecastStoryboardSession project={project} state={filmReview?.state} online={online} messages={messages}
+        onProductionBusyChange={filmReview?.onProductionBusyChange}
+        refreshProgress={filmReview?.onUpdate} openTask={onOpenTask} analyzeTemplate={busy ? undefined : filmReview?.onAnalyzeTemplate}
+        Preview={WorkspaceMediaPreview}>
+      <FilmReviewContext.Provider value={{...filmReview,busy,online}}>
+        <DeliveryContext.Provider value={{byId,records,proposalIds,feedback:onDeliveryFeedback,focus:onFocusDelivery,onOpenTask,feedbackVersions}}>
+        <JSONUIProvider handlers={handlers}>
+          <ConversationRenderer project={project} sceneLabel={sceneLabel} messages={messages} tasks={tasks}
+            approvals={approvals} deliveries={deliveries} replyStream={replyStream} busy={busy}
+            messageLocked={messageLocked} stopping={stopping} online={online} loading={loading}/>
+        </JSONUIProvider>
+        </DeliveryContext.Provider>
+      </FilmReviewContext.Provider>
+      </RecastStoryboardSession>
+    </ConversationCardPreferences>
   );
 }

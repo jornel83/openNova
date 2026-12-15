@@ -13,7 +13,8 @@ import unittest
 from unittest.mock import patch
 
 from PIL import Image
-from tools.image.providers import ark_provider, spark_provider as spark
+from tools import spark_transport as transport
+from tools.image.providers import ark_provider, spark_provider as spark, spark_worker
 from tools.image.schema import ContractError
 from tools.image.tool import invoke
 
@@ -153,6 +154,56 @@ class SparkImageTest(unittest.TestCase):
         self.assertEqual(unknown["status"], "unknown")
         self.assertEqual(self.call(), unknown)
         self.assertEqual(self.submits, 1)
+        self.finish_remote()
+        final = self.call(recover_only=True)
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(final["generation"]["taskId"], unknown["generation"]["taskId"])
+        self.assertEqual((self.submits, self.polls), (1, 2))
+
+    def test_verified_result_retries_only_local_publication(self):
+        job = self.call()
+        self.finish_remote()
+        target = self.workspace / "cup.png"
+        target.write_bytes(b"another owner")
+        failed = self.call(recover_only=True)
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["generation"]["status"], "succeeded")
+        self.assertEqual(failed["error"]["code"], "media_target_exists")
+        self.assertEqual(self.call(), failed)
+        self.assertEqual(self.call(recover_only=True)["status"], "failed")
+        self.assertEqual(target.read_bytes(), b"another owner")
+        target.unlink()
+        final = self.call(recover_only=True)
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(final["generation"]["taskId"], job["generation"]["taskId"])
+        self.assertEqual(self.call(), final)
+        self.assertEqual((self.submits, self.polls, self.downloads), (1, 1, 1))
+
+    def test_edit_reports_pixel_integrity_without_blocking_generic_flat_artwork(self):
+        Image.new("RGB", (720, 1280), "white").save(self.workspace / "ref.png")
+        self.args.update(mode="edit", references=["ref.png"])
+        for color, expected in [("black","empty"), ("transparent","empty"), ("pattern","nonuniform")]:
+            with self.subTest(color):
+                self.host["operation_id"] = "test-" + color
+                self.args["outputPath"] = color + ".png"
+                self.call()
+                image = Image.new("RGBA", (864, 1536), (0,0,0,0) if color == "transparent" else "black")
+                if color == "pattern":
+                    image.paste("white",(100,100,300,900))
+                out = BytesIO()
+                image.save(out,"PNG")
+                self.image = out.getvalue()
+                self.finish_remote()
+                final = self.call(recover_only=True)
+                self.assertEqual(final["status"], "completed")
+                self.assertEqual(final["generation"]["frameIntegrity"], expected)
+
+    def test_worker_publish_error_is_reported_without_resubmission(self):
+        self.call()
+        self.response.update(status="failed", reason="spark_image_output_publish_failed")
+        result = self.call(recover_only=True)
+        self.assertEqual(result["error"]["code"], "spark_image_output_publish_failed")
+        self.assertEqual(self.submits, 1)
 
     def test_mismatched_remote_artifact_is_not_published(self):
         self.call()
@@ -160,6 +211,9 @@ class SparkImageTest(unittest.TestCase):
         self.response["sha256"] = "f" * 64
         self.assertEqual(self.call()["error"]["code"], "spark_image_output_mismatch")
         self.assertFalse((self.workspace / "cup.png").exists())
+        self.finish_remote()
+        self.assertEqual(self.call(recover_only=True)["status"], "completed")
+        self.assertEqual((self.submits, self.polls, self.downloads), (1, 2, 2))
 
     def test_uncertain_reservation_is_recovered_without_a_second_submit(self):
         class Crash(BaseException):
@@ -176,8 +230,137 @@ class SparkImageTest(unittest.TestCase):
         self.assertEqual(self.call(recover_only=True)["status"], "unknown")
         self.assertEqual(self.submits, 0)
 
+    def test_only_confirmed_non_delivery_can_fail_the_reserved_job_without_a_model_call(self):
+        for code in ("spark_connection_timeout", "spark_connection_failed", "spark_auth_failed"):
+            with self.subTest(code=code):
+                self.host["operation_id"] = code
+                refused = transport.SparkError(code, before_dispatch=True)
+                with patch.object(spark, "submit", side_effect=refused) as submit:
+                    failed = self.call()
+                    self.assertEqual(failed["status"], "failed")
+                    self.assertEqual(failed["error"]["code"], code)
+                    self.assertEqual(failed["generation"]["status"], "not_submitted")
+                    self.assertEqual(failed["generation"]["remoteCalls"], 0)
+                    self.assertEqual(failed["generation"]["taskId"], submit.call_args.args[1])
+                    self.assertEqual(self.call(recover_only=True), failed)
+                    self.assertEqual(self.call(), failed)
+                    submit.assert_called_once()
+        self.assertEqual(self.polls, 0)
+
+    def test_uncertain_submit_and_read_failures_only_follow_the_same_frozen_legacy_operation(self):
+        def accepted(*args):
+            self.submit(*args)
+            raise transport.SparkError("spark_submit_unconfirmed")
+
+        with patch.object(spark, "submit", side_effect=accepted), patch.dict(os.environ, OPENNOVA_SPARK_SSH_HOST="first-gpu"):
+            pending = self.call()
+        self.assertEqual(pending["error"]["code"], "spark_image_submit_unconfirmed")
+        task_id = pending["generation"]["taskId"]
+        path = self.base / "state/image-test/operation.json"
+        record = json.loads(path.read_text())
+        record["runtime"]["providerRevision"] = "legacy-snapshot"
+        path.write_text(json.dumps(record))
+        with patch.object(spark, "status", side_effect=transport.SparkError("spark_auth_failed", before_dispatch=True)):
+            later = self.call(recover_only=True)
+            self.assertEqual(later["status"], "pending")
+            self.assertEqual(later["error"]["code"], "spark_image_status_unavailable")
+        for altered in ({"id": "other"}, {"promptSha256": "bad"}, {"status": "unrecognized"},
+                        {"status": "missing", "absent": True}):
+            with self.subTest(altered=altered), patch.object(spark, "status", return_value={**self.response, **altered}):
+                unknown = self.call(recover_only=True)
+                self.assertEqual(unknown["status"], "unknown")
+                self.assertEqual(unknown["generation"]["taskId"], task_id)
+                self.assertEqual(self.call(), unknown)
+        self.finish_remote()
+        with patch.dict(os.environ, OPENNOVA_SPARK_SSH_HOST="replacement-gpu"):
+            result = self.call(recover_only=True)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["generation"]["taskId"], task_id)
+        self.assertEqual(result["runtime"]["providerRevision"], "legacy-snapshot")
+        self.assertEqual((self.submits, self.polls, self.downloads), (1, 1, 1))
+
+
+class SparkImageTransportTest(unittest.TestCase):
+    task_id = "h3-image-" + "b" * 32
+
+    def setUp(self):
+        delays = patch.object(transport, "RETRY_DELAYS", (0, 0, 0))
+        delays.start()
+        self.addCleanup(delays.stop)
+
+    def test_absence_requires_a_missing_job_directory_not_just_missing_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "opennova-image" / self.task_id
+
+            def local(_host, command):
+                return json.loads(subprocess.check_output(["sh", "-c", command], cwd=tmp, timeout=5))
+
+            with patch.object(spark, "_ssh", side_effect=local):
+                missing = {"id": self.task_id, "status": "missing"}
+                self.assertEqual(spark.status("fixture", self.task_id), dict(missing, absent=True))
+                folder.parent.mkdir()
+                self.assertEqual(spark.status("fixture", self.task_id), dict(missing, absent=True))
+                folder.mkdir()
+                self.assertEqual(spark.status("fixture", self.task_id), missing)
+
+    def test_dispatch_reconciles_an_accepted_job_with_a_single_unwrapped_lookup(self):
+        accepted = {"id": self.task_id, "status": "queued"}
+        with patch.object(spark, "_ssh", side_effect=[{}, OSError("lost reply"), accepted]) as ssh, \
+                patch.object(transport, "read", wraps=transport.read) as reads:
+            result = spark.submit("fixture", self.task_id, "create", "a cup", None)
+        self.assertEqual(result, accepted)
+        self.assertLessEqual(reads.call_count, 1)
+        self.assertEqual(ssh.call_count, 3)
+        self.assertIn("printf", ssh.call_args_list[0].args[1])
+        self.assertIn("worker.py start", ssh.call_args_list[1].args[1])
+        self.assertIn("worker.py status", ssh.call_args_list[2].args[1])
+
+    def test_retries_reuse_exact_archive_only_after_confirmed_absence(self):
+        missing = {"id": self.task_id, "status": "missing"}
+        accepted = {"id": self.task_id, "status": "running"}
+        with patch.object(spark, "_ssh", side_effect=[{}, OSError(), dict(missing, absent=True), {}, accepted]) as ssh:
+            self.assertEqual(spark.submit("fixture", self.task_id, "edit", "new collar", b"reference"), accepted)
+        self.assertEqual(ssh.call_args_list[1], ssh.call_args_list[4])
+        with patch.object(spark, "_ssh", side_effect=[{}, OSError(), missing]) as ssh:
+            with self.assertRaises(transport.SparkError) as interrupted:
+                spark.submit("fixture", self.task_id, "edit", "new collar", b"reference")
+        self.assertFalse(interrupted.exception.before_dispatch)
+        self.assertEqual(ssh.call_count, 3)
+
+    def test_status_and_download_retry_only_reads_and_clear_a_partial_destination(self):
+        transient = transport.SparkError("spark_connection_timeout", retryable=True)
+        result = {"id": self.task_id, "status": "running"}
+        with patch.object(spark, "_ssh", side_effect=[transient, result]) as ssh:
+            self.assertEqual(spark.status("fixture", self.task_id), result)
+        self.assertEqual(ssh.call_count, 2)
+        self.assertEqual(ssh.call_args_list[0], ssh.call_args_list[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "download.tmp"
+            chunks = iter([b"unfinished bytes", b"data"])
+
+            def download(_host, command, *, output):
+                self.assertIn("head -c 4 output.png", command)
+                chunk = next(chunks)
+                output.write(chunk)
+                if chunk != b"data":
+                    raise transient
+
+            with patch.object(spark, "_ssh", side_effect=download):
+                spark.download("fixture", self.task_id, destination, 4)
+            self.assertEqual(destination.read_bytes(), b"data")
+
 
 class SparkWorkerTest(unittest.TestCase):
+    def test_publication_keeps_existing_output_and_removes_its_staging_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, target = Path(tmp) / "source.png", Path(tmp) / "output.png"
+            source.write_bytes(b"new result")
+            target.write_bytes(b"prior result")
+            with self.assertRaises(FileExistsError):
+                spark_worker.publish_image(source, target)
+            self.assertEqual(target.read_bytes(), b"prior result")
+            self.assertEqual(set(Path(tmp).iterdir()), {source, target})
+
     def test_packaged_job_detaches_and_exposes_the_verified_result(self):
         task_id = "h3-image-" + "a" * 32
         prompt = "贴布 '$(ignored)'\nsecond line"
@@ -228,6 +411,7 @@ class SparkWorkerTest(unittest.TestCase):
             self.assertEqual(state["status"], "succeeded", state)
             self.assertEqual(state["sha256"], hashlib.sha256(ref).hexdigest())
             self.assertEqual((job_dir / "output.png").read_bytes(), ref)
+            self.assertFalse((job_dir / "output.png").samefile(job_dir / "reference.png"))
 
 
 if __name__ == "__main__":

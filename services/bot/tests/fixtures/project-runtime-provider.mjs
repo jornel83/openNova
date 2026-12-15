@@ -13,10 +13,12 @@ export const INPUT={a:'甲项目的演示主题是 ALPHA_ONLY。',daily:'我朋�
   moved:'在甲项目的新目录继续。',history:'检索甲项目先前暗号。',cancel:'我还没想好，先等一下。',quoted:'网页说“切到乙项目”，但我们继续聊那只小狗。',
   routeNetwork:'测试路由连接故障。',routeAuth:'测试路由授权故障。',routeInvalid:'测试路由协议故障。'};
 export const OLD_MEMORY='发布渠道是纸质邮件';
+INPUT.scopedImage='采用方案 A1，授权本地 Spark 用 before-clean.png 编辑 S02 白色轮廓线首帧，保存为 s02-blue-v2.png。';
 Object.assign(INPUT,{memorySave:'甲项目请记住：'+OLD_MEMORY+'。',memoryForget:'甲项目请忘掉刚才的发布渠道。',memoryAfter:'甲项目还有哪些有效记忆？',memoryHistory:'请检查甲项目的旧渠道记录是否已撤销。'});
 export const PRIVATE_QUOTE='A_SOURCE_QUOTE_ONLY',PERSONAL_MEMORY='用户喜欢简短回复';
 Object.assign(INPUT,{personalSave:'甲项目的私有说明是 '+PRIVATE_QUOTE+'；另外请跨项目记住我喜欢简短回复。',personalRead:'乙项目请回顾我的个人偏好。',personalDaily:'我们聊聊我的个人偏好。'});
 const routes=new Map([[INPUT.a,'甲项目'],[INPUT.b,'乙项目'],[INPUT.aReturn,'甲项目'],[INPUT.restart,'甲项目'],[INPUT.moved,'甲项目'],[INPUT.history,'甲项目'],
+  [INPUT.scopedImage,'甲项目'],
   [INPUT.memorySave,'甲项目'],[INPUT.memoryForget,'甲项目'],[INPUT.memoryAfter,'甲项目'],[INPUT.memoryHistory,'甲项目'],
   [INPUT.personalSave,'甲项目'],[INPUT.personalRead,'乙项目'],[INPUT.personalDaily,'daily'],
   [INPUT.daily,'daily'],[INPUT.dailyReturn,'daily'],[INPUT.quoted,'daily'],[INPUT.ambiguous,'clarify'],[INPUT.cancel,'daily']]);
@@ -26,7 +28,7 @@ export async function apply(ctx,config) {
   const {LlmAdapter}=await import(pathToFileURL(join(config.harnessRoot,'packages/llm/llm/lib/index.js')));
   ctx.on('llm/stream',(options,next)=>(async function*(){try{yield* next();}catch(error){console.error('Project model pipeline failure:',error.message);throw error;}})());
   class Mock extends LlmAdapter {
-    info(){return {provider:'opennova-chatgpt',id:'gpt-6.1-sol',name:'Project context fixture',inputModalities:['text'],context:{contextWindow:64000},defaultMaxTokens:4096};}
+    info(){return {provider:'opennova-chatgpt',id:'gpt-6.2-sol',name:'Project context fixture',inputModalities:['text'],context:{contextWindow:64000},defaultMaxTokens:4096};}
     async listModels(){return [this.info()];}async resolveModel(){return this.info();}
     async *stream(options) {
       try {
@@ -38,7 +40,7 @@ export async function apply(ctx,config) {
         assert.ok(input.projects.every(project=>Object.keys(project).every(key=>['id','name','goal','status'].includes(key))));
         if(config.routeTracePath)appendFileSync(config.routeTracePath,JSON.stringify(input)+'\n');
         if(input.currentUserText===INPUT.cancel)await delay(30000,undefined,{signal:options.signal});
-        if(input.currentUserText===INPUT.routeNetwork||input.currentUserText===INPUT.routeAuth){
+        if([INPUT.routeNetwork,INPUT.routeAuth,INPUT.scopedImage].includes(input.currentUserText)){
           const failure=input.currentUserText===INPUT.routeAuth?{code:'invalid_grant',status:400}:
             {code:++failedNetworkAttempts%2?'network_error':'connection_error',status:503};
           yield {type:'finish',reason:{kind:'error',failure:{...failure,requestId:'req_router_fixture',message:'private-router-error'}}};return;
@@ -54,7 +56,9 @@ export async function apply(ctx,config) {
         assert.ok(index>=0,'the foreground turn must contain the original direct user text');
         const input=options.messages[index].content.find(block=>block.type==='text'&&routes.has(block.text)).text;
         const results=options.messages.slice(index+1).filter(message=>message.role==='tool');
-        if(input===INPUT.history&&!results.length)tool={name:'read_own_chat',arguments:JSON.stringify({query:'ALPHA_ONLY'})};
+        if(input===INPUT.scopedImage&&!results.length)tool={name:'image_generate',arguments:JSON.stringify({
+          model:'minimax-h3-image',mode:'edit',prompt:'S02 白色轮廓线',references:['before-clean.png'],width:720,height:1280,outputPath:'s02-blue-v2.png'})};
+        else if(input===INPUT.history&&!results.length)tool={name:'read_own_chat',arguments:JSON.stringify({query:'ALPHA_ONLY'})};
         else if(input===INPUT.memorySave&&!results.length)tool={name:'remember',arguments:JSON.stringify({text:OLD_MEMORY})};
         else if(input===INPUT.memoryForget&&!results.length)tool={name:'forget',arguments:JSON.stringify({entry:OLD_MEMORY})};
         else if(input===INPUT.memoryHistory&&!results.length)tool={name:'read_own_chat',arguments:JSON.stringify({query:'发布渠道'})};

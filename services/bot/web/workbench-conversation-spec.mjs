@@ -1,9 +1,12 @@
 import { replyPresentation } from './reply-stream.mjs';
-import { requestFailure } from './request-view.mjs';
-import { researchPhaseLabel } from './research-view.mjs';
-import { modelRetryLabel } from '../../agent/model-retry.mjs';
-import { projectTaskStatusLabel } from './task-view.mjs';
+import { partitionDeliveries } from './delivery-presentation.mjs';
+import { feedbackRetake } from '../recast-activity.mjs';
+import { requestFailure, requestStatusLabel } from './request-view.mjs';
+import { canContinueProjectRequest } from '../projects/continuation.mjs';
+import { filmReportText, filmTaskSummary, projectTaskStatusLabel } from './task-view.mjs';
 import { errorText } from './api.mjs';
+import { arkCredentialNotice, operationLabel, operationStatus } from './operation-view.mjs';
+import { documentReadFailure, readOperationReceipt } from './file-state.mjs';
 
 export const ALLOWED_EMBEDDED_TYPES = new Set([
   'StructuredCard',
@@ -100,6 +103,13 @@ export function validateEmbeddedSpec(raw) {
     for (const [k, v] of Object.entries(rawProps)) {
       if (!k.startsWith('_')) cleanProps[k] = v;
     }
+    if (node.type === 'ActionChip' && cleanOn?.press?.action === 'sendPrompt' &&
+        (typeof cleanOn.press.params?.text !== 'string' || typeof cleanProps.label !== 'string' ||
+          cleanOn.press.params.text.trim() !== cleanProps.label.trim())) {
+      // A short choice cannot silently submit additional instructions on the user's behalf.
+      cleanOn.press = {...cleanOn.press, action:'fillDraft'};
+    }
+    if (node.type === 'ActionChip' && cleanOn?.press?.action === 'fillDraft') cleanProps._draftAction = true;
     cleanElements[id] = {
       type: node.type,
       props: cleanProps,
@@ -190,11 +200,76 @@ function graftEmbeddedSpec(elements, prefix, embedded, runtimeCtx = {}) {
       : {};
     elements[mapId(id)] = {
       ...node,
-      props: { ...node.props, ...extraProps, ...(runtimeCtx.draft && node.type === 'ActionChip' ? { disabled: true } : {}) },
+      props: { ...node.props, ...extraProps, ...((runtimeCtx.draft || runtimeCtx.messageLocked) && node.type === 'ActionChip' ? { disabled: true } : {}) },
       ...(node.children ? { children: node.children.map(mapId) } : {}),
     };
   }
   return mapId(embedded.root);
+}
+
+export function filmReviewKey({taskId, shotId, sha256}) {
+  return JSON.stringify([taskId, shotId ?? null, sha256]);
+}
+
+export function imageGenerationCard(record, { repeated = false } = {}) {
+  const { generation, status } = record;
+  const spark = generation?.provider === 'spark';
+  const savedPath = status === 'completed' && record.artifact?.path;
+  const path = savedPath || record.targetPath;
+  const code = record.error?.code || record.error;
+  const diagnostics = [
+    `操作编号　${record.id}`,
+    generation?.taskId && `${spark ? 'Spark ' : ''}任务编号　${generation.taskId}`,
+    code && `操作错误码　${code}`,
+    generation?.errorCode && `服务错误码　${generation.errorCode}`,
+    generation?.requestId && `服务请求编号　${generation.requestId}`,
+  ].filter(Boolean).join('\n');
+  return {
+    type: 'ImageGenerationCard',
+    props: {
+      operationId: record.id,
+      ...(repeated ? { repeated: true } : {}),
+      title: spark ? 'Spark 图片生成' : '图片生成',
+      status,
+      statusLabel: operationStatus(record),
+      ...(savedPath && record.projectId ? { projectId: record.projectId } : {}),
+      ...(path ? { path, saved: Boolean(savedPath) } : {}),
+      ...(code ? { notice: errorText({ message: code }) } : {}),
+      diagnostics,
+    },
+  };
+}
+
+function taskResultCard(task, { projectFilm = false } = {}){
+  return {
+    type: 'TaskResultCard',
+    props: {
+      taskId: task.id,
+      ...(projectFilm ? { repeated: true } : {}),
+      title: (projectFilm ? '项目影片 · ' : '') + (task.title || task.id),
+      statusLabel: task.filmProduction ? (task.filmProduction.progress?.label || '查看制作进度') : projectTaskStatusLabel(task.status),
+      summary: filmTaskSummary(task),
+      ...(task.filmProduction?.progress ? { filmProgress: true } : {}),
+      obsolete: false,
+    },
+    on: { open: { action: 'openTask', params: { taskId: task.id } } },
+  };
+}
+
+// Delivery timestamps reflect polling and download order. Only reorder media
+// belonging to this storyboard, keeping chat, prior attempts and other tasks in place.
+function recastMediaOrder(board, {shotId, recordId, sha256}) {
+  const production = board.production;
+  if (!shotId) {
+    if (production?.outputStatus === 'outdated' ||
+        (production?.output?.sha256 && production.output.sha256 !== sha256)) return;
+    return Number.MAX_SAFE_INTEGER;
+  }
+  const shot = production?.shots?.find(s => s.id === shotId);
+  if ((recordId && shot?.recordId && recordId !== shot.recordId) ||
+      (shot?.artifact?.sha256 && shot.artifact.sha256 !== sha256 && sha256 !== shot.recordId)) return;
+  const index = board.previews?.findIndex(s => s.id === shotId) ?? board.generateShots?.indexOf(shotId);
+  if (index >= 0) return index;
 }
 
 /**
@@ -202,36 +277,148 @@ function graftEmbeddedSpec(elements, prefix, embedded, runtimeCtx = {}) {
  */
 export function buildConversationSpec({
   project = null,
+  recast = null,
   sceneLabel = '通用',
   messages = [],
   tasks = [],
   approvals = [],
+  deliveries = [],
   replyStream = null,
   busy = false,
+  messageLocked = false,
+  stopping = false,
   online = true,
   loading = false,
 } = {}) {
   const root = { type: 'ConversationStream', props: {}, children: [] };
   const elements = { stream: root };
   const activeProjectId = project?.id || null;
+  const fixedRecast = project?.recastMode === 'fixed-template';
+  const workflow = activeProjectId && project.sceneId === 'film' && recast?.projectId === activeProjectId ? recast : null;
+  const mediaOrder = new Map();
+  const workflowTurns = new Set();
+  // Feedback can reach chat before the corresponding storyboard poll. Retire
+  // the old shortcut immediately, even while the new offer is still loading.
+  const isBoardNote = message => workflow?.taskId && message.projectId === activeProjectId &&
+    message.filmShot?.taskId === workflow.taskId && message.filmShot.version === workflow.version;
+  const lastNote = new Map();
+  for (const message of messages) {
+    if (isBoardNote(message)) lastNote.set(filmReviewKey(message.filmShot), message);
+  }
+  function trackMedia(turn, {taskId, version, historical, ...media}) {
+    if (!workflow?.taskId || taskId !== workflow.taskId || (version && version !== workflow.version)) return;
+    // Retakes keep the same confirmation. Old takes anchor the board without
+    // moving alongside the new take or changing the user's feedback history.
+    workflowTurns.add(turn);
+    if (historical) return;
+    const rank = recastMediaOrder(workflow, media);
+    if (rank !== undefined) mediaOrder.set(turn, rank);
+  }
+  const currentRun = (taskId, runId) => workflow?.taskId && taskId === workflow.taskId &&
+    runId && runId === workflow.production?.runId;
+  function visibleSegments(text, options) {
+    const segments = extractEmbeddedJsonRender(text, options);
+    if (!fixedRecast) return segments;
+    return segments.filter(segment => segment.kind !== 'spec' || !Object.values(segment.spec.elements).some(
+      node => ['InteractiveFormCard','QuickActions','ActionChip'].includes(node.type) ||
+        Object.values(node.on ?? {}).some(event => ['sendPrompt','fillDraft'].includes(event.action))));
+  }
+  const latestRequest = messages.findLast(message => message.kind !== 'task_notification');
 
-  // 1. Empty project intro card (rendered via json-render with interactive task links)
-  if (project && !messages.length && !loading) {
+  // Reviews are derived from verified local artifacts, independent of model messages.
+  const reviewTurns = new Map();
+  const reviewTasks = new Set();
+  const byId = new Map(deliveries.filter(item => activeProjectId && item.projectId === activeProjectId &&
+    item.id && item.version && Number.isFinite(item.createdAt) &&
+    !(fixedRecast && ['image','gif'].includes(item.kind) && ['operation','task_media'].includes(item.source?.type))).map(item => [item.id, item]));
+  const deliveredOperations = new Set();
+  const deliveredFilm = new Map();
+  const resultGroups = [];
+  const boundaries = messages.map(message=>message.createdAt).filter(Number.isFinite).sort((a,b)=>a-b);
+  let boundary=0, previousBoundary=-1;
+  const ordered = [...byId.values()].sort((a,b)=>a.createdAt-b.createdAt || a.id.localeCompare(b.id));
+  for (const item of ordered) {
+    const source = item.source ?? {};
+    if (source.operationId) deliveredOperations.add(source.operationId);
+    if (source.type === 'film') deliveredFilm.set(filmReviewKey({
+      taskId: item.taskId ?? source.taskId, shotId: source.shotId, sha256: item.version,
+    }), item);
+    // Give each recast player a stable parent even if an earlier shot arrives
+    // later or the export shares its delivery group with the samples.
+    const separate = (fixedRecast || workflow) && (source.type === 'film' || source.historical && source.edition);
+    const key = separate ? 'film:' + item.id : item.groupId || item.id;
+    // A late member of the same request belongs after the intervening exchange.
+    while(boundary<boundaries.length && boundaries[boundary]<=item.createdAt)boundary++;
+    const prev=resultGroups.at(-1);
+    if (prev?.key===key && previousBoundary===boundary) prev.items.push(item);
+    else resultGroups.push({key,items:[item]});
+    previousBoundary=boundary;
+  }
+  for (const {items:group} of resultGroups) {
+    const turn = 'delivery-turn-' + group[0].id;
+    if (workflow) {
+      const item = group[0], source = item.source ?? {};
+      const taskId = item.taskId ?? source.taskId;
+      if ((source.type === 'film' || (source.type === 'video' && source.historical && source.edition)) &&
+          (!source.taskId || source.taskId === taskId)) {
+        trackMedia(turn, {taskId, version:source.edition, shotId:source.shotId, recordId:source.recordId,
+          sha256:item.version, historical:source.historical || item.supersededBy});
+      }
+      if (source.type === 'report' && currentRun(taskId, source.runId)) workflowTurns.add(turn);
+    }
+    const card = turn + '-card';
+    // Presentation order is local to the card. Keep its chronological anchor
+    // and stable parent even when the first receipt is a technical attachment.
+    const {primary, technical} = partitionDeliveries(group);
+    elements[card] = {type:'DeliveryGroup', props:{
+      ids:[...primary, ...technical].map(item => item.id),
+      ...(technical.length ? {technicalCount:technical.length} : {}),
+    }};
+    const first = group[0].createdAt;
+    elements[turn] = {type:'NovaTurn',props:{timeLabel:formatTime(first),status:'completed'},children:[card]};
+    reviewTurns.set(turn, first);
+
+  }
+  for (const task of tasks) {
+    if (!activeProjectId || task.projectId !== activeProjectId || task.closure?.status || task.parentClosure?.status) continue;
+    for (const review of task.filmProduction?.reviewItems ?? []) {
+      if (review.projectId !== activeProjectId || review.taskId !== task.id || review.version !== task.filmProduction.version ||
+          !Number.isFinite(review.createdAt) || !/^[a-f0-9]{64}$/.test(review.sha256)) continue;
+      const id = 'film-review-' + filmReviewKey(review);
+      const card = id + '-card';
+      elements[card] = {type:'FilmArtifactReview', props:{...review}};
+      elements[id] = {type:'NovaTurn', props:{timeLabel:formatTime(review.createdAt), status:'completed'}, children:[card]};
+      if (!deliveredFilm.has(filmReviewKey(review))) {
+        reviewTurns.set(id, review.createdAt);
+        trackMedia(id, review);
+      }
+      const phase = task.filmProduction.progress?.phase;
+      if (!review.accepted && ((phase === 'review_shots' && review.shotId) || (phase === 'review_export' && !review.shotId))) {
+        reviewTasks.add(task.id);
+      }
+    }
+  }
+  const chronologicalReviews = [...reviewTurns].sort((a,b) => a[1] - b[1] || a[0].localeCompare(b[0]));
+  let reviewIndex = 0;
+  function insertReviewsBefore(time) {
+    const batch = [];
+    while (reviewIndex < chronologicalReviews.length && chronologicalReviews[reviewIndex][1] < time) {
+      batch.push(chronologicalReviews[reviewIndex++][0]);
+    }
+    // A newly rendered shot must never cross the message which requested it.
+    const media = batch.filter(id => mediaOrder.has(id)).sort((a,b) => mediaOrder.get(a) - mediaOrder.get(b));
+    let next = 0;
+    for (const id of batch) root.children.push(mediaOrder.has(id) ? media[next++] : id);
+  }
+
+  // Keep the uploaded material summary above the native workflow after the first notification.
+  if (project && (!messages.length || (workflow && project.goal)) && !loading) {
     const introChildren = [];
-    for (let i = 0; i < tasks.length; i += 1) {
+    for (let i = 0; !messages.length && i < tasks.length; i += 1) {
       const task = tasks[i];
+      if (reviewTasks.has(task.id) || task.id === workflow?.taskId) continue;
       const taskNodeId = `intro-task-${i}`;
-      elements[taskNodeId] = {
-        type: 'TaskResultCard',
-        props: {
-          taskId: task.id,
-          title: task.title || task.id,
-          statusLabel: projectTaskStatusLabel(task.status),
-          summary: '',
-          obsolete: false,
-        },
-        on: { open: { action: 'openTask', params: { taskId: task.id } } },
-      };
+      elements[taskNodeId] = taskResultCard(task);
       introChildren.push(taskNodeId);
     }
     elements['project-intro'] = {
@@ -249,13 +436,21 @@ export function buildConversationSpec({
   // 2. Render each conversation turn (task notifications & request exchanges)
   for (let i = 0; i < messages.length; i += 1) {
     const message = messages[i];
+    insertReviewsBefore(message.createdAt);
     const base = `turn-${i}`;
     const timeLabel = formatTime(message.createdAt);
     const hasLaterUserTurn = messages.slice(i + 1).some((m) => m.kind !== 'task_notification' && Boolean(m.input));
 
     if (message.kind === 'task_notification') {
+      if (currentRun(message.taskId, message.runId) && (!message.projectId || message.projectId === activeProjectId))
+        workflowTurns.add(`${base}-nova`);
       const turnChildren = [];
-      if (message.notificationObsolete) {
+      const related = message.taskId && (!message.projectId || message.projectId===activeProjectId) ?
+        [...byId.values()].filter(item=>item.taskId===message.taskId && item.createdAt<=message.createdAt &&
+          item.source?.type!=='film' && (message.reportId ? item.source?.reportId===message.reportId ||
+            item.source?.reportIds?.includes(message.reportId) : item.source?.runId && item.source.runId===message.runId)) : [];
+      const handled = message.notificationResolution === 'handled';
+      if (message.notificationObsolete && !handled) {
         const noticeId = `${base}-obsolete`;
         elements[noticeId] = {
           type: 'TurnStatus',
@@ -267,7 +462,13 @@ export function buildConversationSpec({
         };
         turnChildren.push(noticeId);
       }
-      const segments = extractEmbeddedJsonRender(message.text || '任务状态已更新。');
+      let noticeText=message.displayText || message.text || '任务状态已更新。';
+      for(const item of related){
+        const filmFailure=item.status==='failed' && item.source?.type==='report' && item.summary?.includes('film_generation_needs_review:');
+        if(filmFailure || item.kind==='report' && item.summary && (noticeText.trim()===item.summary || item.summary.length>=80))
+          noticeText=noticeText.replace(item.summary,'').trim();
+      }
+      const segments = visibleSegments(filmReportText(noticeText));
       for (let si = 0; si < segments.length; si += 1) {
         const seg = segments[si];
         if (seg.kind === 'text') {
@@ -281,7 +482,8 @@ export function buildConversationSpec({
           const graftedId = graftEmbeddedSpec(elements, `${base}-emb-${si}`, seg.spec, {
             projectId: activeProjectId,
             settled: hasLaterUserTurn || Boolean(message.notificationObsolete),
-            disabled: busy || !online,
+            disabled: busy || messageLocked || !online,
+            messageLocked,
           });
           turnChildren.push(graftedId);
         }
@@ -289,18 +491,47 @@ export function buildConversationSpec({
 
       if (message.taskId) {
         const cardId = `${base}-task`;
-        elements[cardId] = {
-          type: 'TaskResultCard',
-          props: {
-            taskId: message.taskId,
-            title: message.taskTitle || '查看关联任务',
-            statusLabel: message.notificationObsolete ? '历史状态' : '任务汇报',
-            summary: '',
-            obsolete: !!message.notificationObsolete,
-          },
-          on: { open: { action: 'openTask', params: { taskId: message.taskId } } },
-        };
-        turnChildren.push(cardId);
+        const latest = !messages.slice(i + 1).some(m => m.kind === 'task_notification' && m.taskId === message.taskId);
+        const filmTask = latest && tasks.find(t => t.id === message.taskId && t.filmProduction && t.projectId === activeProjectId);
+        const links = new Set();
+        if (latest && message.projectId === activeProjectId && !handled && !message.notificationObsolete) {
+          for (const target of message.filmReviewTargets ?? []) {
+            const key = filmReviewKey({taskId:message.taskId,shotId:target.shotId,sha256:target.sha256});
+            const delivery=deliveredFilm.get(key);
+            if(delivery && delivery.createdAt<=message.createdAt && !links.has(key)){
+              const linkId=cardId+'-film-delivery-'+delivery.id;
+              elements[linkId]={type:'DeliveryLink',props:{id:delivery.id,title:(delivery.accepted?'回看已认可的':'审阅')+delivery.title}};
+              links.add(key); turnChildren.push(linkId); continue;
+            }
+            if(!filmTask)continue;
+            const review = elements['film-review-' + key + '-card']?.props;
+            if (!review || review.accepted || review.createdAt > message.createdAt || links.has(key)) continue;
+            const linkId = cardId + '-review-' + links.size;
+            elements[linkId] = {type:'FilmReviewLink', props:{taskId:review.taskId,sha256:review.sha256,...(review.shotId ? {shotId:review.shotId} : {})}};
+            links.add(key);
+            turnChildren.push(linkId);
+          }
+        }
+        if (latest && !message.notificationObsolete && related.length) {
+          for (const item of related) {
+            const linkId = cardId + '-delivery-' + item.id;
+            elements[linkId] = {type:'DeliveryLink',props:{id:item.id,title:item.title}};
+            turnChildren.push(linkId);
+          }
+        } else if (!links.size) {
+          elements[cardId] = filmTask && filmTask.id !== workflow?.taskId ? taskResultCard(filmTask) : {
+            type: 'TaskResultCard',
+            props: {
+              taskId: message.taskId,
+              title: message.taskTitle || '查看关联任务',
+              statusLabel: message.notificationObsolete ? '历史状态' : '任务汇报',
+              summary: '',
+              obsolete: !!message.notificationObsolete,
+            },
+            on: { open: { action: 'openTask', params: { taskId: message.taskId } } },
+          };
+          turnChildren.push(cardId);
+        }
       }
 
       elements[`${base}-nova`] = {
@@ -308,7 +539,7 @@ export function buildConversationSpec({
         props: {
           timeLabel,
           status: 'completed',
-          badge: message.notificationObsolete ? '历史任务汇报' : '任务汇报',
+          badge: handled ? '已处理' : message.notificationObsolete ? '历史任务汇报' : '任务汇报',
           canCancel: false,
         },
         children: turnChildren,
@@ -320,11 +551,20 @@ export function buildConversationSpec({
     // User bubble
     if (message.input) {
       const userId = `${base}-user`;
+      if (isBoardNote(message)) workflowTurns.add(userId);
+      const images=(message.images??[]).filter(image=>activeProjectId&&image.projectId===activeProjectId)
+        .map(({id,name})=>({id,name}));
       elements[userId] = {
         type: 'UserTurn',
         props: {
           text: message.input,
-          sourceLabel: sourceLabelOf(message.source),
+          ...(messageLocked ? {quoteDisabled:true} : {}),
+          ...(message.deliveryRef?.id && message.deliveryRef.version ?
+            {feedbackId:message.deliveryRef.id} : {}),
+          ...(message.filmShot && deliveredFilm.has(filmReviewKey(message.filmShot)) ?
+            {feedbackId:deliveredFilm.get(filmReviewKey(message.filmShot)).id} : {}),
+          sourceLabel: images.length ? '图片 · '+images.length+' 张' : sourceLabelOf(message.source),
+          ...(images.length?{images,projectId:activeProjectId}:{}),
           timeLabel,
         },
         on: {
@@ -343,38 +583,54 @@ export function buildConversationSpec({
     for (let ti = 0; ti < linkedTasks.length; ti += 1) {
       const task = linkedTasks[ti];
       const taskNodeId = `${base}-task-${ti}`;
-      elements[taskNodeId] = {
-        type: 'TaskResultCard',
-        props: {
-          taskId: task.id,
-          title: task.title || task.id,
-          statusLabel: projectTaskStatusLabel(task.status),
-          summary: '',
-          obsolete: false,
-        },
-        on: { open: { action: 'openTask', params: { taskId: task.id } } },
-      };
-      turnChildren.push(taskNodeId);
+      const projected=[...byId.values()].find(item=>item.taskId===task.id && item.status==='working');
+      if (!projected && task.id !== workflow?.taskId) {
+        elements[taskNodeId] = taskResultCard(task);
+        turnChildren.push(taskNodeId);
+      }
     }
 
     const linkedApprovals = approvals.filter(
-      (record) => record.requestId === message.id && !record.proposal && record.operation !== 'document_proposal_decide'
+      (record) => record.requestId === message.id && !record.proposal && record.operation !== 'document_proposal_decide' &&
+        (record.operation !== 'image_generate' || !record.projectId || record.projectId === activeProjectId)
     );
+    const imageCardIds = [];
     for (let ai = 0; ai < linkedApprovals.length; ai += 1) {
       const record = linkedApprovals[ai];
+      if (deliveredOperations.has(record.id) && !(record.kind === 'approval' && record.status === 'pending')) continue;
+      if (record.operation === 'image_generate') {
+        if (fixedRecast) continue;
+        const nodeId = `image-${record.id}`;
+        elements[nodeId] = imageGenerationCard(record);
+        imageCardIds.push(nodeId);
+        continue;
+      }
       const approvalNodeId = `${base}-approval-${ai}`;
-      const isPending = record.status === 'pending';
+      const awaitingApproval = record.kind === 'approval' && record.executionMode !== 'direct' && record.status === 'pending';
+      const label = operationLabel(record);
+      const exitCode = record.operation === 'shell' && Number.isInteger(record.exitCode) ? `退出码 ${record.exitCode}` : '';
+      const readFailure = documentReadFailure(record);
+      const hasReadResult = record.operation === 'document_read' && record.status === 'completed' &&
+        typeof record.content === 'string' && record.content.trim().length > 0;
       elements[approvalNodeId] = {
         type: 'ApprovalCard',
         props: {
           approvalId: record.id,
-          title: record.operation === 'file' ? `文件修改待确认 · ${record.path || '工作区文件'}` : `操作确认 · ${record.operation || '待审批'}`,
-          summary: record.summary || record.reason || (record.path ? `将更新 ${record.path}` : '等待你的确认后执行。'),
-          status: record.status || 'pending',
+          title: awaitingApproval ? `${label}待确认` : label,
+          summary: record.summary || record.reason || [record.path || record.description, exitCode].filter(Boolean).join(' · '),
+          status: record.status || 'unknown',
+          statusLabel: awaitingApproval ? '待确认' : operationStatus(record),
+          awaitingApproval,
+          ...(readFailure ? { readFailure } : {}),
+          ...(hasReadResult ? { readResult: {
+            content: record.content,
+            scope: record.readStatus ? readOperationReceipt(record) : '',
+            limitation: record.limitation || '',
+          } } : {}),
           diffPreview: typeof record.diff === 'string' ? record.diff.slice(0, 1200) : '',
-          disabled: !isPending || busy || !online,
+          disabled: !awaitingApproval || busy || !online,
         },
-        ...(isPending
+        ...(awaitingApproval
           ? {
               on: {
                 approve: { action: 'approveOperation', params: { approvalId: record.id } },
@@ -392,7 +648,7 @@ export function buildConversationSpec({
 
     if (message.status === 'completed' && !failure) {
       const bodyText = message.text || message.reply || '本轮已完成。';
-      const segments = extractEmbeddedJsonRender(bodyText);
+      const segments = visibleSegments(bodyText);
       for (let si = 0; si < segments.length; si += 1) {
         const seg = segments[si];
         if (seg.kind === 'text') {
@@ -406,7 +662,8 @@ export function buildConversationSpec({
           const graftedId = graftEmbeddedSpec(elements, `${base}-emb-${si}`, seg.spec, {
             projectId: activeProjectId,
             settled: hasLaterUserTurn,
-            disabled: busy || !online,
+            disabled: busy || messageLocked || !online,
+            messageLocked,
           });
           turnChildren.push(graftedId);
         }
@@ -429,7 +686,7 @@ export function buildConversationSpec({
     } else {
       if (preview && preview.text) {
         const isLiveStream = !preview.interrupted;
-        const streamSegments = extractEmbeddedJsonRender(preview.text, { streaming: isLiveStream, interrupted: preview.interrupted });
+        const streamSegments = visibleSegments(preview.text, { streaming: isLiveStream, interrupted: preview.interrupted });
         if (streamSegments.length === 1 && streamSegments[0].kind === 'text') {
           const draftId = `${base}-draft`;
           elements[draftId] = {
@@ -477,27 +734,64 @@ export function buildConversationSpec({
         turnChildren.push(draftStatusId);
       }
 
-      if (!preview || preview.interrupted) {
-        const statusLabel = failure
-          ? failure.text
-          : message.status === 'queued'
-            ? '正在排队等待处理…'
-            : message.status === 'running'
-              ? modelRetryLabel(message) || researchPhaseLabel(message) || (message.phase === 'tool' ? '正在处理工作内容…' : 'Nova 正在思考…')
-              : message.status === 'cancelled'
-                ? '已取消本轮回答。'
-                : errorText({ message: message.error || message.status, code: message.status, diagnostic: message.diagnostic });
-
+      const waiting = message.status === 'waiting_network';
+      if (!preview || preview.interrupted || waiting) {
         const statusId = `${base}-status`;
         elements[statusId] = {
           type: 'TurnStatus',
           props: {
-            tone: failure ? 'error' : isRunning ? 'working' : 'interrupted',
-            label: statusLabel,
+            tone: failure ? 'error' : waiting ? 'info' : isRunning ? 'working' : 'interrupted',
+            label: requestStatusLabel(message, failure),
             details: failure?.details || '',
           },
         };
         turnChildren.push(statusId);
+      }
+      if (waiting && activeProjectId && message.projectId === activeProjectId) {
+        if (message.networkWait?.reason === 'project_inactive') {
+          const activateId = `${base}-activate`;
+          elements[activateId] = {
+            type:'ActionChip', props:{label:'切回此项目',disabled:busy || !online},
+            on:{press:{action:'activateProject',params:{}}},
+          };
+          turnChildren.push(activateId);
+        }
+        const cancelId = `${base}-cancel-wait`;
+        elements[cancelId] = {
+          type:'ActionChip', props:{label:'取消等待',disabled:stopping || !online},
+          on:{press:{action:'cancelRequest',params:{requestId:message.id}}},
+        };
+        turnChildren.push(cancelId);
+      }
+      if (message === latestRequest && canContinueProjectRequest(message, activeProjectId)) {
+        const continueId = `${base}-continue`;
+        elements[continueId] = {
+          type: 'ActionChip',
+          props: { label: '继续未完成的任务', disabled: busy || messageLocked || !online },
+          on: { press: { action: 'continueRequest', params: { requestId: message.id } } },
+        };
+        turnChildren.push(continueId);
+      }
+    }
+
+    turnChildren.push(...imageCardIds);
+    const credentialNotice = arkCredentialNotice(linkedApprovals);
+    if (credentialNotice) {
+      const noticeId = `${base}-ark-credential`;
+      elements[noticeId] = { type: 'ArkCredentialNotice', props: credentialNotice };
+      turnChildren.push(noticeId);
+    }
+
+    if (message.status === 'completed' && !failure && isBoardNote(message) &&
+        lastNote.get(filmReviewKey(message.filmShot)) === message) {
+      const offer = feedbackRetake(workflow.production, message);
+      if (offer) {
+        const shortcut = base + '-retake';
+        const {shotId, sha256, feedbackId} = offer;
+        elements[shortcut] = {type:'RecastFeedbackAction', props:{
+          shotId, sha256, feedbackId, blocked:busy || messageLocked || !online,
+        }};
+        turnChildren.push(shortcut);
       }
     }
 
@@ -521,5 +815,37 @@ export function buildConversationSpec({
     root.children.push(`${base}-nova`);
   }
 
+  // Keep the production reachable when its original dispatch has scrolled out of history.
+  const lastMessage=messages.at(-1);
+  if(activeProjectId&&lastMessage){
+    for(const task of tasks){
+      if(task.id===workflow?.taskId||reviewTasks.has(task.id)||!task.filmProduction||task.filmProduction.progress?.hideFromDock||task.projectId!==activeProjectId||task.closure?.status||
+        task.requestId===lastMessage.id||task.id===lastMessage.taskId)continue;
+      const nodeId='film-task-'+task.id;
+      elements[nodeId]=taskResultCard(task,{projectFilm:true});
+      root.children.push(nodeId);
+    }
+
+    // Keep active jobs visible; carry a settled receipt through the first follow-up only.
+    const turns = messages.filter(message => message.kind !== 'task_notification');
+    const previousId = turns.at(-2)?.id;
+    const currentId = turns.at(-1)?.id;
+    const images = approvals.filter(record => record.operation === 'image_generate' && record.projectId === activeProjectId);
+    const currentHasImage = images.some(record => record.requestId === currentId);
+    for (const record of images) {
+      if (deliveredOperations.has(record.id) || record.requestId === lastMessage.id) continue;
+      const active = ['running', 'pending'].includes(record.status);
+      if (!active && (!previousId || record.requestId !== previousId || currentHasImage)) continue;
+      const nodeId = `recent-image-${record.id}`;
+      elements[nodeId] = imageGenerationCard(record, { repeated: true });
+      root.children.push(nodeId);
+    }
+  }
+  insertReviewsBefore(Infinity);
+  if (workflow) {
+    const start = root.children.findIndex(id => workflowTurns.has(id));
+    elements['recast-workflow'] = {type:'RecastWorkflow', props:{}};
+    root.children.splice(start < 0 ? root.children.length : start, 0, 'recast-workflow');
+  }
   return root.children.length ? { root: 'stream', elements } : null;
 }

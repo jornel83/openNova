@@ -72,7 +72,9 @@ export class TaskEventEngine{
   setPaused({id,paused}){
     if(typeof paused!=='boolean')throw Error('invalid_event_rule');const task=this.tasks.row('task',id);if(task.kind!=='agent')throw Error('not_agent_task');
     if(!paused)assertOpen(this.tasks,task);
+    if(paused)delete task.followSubmittedFilmVideo;
     task.automationPaused=paused;this.tasks.put('task',task);
+    if(paused&&task.filmProduction)this.tasks.video?.stop(task.id);
     if(paused&&task.status==='queued'&&this.tasks.row('run',task.runId).trigger)this.tasks.pause({id,runId:task.runId});
     this.tasks.changed(this.tasks.row('task',id));return this.tasks.row('task',id);
   }

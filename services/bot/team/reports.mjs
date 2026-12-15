@@ -9,6 +9,7 @@ import {builtinChecks} from './candidate-profile.mjs';
 import {candidateIndexClean,candidatePatch} from './candidate-patch.mjs';
 import {captureCandidateEvidence} from './candidate-evidence.mjs';
 import {captureTaskContext} from './task-context.mjs';
+import {effectiveFilmScope} from '../tasks/film-production.mjs';
 import {hasFullFilesystemAccess} from '../tasks/execution.mjs';
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const terminal=new Set(['completed','failed','interrupted','cancelled','paused','waiting_input','waiting_event']);
@@ -34,6 +35,7 @@ export class TeamReports {
     Object.assign(this,{tasks,db:tasks.db,now,maxFileBytes,maxTotalBytes,maxMediaFileBytes,maxMediaTotalBytes});this.fileCache=new Map();this.candidateCache=new Map();this.root=join(tasks.root,'reports');mkdirSync(this.root,{recursive:true,mode:0o700});
     this.db.exec(`CREATE TABLE IF NOT EXISTS team_report (id TEXT PRIMARY KEY, body TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS team_report_task_version ON team_report(json_extract(body,'$.taskId'),json_extract(body,'$.version') DESC);
+      CREATE INDEX IF NOT EXISTS team_report_project_created ON team_report(json_extract(body,'$.projectId'),json_extract(body,'$.createdAt'));
       CREATE INDEX IF NOT EXISTS team_report_current ON team_report(json_extract(body,'$.taskId'),json_extract(body,'$.runId'),json_extract(body,'$.assignmentVersion'),json_extract(body,'$.version') DESC)`);ensureDeliveryTables(this.db);
   }
   raw(id){const row=this.db.prepare('SELECT body FROM team_report WHERE id=?').get(id);if(!row)throw Error('unknown_team_report');return JSON.parse(row.body);}
@@ -189,7 +191,7 @@ export class TeamReports {
       report={id,eventId:'event-'+id,taskId:task.id,projectId:task.projectId,sourceWorkspace:task.sourceWorkspace,runId:run.id,assignmentVersion:task.assignmentVersion??1,assignedBotId:task.assignedBotId,recipientBotId:task.reportTo??task.supervisorBotId??this.tasks.team?.chiefId,
         version,status:job.status,error:job.error,createdAt,goal:task.goal??task.command,constraints:task.constraints,acceptanceCriteria:task.acceptanceCriteria,
         summary:clipped(job.agentResult?.text||job.agentResult?.failureText||job.agentResult?.error||job.error||`${task.title}：${job.status}${job.exitCode===undefined?'':'，退出码 '+job.exitCode}`),question:job.agentResult?.question,
-        taskContext:captureTaskContext(this.tasks,task,run,job),artifacts,evidence:{execution:{status:job.status,exitCode:job.exitCode,cleanupConfirmed:job.cleanupConfirmed,error:job.agentResult?.error??job.error,diagnostic:job.agentResult?.diagnostic,failurePhase:job.agentResult?.failurePhase,completedCommands:job.agentResult?.completedCommands},steps,commands,checks,codeChanges,video:videoEvidence,...(candidateReview?{candidateReview}:{}),
+        taskContext:captureTaskContext(this.tasks,task,run,job),artifacts,evidence:{execution:{status:job.status,exitCode:job.exitCode,cleanupConfirmed:job.cleanupConfirmed,error:job.agentResult?.error??job.error,diagnostic:job.agentResult?.diagnostic,failurePhase:job.agentResult?.failurePhase,completedCommands:job.agentResult?.completedCommands},steps,commands,checks,codeChanges,video:videoEvidence,...(task.filmProduction?{filmScope:effectiveFilmScope(this.db,task,run)}:{}),...(candidateReview?{candidateReview}:{}),
           ...(managedEvidence.length||mediaOnly?{media:managedEvidence}:{}),captureIncomplete:!!codeError||artifacts.length>50||candidates.size>remainingArtifacts||managed.size!==managedArtifacts.length,...codeError?{codeError}:{}},sources};
       if(run.summaryRecovery){
         const previous=this.get(run.summaryRecovery.reportId,{fresh:true});

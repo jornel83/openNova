@@ -12,6 +12,10 @@ test('log replay and old run responses cannot duplicate or replace the selected 
  assert.equal(bounded.text,'more');assert.equal(bounded.earlier,true);
 });
 test('task presentation distinguishes uncertain cleanup, timeout and a failed exit',()=>{
+ const summary='S01 生成中断，Spark Veda 进程被终止（退出码 137），可能是容器内存不足。';
+ assert.equal(taskReason({status:'failed',exitCode:1,filmProduction:{progress:{phase:'generation_attention',summary}}}),summary);
+ assert.match(errorText(Error('recast_retry_unavailable')),/镜头暂时无法重试/);
+ assert.match(errorText(Error('recast_retry_output_missing')),/已完成的镜头文件/);
  assert.equal(taskReason({status:'running',cleanupConfirmed:false}),'');
  assert.match(taskReason({status:'interrupted',cleanupConfirmed:false}),/尚未确认/);
  assert.match(taskReason({status:'failed',error:'task_timeout',cleanupConfirmed:true}),/超过时限/);

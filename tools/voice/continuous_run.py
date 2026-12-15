@@ -80,7 +80,7 @@ async def run(args, key):
     exit_code = 0
     commands = asyncio.Queue(maxsize=16)
     report = {'mode':'continuous_file' if args.audio else 'continuous_microphone',
-              'model':'gpt-6.1-sol','tts_provider':provider,'voice':voice,'speed':default_speed(provider),'success':False,
+              'model':'gpt-6.2-sol','tts_provider':provider,'voice':voice,'speed':default_speed(provider),'success':False,
               'acoustic_validation':False,'tts_server_cancellation_verified':False,'turns':[]}
     events = asyncio.Queue(maxsize=256)
     def log(text): print(safe_message(text,key),flush=True)

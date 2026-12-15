@@ -13,6 +13,7 @@ export const SKILL_FIELD_RULES={
 export const digest=value=>createHash('sha256').update(value).digest('hex');
 const inside=(root,path)=>{const part=relative(root,path);return part!=='..'&&!part.startsWith('../')&&!isAbsolute(part);};
 const MAX_BYTES=4*1024*1024,MAX_FILES=128;
+export const SPARK_TRANSPORT_RESOURCE='tools/spark_transport.py';
 export const LEGACY_IMAGE_EXECUTOR_RESOURCES=Object.freeze([
   'tools/__init__.py','tools/image/__init__.py','tools/image/tool.py','tools/image/tool-definitions.json',
   'tools/image/schema.py','tools/image/operations.py','tools/image/generation.py','tools/image/gif_generation.py',
@@ -20,11 +21,25 @@ export const LEGACY_IMAGE_EXECUTOR_RESOURCES=Object.freeze([
   'tools/image/providers/__init__.py','tools/image/providers/ark_provider.py','tools/image/providers/openai_provider.py',
   'tools/image/requirements.lock.txt',
 ]);
-export const IMAGE_EXECUTOR_RESOURCES=Object.freeze([
+export const LEGACY_SPARK_IMAGE_EXECUTOR_RESOURCES=Object.freeze([
   ...LEGACY_IMAGE_EXECUTOR_RESOURCES,
   'tools/image/providers/spark_provider.py','tools/image/providers/spark_worker.py',
   ...['generate.py','portrait_stage.py','edit_probe.py','portrait_pipeline.json'].map(name=>'tools/image/providers/spark_profile/'+name),
 ]);
+export const IMAGE_EXECUTOR_RESOURCES=Object.freeze([
+  ...LEGACY_SPARK_IMAGE_EXECUTOR_RESOURCES,SPARK_TRANSPORT_RESOURCE,
+]);
+const VIDEO_EXECUTOR_RESOURCES=Object.freeze([
+  'tools/video/tool.py','tools/video/spark_h3.py','tools/video/spark_veda.py',
+  'tools/video/veda_worker.py','tools/video/veda_workflow.json','tools/video/aesthetic_edit.py',
+  'tools/video/aesthetic_timeline.ass','tools/video/tool-definitions.json',SPARK_TRANSPORT_RESOURCE,
+]);
+
+// Read only already verified modules from the archived executor. Never infer an
+// older format just because the shared dependency is missing from a manifest.
+export function usesSparkTransport(snapshot,files,modules){
+  return modules.some(path=>files.has(path)&&/\bspark_transport\b/.test(readFileSync(join(snapshot.archiveRoot,path),'utf8')));
+}
 
 export function skillDocument(name,description,content,invocation={model:true,user:true}){
   const issues=[];
@@ -80,8 +95,7 @@ export function captureBundle(directory,{root,source='personal'}={}){
   // This shipped launcher locates tools/video relative to its repository root.
   // Preserve that layout in the archive so old runs never execute changed files.
   const mapped=source==='bundled'&&({
-    'video-production':['tools/video/tool.py','tools/video/spark_h3.py','tools/video/spark_veda.py',
-      'tools/video/veda_worker.py','tools/video/veda_workflow.json','tools/video/aesthetic_edit.py','tools/video/aesthetic_timeline.ass','tools/video/tool-definitions.json'],
+    'video-production':VIDEO_EXECUTOR_RESOURCES,
     'image-production':IMAGE_EXECUTOR_RESOURCES,
   })[info.name];
   if(mapped&&root){
@@ -131,9 +145,16 @@ export function verifySkillSnapshot(value){
   if(lstatSync(value.archiveRoot).isSymbolicLink()||value.resourceBase.path!==join(value.archiveRoot,'skills',value.name))throw Error('skill_snapshot_changed');
   for(const file of value.resources){
     const path=join(value.archiveRoot,file.path);
-    if(!inside(value.archiveRoot,path)||realpathSync(path)!==join(root,file.path))throw Error('skill_snapshot_changed');
-    const stat=lstatSync(path);
-    if(!stat.isFile()||stat.isSymbolicLink()||stat.size!==file.size||digest(readFileSync(path))!==file.sha256)throw Error('skill_snapshot_changed');
+    if(!inside(value.archiveRoot,path))throw Error('skill_snapshot_changed');
+    const stat=lstatSync(path,{throwIfNoEntry:false});
+    if(!stat?.isFile()||stat.isSymbolicLink()||realpathSync(path)!==join(root,file.path)||
+        stat.size!==file.size||digest(readFileSync(path))!==file.sha256)throw Error('skill_snapshot_changed');
+  }
+  if(value.name==='video-production'){
+    const files=new Set(value.resources.map(file=>file.path));
+    const shared=usesSparkTransport(value,files,['tools/video/spark_h3.py','tools/video/spark_veda.py','tools/video/tool.py']);
+    if(shared?VIDEO_EXECUTOR_RESOURCES.some(path=>!files.has(path)):
+        lstatSync(join(root,SPARK_TRANSPORT_RESOURCE),{throwIfNoEntry:false}))throw Error('skill_snapshot_changed');
   }
   const document=parseSkill(readFileSync(join(value.resourceBase.path,'SKILL.md')));
   if(document.name!==value.name||document.content!==value.content||document.description!==value.description||

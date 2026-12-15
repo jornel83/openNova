@@ -121,3 +121,13 @@ test('new installs default to cloud speech while preserving manually configured 
   config.tts.provider='unknown';writeFileSync(l.settings,JSON.stringify(config));
   assert.throws(()=>appEnvironment(l,{}),/TTS 后端/);
 });
+
+test('Veda has an independent user setting preserved across app launches',t=>{
+  const layout=fixture(t),file=join(layout.config,'veda.json');
+  assert.deepEqual(JSON.parse(readFileSync(file)),{memoryGiB:64});
+  assert.equal(statSync(file).mode&0o777,0o600);
+  writeFileSync(file,JSON.stringify({memoryGiB:72}));
+  saveSettings(layout,{proxy:''});
+  ensureConfiguration(layout);
+  assert.deepEqual(JSON.parse(readFileSync(file)),{memoryGiB:72});
+});

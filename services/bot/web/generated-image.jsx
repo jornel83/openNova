@@ -1,4 +1,5 @@
 import React,{useEffect,useRef,useState} from 'react';
+import {ImagePreviewButton} from './image-preview-button.jsx';
 import {errorText} from './api.mjs';
 
 const downloads=[['gif','GIF'],['firstFrame','首帧 PNG'],['video','源 MP4']];
@@ -49,7 +50,7 @@ export function GeneratedImage({record,api,project,disabled,onAction}){
   }
   return <figure className="generated-image" ref={holder}>
     <div className="generated-image-preview" style={{aspectRatio:artifact.width+'/'+artifact.height}}>
-      {url&&<img src={url} alt={name} width={artifact.width} height={artifact.height}/>}
+      {url&&<ImagePreviewButton src={url} title={name} width={artifact.width} height={artifact.height}/>}
     </div>
     <figcaption><strong>{name}</strong><small>{artifact.width} × {artifact.height}{isGif&&artifact.frames>0?' · '+artifact.frames+' 帧':''}
       {!isGif&&record.generation?.provider==='spark'?' · Minimax H3 Image':''}

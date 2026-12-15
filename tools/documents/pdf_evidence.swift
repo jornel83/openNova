@@ -14,6 +14,12 @@ func output(_ receipts: [Receipt]) -> Never {
     exit(0)
 }
 let args = Array(CommandLine.arguments.dropFirst())
+if args.count == 2, args[1] == "--preview" {
+    guard let document = PDFDocument(url: URL(fileURLWithPath: args[0])),
+          !document.isEncrypted, !document.isLocked, let page = document.page(at: 0),
+          page.numberOfCharacters <= 128 * 1024, let content = page.string else { output([]) }
+    output([["text": String(content.prefix(2000))]])
+}
 guard args.count == 2, let argsData = FileManager.default.contents(atPath: args[1]),
       let items = try? JSONDecoder().decode([Candidate].self, from: argsData), items.count <= 32,
       items.allSatisfy({ $0.page > 0 && !$0.quote.isEmpty && $0.quote.utf16.count <= 1200 }) else { exit(2) }

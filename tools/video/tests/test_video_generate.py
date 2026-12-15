@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -28,6 +29,17 @@ class VideoGenerateTest(unittest.TestCase):
 
     def generate(self, request):
         return tool.invoke('video_generate', request, self.root)
+
+    def test_missing_journal_is_not_reported_as_safe_to_submit_again(self):
+        request = {'action': 'generate', 'task_id': 'veda_' + 'b' * 32,
+                   'output_dir': str(self.root / 'missing'), 'timeout_seconds': 0}
+        result = subprocess.run([sys.executable, '-B', tool.__file__, '--request', '-'],
+                                input=json.dumps(request), text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        payload = json.loads(result.stdout)
+        self.assertFalse(payload['ok'])
+        self.assertEqual(payload['resume_code'], 'video_receipt_invalid')
+        self.assertNotIn('before_submit', payload)
 
     def source_clip(self, frames):
         p = self.root / f'fixture-{frames}.mp4'

@@ -1,6 +1,6 @@
 # openNova 视频工具
 
-视频工具支持方舟 Seedance、Spark 上的 Minimax H3 以及本地 FFmpeg 剪辑。医美工作流默认使用 Seedance 2.0 Fast，也可以选择 Minimax H3。
+视频工具支持方舟 Seedance、Spark 上的 Minimax H3 以及本地 FFmpeg 剪辑。新医美制作任务的人物视频镜头固定使用 MiniMax H3 Veda（本地 Spark），首帧使用本地 PNG/JPEG。
 执行器使用 Python 3.10+。校验和生成交付文件需要 `ffprobe`，裁剪和合成视频需要 `ffmpeg`。
 工具已接入 OpenNova 的任务视频网关；执行员工和任务需加载 `video-production` 技能。
 
@@ -158,5 +158,14 @@ python3 -m unittest discover -s tools/video/tests -v
 | `minimax-h3-spark` | P2 Turbo，vLLM-Omni | 可请求 4、5、6 秒，768×1344，24 fps，5 步。 |
 
 两种模式的默认种子均为 1101。执行器通过非交互 SSH 访问 Spark，别名由 `OPENNOVA_SPARK_SSH_HOST` 指定，默认为 `agent-gpu`。Veda 使用部署好的 ComfyUI 镜像、权重和配置，等待共享 GPU 锁后启动。若 GPU 仍被其他服务占用，可在任务详情中查看失败原因。P2 使用 Spark 的 `127.0.0.1:8000/v1/videos`，下载前需要保持该服务在线。
+
+Veda 的 Docker 容器内存上限默认 **64 GiB**，不启用额外交换空间。macOS 工作台会在应用数据目录的 `config/veda.json` 中初始化 `{"memoryGiB":64}`，已存在的设置会保留。修改后从下一次新提交起生效，无需重启或重新打包。命令行可通过 `OPENNOVA_VEDA_MEMORY_GIB` 指定上限。两种方式都接受 48 至 80 的整数，超出范围时会在提交前报错。模型生成的镜头配置不接受内存参数。查询或跟进已提交的任务时沿用原上限。
+
+对已经确认分镜并明确失败的生成任务，工作台会在分镜卡提供重试。点击后仅为失败镜头建立新目录，保留原记录，校验并复用已生成的片段，继续剩余镜头并自动合成。重试时使用当前视频工具，保留原分镜、首帧和时间线。回执不明时请先核对原任务。
+
+`task.json` 和视频工具返回值记录 `memory_limit_gib` 和容器的 `exit_code`。当 Spark 允许读取 cgroup v2 指标时，执行器每秒采集一次 `memory.peak`，将最后观测到的峰值记为 `memory_peak_bytes`。容器自动清理前的最后一次采样可能低于实际峰值。退出码 137 有两种处理方式。
+
+- 同一容器有 Docker `oom` 事件或 cgroup `oom_kill` 记录时，返回 `spark_veda_oom`、`oom_killed=true` 和 `oom_source`。可在 `task.json` 中按 `container_id` 核对事件。
+- 无法核实终止原因时，返回 `spark_veda_killed`。旧任务如果只记录了退出码，也按此处理。
 
 需要含音轨的原始 MP4 时，可以使用 `video_submit`，在同一个 `output_dir` 调用 `video_status`、`video_wait` 和 `video_download`。Minimax H3 下载时校验 Spark 提供的 SHA-256 摘要。

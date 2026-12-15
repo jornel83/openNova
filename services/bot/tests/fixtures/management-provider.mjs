@@ -9,7 +9,7 @@ export const name='management-fixture';export const inject=['llm'];
 export async function apply(ctx,config){
   const {LlmAdapter}=await import(pathToFileURL(join(config.harnessRoot,'packages/llm/llm/lib/index.js')));
   class Mock extends LlmAdapter{
-    info(){return {provider:'opennova-chatgpt',id:'gpt-6.1-sol',name:'Management fixture',inputModalities:['text'],context:{contextWindow:64000},defaultMaxTokens:4096};}
+    info(){return {provider:'opennova-chatgpt',id:'gpt-6.2-sol',name:'Management fixture',inputModalities:['text'],context:{contextWindow:64000},defaultMaxTokens:4096};}
     async listModels(){return [this.info()];}async resolveModel(){return this.info();}
     async *stream(options){
       const route=legacyProjectRoute(options);if(route){yield* routeChunks(route);return;}

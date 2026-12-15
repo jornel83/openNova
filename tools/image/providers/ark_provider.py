@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from tools.image.schema import SEEDANCE_MODEL as VIDEO_MODEL, SEEDREAM_MODEL as IMAGE_MODEL
-from .openai_provider import ConfigurationError, Credential, resolve_credential as _file_credential
+from .openai_provider import ConfigurationError, Credential, CredentialFileMissing, resolve_credential as _file_credential
 
 API_BASE = "https://ark.cn-beijing.volces.com/api/v3"
 TASKS_PATH = "/contents/generations/tasks"
@@ -81,8 +81,11 @@ def resolve_credential(*, repo_root: Path, key_file: str | Path | None = None,
     # A detached skill version is outside the checkout. Keep the checkout as a
     # second forbidden key-file boundary; this value is supplied by the host.
     host_root = env.get('OPENNOVA_IMAGE_REPOSITORY_ROOT')
-    credential = _file_credential(repo_root=repo_root, key_file=path, environ={},
-                                  additional_roots=(Path(host_root),) if host_root else ())
+    try:
+        credential = _file_credential(repo_root=repo_root, key_file=path, environ={},
+                                      additional_roots=(Path(host_root),) if host_root else ())
+    except CredentialFileMissing:
+        return None
     assert credential is not None
     return Credential(credential.secret, source)
 

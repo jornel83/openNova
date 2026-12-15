@@ -90,18 +90,18 @@ function visualReading(native,indices){
 
 const defaultQuestion='核对角色、服装、表情、动作线索、文字可读性和首尾两张图的可见差异，报告异常或不确定处。';
 
-async function reviewSamples({decoded,evidence,source,question,readNative,signal,check,reviewerModel}){
+async function reviewSamples({decoded,evidence,source,question,readNative,signal,check,reviewerModel,providerRef}){
   const prompt=`这是同一个 GIF 实际解码得到的静态 PNG 检查页，帧索引从 0 开始。总帧数 ${evidence.totalFrames}；检查页仅包含索引 ${evidence.sampledFrameIndices.join('、')}。没有提供实时播放。仅就确实能辨识的样本帧做审阅，未看到的帧不推断。`+
     '外层请遵守附件读取器 JSON 格式；content 字符串填写无 Markdown 的 JSON 对象，结构为 {"checkedFrameIndices":[0],"verdict":"matches|deviation|uncertain","conclusion":"简要写出可核对的观察和不确定性"}。其中 checkedFrameIndices 必须列出本次实际确认观察的索引，括号中的 0 只是结构示例。verdict 从三个值中选一个。'+
     `\n本次视觉检查问题：${question}`;
-  const native=await readNative({bytes:decoded.png,filename:'gif-contact-sheet.png',mime:'image/png',question:prompt,signal});
+  const native=await readNative({bytes:decoded.png,filename:'gif-contact-sheet.png',mime:'image/png',question:prompt,signal,requireVision:true,providerRef});
   check();
-  return {...evidence,...visualReading(native,evidence.sampledFrameIndices),reviewer:{kind:'model',model:reviewerModel},sourceSha256:source.sha256,reviewedAt:Date.now()};
+  return {...evidence,...visualReading(native,evidence.sampledFrameIndices),reviewer:{kind:'model',model:native.readerModel??reviewerModel,...(native.readerProvider?{provider:native.readerProvider}:{})},sourceSha256:source.sha256,reviewedAt:Date.now()};
 }
 
 /** Host-only background entry. No dependence on the selected project or file. */
 export function createBackgroundGifReview({readNative,sample=sampleSheet,reviewerModel=NATIVE_FILE_READER_MODEL}){
-  return async({path,expected,question,snapshot,signal,evidenceDir,check:verify=()=>{}})=>{
+  return async({path,expected,question,snapshot,signal,evidenceDir,providerRef,check:verify=()=>{}})=>{
     const check=()=>{signal?.throwIfAborted();verify();};
     const args=normalize({path,...(question!==undefined?{question}:{})});
     let source,evidence,runtime,artifacts=[];
@@ -118,7 +118,7 @@ export function createBackgroundGifReview({readNative,sample=sampleSheet,reviewe
       const name='gif-contact-sheet.png',sheetPath=join(evidenceDir,name);
       writeFileSync(sheetPath,decoded.png,{mode:0o400,flag:'wx'});
       artifacts=[{path:sheetPath,name,format:'png',role:'contactSheet',bytes:decoded.png.length,sha256:evidence.contactSheetSha256,scope:'evidence'}];
-      const visualReview=await reviewSamples({decoded,evidence,source,question:args.question,readNative,signal,check,reviewerModel});
+      const visualReview=await reviewSamples({decoded,evidence,source,question:args.question,readNative,signal,check,reviewerModel,providerRef});
       return {status:visualReview.status==='unreadable'?'failed':'completed',source,artifacts,runtime,visualReview,
         ...(visualReview.status==='unreadable'?{error:'gif_review_unreadable'}:{})};
     }catch(error){

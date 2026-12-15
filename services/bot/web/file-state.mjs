@@ -1,3 +1,5 @@
+import {diagnosticHint,errorEvent} from '../../agent/errors.mjs';
+
 /** A read receipt describes saved bytes; opening an app does not imply a read. */
 function pageLabel(range,pageCount){
   if(!range||![range.startPage,range.endPage].every(page=>Number.isSafeInteger(page)&&page>0)||range.startPage>range.endPage||
@@ -56,4 +58,51 @@ export function readOperationReceipt(record){
     [pages&&`本次范围：${pages}`,record.status==='running'?'等待读取结果':'未取得已确认的读取结果'].filter(Boolean).join(' · ');
   const window=record.source?.entry==='desktop_open'?(record.source.app||'桌面')+' 文档窗口':'';
   return [window,result,record.diskStatus==='changed'?'读取后磁盘版本已更新':record.diskStatus==='missing'?'磁盘原件已移除':'',remaining&&`可继续读取：${remaining}`].filter(Boolean).join(' · ');
+}
+
+const readFailureLabels={
+  native_file_unreadable:'模型未能从这份附件中确认所问的内容。',
+  invalid_file_read_result:'模型返回的附件读取结果格式异常，请重试。',
+  file_not_found:'指定位置找不到文件，请核对路径。',
+  file_access_denied:'OpenNova 没有读取此文件的权限。',
+  file_empty:'文件为空，请核对保存的版本。',
+  file_too_large:'文件超出读取大小上限。PDF 可指定较小的页码范围。',
+  file_format_mismatch:'文件内容与扩展名不符，请核对文件格式。',
+  file_changed_read_again:'文件版本已变化，请重新选择要读取的版本。',
+  file_changed_during_read:'读取期间文件已变化，请重读保存后的版本。',
+  file_snapshot_corrupt:'本地文件快照校验失败，请重新读取原件。',
+  unsupported_file_type:'所选文件类型暂不支持读取。',
+  current_file_required:'请指定要读取的文件。',
+  file_search_incomplete:'未能完成文件查找，请提供完整路径。',
+  invalid_pdf_page_range:'请提供有效的 PDF 起止页码。',
+  pdf_page_range_out_of_bounds:'指定页码超出了 PDF 的页数。',
+  pdf_page_range_too_large:'所选页数过多，请缩小页码范围。',
+  pdf_pages_output_too_large:'选中页面超出读取大小上限，请缩小页码范围。',
+  pdf_encrypted:'PDF 受密码保护，请选择已解锁的副本。',
+  pdf_unreadable:'无法解析这份 PDF，请核对原件。',
+  pdf_pages_failed:'无法提取指定的 PDF 页面，请核对原件。',
+  pdf_pages_runtime_unavailable:'本机 PDF 页面读取组件不可用。',
+  pdf_pages_timeout:'提取 PDF 页面超时，请缩小页码范围后重试。',
+  pdf_range_requires_pdf:'按页读取适用于 PDF 文件。',
+  invalid_file_read:'文档读取参数无效，请重新指定文件及阅读目标。',
+  invalid_file_path:'文件路径无效，请核对保存位置。',
+  file_not_local:'请选择本机已保存的文件。',
+  project_request_mismatch:'读取时项目或任务已切换，请在原项目中重试。',
+  project_work_request_required:'请在文件所属项目中重新读取。',
+  agent_timeout:'文档读取超时，可以缩小读取范围后重试。',
+};
+
+export function documentReadFailure(record){
+  if(record.operation!=='document_read'||record.status!=='failed')return '';
+  const limitation=typeof record.limitation==='string'?record.limitation.trim():'';
+  if(limitation){
+    // This receipt predates support for the other model providers.
+    if(limitation==='当前模型不支持 OpenNova 的原生附件读取。可在工作台设置中切换到 ChatGPT 后重试。')
+      return '当时的 OpenNova 版本只支持通过 ChatGPT 读取附件。可以用当前版本重新读取。';
+    return limitation;
+  }
+  const code=record.diagnostic?.code??record.error?.code??record.error;
+  if(typeof code==='string'&&Object.hasOwn(readFailureLabels,code))return readFailureLabels[code];
+  if(errorEvent({code}).code==='agent_runtime_failed')return '这次文档读取失败，记录中没有详细原因。';
+  return diagnosticHint(record.diagnostic??{code});
 }

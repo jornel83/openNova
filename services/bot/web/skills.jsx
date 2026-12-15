@@ -145,25 +145,47 @@ function SkillPolicy({api,policy,disabled,onRefresh}){
   </form></details>;
 }
 
-function VideoPreview({api,taskId,recordId}){
+export function VideoPreview({api,taskId,recordId,sha256,projectId,revision,disabled=false,label='预览视频'}){
   const [open,setOpen]=useState(false),[url,setUrl]=useState(''),[error,setError]=useState('');
   useEffect(()=>{
     if(!open)return;
     let active=true,objectUrl;
     setUrl('');setError('');
-    api.call('background-video-preview',{id:taskId,recordId}).then(blob=>{
+    const request=recordId
+      ?api.call('background-video-preview',{id:taskId,recordId})
+      :api.call('background-film-production-preview',{id:taskId,sha256,expectedProject:{projectId,revision}});
+    request.then(blob=>{
       if(active){objectUrl=URL.createObjectURL(blob);setUrl(objectUrl);}
     }).catch(e=>{if(active)setError(errorText(e));});
     return ()=>{active=false;if(objectUrl)URL.revokeObjectURL(objectUrl);};
-  },[open,api,taskId,recordId]);
-  if(!open)return <button type="button" onClick={()=>setOpen(true)}>预览视频</button>;
+  },[open,api,taskId,recordId,projectId,revision,sha256]);
+  if(!open)return <button type="button" disabled={disabled} onClick={()=>setOpen(true)}>{label}</button>;
   return <div>{error?<p role="alert">{error}</p>:url?<video controls playsInline src={url} aria-label="生成的视频"/>:<p role="status">正在读取视频…</p>}
     <button type="button" onClick={()=>setOpen(false)}>关闭预览</button></div>;
 }
 
 export function TaskVideoProgress({api,detail,currentRun}){
   const values=Array.isArray(detail.video)?detail.video:detail.video?.records??[];
-  const items=values.filter(item=>currentRun?.id===detail.task.runId||item.runId===currentRun?.id);
+  const current=currentRun?.id===detail.task.runId;
+  const covered=new Set(current?detail.filmProduction?.shots?.map(shot=>shot.recordId).filter(Boolean):[]);
+  const items=values.filter(item=>(current||item.runId===currentRun?.id)&&!covered.has(item.id));
   if(!items.length)return null;
-  return <details className="task-video-progress" open><summary>视频制作进度</summary>{items.map((item,index)=><article key={item.id||index}><strong>{videoStatusLabel(item.remoteStatus)}</strong>{item.remoteTaskId&&<p>远端任务：{item.remoteTaskId}</p>}{item.localStatus==='stopped'&&<p className="subtle">已停止本地跟进</p>}{item.waitingTimedOut&&<p className="subtle">本次等待已到期，远端任务状态仍以上方记录为准。</p>}{item.artifact?.path&&<p>{item.artifact.path}</p>}{item.autoGenerate&&item.artifact?.sha256&&<VideoPreview key={item.artifact.sha256} api={api} taskId={detail.task.id} recordId={item.id}/>}{(item.lastError||item.error)&&<p className="error">{errorText({message:item.lastError||item.error})}</p>}</article>)}<p className="subtle">停止本地跟进不代表远端生成已经取消。</p></details>;
+  return <details className="task-video-progress" open><summary>视频制作进度</summary>{items.map((item,index)=><article key={item.id||index}>
+    <strong>{videoStatusLabel(item.remoteStatus)}</strong>
+    {item.remoteTaskId&&<p>远端任务：{item.remoteTaskId}</p>}
+    <VideoFollowTimes record={item}/>
+    {item.localStatus==='stopped'&&<p className="subtle">已停止本地跟进</p>}
+    {item.waitingTimedOut&&<p className="subtle">本次等待已到期，远端任务状态仍以上方记录为准。</p>}
+    {item.artifact?.path&&<p>{item.artifact.path}</p>}
+    {item.autoGenerate&&item.artifact?.sha256&&<VideoPreview key={item.artifact.sha256} api={api} taskId={detail.task.id} recordId={item.id}/>}
+    {(item.lastError||item.error)&&<p className="error">{errorText({message:item.lastError||item.error})}</p>}
+  </article>)}<p className="subtle">停止本地跟进不代表远端生成已经取消。</p></details>;
+}
+
+export function VideoFollowTimes({record}){
+  const time=value=>new Date(value).toLocaleString('zh-CN',{hour12:false});
+  return <>
+    {record.updatedAt>0&&<p className="subtle">最近状态更新 {time(record.updatedAt)}</p>}
+    {record.following&&record.nextPollAt>0&&<p className="subtle">下次计划查询 {time(record.nextPollAt)}</p>}
+  </>;
 }

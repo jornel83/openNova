@@ -1,0 +1,530 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Icon } from './icons.jsx';
+import { api } from './workbench-data.mjs';
+import { errorText } from './api.mjs';
+import { modelProviderReady, watchModelSettings } from './model-settings-events.mjs';
+import './workbench-settings.css';
+
+const authNames = { chatgpt: 'ChatGPT Auth', google: 'Google OAuth' };
+const descriptions = { chatgpt: 'ChatGPT 账号授权', antigravity: 'Gemini 4 Neon · Medium · 个人订阅配额', google: 'Vertex AI · Google Cloud 按量计费', deepseek: 'DeepSeek 官方 API', openai: 'OpenAI 官方 API', compatible: '自定义 API 地址' };
+const settingErrors = {
+  active_provider_remove: '此提供商已设为默认，请重新打开设置后确认移除。',
+  default_provider_remove: '内置的 ChatGPT 提供商需要保留。',
+  invalid_model_settings: '请检查模型 ID、API 地址和凭据后再保存。',
+  invalid_model_base_url: '请使用 HTTPS API 地址。本机服务也可使用 HTTP。',
+  invalid_model_name: '请填写有效的模型 ID，最多 200 个字符。',
+  invalid_model_api_key: '密钥格式有误，请重新粘贴完整的 API 密钥。',
+  unknown_model_provider: '未找到模型提供商，请重新打开设置。',
+  model_provider_not_configured: '请先配置提供商并保存。',
+  model_api_key_required: '请输入该提供商的 API 密钥。',
+  model_authorization_required: '请先完成账号授权。',
+  antigravity_cli_missing: '未检测到 Antigravity CLI，请安装 agy 后重新打开设置。',
+  google_oauth_client_required: '请核对项目 ID、桌面 OAuth 客户端 ID 及客户端密钥。',
+  google_credentials_unavailable: '无法读取本机保存的 Google 授权凭据。',
+  google_token_exchange_failed: 'Google 未能签发访问令牌，请核对客户端信息并重新授权。',
+  google_authorization_denied: 'Google 授权未获同意，可以重新发起授权。',
+  google_offline_access_required: 'Google 未授予离线访问权限，请重新授权。',
+  google_authorization_required: '请重新授权 Google 账号。',
+  oauth_timeout: '授权已过期，请重新发起授权。',
+  oauth_retry_required: '需要重新启动授权，请再试一次。',
+  oauth_in_progress: '此提供商已有授权进行中，请返回发起授权的窗口继续。',
+  oauth_flow_not_found: '此次授权已结束，请重新发起授权。',
+  model_oauth_failed: '账号授权失败，请重新发起授权。',
+  callback_port_unavailable: '授权回调端口正被占用，请结束其他登录流程后再试。',
+  secure_storage_unavailable: '无法访问系统凭据存储，请检查钥匙串后重试。',
+  sharing_not_enabled: '请重新授权并启用 ChatGPT 的模型共享。',
+  oauth_cancelled: '授权已取消。',
+  access_denied: '此次 ChatGPT 授权已取消或被拒绝。需要时可重新发起授权。',
+  same_account_selected: '你选择了当前账号。请再次点击「切换账号」，在浏览器无痕窗口登录另一个账号。',
+  account_mismatch: '本次登录的账号与原授权不同。要使用这个账号，请点击「切换账号」。',
+  profile_not_found: '这个账号的本地授权已移除，请重新打开设置选择账号。',
+  connection_busy: '正在处理另一项账号操作，请稍后再试。',
+  connection_changed: '当前账号已变更，请重新打开设置确认。',
+};
+function settingsError(cause) {
+  return settingErrors[cause?.code || cause?.message] || errorText(cause);
+}
+
+function PrivateWindowLink({ url }) {
+  const [copyState, setCopyState] = useState('');
+  async function copy() {
+    try {
+      await window.navigator.clipboard.writeText(url);
+      setCopyState('copied');
+    } catch {
+      setCopyState('manual');
+    }
+  }
+  return <div className="ws-private-window">
+    <p className="ws-hint">复制本次授权链接，在此电脑的浏览器无痕窗口打开，登录要切换的 ChatGPT 账号。</p>
+    <button type="button" className="ws-button" onClick={copy}>复制授权链接</button>
+    {copyState === 'copied' && <span className="ws-success" role="status">链接已复制。</span>}
+    {copyState === 'manual' && <label className="ws-field">请手动复制授权链接
+      <input readOnly value={url} autoFocus onFocus={e => e.target.select()} onClick={e => e.target.select()} spellCheck={false} />
+    </label>}
+  </div>;
+}
+
+function AccountAuthorization({ provider, onConnected, onPendingChange }) {
+  const { id, connected } = provider;
+  const google = id === 'google';
+  const [replace, setReplace] = useState(false);
+  const [choosingAccount, setChoosingAccount] = useState(false);
+  const [selectingAccount, setSelectingAccount] = useState(false);
+  const [projectId, setProjectId] = useState(provider.projectId || '');
+  const [clientId, setClientId] = useState(provider.clientId || '');
+  const [clientSecret, setClientSecret] = useState('');
+  const [starting, setStarting] = useState(false);
+  const [flow, setFlow] = useState(null);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const mounted = useRef(false);
+  const pendingFlow = useRef(null);
+  const waiting = starting || !!flow || selectingAccount;
+  const canReuseSecret = provider.hasClientSecret && clientId.trim() === provider.clientId;
+  const accounts = provider.accounts || [];
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (pendingFlow.current) void api.call('model-oauth-cancel', { id, flowId: pendingFlow.current }).catch(() => {});
+    };
+  }, [id]);
+
+  useEffect(() => {
+    if (!flow) return;
+    let stopped = false;
+    let timer;
+    async function check() {
+      try {
+        const result = await api.call('model-oauth-status', { id, flowId: flow.flowId });
+        if (stopped || pendingFlow.current !== flow.flowId) return;
+        setError('');
+        if (result.status === 'pending') {
+          timer = setTimeout(check, 1500);
+          return;
+        }
+        if (result.status !== 'connected') throw Error(result.error || '授权未完成，请重新登录。');
+        await onConnected();
+        if (stopped || pendingFlow.current !== flow.flowId) return;
+        setClientSecret('');
+        setReplace(false);
+        setNotice(flow.switchAccount ? 'ChatGPT 账号已切换。' : '账号已授权。');
+      } catch (cause) {
+        if (stopped || pendingFlow.current !== flow.flowId) return;
+        if (cause.code === 'network') {
+          setError('暂时无法查询授权状态，正在重试…');
+          timer = setTimeout(check, 3000);
+          return;
+        }
+        setError(settingsError(cause));
+      }
+      pendingFlow.current = null;
+      setFlow(null);
+      onPendingChange(false);
+    }
+    timer = setTimeout(check, 1000);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [flow, id, onConnected, onPendingChange]);
+
+  async function start(switchAccount = false) {
+    if (waiting) return;
+    setStarting(true);
+    onPendingChange(true);
+    setError('');
+    setNotice('');
+    setChoosingAccount(false);
+    try {
+      const options = google ? { projectId: projectId.trim(), clientId: clientId.trim(), clientSecret: clientSecret.trim() }
+        : switchAccount ? { switchAccount: true } : {};
+      const result = await api.call('model-oauth-start', { id, ...options });
+      if (!mounted.current) {
+        void api.call('model-oauth-cancel', { id, flowId: result.flowId }).catch(() => {});
+        return;
+      }
+      pendingFlow.current = result.flowId;
+      setFlow({ ...result, switchAccount });
+    } catch (cause) {
+      if (mounted.current) { setError(settingsError(cause)); onPendingChange(false); }
+    } finally {
+      if (mounted.current) setStarting(false);
+    }
+  }
+
+  async function cancel() {
+    setError('');
+    try {
+      const result = await api.call('model-oauth-cancel', { id, flowId: flow.flowId });
+      if (!mounted.current || pendingFlow.current !== flow.flowId) return;
+      pendingFlow.current = null;
+      setFlow(null);
+      if (result.status === 'connected') {
+        await onConnected();
+        if (!mounted.current) return;
+        setReplace(false);
+        setClientSecret('');
+        setNotice(flow.switchAccount ? 'ChatGPT 账号已切换。' : '账号已授权。');
+      } else if (result.error && result.error !== 'oauth_cancelled') {
+        setError(settingsError(Error(result.error)));
+      } else {
+        setNotice('授权已取消。');
+      }
+      onPendingChange(false);
+    } catch (cause) {
+      if (!mounted.current) return;
+      setError(settingsError(cause));
+      if (!pendingFlow.current) onPendingChange(false);
+    }
+  }
+
+  function chooseAccount() {
+    if (!accounts.length) return void start(true);
+    setChoosingAccount(!choosingAccount);
+    setNotice('');
+    setError('');
+  }
+
+  async function selectAccount(profileId) {
+    if (waiting) return;
+    setSelectingAccount(true);
+    onPendingChange(true);
+    setNotice('');
+    setError('');
+    try {
+      const next = await api.call('model-chatgpt-account-select', { profileId });
+      await onConnected(next);
+      if (!mounted.current) return;
+      setChoosingAccount(false);
+      setNotice('ChatGPT 账号已切换。');
+    } catch (cause) {
+      if (mounted.current) setError(settingsError(cause));
+    } finally {
+      if (mounted.current) { setSelectingAccount(false); onPendingChange(false); }
+    }
+  }
+
+  const hasChatGPTAccount = !google && (connected || !!provider.accountLabel || accounts.length > 0);
+  const needsLogin = !connected || replace;
+  return <div className="ws-account">
+    <div className="ws-account-line">
+      <div><strong>{authNames[id]}</strong><span className="ws-meta">{connected ? '已授权' : '未授权'}</span></div>
+      {hasChatGPTAccount && !waiting && <div className="ws-account-actions">
+        <button type="button" className="ws-button" onClick={chooseAccount} aria-expanded={accounts.length ? choosingAccount : undefined}>切换账号</button>
+        <button type="button" className="ws-link" onClick={() => void start()}>重新授权</button>
+      </div>}
+      {google && connected && !replace && <button type="button" className="ws-link" onClick={() => { setReplace(true); setNotice(''); }}>重新授权</button>}
+    </div>
+    {!google && provider.accountLabel && <p className="ws-hint">当前账号 · {provider.accountLabel}</p>}
+    {choosingAccount && <div className="ws-account-choices" role="group" aria-label="选择 ChatGPT 账号">
+      {accounts.map(account => <button type="button" key={account.id} className="ws-button" disabled={waiting} onClick={() => void selectAccount(account.id)}>{account.label}</button>)}
+      <button type="button" className="ws-link" disabled={waiting} onClick={() => void start(true)}>使用其他 ChatGPT 账号</button>
+      {selectingAccount && <span className="ws-hint" role="status">正在切换账号…</span>}
+    </div>}
+    {google && needsLogin && <>
+      <p className="ws-hint">此通道按 Google Cloud 项目的 Vertex AI 用量计费。请在项目中启用 Vertex AI API，并创建「桌面应用」类型的 OAuth 客户端。</p>
+      <label className="ws-field">Google Cloud 项目 ID
+        <input value={projectId} onChange={e => setProjectId(e.target.value)} placeholder="my-cloud-project" disabled={waiting} autoComplete="off" spellCheck={false} />
+      </label>
+      <label className="ws-field">OAuth 客户端 ID
+        <input value={clientId} onChange={e => setClientId(e.target.value)} placeholder="…apps.googleusercontent.com" disabled={waiting} autoComplete="off" spellCheck={false} />
+      </label>
+      <label className="ws-field">OAuth 客户端密钥
+        <input type="password" value={clientSecret} onChange={e => setClientSecret(e.target.value)} placeholder={canReuseSecret ? '留空沿用已保存的密钥' : '输入客户端密钥'} disabled={waiting} autoComplete="new-password" />
+      </label>
+    </>}
+    {flow ? <div className="ws-auth-wait">
+      {flow.switchAccount && <PrivateWindowLink key={flow.flowId} url={flow.authorizationUrl} />}
+      <a className={flow.switchAccount ? 'ws-link' : 'ws-button'} href={flow.authorizationUrl} target="_blank" rel="noopener noreferrer">
+        {flow.switchAccount ? '在默认浏览器中打开' : google ? '打开 Google 授权页' : '打开 ChatGPT 授权页'} <Icon name="open" width="13" height="13" />
+      </a>
+      <button type="button" className="ws-link" onClick={cancel}>取消授权</button>
+      <span className="ws-hint" role="status">等待浏览器完成授权…</span>
+    </div> : (starting || (needsLogin && !hasChatGPTAccount)) && <button type="button" className="ws-button ws-auth-start" disabled={starting || (google && (!projectId.trim() || !clientId.trim() || (!canReuseSecret && !clientSecret.trim())))} onClick={() => void start()}>
+      {starting ? '正在准备授权…' : google ? '使用 Google 账号授权' : '使用 ChatGPT 账号授权'}
+    </button>}
+    {connected && !needsLogin && google && provider.projectId && <p className="ws-hint">Cloud 项目 · {provider.projectId}</p>}
+    {notice && <p className="ws-success" role="status">{notice}</p>}
+    {error && <p className="ws-error" role="alert">{error}</p>}
+  </div>;
+}
+
+function normalizedAddress(value) {
+  try { return new URL(value).href.replace(/\/+$/, ''); } catch { return value.trim(); }
+}
+
+function ProviderEditor({ provider, suggestDefault, onRefresh, onSave, onCancel, onWriting }) {
+  const oauth = provider.authType === 'oauth';
+  const cli = provider.authType === 'cli';
+  const custom = provider.id === 'compatible';
+  const [model, setModel] = useState(provider.model || '');
+  const [baseUrl, setBaseUrl] = useState(provider.baseUrl || '');
+  const [apiKey, setApiKey] = useState('');
+  const [activate, setActivate] = useState(!provider.configured && suggestDefault);
+  const [pending, setPending] = useState('');
+  const [authPending, setAuthPending] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [error, setError] = useState('');
+  const editor = useRef(null);
+  useEffect(() => {
+    editor.current?.querySelector('.ws-account button, .ws-field input')?.focus();
+  }, []);
+  const requiresKey = !provider.hasApiKey || (custom && normalizedAddress(baseUrl) !== normalizedAddress(provider.baseUrl || ''));
+  const credentialsReady = provider.authType === 'apiKey' ? !requiresKey || apiKey.trim() : modelProviderReady(provider);
+  const canSave = model.trim() && credentialsReady && (!custom || baseUrl.trim());
+
+  async function submit(event) {
+    event.preventDefault();
+    if (!canSave || pending || authPending) return;
+    setPending('save');
+    onWriting(true);
+    setError('');
+    try {
+      const body = { id: provider.id, model: model.trim(), active: activate };
+      if (custom) body.baseUrl = baseUrl.trim();
+      if (provider.authType === 'apiKey' && apiKey.trim()) body.apiKey = apiKey.trim();
+      const next = await api.call('model-provider-save', body);
+      onSave(next, '模型设置已保存。');
+    } catch (cause) { setError(settingsError(cause)); }
+    finally { setPending(''); onWriting(false); }
+  }
+
+  async function remove() {
+    setPending('remove');
+    onWriting(true);
+    setError('');
+    try {
+      const body = { id: provider.id };
+      if (provider.active) body.fallbackProvider = 'chatgpt';
+      const next = await api.call('model-provider-remove', body);
+      onSave(next, '已移除提供商。');
+    } catch (cause) { setError(settingsError(cause)); }
+    finally { setPending(''); onWriting(false); }
+  }
+
+  return <form ref={editor} className="ws-editor" onSubmit={submit}>
+    <fieldset disabled={!!pending}>
+      {cli && <div className="ws-account">
+        <strong>{provider.installed ? '已检测到 Antigravity CLI' : '请先安装 Antigravity CLI'}</strong>
+        <p className="ws-hint">在终端运行 <code>agy</code>，选择 Google OAuth，登录订阅 Google AI Pro 的个人账号。</p>
+        <p className="ws-hint">在 CLI 的 <code>/config</code> 中关闭 Use AI Credits，以便只使用方案内配额。</p>
+        <p className="ws-hint">支持文字对话和后台文字任务。需要调用 OpenNova 专用工具的任务请选用其他模式。</p>
+        <a className="ws-link" href="https://antigravity.google/docs/install/" target="_blank" rel="noopener noreferrer">安装和登录说明</a>
+      </div>}
+      {oauth && <AccountAuthorization provider={provider} onConnected={onRefresh} onPendingChange={setAuthPending} />}
+      {provider.authType === 'apiKey' && <>
+        <label className="ws-field">API 密钥
+          <input type="password" autoComplete="new-password" spellCheck={false} value={apiKey} onChange={e => setApiKey(e.target.value)} placeholder={provider.hasApiKey ? '••••••••••••••••' : '输入提供商的 API 密钥'} />
+        </label>
+        {provider.hasApiKey && !apiKey && <p className={requiresKey ? 'ws-hint' : 'ws-success'}>{requiresKey ? '更换 API 地址时，请重新输入对应的密钥。' : '使用已保存的 API 密钥。'}</p>}
+      </>}
+      {!cli && <details className="ws-advanced" open={custom || !provider.model || undefined}>
+        <summary><Icon name="chevron" width="12" height="12" />自定义设置</summary>
+        <label className="ws-field">模型 ID
+          <input value={model} onChange={e => setModel(e.target.value)} placeholder="输入提供商的模型 ID" autoComplete="off" spellCheck={false} />
+        </label>
+        {custom && <label className="ws-field">API 地址
+          <input type="url" value={baseUrl} onChange={e => setBaseUrl(e.target.value)} placeholder="https://example.com/v1" autoComplete="off" spellCheck={false} />
+        </label>}
+      </details>}
+      {!provider.active && <label className="ws-check"><input type="checkbox" checked={activate} onChange={e => setActivate(e.target.checked)} />保存后设为默认模型</label>}
+      {error && <p className="ws-error" role="alert">{error}</p>}
+      {confirmRemove ? <div className="ws-confirm">
+        <span>{cli ? '从 OpenNova 移除这个提供商？' : oauth ? '断开本地授权并移除这个提供商？' : '移除这个提供商及已保存的密钥？'}{provider.active && '默认模型将切回 ChatGPT。'}</span>
+        <div className="ws-actions">
+          <button type="button" className="ws-button" onClick={() => setConfirmRemove(false)}>保留</button>
+          <button type="button" className="ws-button ws-danger-button" onClick={remove}>{pending === 'remove' ? '正在移除…' : '确认移除'}</button>
+        </div>
+      </div> : <div className="ws-editor-footer">
+        {provider.configured && provider.id !== 'chatgpt' && <button type="button" className="ws-remove" disabled={authPending} onClick={() => setConfirmRemove(true)}>移除提供商</button>}
+        <div className="ws-actions">
+          <button type="button" className="ws-button" onClick={onCancel}>取消</button>
+          <button className="ws-button ws-primary" type="submit" disabled={!canSave || authPending}>{pending === 'save' ? '保存中…' : '保存'}</button>
+        </div>
+      </div>}
+    </fieldset>
+  </form>;
+}
+
+function ModelSettings() {
+  const [settings, setSettings] = useState(null);
+  const [editing, setEditing] = useState('');
+  const [choosing, setChoosing] = useState(false);
+  const [activating, setActivating] = useState('');
+  const [writing, setWriting] = useState(false);
+  const busy = !!activating || writing;
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const refresh = React.useCallback(async updated => {
+    setSettings(updated || await api.call('model-settings'));
+    setError('');
+  }, []);
+  const read = React.useCallback(() => { void refresh().catch(cause => setError(settingsError(cause))); }, [refresh]);
+  useEffect(() => {
+    read();
+    return watchModelSettings(read);
+  }, [read]);
+
+  function edit(id) {
+    setEditing(id);
+    setChoosing(false);
+    setError('');
+    setNotice('');
+  }
+  async function useProvider(provider) {
+    setActivating(provider.id);
+    setNotice('');
+    setError('');
+    try {
+      const next = await api.call('model-provider-activate', { id: provider.id });
+      setSettings(next);
+      setNotice('默认模型已更新。');
+    } catch (cause) { setError(settingsError(cause)); }
+    finally { setActivating(''); }
+  }
+
+  const providers = settings?.providers || [];
+  const hasDefault = providers.some(p => p.active && modelProviderReady(p));
+  const choices = providers.filter(p => !p.configured && !p.active && p.id !== editing);
+  return <section aria-labelledby="ws-model-heading">
+    <h2 id="ws-model-heading">模型</h2>
+    <p className="ws-description">连接模型提供商，选择对话使用的默认模型。</p>
+    {error && <div className="ws-error" role="alert">{error} <button type="button" className="ws-link" onClick={read}>重新读取</button></div>}
+    {!settings && !error && <p className="ws-hint" role="status">正在读取模型设置…</p>}
+    <div className="ws-providers">
+      {providers.filter(p => p.configured || p.active || p.id === editing).map(provider => {
+        const open = editing === provider.id;
+        const ready = modelProviderReady(provider);
+        return <article className="ws-provider" key={provider.id}>
+          <div className="ws-provider-row">
+            <div className="ws-provider-copy">
+              <div className="ws-provider-title">
+                <strong>{provider.name}</strong>
+                <span className="ws-status-dot" role="img" data-ready={!!ready} aria-label={ready ? '已配置' : '待配置'} title={ready ? '已配置' : '待配置'} />
+              </div>
+              <small>{provider.authType === 'oauth' && !ready && '待授权 · '}{provider.authType === 'cli' ? descriptions[provider.id] : provider.model || descriptions[provider.id]}{provider.id === 'google' && ' · Cloud 按量计费'}</small>
+            </div>
+            <div className="ws-row-actions">
+              {provider.active ? <span className="ws-default"><Icon name="check" width="12" height="12" />默认</span> : !open && ready && <button type="button" className="ws-link" disabled={busy} onClick={() => void useProvider(provider)}>{activating === provider.id ? '切换中…' : '设为默认'}</button>}
+              <button type="button" className="ws-button ws-edit" aria-expanded={open} aria-label={`${open ? '收起' : '编辑'} ${provider.name}`} onClick={() => edit(open ? '' : provider.id)} disabled={busy}>{open ? '收起' : '编辑'}</button>
+            </div>
+          </div>
+          {open && <ProviderEditor provider={provider} suggestDefault={!hasDefault} onWriting={setWriting} onRefresh={refresh} onCancel={() => edit('')} onSave={(next, message) => {
+            setSettings(next);
+            edit('');
+            setNotice(message);
+          }} />}
+        </article>;
+      })}
+    </div>
+    {choices.length > 0 && <div className="ws-add-area">
+      <button type="button" className="ws-add" disabled={busy} aria-expanded={choosing} onClick={() => { setChoosing(!choosing); setNotice(''); }}><Icon name="plus" width="15" height="15" />添加模型提供商</button>
+      {choosing && <div className="ws-choices" aria-label="可添加的提供商">
+        {choices.map(provider => <button className="ws-choice" type="button" disabled={busy} key={provider.id} onClick={() => edit(provider.id)}>
+          <span><strong>{provider.name}</strong><small>{descriptions[provider.id]}</small></span><Icon name="chevron" width="14" height="14" />
+        </button>)}
+      </div>}
+    </div>}
+    {notice && <p className="ws-success" role="status">{notice}</p>}
+  </section>;
+}
+
+function MediaSettings() {
+  const [status, setStatus] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [saved, setSaved] = useState(false);
+
+  async function read() {
+    setError('');
+    try {
+      const result = await api.call('media-credentials');
+      setStatus(result.status);
+    } catch {
+      setError('无法读取本机的方舟凭据状态。');
+    }
+  }
+  useEffect(() => { void read(); }, []);
+
+  async function save(event) {
+    event.preventDefault();
+    if (saving || !apiKey.trim()) return;
+    setSaving(true);
+    setError('');
+    setSaved(false);
+    try {
+      const result = await api.call('media-credential-save', { apiKey: apiKey.trim() });
+      setStatus(result.status);
+      setApiKey('');
+      setSaved(true);
+    } catch (cause) {
+      setError(cause?.code === 'invalid_media_credential'
+        ? '请输入完整的方舟 API Key，密钥中不能包含空格或换行。'
+        : '无法保存方舟凭据，请检查本机配置目录的写入权限和工作台连接。');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <section aria-labelledby="ws-media-heading">
+    <h2 id="ws-media-heading">媒体生成</h2>
+    <p className="ws-description">桌面版的 Seedream 生图和 Seedance 视频生成共用火山方舟 API Key。</p>
+    <article className="ws-provider">
+      <div className="ws-provider-title">
+        <strong>火山方舟 Ark</strong>
+        {status && <span className="ws-meta">{{ configured: '本机已配置', missing: '尚未配置', invalid: '本机凭据不可用' }[status]}</span>}
+      </div>
+      {!status && !error && <p className="ws-hint" role="status">正在读取凭据状态…</p>}
+      {status && <form className="ws-editor" onSubmit={save}>
+        <label className="ws-field">方舟 API Key
+          <input type="password" value={apiKey} disabled={saving} autoComplete="new-password" spellCheck={false}
+            placeholder={status === 'configured' ? '输入新密钥以替换已保存的密钥' : '粘贴方舟 API Key'}
+            onChange={event => { setApiKey(event.target.value); setError(''); setSaved(false); }} />
+        </label>
+        <div className="ws-editor-footer"><div className="ws-actions">
+          <button type="submit" className="ws-button ws-primary" disabled={saving || !apiKey.trim()}>{saving ? '保存中…' : '保存凭据'}</button>
+        </div></div>
+      </form>}
+      {saved && <p className="ws-success" role="status">凭据已保存到本机。回到原对话后可重试生成。</p>}
+      {error && <p className="ws-error" role="alert">{error} {!status && <button type="button" className="ws-link" onClick={read}>重新读取</button>}</p>}
+    </article>
+  </section>;
+}
+
+export function WorkbenchSettings({ theme, onThemeChange, onClose, initialSection = 'models' }) {
+  const [category, setCategory] = useState(initialSection);
+  const dialog = useRef(null);
+  useEffect(() => {
+    const node = dialog.current;
+    node.showModal();
+    return () => node.close();
+  }, []);
+
+  return <dialog ref={dialog} className="ws-dialog" aria-labelledby="ws-title" onCancel={onClose} onClick={e => {
+    if (e.target === dialog.current) onClose();
+  }}>
+    <div className="ws-layout">
+      <aside className="ws-sidebar">
+        <h1 id="ws-title">设置</h1>
+        <nav aria-label="设置分类">
+          {[['general', 'settings', '通用设置'], ['models', 'models', '模型'], ['media', 'image', '媒体生成']].map(([key, icon, title]) => <button
+            key={key} type="button" aria-current={category === key ? 'page' : undefined} onClick={() => setCategory(key)}
+          ><Icon name={icon} />{title}</button>)}
+        </nav>
+      </aside>
+      <button type="button" className="ws-close wb-icon-btn" aria-label="关闭设置" title="关闭设置" onClick={onClose}><Icon name="close" /></button>
+      <div className="ws-body">
+        {category === 'models' && <ModelSettings />}
+        {category === 'media' && <MediaSettings />}
+        {category === 'general' && <section aria-labelledby="ws-general-heading">
+          <h2 id="ws-general-heading">通用设置</h2>
+          <div className="ws-general-row"><strong>外观</strong><div className="wb-mode-switch" role="group" aria-label="工作台外观">
+            <button type="button" aria-pressed={theme === 'light'} onClick={() => onThemeChange('light')}>浅色</button>
+            <button type="button" aria-pressed={theme === 'dark'} onClick={() => onThemeChange('dark')}>深空</button>
+          </div></div>
+        </section>}
+      </div>
+    </div>
+  </dialog>;
+}

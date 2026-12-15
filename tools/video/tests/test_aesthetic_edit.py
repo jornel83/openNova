@@ -1,5 +1,6 @@
 """Local timeline export regressions: source cuts, retained captions and optional badge."""
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -69,3 +70,36 @@ class AestheticEditTests(unittest.TestCase):
             outputs.append(result['path'])
         self.assertNotEqual(crop_hash(outputs[0], '160:50:30:34'), crop_hash(outputs[1], '160:50:30:34'))
         self.assertEqual(crop_hash(outputs[0], '160:50:300:700'), crop_hash(outputs[1], '160:50:300:700'))
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'requires FFmpeg')
+    def test_edit_clips_render_seven_muted_shots_with_a_split_opener_and_static_end_card(self):
+        def generate(graph, name, arguments):
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', graph,
+                            *arguments, str(self.root / name)], check=True)
+
+        generate('color=yellow:s=72x128', 'person.png', ['-frames:v', '1'])
+        generate('color=blue:s=72x128,drawbox=y=64:w=iw:h=64:color=magenta:t=fill',
+                 'compare.png', ['-frames:v', '1'])
+        generate('color=green:s=72x128:r=30,drawbox=y=64:w=iw:h=64:color=red:t=fill',
+                 'template.mp4', ['-f', 'lavfi', '-i', 'sine=f=440', '-t', '6', '-c:v', 'libx264'])
+        cuts = [0, 51, 122, 179, 234, 285, 357, 405]
+        clips = [{'path': name, 'duration': (cuts[i + 1] - cuts[i]) / 30}
+                 for i, name in enumerate(['person.png', 'person.png', 'template.mp4', 'person.png',
+                                           'template.mp4', 'person.png', 'compare.png'])]
+        clips[0].update(bottom={'path': 'template.mp4'}, topHeight=74, bottomCrop='bottom')
+        clips[4]['transitionFrames'] = 4
+        clips[5]['transitionFrames'] = 5
+        result = tool.run({'action': 'edit', 'config': {'clips': clips, 'output': 'seven.mp4',
+                           'width': 72, 'height': 128, 'fps': 30, 'mute': True}}, self.root)
+        self.assertEqual(result['metadata']['duration'], 13.5)
+        self.assertFalse(result['metadata']['has_audio'])
+        streams = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-of', 'json',
+            '-show_entries', 'stream=codec_type,nb_frames,r_frame_rate', result['path']]))['streams']
+        self.assertEqual(streams, [{'codec_type': 'video', 'r_frame_rate': '30/1', 'nb_frames': '405'}])
+        frames = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', result['path'], '-vf',
+            "select='eq(n,10)+eq(n,380)'", '-fps_mode', 'vfr', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+        self.assertEqual(len(frames), 2 * 72 * 128 * 3)
+        for frame, y, expected in [(0, 36, (255, 255, 0)), (0, 101, (255, 0, 0)),
+                                   (1, 36, (0, 0, 255)), (1, 101, (255, 0, 255))]:
+            pos = ((frame * 128 + y) * 72 + 36) * 3
+            self.assertTrue(all(abs(channel - expected[i]) < 12 for i, channel in enumerate(frames[pos:pos + 3])))

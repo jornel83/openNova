@@ -22,12 +22,12 @@ function scratch(){
   throw Error('pdf_evidence_unavailable');
 }
 
-function run(dir,signal,timeoutMs){
+function run(dir,signal,timeoutMs,input='items.json'){
   return new Promise((resolve,reject)=>{
     const packaged=process.env.OPENNOVA_PACKAGED==='1';
     if(packaged&&!process.env.OPENNOVA_BIN_DIR)return reject(Error('pdf_evidence_unavailable'));
     const command=packaged?join(process.env.OPENNOVA_BIN_DIR,'opennova-pdf-evidence'):'/usr/bin/swift';
-    const args=['source.pdf','items.json'];
+    const args=['source.pdf',input];
     const child=spawn(command,packaged?args:[script,...args],{cwd:dir,detached:true,stdio:['ignore','pipe','ignore'],
       env:{PATH:'/usr/bin:/bin:/usr/sbin:/sbin',LANG:'en_US.UTF-8',TMPDIR:dir,SWIFT_MODULECACHE_PATH:join(dir,'swift-cache'),CLANG_MODULE_CACHE_PATH:join(dir,'clang-cache')}});
     let size=0,reason;const chunks=[];
@@ -76,4 +76,18 @@ export async function verifyPdfQuotes({bytes,items,signal,rangedSource=false,tim
 }
 export async function verifyPdfQuote({bytes,page,quote,signal,timeoutMs}){
   return (await verifyPdfQuotes({bytes,items:[{page,quote}],signal,timeoutMs}))[0];
+}
+
+
+/** Read a short, local first-page excerpt. Scanned or locked documents retain their file entry. */
+export async function pdfExcerpt(bytes){
+  if(!(bytes instanceof Uint8Array)||process.platform!=='darwin'||bytes.byteLength>MAX_NATIVE_FILE_BYTES||
+      Buffer.from(bytes.subarray(0,5)).toString('latin1')!=='%PDF-')return;
+  let dir;
+  try{
+    dir=scratch();writeFileSync(join(dir,'source.pdf'),bytes,{mode:0o600,flag:'wx'});
+    const [page]=await run(dir,undefined,30000,'--preview');
+    return typeof page?.text==='string'&&page.text.length<=6000&&page.text.trim()?page.text.trim():undefined;
+  }catch{return;}
+  finally{if(dir)rmSync(dir,{recursive:true,force:true});}
 }

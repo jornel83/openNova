@@ -68,7 +68,8 @@ const plans=new Map([
 export async function apply(ctx,config){
   const {LlmAdapter}=await import(pathToFileURL(join(config.harnessRoot,'packages/llm/llm/lib/index.js')));
   class Mock extends LlmAdapter{
-    info(){return {provider:'opennova-chatgpt',id:'gpt-6.1-sol',name:'Document generation fixture',inputModalities:['text'],context:{contextWindow:64000},defaultMaxTokens:4096};}
+    discardTarget=null;
+    info(){return {provider:'opennova-chatgpt',id:'gpt-6.2-sol',name:'Document generation fixture',inputModalities:['text'],context:{contextWindow:64000},defaultMaxTokens:4096};}
     async listModels(){return [this.info()];}async resolveModel(){return this.info();}
     async *stream(options){
       let text,tool;
@@ -81,7 +82,11 @@ export async function apply(ctx,config){
           const project=input.projects.find(p=>p.name===(inBeta?'文档乙':'文档甲'));
           assert.ok(project,'fixture project must exist');
           let documentDecision;
-          if(input.currentUserText===INPUT.discard)documentDecision={action:'discard',id:input.context.documentReviews[0].id,quote:'放弃刚才的文档修改方案'};
+          if(input.currentUserText===INPUT.discard){
+            assert.ok(this.discardTarget,'the project model must first request the scoped document decision');
+            assert.ok(input.context.documentReviews.some(choice=>choice.id===this.discardTarget));
+            documentDecision={action:'discard',id:this.discardTarget,quote:'放弃刚才的文档修改方案'};
+          }
           if(input.currentUserText===INPUT.undoBeta){
             const choice=input.context.documentUndos.find(r=>r.appliedName==='report.v2.docx');
             assert.ok(choice,'router gets the actual applied path from the bound project');
@@ -99,8 +104,12 @@ export async function apply(ctx,config){
         assert.equal(available.includes('document_proposal_decide'),[INPUT.discard,INPUT.undoBeta].includes(input));
         let [name,args]=plans.get(input)[results.length]??[];
         if(name==='document_proposal_decide'){
-          const decision=options.messages[index].content.filter(b=>b.type==='text').map(b=>{try{return JSON.parse(b.text);}catch{return {};}}).find(x=>x?.kind==='document_review_decision');
-          args={...args,id:decision.documentDecision.id};
+          const references=options.messages[index].content.filter(b=>b.type==='text').map(b=>{try{return JSON.parse(b.text);}catch{return {};}});
+          if(input===INPUT.discard){
+            const choices=references.find(x=>x?.kind==='document_review_choices');
+            this.discardTarget=choices.documentReviews[0].id;
+            args={...args,id:this.discardTarget};
+          }else args={...args,id:references.find(x=>x?.kind==='document_review_decision').documentDecision.id};
         }
         if(name)tool={name,arguments:JSON.stringify(args)};
         else{

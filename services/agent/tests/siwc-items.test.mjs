@@ -2,13 +2,47 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {pathToFileURL} from 'node:url';
 import {siwcModule} from '../siwc.mjs';
+import {responseToolChunks} from '../responses-protocol.mjs';
+import {responseChunks} from '../provider-core.mjs';
 const items=await import(new URL('./items.js',pathToFileURL(siwcModule())));
-const call=(options={})=>items.streamItems('synthetic-token',{model:'gpt-6.1-sol',input:[{role:'user',content:'hello'}],...options},new AbortController().signal);
+const text=await import(new URL('./responses.js',pathToFileURL(siwcModule())));
+const call=(options={})=>items.streamItems('synthetic-token',{model:'gpt-6.2-sol',input:[{role:'user',content:'hello'}],...options},new AbortController().signal);
 const frame=x=>`data: ${JSON.stringify(x)}\n\n`;
 const output=[{type:'function_call',id:'fc_1',call_id:'call_1',name:'web_search',namespace:'opennova',arguments:'{"queries":["hello"]}',status:'completed'}];
 const done={type:'response.completed',response:{status:'completed',output}};
 const response=events=>new Response(events.map(frame).join(''),{headers:{'Content-Type':'text/event-stream'}});
 test('installed extension exposes item streaming',()=>assert.equal(typeof items?.streamItems,'function'));
+test('both OpenNova stream transports send GPT-6.2 Sol with high effort to Responses',async t=>{
+ const bodies=[];
+ t.mock.method(globalThis,'fetch',async(_url,init)=>{
+   bodies.push(JSON.parse(init.body));
+   return response([{type:'response.output_text.delta',delta:'hello'},
+     {type:'response.completed',response:{output:[{type:'message',role:'assistant',status:'completed',
+       content:[{type:'output_text',text:'hello'}]}]}}]);
+ });
+ const options={model:'gpt-6.2-sol',messages:[{role:'user',content:[{type:'text',text:'test'}]}]};
+ const streamResponse=request=>text.streamResponse('synthetic-token',request,new AbortController().signal);
+ for(const stream of [responseToolChunks({streamItems:call},options),responseChunks({streamResponse},options)]){
+   assert.equal((await Array.fromAsync(stream)).at(-1).reason.kind,'stop');
+ }
+ assert.equal(bodies.length,2);
+ for(const body of bodies){
+   assert.equal(body.model,'gpt-6.2-sol');
+   assert.deepEqual(body.reasoning,{effort:'high'});
+ }
+});
+for(const event of [
+ {type:'response.failed',response:{error:{code:'server_error',message:'private detail'}}},
+ {type:'error',code:'server_error',message:'private detail'},
+])test(`explicit ${event.type} over HTTP 200 retains its server error category and trace through the adapter`,async t=>{
+ t.mock.method(globalThis,'fetch',async()=>{
+   const res=response([event]);
+   res.headers.set('x-request-id','req_sse_failure');
+   return res;
+ });
+ const stream=responseToolChunks({streamItems:call},{model:'gpt-6.2-sol',messages:[{role:'user',content:[{type:'text',text:'test'}]}]});
+ await assert.rejects(()=>Array.fromAsync(stream),error=>error.code==='server_error'&&error.requestId==='req_sse_failure'&&error.status===undefined&&!JSON.stringify(error).includes('private detail'));
+});
 test('sends namespaced tools and preserves function events and completed items',async t=>{
  const tools=[{type:'namespace',name:'opennova',tools:[{type:'function',name:'web_search',parameters:{type:'object',properties:{}},strict:false}]}];
  let body;
@@ -39,3 +73,21 @@ test('callback failure closes the body and yields a sanitized failure',async t=>
  let cancelled=false;t.mock.method(globalThis,'fetch',async()=>new Response(new ReadableStream({start(c){c.enqueue(new TextEncoder().encode(frame({type:'response.output_text.delta',delta:'hello'})));},cancel(){cancelled=true;}}),{headers:{'content-type':'text/event-stream'}}));
  await assert.rejects(call({onEvent(){throw Error('private callback');}}),e=>!e.message.includes('private callback'));assert.equal(cancelled,true);
 });
+for(const name of ['text','items']){
+ test(name+' adapter parks only on confirmed local SIWC errors before headers or during output',async t=>{
+   const options={model:'gpt-6.2-sol',messages:[{role:'user',content:[{type:'text',text:'fixture'}]}]};
+   const run=()=>Array.fromAsync(name==='items'?responseToolChunks({streamItems:call},options):
+     responseChunks({streamResponse:request=>text.streamResponse('fixture-token',request,new AbortController().signal)},options));
+   const offline=()=>new TypeError('private endpoint',{cause:Object.assign(new Error('private endpoint'),{code:'ENETUNREACH'})});
+   let reply;
+   const mocked=t.mock.method(globalThis,'fetch',async()=>{throw offline();});
+   await assert.rejects(run(),error=>error.code==='model_network_unavailable'&&!JSON.stringify(error).includes('private'));
+   mocked.mock.mockImplementation(async()=>reply);
+   reply=new Response(new ReadableStream({start(c){c.error(offline());}}),{headers:{'content-type':'text/event-stream'}});
+   await assert.rejects(run(),{code:'model_network_unavailable'});
+   reply=response([{type:'response.failed',response:{error:{code:'model_network_unavailable',localNetworkCodes:['ENETUNREACH']}}}]);
+   await assert.rejects(run(),{code:'api_error'});
+   mocked.mock.mockImplementation(async()=>{throw new TypeError('proxy refused',{cause:Object.assign(Error(),{code:'ECONNREFUSED'})});});
+   await assert.rejects(run(),{code:'network_error'});
+ });
+}

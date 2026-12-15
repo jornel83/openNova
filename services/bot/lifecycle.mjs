@@ -25,6 +25,7 @@ export async function admitText({active,resolve,message}) {
   active.cancel=()=>{agent.cancel({kind:'user'});return agent.whenIdle();};
   if(active.cancelled)return;
   if(agent.status==='running')throw Error('bot_busy');
+  active.markNetworkResumeAdmitted?.();
   agent.followup(message);
   return agent;
 }

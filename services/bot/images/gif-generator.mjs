@@ -1,3 +1,4 @@
+import {isFixedRecast} from '../fixed-recast-policy.mjs';
 import {createHash} from 'node:crypto';
 import {readFileSync,realpathSync,statSync} from 'node:fs';
 import {dirname,extname,join} from 'node:path';
@@ -154,6 +155,7 @@ export function createGifGenerator({home,ops,projects,getRequest,getRuntime,runn
     if(lifetime.signal.aborted||!request?.id||request.cancelled||request.projectChanged||request.signal?.aborted||signal?.aborted||
         binding?.focus!=='work'||!binding.projectId||binding.projectId!==request.projectId||state.focus!=='work'||
         state.projectId!==binding.projectId||state.revision!==binding.revision)throw Error('project_work_request_required');
+    if(isFixedRecast(projects,binding))throw Error('recast_local_first_frames_required');
     if(typeof callId!=='string'||!callId||callId.length>256)throw Error('invalid_command_id');
     const existing=ops.list('tool').find(item=>item.operation==='gif_generate'&&item.requestId===request.id&&item.projectId===binding.projectId);
     if(existing)return existing;

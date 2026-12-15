@@ -39,6 +39,30 @@ function fixture(t){
   return {home,cwd,ops,context,next,make,receipt,envelopes,state:s=>state=s};
 }
 
+test('a fixed reference recast cannot turn a previous scene choice into a generated still',async t=>{
+  const f=fixture(t),g=f.make(f.receipt);
+  const request=f.next();
+  request.binding.projectContext={project:{sceneId:'film',recastMode:'fixed-template'}};
+  await assert.rejects(g.generate({...edit,prompt:'仿模板多实景换角，生成侧脸可选版本'},{callId:'old-form'}),/recast_local_first_frames_required/);
+  assert.equal(f.envelopes.length,0);
+  assert.equal(f.ops.list('tool').length,0);
+  f.next().binding.projectContext={project:{sceneId:'film'}};
+  assert.equal((await g.generate(create,{callId:'creative-project'})).status,'completed');
+});
+
+test('a candidate that finishes after a recast migration remains historical and is never selected',async t=>{
+  const f=fixture(t),project={id:'project-a',sceneId:'film'};
+  const request=f.next();
+  const g=f.make(envelope=>{
+    project.recastMode='fixed-template';
+    return f.receipt(envelope);
+  },{projects:{state:()=>request.binding,store:{get:()=>project},saveContext:()=>assert.fail('historical candidate was selected')}});
+  const row=await g.generate(create,{callId:'in-flight'});
+  assert.equal(row.status,'completed');
+  assert.equal(row.contextSelected,false);
+  assert.equal(f.context.capture().kind,'none');
+});
+
 test('a follow-up edits the selected project image and verifies its pinned hash before generation',async t=>{
   const f=fixture(t),g=f.make(f.receipt);
   const first=await g.generate(create,{callId:'make'});
@@ -193,4 +217,28 @@ test('a Spark image survives lost submission acknowledgement and restart without
     assert.equal(done.contextSelected,false);assert.equal(done.projectId,'project-a');
     assert.equal(f.context.capture().kind,'none');assert.equal(creates,1);assert.equal(queries,2);
   }finally{await resumed.close();}
+});
+
+test('consecutive Spark connection failures stop the follower and preserve its original ID',async t=>{
+  const f=fixture(t),args={...create,model:'minimax-h3-image'};
+  const taskId='h3-image-'+'b'.repeat(32);
+  let queries=0,submissions=0;
+  const generator=f.make((envelope,{recoverOnly})=>{
+    if(recoverOnly)queries++;
+    else submissions++;
+    const {operationId,binding}=envelope.context;
+    return {operationId,tool:envelope.tool,binding,status:'pending',stage:'awaiting_provider',
+      generation:{provider:'spark',model:args.model,taskId,status:'running',remoteCalls:1},
+      ...(queries&&queries!==3?{error:{code:'spark_image_status_unavailable'}}:{})};
+  },{retryDelayMs:1});
+  try{
+    const pending=await generator.generate(args,{callId:'consecutive'});
+    for(let i=0;i<100&&f.ops.get(pending.id).status==='pending';i++)await delay(5);
+    const stopped=f.ops.get(pending.id);
+    assert.equal(stopped.status,'interrupted');
+    assert.equal(stopped.error,'spark_image_follow_interrupted');
+    assert.equal(stopped.generation.taskId,taskId);
+    assert.equal(queries,6);
+    assert.equal(submissions,1);
+  }finally{await generator.close();}
 });

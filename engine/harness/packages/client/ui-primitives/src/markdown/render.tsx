@@ -571,20 +571,27 @@ function MarkdownAnchor({ href, glyph, children }: {
 
 /** Local destinations use the scoped file delegate after settlement. */
 function renderAnchor(url: string, children: ReactNode[], key: Key, glyph = true, streaming = false): ReactNode {
-  const file = streaming ? undefined : parseFileLink(url)
+  const fileUri = /^file:\/\/\/(?!\/)/i.test(url)
+  const file = streaming ? undefined : parseFileLink(fileUri ? url.slice('file://'.length) : url)
   if (file !== undefined) {
-    return <MarkdownFileLink key={key} file={file} glyph={glyph}>{children}</MarkdownFileLink>
+    return <MarkdownFileLink key={key} file={file} fileUri={fileUri} glyph={glyph}>{children}</MarkdownFileLink>
   }
   return renderSafeLink(normalizeUri(url), children, key, glyph)
 }
 
-function MarkdownFileLink({ file, glyph, children }: {
+function MarkdownFileLink({ file, fileUri, glyph, children }: {
   readonly file: { path: string; line?: number }
+  readonly fileUri: boolean
   readonly glyph: boolean
   readonly children: ReactNode[]
 }): ReactNode {
-  const { openFile, fileImages } = useMarkdownDelegate()
-  if (openFile === undefined) return <>{children}</>
+  const { openFile, resolveFileAction, fileImages } = useMarkdownDelegate()
+  const activate = resolveFileAction !== undefined
+    ? resolveFileAction(file.path)
+    : !fileUri && openFile !== undefined
+      ? () => { openFile(file.path, file.line === undefined ? undefined : { line: file.line }) }
+      : undefined
+  if (activate === undefined) return <>{children}</>
   // Pure-image anchors already contain their preview and keep one navigation target.
   const preview = glyph && classifyLinkPath(file.path) === 'image' ? fileImages : undefined
   const src = preview?.resolve(file.path)
@@ -593,7 +600,7 @@ function MarkdownFileLink({ file, glyph, children }: {
       type="button"
       className={clsx(css.fileMention, css.fileLink)}
       title={src === undefined ? file.path : undefined}
-      onClick={() => { openFile(file.path, file.line === undefined ? undefined : { line: file.line }) }}
+      onClick={() => { activate() }}
     >
       {glyph && <LinkIconMedium kind={classifyLinkPath(file.path)} className={css.linkIcon} />}
       {children}

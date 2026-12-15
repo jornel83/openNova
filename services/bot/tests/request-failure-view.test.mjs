@@ -11,7 +11,7 @@ import {errorText,labels} from '../web/api.mjs';
 const root=resolve(import.meta.dirname,'../../..'),require=createRequire(join(root,'engine/harness/packages/client/ui-primitives/package.json'));
 const {JSDOM}=require('jsdom'),dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'http://localhost/'});
 globalThis.window=dom.window;globalThis.document=dom.window.document;globalThis.HTMLElement=dom.window.HTMLElement;globalThis.IS_REACT_ACT_ENVIRONMENT=true;
-const React=require('react'),{render,cleanup}=require('@testing-library/react');
+const React=require('react'),{render,cleanup,act,fireEvent}=require('@testing-library/react');
 const directory=mkdtempSync(join(tmpdir(),'nova-request-failure-view-'));
 const bundle=await build({stdin:{contents:"export {ConversationMessage} from './services/bot/web/conversation-message.jsx';",resolveDir:root},bundle:true,write:false,platform:'node',format:'cjs',jsx:'automatic',
   alias:{'@opennova/ds-bot':join(root,'engine/bot/ds-bot/src/client'),'@deepseek-ai/dsh-client-ui-primitives':require.resolve('@deepseek-ai/dsh-client-ui-primitives')},
@@ -27,13 +27,55 @@ const unavailable={focus:'clarify',projectId:null,reason:'route_unavailable',que
 const attempt=(number,d)=>({attempt:number,reason:'route_unavailable',finishKind:'error',diagnostic:d});
 const viewOf=message=>render(React.createElement(ConversationMessage,{...props,message}));
 
+test('companion shows the waiting project and cancels only the parked request even when another request is busy',async()=>{
+  const row={...request,id:'parked',status:'waiting_network',binding:{projectContext:{project:{name:'医美05'}}},networkWait:{step:2,reason:'model_changed'}};
+  const pending=Promise.withResolvers(),actions=[];
+  const onAction=(name,id)=>{actions.push([name,id]);return pending.promise;};
+  const renderMessage=message=>React.createElement(ConversationMessage,{...props,message,busy:true,online:true,onAction});
+  const view=render(renderMessage(row));
+  assert.ok(view.getByText('医美05'));
+  assert.match(view.getByRole('status').textContent,/第 2 个模型步骤.*选回原模型/);
+  const cancel=view.getByRole('button',{name:'取消等待'});
+  await act(async()=>{fireEvent.click(cancel);fireEvent.click(cancel);});
+  assert.equal(cancel.disabled,true);
+  assert.deepEqual(actions,[['cancel','parked']]);
+  await act(async()=>pending.resolve());
+  view.rerender(renderMessage({...row,status:'running',networkResumeCount:1,networkWait:undefined}));
+  assert.ok(view.getByText('医美05'));
+  assert.ok(view.getByText('正在接续原任务…'));
+  assert.equal(view.queryByRole('button',{name:'取消等待'}),null);
+});
+
+test('timeout details distinguish a delayed first output from a stalled stream and tolerate legacy timings',()=>{
+  const status=(code,attempt)=>({...request,status:'failed',diagnostic:diagnostic(code,{stage:'conversation',modelStep:2}),replyTimings:{lastModelAttempt:attempt}});
+  const view=viewOf(status('model_first_response_timeout',{phase:'first_response',startedAt:1000,endedAt:301000}));
+  assert.match(view.container.querySelector('details').textContent,/等待首次输出 300 秒/);
+  view.rerender(React.createElement(ConversationMessage,{...props,message:status('model_stream_idle_timeout',{phase:'stream',startedAt:1000,lastProgressAt:12000,endedAt:192000})}));
+  assert.match(view.container.querySelector('details').textContent,/距上次输出 180 秒/);
+  view.rerender(React.createElement(ConversationMessage,{...props,message:status('model_endpoint_timeout',{})}));
+  assert.doesNotMatch(view.container.querySelector('details').textContent,/秒/);
+});
+
+test('the failed step shows only retries that actually started for this step',()=>{
+  const failure={...request,status:'failed',diagnostic:diagnostic('model_empty_response',{stage:'conversation',modelStep:8})};
+  const modelRetry={status:'failed',step:8,retry:2,startedRetries:1};
+  const view=viewOf({...failure,modelRetry});
+  assert.match(view.getByLabelText('本轮失败').textContent,/没有返回回答或工具调用/);
+  assert.match(view.container.querySelector('details').textContent,/第 8 个模型步骤.*本步骤已自动重试 1 次/);
+  for(const old of [{...modelRetry,step:7},{...modelRetry,startedRetries:undefined}]) {
+    view.rerender(React.createElement(ConversationMessage,{...props,message:{...failure,modelRetry:old}}));
+    assert.doesNotMatch(view.container.querySelector('details').textContent,/已自动重试/);
+  }
+});
+
 test('a model failure has one readable hint and inspectable HTTP/trace facts, never a success bubble',()=>{
-  const d=diagnostic('api_error',{stage:'conversation',status:403,requestId:'req_access_123'});
+  const d=diagnostic('api_error',{stage:'conversation',status:403,requestId:'req_access_123',modelStep:17});
   const view=viewOf({...request,status:'failed',error:'api_error',diagnostic:d});
   assert.equal(view.getByLabelText('本轮失败').textContent,diagnosticHint(d));
   assert.equal(view.container.querySelectorAll('.bt-bubble').length,0);
   const details=view.container.querySelector('details');assert.equal(details.open,false);
   assert.match(details.textContent,/HTTP 403/);assert.match(details.textContent,/req_access_123/);
+  assert.match(details.textContent,/第 17 个模型步骤/);
   assert.doesNotMatch(view.getByLabelText('本轮失败').textContent,/api_error|req_access_123/);
   assert.equal(view.container.querySelector('.bt-ubody').textContent,request.input);
 });

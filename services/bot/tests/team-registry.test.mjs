@@ -18,7 +18,7 @@ test('roster intents reconcile after upstream saved but local acknowledgement wa
  const {team,rt,db}=fixture(t);let fail=true;const update=rt.updateBot;rt.updateBot=async(...args)=>{if(fail){fail=false;throw Error('simulated_crash');}return update(...args);};
  await assert.rejects(team.mutate(create),/simulated_crash/);assert.equal(Object.keys(rt.state.bots).length,2);
  const restarted=new TeamRegistry({rt,db,workspace:rt.home});await restarted.recover();await restarted.mutate(create);assert.equal(Object.keys(rt.state.bots).length,2);
- assert.equal(restarted.view().members[1].model,'opennova-chatgpt/gpt-6.1-sol');await assert.rejects(restarted.mutate({...create,name:'另一个'}),/team_action_conflict/);
+ assert.equal(restarted.view().members[1].model,'opennova-chatgpt/gpt-6.2-sol');await assert.rejects(restarted.mutate({...create,name:'另一个'}),/team_action_conflict/);
 });
 test('specialties do not restrict assignments; membership revisions, enablement and legacy ownership still apply',async t=>{
  const {team}=fixture(t);await team.mutate(create);const m=team.view().members[1];

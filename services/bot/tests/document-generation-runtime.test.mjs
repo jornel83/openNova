@@ -50,7 +50,7 @@ test('real Harness uses fixed document generation tools with project isolation, 
     return waitFor(async()=>{try{const health=await api('/health');return health.ready&&health;}catch(error){if(child.exitCode!==null)throw error;return false;}},30000);
   }
   async function result(id){return waitFor(async()=>{const record=await api('/result',{id});assert.ok(!['failed','cancelled','interrupted'].includes(record.status),JSON.stringify(record));return record.status==='completed'&&record;});}
-  async function ask(id,text){const {state}=await api('/projects');await api('/ask',{id,text,source:'text',expectedProject:{projectId:state.projectId,revision:state.revision}});return result(id);}
+  async function ask(id,text,fields={}){const {state}=await api('/projects');await api('/ask',{id,text,source:'text',expectedProject:{projectId:state.projectId,revision:state.revision},...fields});return result(id);}
   const generationOps=async()=>(await api('/operations')).filter(r=>r.operation==='document_generate');
   function assertArtifact(record,projectId,path,format){
     const reply=JSON.parse(record.text),r=reply.result;
@@ -135,7 +135,10 @@ test('real Harness uses fixed document generation tools with project isolation, 
   assert.equal(disputed.error,'document_revision_source_changed');assert.equal(disputed.phase,'not_committed');
   assert.deepEqual(readFileSync(aPath),changedBytes);assert.equal(existsSync(v2),false);
   assert.ok((await api('/snapshot')).approvals.some(r=>r.proposal?.id===proposal.id));
-  const abandoned=JSON.parse((await ask('discard-previous-proposal',INPUT.discard)).text).result;
+  const discard=await ask('discard-previous-proposal',INPUT.discard,{projectScoped:true});
+  assert.equal(discard.binding.documentDecision,undefined);
+  assert.equal(discard.binding.projectId,alpha.id);
+  const abandoned=JSON.parse(discard.text).result;
   assert.equal(abandoned.phase,'discarded');assert.equal(abandoned.proposal.id,proposal.id);
   assert.ok((await api('/snapshot')).approvals.some(r=>r.proposal?.id===proposal.id&&r.proposal.status==='discarded'));
   const here=(await api('/projects')).state,repeat={id:proposal.id,action:'discard',actionId:'repeat-discard',expectedProject:{projectId:here.projectId,revision:here.revision}};

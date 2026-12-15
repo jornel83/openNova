@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import {spawn,spawnSync} from 'node:child_process';
 import {join,dirname} from 'node:path';
-import {globSync,existsSync} from 'node:fs';
+import {globSync,existsSync,readFileSync} from 'node:fs';
 import {ROOT,checkEngineSources,runtimeSources} from '../services/runtime/sources.mjs';
 import {recordBuild,checkBuild,sourceDigest} from './build-record.mjs';
 import {acquireBuild,buildGroupAlive,teamSoakLock,waitForBuild} from './team-soak-lock.mjs';
@@ -38,8 +38,12 @@ export function commandPlan(command,args=[],root=ROOT) {
     ...(process.platform==='darwin'?[step(process.env.OPENNOVA_PYTHON||'python3.11',[join(root,'tools/setup/bootstrap.py'),'--install'])]:[])];
   if(command==='test:bot')return [step(process.execPath,['--import',join(root,'services/bot/resolve.mjs'),'--test',...[...globSync('test/*.test.js',{cwd:bot})].sort()],bot,
     {DSH_HARNESS:harness,OPENNOVA_HARNESS_ROOT:harness,OPENNOVA_BOT_PLUGIN:bot})];
-  if(command==='start')return [step(process.execPath,[join(root,'services/bot/launch.mjs'),...clean])];
-  return [step(process.execPath,[join(root,'tools/voice/start.mjs'),...clean])];
+  const portraitLock=join(root,'skills/aesthetic-video-workflow/requirements.lock.txt');
+  const portraitPython=process.env.OPENNOVA_PORTRAIT_PYTHON||
+    (existsSync(portraitLock)?installedImagePython(readFileSync(portraitLock),root):undefined);
+  const portraitEnv=portraitPython&&existsSync(portraitPython)?{OPENNOVA_PORTRAIT_PYTHON:portraitPython}:{};
+  if(command==='start')return [step(process.execPath,[join(root,'services/bot/launch.mjs'),...clean],root,portraitEnv)];
+  return [step(process.execPath,[join(root,'tools/voice/start.mjs'),...clean],root,portraitEnv)];
 }
 
 export function requiresBuild(command,options) {

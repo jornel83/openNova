@@ -97,7 +97,7 @@ def matched(candidate, source, whole=False):
     return {"verified": True, "quote": hit.group()}
 
 
-def word(parts):
+def word(parts, preview=False):
     root = parts.xml("word/document.xml")
     body = root.find(W + "body")
     if root.tag != W + "document" or body is None:
@@ -137,6 +137,9 @@ def word(parts):
             break
         if value.strip():
             paragraphs.append(value)
+
+    if preview:
+        return "\n\n".join(p[:1000] for p in paragraphs[:8] if p)[:4000]
 
     def find(locator, quote):
         num = locator["paragraph"]
@@ -225,6 +228,150 @@ def excel(parts):
     return find
 
 
+def sheet_excerpt(parts):
+    owner = "xl/workbook.xml"
+    sheet = parts.xml(owner).find(X+"sheets/"+X+"sheet")
+    if sheet is None or not sheet.get("{"+R+"}id"):
+        raise Reject("office_package_unreadable")
+    rels = "xl/_rels/workbook.xml.rels"
+    page = parts.xml(relationship(parts, rels, owner, "worksheet", sheet.get("{"+R+"}id")))
+    lines = [sheet.get("name", "")[:31]]
+    shared = None
+    for row in page.findall(X+"sheetData/"+X+"row")[:8]:
+        cells = []
+        for cell in row.findall(X+"c"):
+            column, _ = point(cell.get("r", ""))
+            if column > 12:
+                continue
+            while len(cells) < column:
+                cells.append("")
+            value = cell.findtext(X+"v", "")
+            typ = cell.get("t", "n")
+            if cell.find(X+"f") is not None:
+                value = "〔公式〕"
+            elif typ == "inlineStr" and cell.find(X+"is") is not None:
+                value = rich(cell.find(X+"is"))
+            elif typ == "s":
+                if shared is None:
+                    shared = parts.xml(relationship(parts, rels, owner, "sharedStrings")).findall(X+"si")
+                if not re.fullmatch(r"\d{1,8}", value) or int(value) >= len(shared):
+                    raise Reject("office_package_unreadable")
+                value = rich(shared[int(value)])
+            cells[column - 1] = " ".join(value[:150].split())
+        lines.append("\t".join(cells))
+    return "\n".join(lines)[:4000]
+
+
+def model_text(parts, kind):
+    # Preserve physical locations and keep input bounded independently of model limits.
+    lines, limitations = [], set()
+    remaining = 32000
+
+    def add(label, value):
+        nonlocal remaining
+        if not value.strip():
+            return
+        line = label + " " + value
+        if len(line) > remaining:
+            limitations.add("文本较长，已截取开头内容。")
+        lines.append(line[:remaining])
+        remaining -= len(lines[-1]) + 1
+
+    names = parts.archive.namelist()
+    if any("/media/" in n or "/charts/" in n or "/drawings/" in n for n in names):
+        limitations.add("内嵌图像、图表和绘图未提取。")
+
+    if kind == "docx":
+        body = parts.xml("word/document.xml").find(W+"body")
+        if body is None:
+            raise Reject("office_package_unreadable")
+        if any(n.startswith(("word/header", "word/footer", "word/footnotes", "word/endnotes")) for n in names):
+            limitations.add("页眉、页脚及注释未提取。")
+
+        def paragraph(node):
+            pieces = []
+            for child in node:
+                if child.tag in (W+"pPr", W+"bookmarkStart", W+"bookmarkEnd", W+"proofErr"):
+                    continue
+                for run in list(child) if child.tag == W+"hyperlink" else [child]:
+                    if run.tag != W+"r" or any(r.tag in (W+"vanish", W+"webHidden") for r in run.iter()):
+                        limitations.add("部分字段、修订、隐藏文字或特殊内容未展开。")
+                        continue
+                    for element in run:
+                        if element.tag == W+"t":
+                            pieces.append(element.text or "")
+                        elif element.tag in (W+"tab", W+"br", W+"cr"):
+                            pieces.append("\t" if element.tag == W+"tab" else "\n")
+                        elif element.tag not in (W+"rPr", W+"lastRenderedPageBreak"):
+                            limitations.add("部分字段、修订、隐藏文字或特殊内容未展开。")
+            return "".join(pieces)
+
+        ordinal = tables = 0
+        for node in body:
+            if remaining <= 0:
+                limitations.add("文本较长，已截取开头内容。")
+                break
+            if node.tag == W+"p":
+                value = paragraph(node)
+                if value.strip():
+                    ordinal += 1
+                    add("正文段落 " + str(ordinal), value)
+            elif node.tag == W+"tbl":
+                tables += 1
+                for r, row in enumerate(node.findall(W+"tr"), 1):
+                    for c, cell in enumerate(row.findall(W+"tc"), 1):
+                        if remaining <= 0:
+                            limitations.add("文本较长，已截取开头内容。")
+                            break
+                        value = "\n".join(paragraph(n) for n in cell.findall(W+"p"))
+                        add(f"表 {tables} 行 {r} 单元格 {c}", value)
+                        if cell.find(W+"tbl") is not None:
+                            limitations.add("嵌套表格未展开。")
+            elif node.tag != W+"sectPr":
+                limitations.add("部分文档结构未展开。")
+    else:
+        owner, rels = "xl/workbook.xml", "xl/_rels/workbook.xml.rels"
+        sheets = parts.xml(owner).findall(X+"sheets/"+X+"sheet")
+        shared = None
+        if len(sheets) > 16:
+            limitations.add("工作表较多，仅提取前 16 张表。")
+        for sheet in sheets[:16]:
+            if remaining <= 0:
+                limitations.add("文本较长，已截取开头内容。")
+                break
+            name = sheet.get("name", "")[:31]
+            rid = sheet.get("{"+R+"}id")
+            if not rid:
+                raise Reject("office_package_unreadable")
+            page = parts.xml(relationship(parts, rels, owner, "worksheet", rid))
+            for cell in page.iterfind(X+"sheetData/"+X+"row/"+X+"c"):
+                if remaining <= 0:
+                    limitations.add("文本较长，已截取开头内容。")
+                    break
+                addr = cell.get("r", "")
+                point(addr)
+                value = cell.findtext(X+"v", "")
+                typ = cell.get("t", "n")
+                formula = cell.find(X+"f")
+                if formula is not None:
+                    value = "公式 =" + (formula.text or "〔共享或数组公式〕")
+                    limitations.add("公式显示表达式；单元格数值为文件中的原始值，未重新计算或应用显示格式。")
+                elif typ == "s":
+                    if shared is None:
+                        shared = parts.xml(relationship(parts, rels, owner, "sharedStrings")).findall(X+"si")
+                    if not re.fullmatch(r"\d{1,8}", value) or int(value) >= len(shared):
+                        raise Reject("office_package_unreadable")
+                    value = rich(shared[int(value)])
+                elif typ == "inlineStr" and cell.find(X+"is") is not None:
+                    value = rich(cell.find(X+"is"))
+                elif typ == "b" and value in ("0", "1"):
+                    value = "TRUE" if value == "1" else "FALSE"
+                elif cell.get("s", "0") != "0" and typ == "n":
+                    limitations.add("单元格数值为文件中的原始值，未应用日期等显示格式。")
+                add(name + "!" + addr, value)
+    return {"text": "\n".join(lines), "limitation": " ".join(sorted(limitations))}
+
+
 def failure(why):
     return {"verified": False, "reason": why}
 
@@ -249,7 +396,18 @@ def check_directory(path):
 
 def main():
     kind = sys.argv[1]
-    if kind not in ("docx", "xlsx") or os.stat("items.json").st_size > 256 * 1024 or os.stat("source.zip").st_size > 20 * 1024**2:
+    preview = sys.argv[2:] == ["preview"]
+    if kind not in ("docx", "xlsx") or os.stat("source.zip").st_size > 20 * 1024**2:
+        raise ValueError()
+    if preview or sys.argv[2:] == ["model"]:
+        check_directory("source.zip")
+        with zipfile.ZipFile("source.zip") as package:
+            parts = Parts(package)
+            check_main(parts, kind)
+            text = (word(parts, preview=True) if kind == "docx" else sheet_excerpt(parts)) if preview else model_text(parts, kind)
+        print(json.dumps(text, ensure_ascii=False))
+        return
+    if os.stat("items.json").st_size > 256 * 1024:
         raise ValueError()
     with open("items.json", encoding="utf-8") as handle:
         items = json.load(handle)

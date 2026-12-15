@@ -1,3 +1,4 @@
+import {NOVA_MODEL,NOVA_PROVIDER} from '../../agent/model.mjs';
 import {mkdirSync,realpathSync} from 'node:fs';
 import {join,dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -13,7 +14,7 @@ function resolvedWorkspace(path) {
 
 /** Projects select saved conversations; native folder handoff would copy the old one. */
 export class ProjectSessions {
-  constructor({ctx,rt,bot,workspace,dailyWorkspace,provider='opennova-chatgpt',model='gpt-6.1-sol'}) {
+  constructor({ctx,rt,bot,workspace,dailyWorkspace,provider=NOVA_PROVIDER,model=NOVA_MODEL}) {
     Object.assign(this,{ctx,rt,bot,workspace,provider,model});
     if(!dailyWorkspace&&!rt.home)throw Error('daily_workspace_required');
     this.dailyWorkspace=dailyWorkspace??join(rt.home,'daily-workspace');
@@ -71,6 +72,12 @@ export class ProjectSessions {
       this.checkpoints.delete(checkpoint);
       return this.capture();
     } finally {this.pending=false;}
+  }
+
+  scopeOf(projectId) {
+    const key=keyOf('work',{id:projectId});
+    const scope=this.state.scopes[key];
+    return scope&&{sessionId:this.state.activeKey===key?this.rt.chatOf(this.bot.id):scope.sessionId};
   }
 
   owns(sessionId,{activeOnly=false}={}) {

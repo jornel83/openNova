@@ -1,11 +1,19 @@
 /** Serial foreground admission; client lifetimes do not own the running work. */
 import {diagnosticHint,errorEvent} from '../agent/errors.mjs';
+import {NetworkWaitQueue} from './projects/network-wait.mjs';
 export class Requests {
-  constructor(ops,run,{context,events,replyStream,admit,openDocuments}={}) {
+  constructor(ops,run,{context,events,replyStream,admit,openDocuments,networkRecovery}={}) {
     this.admit=admit;this.openDocuments=openDocuments;
     this.context=context;this.events=events;this.replyStream=replyStream;
     this.ops=ops;this.run=run;
-    for(const r of ops.list('request'))if(['queued','running'].includes(r.status))ops.finish(r.id,{status:'interrupted',error:'host_restarted_check_state_before_retry'});
+    if(networkRecovery)this.network=new NetworkWaitQueue({...networkRecovery,ops,available:()=>!this.closed&&!this.active&&!this.mutation,
+      resume:(record,desktopPin)=>this.start(record,true,desktopPin)});
+    for(let r of ops.list('request')){
+      if(r.status==='running'&&r.networkResumePhase==='claiming'&&r.networkWait&&this.network)
+        r=ops.finish(r.id,{status:'waiting_network',networkResumePhase:undefined});
+      else if(['queued','running'].includes(r.status))ops.finish(r.id,{status:'interrupted',error:'host_restarted_check_state_before_retry'});
+      this.network?.restore(r);
+    }
   }
   submit(id,text,source='text',entry) {
     let prior;try{prior=this.ops.request(id);}catch(e){if(e.message!=='unknown_id')throw e;}
@@ -14,43 +22,69 @@ export class Requests {
     const admitted=prior?{}:this.admit?.({id,text,source,...entry})??{};
     const r=this.ops.submit(id,text,source,prior?.context??admitted.context??this.context?.capture(),admitted);
     if(r.duplicate)return r;
-    const controller=new AbortController();
-    const current={id:r.id,inputText:text,events:[],cancelled:false,controller,signal:controller.signal};this.active=current;
-    if(this.openDocuments){
+    this.start(r,false);
+    return r;
+  }
+  start(r,networkResume,desktopPin) {
+    const {id,input,source}=r,controller=new AbortController();
+    const current={id,inputText:input,events:[],cancelled:false,controller,signal:controller.signal,
+      networkResume,sliceStartedAt:this.network?.now()??Date.now()};
+    if(this.network){try{current.networkTarget=this.network.target();}catch{}}
+    if(networkResume){
+      current.checkpoint=r.networkWait;
+      current.savedBinding=r.binding;
+      current.entryOpenDocument=desktopPin;
+      current.objectReads=new Map(r.networkWait.objectReads??[]);
+      this.ops.finish(id,{status:'running',networkResumePhase:'claiming',phase:'model',diagnostic:undefined,
+        networkResumeCount:(r.networkResumeCount??0)+1,modelRetry:undefined,partialText:undefined,replyStream:undefined});
+      current.markNetworkResumeAdmitted=()=>{
+        current.signal.throwIfAborted();
+        this.ops.finish(id,{networkResumePhase:undefined,networkWait:undefined});
+      };
+    }
+    this.active=current;
+    if(this.openDocuments&&!networkResume){
       // Pin the window when Send is accepted, before routing or model latency.
       // Unreferenced desktop paths stay out of the request journal and prompt.
       try{current.entryOpenDocument=Promise.resolve(this.openDocuments.capture({source})).catch(()=>({status:'unavailable'}));}
       catch{current.entryOpenDocument=Promise.resolve({status:'unavailable'});}
     }
-    this.replyStream?.begin(id);
+    this.replyStream?.begin(id,networkResume?r.replyStream?.revision:0);
     current.work=Promise.resolve().then(async()=>{
       if(current.cancelled)return;
-      this.ops.finish(id,{status:'running',startedAt:Date.now()});
+      if(!networkResume)this.ops.finish(id,{status:'running',startedAt:Date.now()});
       const result=await this.run(r,current);
-      if(!current.cancelled)this.ops.finish(id,{...result,...this.replyStream?.finish(id,result),status:'completed'});
+      if(!current.cancelled)this.ops.finish(id,{...result,...this.replyStream?.finish(id,result),networkResumePhase:undefined,networkWait:undefined,status:'completed'});
     }).catch(error=>{
       if(current.cancelled)return;
       const diagnostic=errorEvent(error,error?.stage??'conversation');
-      this.ops.finish(id,{...this.replyStream?.finish(id,undefined,{error}),status:'failed',
+      if(current.checkpoint&&diagnostic.modelStep)diagnostic.modelStep+=current.checkpoint.step-1;
+      const preview=this.replyStream?.finish(id,undefined,{error});
+      if(this.network?.park(this.ops.request(id),current,diagnostic,preview))return;
+      this.ops.finish(id,{...preview,networkResumePhase:undefined,networkWait:undefined,status:'failed',
         error:diagnostic.code,diagnostic,userMessage:diagnosticHint(diagnostic)});
     })
       .finally(async()=>{try{await current.cancelling;}catch{}if(current.cancelError)return;this.settle(current);});
-    return r;
   }
   async exclusive(fn) {
     if(this.closed)throw Error('host_stopping');
     if(this.active||this.mutation)throw Error('bot_busy');
     const work=Promise.resolve().then(fn);this.mutation=work;
-    try{return await work;}finally{if(this.mutation===work){this.mutation=undefined;this.events?.publish('request.updated',{busy:false});}}
+    try{return await work;}finally{if(this.mutation===work){this.mutation=undefined;this.events?.publish('request.updated',{busy:false});this.network?.schedule();}}
   }
   async close() {
-    this.closed=true;
-    if(this.active)await this.cancel(this.active.id);
+    this.closed=true;this.network?.stop();
+    if(this.active)await this.cancel(this.active.id,{shutdown:true});
     await this.mutation?.catch(()=>{});
   }
-  async cancel(id) {
+  async cancel(id,{shutdown=false}={}) {
+    if(this.network?.cancel(id))return this.ops.request(id);
     const current=this.active;
     if(current?.id===id){
+      if(!shutdown)current.restoreWaitOnShutdown=false;
+      else if(!current.cancelled&&current.networkResume&&this.ops.request(id).networkResumePhase==='claiming'){
+        current.restoreWaitOnShutdown=true;
+      }
       current.cancelled=true;current.controller.abort();
       this.replyStream?.cancel(id);
       current.cancelling??=Promise.resolve().then(()=>current.cancel?.()).then(()=>{delete current.cancelError;},error=>{
@@ -62,10 +96,12 @@ export class Requests {
     return this.ops.request(id);
   }
   settle(current){
-    if(current.cancelled)this.ops.finish(current.id,{...this.replyStream?.finish(current.id,undefined,{cancelled:true}),status:current.timedOut?'failed':'cancelled',error:current.timedOut?'agent_timeout':undefined,
+    if(this.active!==current)return;
+    if(current.restoreWaitOnShutdown)this.ops.finish(current.id,{status:'waiting_network',networkResumePhase:undefined});
+    else if(current.cancelled)this.ops.finish(current.id,{...this.replyStream?.finish(current.id,undefined,{cancelled:true}),status:current.timedOut?'failed':'cancelled',networkWait:undefined,networkResumePhase:undefined,error:current.timedOut?'agent_timeout':undefined,
       ...(current.timedOut?{timeoutReason:current.timeoutReason}:{}),
       diagnostic:current.timedOut?errorEvent(Error('agent_timeout'),'conversation'):undefined,
       userMessage:current.timedOut?diagnosticHint({code:'agent_timeout'}):undefined});
-    if(this.active===current){this.active=undefined;this.events?.publish('request.updated',this.ops.request(current.id),current.id);}
+    this.active=undefined;this.events?.publish('request.updated',this.ops.request(current.id),current.id);this.network?.schedule();
   }
 }

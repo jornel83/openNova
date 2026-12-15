@@ -52,6 +52,7 @@ export class TaskClosure {
     if(task.closure?.status!=='closed')throw Error('task_reopen_unavailable');
     this.tasks.atomic(()=>{
       this.saveAction(action);delete task.closure;
+      delete task.followSubmittedFilmVideo;
       task.automationPaused=true;task.management={...task.management,paused:true};task.unread=false;task.updatedAt=action.createdAt;
       this.tasks.put('task',task);
     });

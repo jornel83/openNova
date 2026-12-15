@@ -24,6 +24,12 @@ export interface MarkdownDelegate {
    * @param options - First line to reveal when the destination specifies a line or range.
    */
   readonly openFile?: ((path: string, options?: { line?: number }) => void) | undefined
+  /**
+   * Restrict settled file links to owner-approved actions. Takes precedence over openFile.
+   * @param path - Decoded local path, including paths from hostless file:/// links.
+   * @returns An activation callback for a recognized file, or undefined to keep plain text.
+   */
+  readonly resolveFileAction?: ((path: string) => (() => void) | undefined) | undefined
 }
 
 const MarkdownDelegateContext = createContext<MarkdownDelegate>({})
@@ -43,9 +49,11 @@ export function MarkdownDelegateProvider({
   children,
   openExternalLink,
   openFile,
+  resolveFileAction,
   fileImages,
 }: MarkdownDelegateProviderProps): ReactNode {
-  const delegate = useMemo(() => ({ openExternalLink, openFile, fileImages }), [openExternalLink, openFile, fileImages])
+  const delegate = useMemo(() => ({ openExternalLink, openFile, resolveFileAction, fileImages }),
+    [openExternalLink, openFile, resolveFileAction, fileImages])
   return (
     <MarkdownDelegateContext.Provider value={delegate}>
       {children}

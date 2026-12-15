@@ -22,7 +22,7 @@ for(const facts of [{code:'api_error',status:403,requestId:'req_access_123'},{co
    const fail=async()=>{throw Object.assign(Error('private-token private-prompt'),facts);};
    ctx.llm.registerAdapter(['opennova-chatgpt'],provider.createSubscriptionAdapter(llm,{streamItems:fail},{enableTools:true,allowedTools:[]}));
    const requests=new Requests(ops,async()=>{
-    const chunks=await Array.fromAsync(ctx.llm.stream({provider:'opennova-chatgpt',model:'gpt-6.1-sol',messages:[{role:'user',content:[{type:'text',text:'test'}]}]}));
+    const chunks=await Array.fromAsync(ctx.llm.stream({provider:'opennova-chatgpt',model:'gpt-6.2-sol',messages:[{role:'user',content:[{type:'text',text:'test'}]}]}));
     const finish=chunks.at(-1).reason;
     assert.equal(finish.kind,'error');assert.equal(finish.failure.code,facts.code);assert.equal(finish.failure.status,facts.status);
     completedReply({events:[{type:'turn/end',data:{turn:1,reason:{kind:'error',error:finish.failure}}}]});
@@ -41,6 +41,30 @@ test('known terminal HTTP facts survive even when the error code is unknown',()=
 test('explicit unknown model failure keeps its trace ID even without HTTP status',()=>{
  const events=[{type:'turn/end',data:{reason:{kind:'error',error:{code:'UNKNOWN',message:'private',requestId:'req_trace_123'}}}}];
  assert.throws(()=>completedReply({events}),e=>e.message==='agent_runtime_failed'&&e.requestId==='req_trace_123'&&e.stage==='conversation');
+});
+test('the terminal failed model attempt supplies the step in a saved request', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'nova-failed-step-'));
+  const ops = new Operations({home, workspace:home});
+  const attempt = {type:'assistant/attempt', data:{turn:1, step:17, stream:[
+    {type:'chunk', chunk:{type:'finish', reason:{kind:'error'}}},
+  ]}};
+  const end = {type:'turn/end', data:{turn:1, reason:{kind:'error', error:{code:'agent_runtime_failed'}}}};
+  try {
+    const requests = new Requests(ops, async () => completedReply({events:[attempt,end]}));
+    requests.submit('failed-step', 'test');
+    await requests.active.work;
+    assert.equal(ops.request('failed-step').diagnostic.modelStep, 17);
+    for (const events of [
+      [attempt, {type:'assistant/message',data:{turn:1,step:17}}, end],
+      [attempt, {type:'step/start',data:{turn:1,step:18}}, end],
+      [attempt, {...end,data:{...end.data,turn:2}}],
+    ]) {
+      assert.throws(() => completedReply({events}), e => e.code === 'agent_runtime_failed' && e.modelStep === undefined);
+    }
+  } finally {
+    ops.close();
+    rmSync(home, {recursive:true, force:true});
+  }
 });
 test('unsafe identifiers and arbitrary detail fields are excluded from diagnostics',()=>{
  for(const requestId of ['Bearer secret','sk-private-secret','req_bad\nsecret','x'.repeat(300)]){

@@ -18,10 +18,12 @@ export function isFilmWork(binding){
 }
 
 export function watchTurnDeadline(active,onTimeout,now=()=>performance.now()){
-  const started=now(),hardDeadline=started+FILM_TURN_MAX_MS;
+  const started=now(),spent=active.checkpoint?.activeElapsedMs??0;
+  const totalLimit=active.checkpoint&&!isFilmWork(active.binding??active.savedBinding)?TURN_TIMEOUT_MS:FILM_TURN_MAX_MS;
+  const hardDeadline=started+Math.max(0,totalLimit-spent);
   const calls=new Map();
-  let deadline=started+TURN_TIMEOUT_MS;
-  let timer=setTimeout(check,TURN_TIMEOUT_MS);
+  let deadline=Math.min(started+TURN_TIMEOUT_MS,hardDeadline);
+  let timer=setTimeout(check,deadline-started);
   function close(){clearTimeout(timer);timer=undefined;}
   function check(){
     if(!timer||active.cancelled||active.signal.aborted){close();return;}

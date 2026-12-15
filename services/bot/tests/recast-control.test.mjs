@@ -1,0 +1,195 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {setTimeout as delay} from 'node:timers/promises';
+import {fixture,digest} from './fixtures/recast-retake.mjs';
+
+async function waitFor(f,accept){
+  const deadline=Date.now()+12000;
+  do{
+    const current=f.tasks.filmStatus(f.taskId);
+    if(accept(current))return current;
+    await delay(20);
+  }while(Date.now()<deadline);
+  assert.fail(JSON.stringify(f.tasks.filmStatus(f.taskId)));
+}
+function send(f,current,action,extras={}){
+  return f.control('/recast-production-control',{expectedProject:f.expectedProject,taskId:f.taskId,
+    runId:current.runId,filmRevision:current.revision,action,...extras});
+}
+function holdPoll(f){
+  const poll=f.video.tick.bind(f.video);
+  f.video.tick=async()=>{};
+  return ()=>{f.video.tick=poll;};
+}
+
+test('pause a waiting shot and continue by its original ID, then submit the next shot once and automatically edit',async t=>{
+  const f=await fixture(t),release=holdPoll(f);
+  const active=await waitFor(f,s=>s.taskStatus==='waiting_event');
+  assert.equal(active.controls.stage,'generation');
+  assert.ok(active.controls.busy&&active.controls.canPause&&active.controls.canCancel);
+  await assert.rejects(send(f,active,'pause',{filmRevision:active.revision+1}),/recast_control_stale/);
+  await assert.rejects(send(f,active,'pause',{taskId:'wrong',expectedProject:{projectId:'other'}}),/project_state_changed/);
+  await assert.rejects(send(f,active,'pause',{scope:{}}),/recast_control_unavailable/);
+  await send(f,active,'pause');
+  const paused=await waitFor(f,s=>s.controls.canResume);
+  assert.equal(paused.taskStatus,'paused');
+  assert.equal(paused.controls.busy,false);
+  assert.equal(paused.progress.phase,'paused');
+  assert.equal(paused.shots[0].following,false);
+  release();
+  await f.video.tick();
+  assert.equal(f.submitted.length,1);
+  assert.equal(f.exports.length,0);
+  await send(f,paused,'resume');
+  await assert.rejects(send(f,paused,'resume'),/recast_control_stale/);
+  const final=await f.settled();
+  assert.equal(final.outputStatus,'available');
+  assert.equal(final.shots[0].remoteTaskId,active.shots[0].remoteTaskId);
+  assert.equal(final.shots[0].recordId,active.shots[0].recordId);
+  assert.equal(f.submitted.length,2);
+  assert.equal(f.exports.length,1);
+  assert.equal(final.controls.canPause,false);
+  assert.equal(final.controls.canCancel,false);
+});
+
+test('cancelling a single retake never edits the film and an explicit restart resumes only that take',async t=>{
+  const f=await fixture(t),initial=await f.settled(),shot=initial.shots[1];
+  const release=holdPoll(f);
+  await f.regenerate({expectedProject:f.expectedProject,taskId:f.taskId,manifestSha256:f.manifestSha256,
+    runId:initial.runId,filmRevision:initial.revision,shotId:shot.id,sha256:shot.artifact.sha256,
+    recordId:shot.recordId,text:'不戴眼镜'});
+  const active=await waitFor(f,s=>s.taskStatus==='waiting_event');
+  assert.equal(active.controls.stage,'retake');
+  await send(f,active,'cancel');
+  release();
+  await f.video.tick();
+  const stopped=await waitFor(f,s=>s.controls.canRestart);
+  assert.equal(stopped.taskStatus,'cancelled');
+  assert.equal(stopped.controls.canResume,false);
+  assert.equal(stopped.shots[1].following,false);
+  assert.equal(stopped.progress.canRequestEdit,false);
+  await assert.rejects(send(f,stopped,'resume'),/recast_control_unavailable/);
+  await send(f,stopped,'restart');
+  const final=await f.settled();
+  assert.equal(final.taskStatus,'completed');
+  assert.equal(final.shots[0].recordId,initial.shots[0].recordId);
+  assert.equal(final.shots[1].recordId,active.shots[1].recordId);
+  assert.equal(final.shots[1].remoteTaskId,active.shots[1].remoteTaskId);
+  assert.equal(final.outputStatus,'outdated');
+  assert.equal(final.progress.canRequestEdit,true);
+  assert.equal(f.submitted.length,3);
+  assert.equal(f.exports.length,1);
+  assert.equal(f.rewrites.length,1);
+  assert.equal(digest(initial.output.path),initial.output.sha256);
+});
+
+test('an already dispatched CLI is allowed to return its ID after pause; no resume until the late receipt settles',async t=>{
+  const f=await fixture(t),transport=f.video.transport;
+  const release=Promise.withResolvers();
+  let signal;
+  f.video.transport=async request=>{
+    if(!signal&&request.name==='video_generate'&&request.args.config){
+      signal=request.signal;
+      await release.promise;
+      signal.throwIfAborted();
+    }
+    return transport(request);
+  };
+  try{
+    const active=await waitFor(f,()=>Boolean(signal));
+    await send(f,active,'pause');
+    const paused=await waitFor(f,s=>s.taskStatus==='paused');
+    assert.equal(paused.controls.canResume,false);
+    assert.equal(paused.controls.reason,'cleanup_pending');
+    assert.equal(signal.aborted,false);
+    await assert.rejects(send(f,paused,'resume'),/recast_control_unavailable/);
+  }finally{release.resolve();}
+  const paused=await waitFor(f,s=>s.controls.canResume);
+  assert.equal(paused.shots[0].remoteTaskId,'remote-1');
+  await send(f,paused,'cancel');
+  const cancelled=await waitFor(f,s=>s.controls.canRestart);
+  assert.equal(cancelled.taskStatus,'cancelled');
+  await send(f,cancelled,'restart');
+  const final=await f.settled();
+  assert.equal(final.outputStatus,'available');
+  assert.equal(f.submitted.length,2);
+});
+
+test('an ambiguous remote submission blocks both project restart and generic workbench continuation',async t=>{
+  const f=await fixture(t);
+  let calls=0;
+  const release=Promise.withResolvers();
+  f.video.transport=async()=>{
+    calls++;
+    await release.promise;
+    throw Error('no confirmed remote ID');
+  };
+  try{
+    const current=await waitFor(f,()=>calls>0);
+    await send(f,current,'cancel');
+  }finally{release.resolve();}
+  const cancelled=await waitFor(f,s=>s.controls.reason==='submission_unconfirmed');
+  assert.equal(cancelled.taskStatus,'cancelled');
+  assert.equal(cancelled.controls.canRestart,false);
+  assert.equal(f.tasks.summary(f.tasks.row('task',f.taskId)).canContinue,false);
+  await assert.rejects(send(f,cancelled,'restart'),/recast_control_unavailable/);
+  assert.throws(()=>f.tasks.continue({id:f.taskId,runId:cancelled.runId,actionId:'workbench'}),/recast_control_unavailable/);
+  assert.equal(calls,1);
+  assert.equal(f.exports.length,0);
+});
+
+test('a paused local edit resumes its original frozen plan without any new generation',async t=>{
+  const f=await fixture(t),transport=f.video.transport;
+  let held=false;
+  f.video.transport=async request=>{
+    if(!held&&request.name==='video_edit'&&!request.args.dry_run){
+      held=true;
+      await delay(12000,null,{signal:request.signal});
+      throw Error('expected abort');
+    }
+    return transport(request);
+  };
+  const active=await waitFor(f,()=>held);
+  assert.equal(active.controls.stage,'compose');
+  const first=f.tasks.row('run',active.runId).filmEditPlan;
+  assert.ok(first.inputs.length);
+  await send(f,active,'pause');
+  const paused=await waitFor(f,s=>s.controls.canResume);
+  assert.equal(paused.progress.canRequestEdit,false);
+  assert.equal(f.exports.length,0);
+  await send(f,paused,'resume');
+  const final=await f.settled();
+  assert.equal(final.outputStatus,'available');
+  assert.deepEqual(f.tasks.row('run',final.runId).filmEditPlan,first);
+  assert.equal(final.composeReceipt.runId,final.runId);
+  assert.equal(f.submitted.length,2);
+  assert.equal(f.exports.length,1);
+});
+
+test('a late final download is adopted and workbench continue goes directly to the one approved edit',async t=>{
+  const f=await fixture(t),transport=f.video.transport;
+  const release=Promise.withResolvers();
+  let waiting=false;
+  f.video.transport=async request=>{
+    if(request.args.task_id==='remote-2'){
+      waiting=true;
+      await release.promise;
+    }
+    return transport(request);
+  };
+  try{
+    const active=await waitFor(f,()=>waiting);
+    f.tasks.pause({id:f.taskId,runId:active.runId});
+    assert.equal(f.tasks.filmStatus(f.taskId).controls.canResume,false);
+  }finally{release.resolve();}
+  const paused=await waitFor(f,s=>s.controls.canResume);
+  assert.equal(paused.shots[1].fileStatus,'available');
+  assert.equal(f.exports.length,0);
+  const body={id:f.taskId,runId:paused.runId,actionId:'workbench-click'};
+  f.tasks.continue(body);
+  f.tasks.continue(body);
+  const final=await f.settled();
+  assert.equal(final.outputStatus,'available');
+  assert.equal(f.submitted.length,2);
+  assert.equal(f.exports.length,1);
+});

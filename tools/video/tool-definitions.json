@@ -950,6 +950,86 @@
                     "duration": {
                       "type": "number",
                       "exclusiveMinimum": 0
+                    },
+                    "right": {
+                      "type": "object",
+                      "description": "Right panel for a side-by-side shot. Supply leftWidth with this panel.",
+                      "additionalProperties": false,
+                      "required": [
+                        "path"
+                      ],
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        },
+                        "start": {
+                          "type": "number",
+                          "minimum": 0
+                        }
+                      }
+                    },
+                    "overlay": {
+                      "type": "object",
+                      "description": "Transparent PNG, same dimensions as the output, composited after panel placement.",
+                      "additionalProperties": false,
+                      "required": ["path"],
+                      "properties": {
+                        "path": {"type": "string"}
+                      }
+                    },
+                    "leftWidth": {
+                      "type": "integer",
+                      "minimum": 2,
+                      "maximum": 3840,
+                      "multipleOf": 2,
+                      "description": "Width in output pixels of the left panel."
+                    },
+                    "bottom": {
+                      "type": "object",
+                      "description": "Lower panel for a stacked shot. Supply topHeight with this panel.",
+                      "additionalProperties": false,
+                      "required": [
+                        "path"
+                      ],
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        },
+                        "start": {
+                          "type": "number",
+                          "minimum": 0
+                        }
+                      }
+                    },
+                    "topHeight": {
+                      "type": "integer",
+                      "minimum": 2,
+                      "maximum": 3840,
+                      "multipleOf": 2,
+                      "description": "Height in output pixels of the upper panel."
+                    },
+                    "topCrop": {
+                      "type": "string",
+                      "enum": ["top"],
+                      "description": "Take the upper panel from the top of the full-height primary frame."
+                    },
+                    "bottomCrop": {
+                      "type": "string",
+                      "enum": [
+                        "bottom"
+                      ],
+                      "description": "Crop the lower portion of the source to the lower panel height."
+                    },
+                    "caption": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 100,
+                      "description": "Plain-text caption for this shot."
+                    },
+                    "transitionFrames": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Blend this many leading frames with the preceding shot’s final displayed frame. Zero selects a cut."
                     }
                   }
                 }
@@ -1055,6 +1135,16 @@
                     }
                   }
                 }
+              },
+              "soundtrack": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Use the first audio stream of this local file continuously across all clips."
+              },
+              "mute": {
+                "type": "boolean",
+                "default": false,
+                "description": "Mute source audio throughout the clips timeline."
               }
             },
             "oneOf": [

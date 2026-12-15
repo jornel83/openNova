@@ -2,6 +2,7 @@
  * Uses the public Agent create/resume factory; upstream SDK creates fresh sessions.
  * Profile launch, persistence, tools, and the Agent loop remain Harness-owned.
  */
+import {NOVA_MODEL,NOVA_PROVIDER} from '../../agent/model.mjs';
 import {readJson} from './agent-files.mjs';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -21,7 +22,7 @@ export async function apply(ctx,config){
       initialization??=(async()=>{
         await ctx.get('loader')?.await();
         if(readJson(join(config.runDir,'agent-ready.json'))?.runId!==config.runId)throw Error('task_policy_not_ready');
-        if(params.provider!=='opennova-chatgpt'||params.model!=='gpt-6.1-sol'||params.cwd!==config.workspace)throw Error('task_runtime_route_mismatch');
+        if(params.provider!==NOVA_PROVIDER||params.model!==NOVA_MODEL||params.cwd!==config.workspace)throw Error('task_runtime_route_mismatch');
         const agentOptions={provider:params.provider,model:params.model};
         await ctx.llm.resolveCallConfig(agentOptions);
         handle=await ctx.sessionPersistence.stat(config.sessionId)

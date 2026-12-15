@@ -12,6 +12,7 @@ import re
 import time
 import uuid
 
+from tools import spark_transport as transport
 from tools.image import export
 from tools.image.operations import (
     MAX_INPUT_BYTES, MAX_TOTAL_BYTES, OperationError, atomic_json, executor_runtime,
@@ -202,7 +203,12 @@ def _spark_step(record, path, *, submit, hook=None):
             hook('after_reserve')
         try:
             state = spark.submit(record['sparkHost'], task_id, req['mode'], req['prompt'], reference)
-        except OSError:
+        except OSError as error:
+            if isinstance(error, transport.SparkError) and error.before_dispatch:
+                # This ID remains an audit record only. A fresh user action may
+                # start a new attempt, but recovery must never submit this one.
+                gen.update(status='not_submitted', remoteCalls=0)
+                raise OperationError(error.code) from None
             return _spark_pending(record, path, reason='spark_image_submit_unconfirmed')
     else:
         task_id = gen['taskId']
@@ -211,8 +217,8 @@ def _spark_step(record, path, *, submit, hook=None):
         except OSError:
             return _spark_pending(record, path, reason='spark_image_status_unavailable')
 
-    if state.get('id') != task_id:
-        raise OperationError('spark_image_receipt_mismatch')
+    if not isinstance(state, dict) or state.get('id') != task_id:
+        return _record_unknown(record, path, reason='spark_image_receipt_mismatch')
     status = state.get('status')
     if status == 'missing':
         return _record_unknown(record, path)
@@ -221,7 +227,9 @@ def _spark_step(record, path, *, submit, hook=None):
     if (state.get('mode') != req['mode'] or
             state.get('promptSha256') != hashlib.sha256(req['prompt'].encode()).hexdigest() or
             state.get('referenceSha256') != record['sparkReferenceSha256']):
-        raise OperationError('spark_image_receipt_mismatch')
+        return _record_unknown(record, path, reason='spark_image_receipt_mismatch')
+    if status not in ('queued', 'running', 'succeeded', 'failed'):
+        return _record_unknown(record, path, reason='invalid_spark_image_receipt')
     gen['status'] = status
     if status in ('queued', 'running'):
         return _spark_pending(record, path)
@@ -229,10 +237,10 @@ def _spark_step(record, path, *, submit, hook=None):
         reason = state.get('reason')
         if reason not in ('spark_image_gpu_reserved', 'spark_image_deployment_unavailable',
                           'spark_image_memory_pressure', 'spark_image_worker_interrupted',
-                          'spark_image_worker_start_failed'):
+                          'spark_image_worker_start_failed', 'spark_image_output_publish_failed'):
             reason = 'spark_image_generation_failed'
         raise OperationError(reason)
-    if status != 'succeeded' or not re.fullmatch(r'[0-9a-f]{64}', str(state.get('sha256'))):
+    if not re.fullmatch(r'[0-9a-f]{64}', str(state.get('sha256'))):
         raise OperationError('invalid_spark_image_receipt')
 
     expected = state.get('bytes')
@@ -255,9 +263,16 @@ def _spark_step(record, path, *, submit, hook=None):
         staging.unlink(missing_ok=True)
     if raw_path.is_symlink() or raw_path.stat().st_size != expected or sha(raw_path) != state['sha256']:
         raise OperationError('spark_image_output_mismatch')
-    info = export._decode(raw_path.read_bytes(), suffix='.png', pixel_budget=2048 ** 2).metadata
+    media = export._decode(raw_path.read_bytes(), suffix='.png', pixel_budget=2048 ** 2)
+    info = media.metadata
     if info['frames'] != 1 or (info['width'], info['height']) != spark.NATIVE_SIZES[gen['size']]:
         raise OperationError('invalid_generated_image')
+    # A valid PNG can still be an empty render. Report this separately from
+    # semantic review: a flat colour can be legitimate for other image jobs.
+    if req['mode'] == 'edit':
+        extrema = media.images[0].getextrema()
+        empty = extrema[3][1] < 4 or all(hi - lo <= 2 for lo, hi in extrema)
+        gen['frameIntegrity'] = 'empty' if empty else 'nonuniform'
     gen.update(status='succeeded', sourceArtifact={**info, 'path': str(raw_path)})
     record.pop('error', None)
     record.update(status='running', stage='receiving')
@@ -291,11 +306,37 @@ def _decode(body, client):
     return raw, meta
 
 
-def _record_unknown(record, path):
-    record.update(status='unknown', stage='unknown', error={'code': 'generation_completion_unknown'})
+def _record_unknown(record, path, *, reason='generation_completion_unknown'):
+    record.update(status='unknown', stage='unknown', error={'code': reason})
     record['generation']['status'] = 'unknown'
     atomic_json(path, record)
     return result_for(record)
+
+
+def _resume_spark_receipt(record):
+    """An explicit recovery may query a previously missing job, or re-publish
+    a verified local result. It can never enter the initial submission stage.
+    """
+    gen = record['generation']
+    if (gen.get('provider') != 'spark' or not record.get('sparkHost') or
+            not re.fullmatch(r'h3-image-[0-9a-f]{32}', str(gen.get('taskId')))):
+        return False
+    if record['status'] == 'unknown' or (record['status'] == 'failed' and
+                                         gen.get('status') == 'succeeded' and not gen.get('sourceArtifact')):
+        # The provider finished but a transfer, checksum or local write failed
+        # before the source was accepted. Re-check that job, never submit again.
+        record['stage'] = 'awaiting_provider'
+    elif record['status'] == 'failed' and gen.get('status') == 'succeeded' and gen.get('sourceArtifact'):
+        # The failed local export keeps its immutable receipt. A fresh export
+        # rechecks the same parent identity, source digest and no-clobber rule.
+        record['publishAttempt'] = record.get('publishAttempt', 1) + 1
+        record['stage'] = 'receiving'
+    else:
+        return False
+    record.pop('error', None)
+    record.pop('finishedAt', None)
+    record['status'] = 'running'
+    return True
 
 
 def _receive(record, path, credential, client_factory, hook, cancel_check):
@@ -409,7 +450,8 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
                     raise OperationError('target_parent_changed')
                 verify_artifact(record['artifact'])
                 return result_for(record)
-            if record['status'] in ('failed','cancelled','unknown'):
+            if record['status'] in ('failed','cancelled','unknown') and not (
+                    recover_only and req['provider'] == 'spark' and _resume_spark_receipt(record)):
                 return result_for(record)
             if recover_only and record['stage'] in ('created', 'prepared'):
                 raise OperationError('image_recovery_not_submitted')
@@ -456,9 +498,12 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
                 spec.update(action='resize', width=req['width'], height=req['height'])
             if req['outputFormat'] == 'jpeg':
                 spec['background'] = '#FFFFFF'
-            child = run_export(spec, base_dir=workspace, state_dir=directory/'local', operation_id='publish',
+            publish = 'publish' if 'publishAttempt' not in record else 'publish-' + str(record['publishAttempt'])
+            child = run_export(spec, base_dir=workspace, state_dir=directory/'local', operation_id=publish,
                                binding=binding, cancel_check=cancel_check, hook=hook,
-                               expected_parent_identity=record['parentIdentity'])
+                               expected_parent_identity=record['parentIdentity'],
+                               expected_reference_hashes={source['path']: source['sha256']}
+                               if 'publishAttempt' in record else None)
             for name in ('status','artifact','fileValidation','animationValidation','error'):
                 if name in child:
                     record[name] = child[name]

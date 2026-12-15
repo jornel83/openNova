@@ -1,4 +1,5 @@
 /** Explicit real-account read-only probe. No raw provider errors or credentials are persisted. */
+import {NOVA_MODEL,NOVA_PROVIDER} from '../../services/agent/model.mjs';
 import {join,resolve} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {mkdirSync,writeFileSync} from 'node:fs';
@@ -24,7 +25,7 @@ try {
   const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!/KEY|TOKEN|SECRET|PASSWORD/.test(k)));
   if(env.OPENNOVA_PROXY)Object.assign(env,{HTTPS_PROXY:env.OPENNOVA_PROXY,HTTP_PROXY:env.OPENNOVA_PROXY,NODE_USE_ENV_PROXY:'1',NO_PROXY:'localhost,127.0.0.1'});
   harness=new DeepSeekHarness({profile:'sdk-minimal',patches:['voice.patch.yml','stream.patch.yml','tests/fixtures/probe.patch.yml'].map(p=>join(root,'services/agent',p)),
-    provider:'opennova-chatgpt',model:'gpt-6.1-sol',cwd:root,processCwd:root,
+    provider:NOVA_PROVIDER,model:NOVA_MODEL,cwd:root,processCwd:root,
     dshHome:join(root,'output/agent/web-probe-home'),initializeTimeoutMs:30000,requestTimeoutMs:180000,
     env:{...env,OPENNOVA_HARNESS_ROOT:settings.harnessRoot,OPENNOVA_SIWC_ROOT:settings.siwcRoot,OPENNOVA_KEYCHAIN_HELPER:settings.keychainPath,OPENNOVA_SIWC_STORAGE:settings.storageDir,OPENNOVA_VOICE_SOCKET:control.path}});
   await harness.start();await control.ready();

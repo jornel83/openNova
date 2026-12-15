@@ -230,14 +230,15 @@ export function createFileReader({home,ops,context,getRequest,readNative,resolve
           const attachment=pages?pages.bytes:saved.bytes;
           if(!(attachment instanceof Uint8Array)||!attachment.byteLength)throw Error('invalid_file_read_result');
           if(attachment.byteLength>maxBytes)throw Error(pages?'pdf_pages_output_too_large':'file_too_large');
-          return readNative({bytes:attachment,filename:source.name,mime:source.mime,question:prefix+args.question,signal:effectiveSignal,
+          return readNative({bytes:attachment,providerRef:request.modelProviderRef,filename:source.name,mime:source.mime,question:prefix+args.question,signal:effectiveSignal,
             onTiming:timing=>(record.timings??=[]).push(timing)});
         };
         let native;
         try{native=await attempt(prepared);}catch(error){
-          active();const timing=record.timings?.at(-1);
-          if(saved.extension!=='.pdf'||safely(error)!=='agent_timeout'||timing&&timing.stage!=='model')throw error;
-          record.recovery={reason:'agent_timeout',status:'unresolved'};
+          active();const timing=record.timings?.at(-1),reason=safely(error);
+          if(saved.extension!=='.pdf'||!['agent_timeout','model_first_response_timeout','model_stream_idle_timeout'].includes(reason)||
+            timing&&timing.stage!=='model')throw error;
+          record.recovery={reason,status:'unresolved'};
           const info=prepared??await prepare(null),first=info.startPage,last=args.range?.endPage??info.pageCount;
           record.recovery.remainingRange={startPage:first,endPage:last};
           if(first===last)throw error;
@@ -248,6 +249,9 @@ export function createFileReader({home,ops,context,getRequest,readNative,resolve
         check(request,binding,signal);
         if(!native||!['read','partial','unreadable'].includes(native.status)||typeof native.content!=='string'||native.content.length>24000||
           native.limitation!==null&&native.limitation!==undefined&&(typeof native.limitation!=='string'||native.limitation.length>24000))throw Error('invalid_file_read_result');
+        if(native.readerModel&&native.readerProvider){
+          record.readerModel=native.readerModel;record.readerProvider=native.readerProvider;
+        }
         if(native.status==='unreadable')return finish({status:'failed',error:'native_file_unreadable',source,readStatus:'unreadable',content:native.content,limitation:native.limitation??null});
         if(!native.content.trim())throw Error('invalid_file_read_result');
         if(record.recovery){
@@ -268,7 +272,11 @@ export function createFileReader({home,ops,context,getRequest,readNative,resolve
         return completed;
       }catch(error){
         const cancelled=signal?.aborted||request.signal?.aborted||request.cancelled;
-        return finish({status:cancelled?'cancelled':'failed',error:cancelled?'cancelled':safely(error),...(source?{source}:{}),...(Number.isSafeInteger(error?.pageCount)?{pageCount:error.pageCount}:{})});
+        const code=cancelled?'cancelled':safely(error);
+        const diagnostic=errorEvent(error,'conversation');
+        return finish({status:cancelled?'cancelled':'failed',error:code,
+          ...(!cancelled&&diagnostic.code===code&&code!=='agent_runtime_failed'?{diagnostic}:{}),
+          ...(source?{source}:{}),...(Number.isSafeInteger(error?.pageCount)?{pageCount:error.pageCount}:{})});
       }
     })();
     running.set(id,promise);void promise.finally(()=>running.delete(id)).catch(()=>{});return promise;

@@ -63,9 +63,9 @@ Those examples refer to local assets under `output/color-film-references`.
 
 ## Generate a portrait clip on Spark
 
-The aesthetic video workflow defaults to Seedance 2.0 Fast. Select
-`model: "minimax-h3-veda"` for Minimax H3 on Spark. A prompt alone selects
-text-to-video. Add a local `first_frame_path` to animate that image. Both
+New OpenNova aesthetic productions use `model: "minimax-h3-veda"` on Spark.
+原生医美任务将 `first_frame_path` 指向本镜 `firstFrame` 绑定的 PNG，核对其 SHA-256。分层镜的卡片预览含模板下栏或字幕，不能替代生成输入。旧清单沿用原绑定。
+Standalone Veda tasks also support text-to-video with a prompt alone. Both
 modes accept any whole number of seconds from 4 through 15, defaulting to
 4. `video_generate` delivers a 576×1024 portrait MP4 at the requested duration.
 
@@ -84,8 +84,8 @@ The editor concatenates clips, preserves their audio, inserts silence for
 missing audio, fits frames inside the chosen dimensions, and normalizes FPS.
 Tiny audio fades reduce boundary clicks. The “AI 角色演示” corner label and its
 backplate are off by default. Set `config.show_ai_badge: true` to include them.
-For the aesthetic workflow's seven-shot composition with split screens, fades
-and shot titles, supply its sources in `config.aesthetic_timeline` to `video_edit`.
+
+当前医美固定配方和通用模板都用 `config.clips`。FFmpeg 按本版时间线拼接各栏、叠加 `overlay` 并保持总帧数。仅复现历史七镜结构时使用 `config.aesthetic_timeline`。见[剪辑与恢复约定](references/tool-contract.md#原生医美任务)。
 
 Inspect the exported video and verify duration, dimensions, shot order and
 audio track. Return the finished artifact and any material defects. A saved

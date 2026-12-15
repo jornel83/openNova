@@ -93,8 +93,8 @@ image_url: {url: first_frame}}]`. It does not upload or register the asset.
 
 Direct requests to the generic CLI or Python executor require an explicit
 model for an Ark `asset://` first frame. A local `first_frame_path` defaults
-to Seedance 2.5 in the generic tool. The OpenNova aesthetic workflow fills in
-`doubao-seedance-2-0-fast-260128` when the user leaves the model unspecified.
+to Seedance 2.5 in the generic tool. New OpenNova aesthetic tasks bind `minimax-h3-veda` at creation. For each
+approved character shot, pass the PNG bound to `firstFrame` as `first_frame_path`.
 First-frame mode excludes nonempty `reference_images`,
 `reference_videos`, and any `omni_reference_task_type`. Omitted ratio defaults to
 `adaptive` only in first-frame mode; existing modes retain `9:16`. Seedance 2.5
@@ -181,15 +181,33 @@ Trim durations are quantized to output frames. Other aspect ratios are fitted
 with padding, without stretching or cropping. Outputs are H.264/AAC MP4 with
 faststart. `FFMPEG_BIN` and `FFPROBE_BIN` may specify executables.
 
+The ordered `clips` array supports a variable number of shots. For a still
+image, specify the display duration. To stack two sources, supply the upper
+source in `path`, the lower source in `bottom.path`, and the upper panel
+height in output pixels in `topHeight`. Each source can specify its own
+start time in seconds. `bottomCrop: "bottom"` selects the lower portion of
+the bottom source. Set `transitionFrames` on an incoming shot to blend its
+first frames with the preceding shot's last frame, preserving both shot
+boundaries. The default is a straight cut. A shot can include a plain-text `caption`. Set
+`config.mute` to mute source audio for the whole sequence.
+
 `config.show_ai_badge` is an optional boolean, default `false`. Set it to
 `true` to add the text “AI 角色演示” with its backplate to the exported video.
 The dry-run plan reports the chosen setting. The same flag applies when
 `config.aesthetic_timeline` selects the seven-shot composition. Ark's
 generation-time `watermark` controls the provider mark.
 
+### 原生医美任务
+
+- 新任务按 `film_edit_v1` 解析为 `config.clips`。`inFrame` 含起点、`outFrame` 不含终点，各段从零连续排列。总帧数等于末段 `outFrame` 和 `round(target.duration × target.fps)`。转场不缩短总长，导出后核对实测帧数。
+- 上下拼接可用 `topCrop: "top"` 与 `bottomCrop: "bottom"` 从两份完整画面截取对应区域。左右拼接用 `right.path` 和 `leftWidth`。两种布局互斥。分层镜按清单使用独立首帧，保留旧清单原有路径。
+- 字幕覆层在时间线中绑定 `{path,sha256}`，宿主校验后传 `clips[i].overlay` 为 `{"path":"overlays/shot.png"}`。使用与输出同尺寸的 8 位 RGBA PNG，FFmpeg 在转场前叠加到该镜。普通单行文字可用 `caption`，同一字幕只加一次。
+- 按原任务号恢复查询和下载。接单不明时先核对原请求，明确失败且获准后才另建尝试。单镜重做失败时，若工作台提供上一版恢复入口，可用回已核验的旧样片，保留原成片和失败记录。
+- 画面抽查默认关闭。启用后将每段 5 张缩略图和本镜要求发给当前主模型，在线模型也会收到。抽查结果仅供参考，不触发重做。
+
 ### Aesthetic seven-shot export
 
-For the 13.5-second portrait film, provide `aesthetic_timeline` in place of
+For historical 13.5-second seven-shot exports only, provide `aesthetic_timeline` in place of
 `clips` in `video_edit.config`. The same request works with CLI
 `action: "edit"`. Each path points to local media. The template supplies the
 opening diagram, procedure shot and audio. The four generated videos supply
@@ -233,8 +251,8 @@ Official API reference:
 
 ## Spark H3 first-frame mode
 
-The aesthetic workflow selects Seedance 2.0 Fast by default. To run its local
-alternative, send a `video_validate` request with this `config`, then pass the
+New aesthetic productions generate character shots on Spark using MiniMax H3 Veda.
+Send a `video_validate` request with this `config`, then pass the
 same configuration to `video_generate` with a fresh `output_dir`.
 
 ```json

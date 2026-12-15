@@ -4,7 +4,10 @@ import {Button} from '@deepseek-ai/dsh-client-ui-primitives';
 import {USER_MESSAGE_CSS} from '@opennova/ds-bot/user-message.js';
 import {SHELL_CSS,CONVERSATION_CSS} from '@opennova/ds-bot/styles.js';
 import {installLocale} from '@opennova/ds-bot/i18n.js';
+import {deliveryHash} from '../projects/delivery-destination.mjs';
+import {requestDeliveryFocus,useDeliveryInbox} from './delivery-inbox.mjs';
 import {WebApi,errorText} from './api.mjs';
+import {ComposerModelSelect} from './composer-model-select.jsx';
 import {voicePresentation,needsVoiceStop} from './voice-state.mjs';
 import {VoiceDevices} from './voice-devices.jsx';
 import {NovaRing} from './nova-ring.jsx';
@@ -49,8 +52,10 @@ function App(){
   const [snapshot,setSnapshot]=useState(null),[online,setOnline]=useState(false),[draft,setDraft]=useState(savedDraft),[error,setError]=useState(''),[sending,setSending]=useState(false),[limit,setLimit]=useState(50),[outbox,setOutbox]=useState(storage.get);
   const [openingWork,setOpeningWork]=useState(false),[workLink,setWorkLink]=useState(null);
   const [openPopover,setOpenPopover]=useState(null);
+  const [switchingModel,setSwitchingModel]=useState(false);
   const localWork=useRef(null);
   const openTask=id=>openWork(null,id);
+  const latestDelivery=useDeliveryInbox()[0];
   const [voicePending,setVoicePending]=useState(false),[lastControl,setLastControl]=useState(null);
   const [replyStream,setReplyStream]=useState(emptyReplyStream);
   const inflight=useRef(false),outgoing=useRef(outbox),count=useRef(0),applied=useRef(0),scroll=useRef(),stick=useRef(true),input=useRef();
@@ -143,7 +148,7 @@ function App(){
   },[]);
 
   async function send(event){
-    event?.preventDefault();if(inflight.current||busy||!online||(!outgoing.current&&!draft.trim()))return;
+    event?.preventDefault();if(inflight.current||busy||switchingModel||!online||(!outgoing.current&&!draft.trim()))return;
     inflight.current=true;setSending(true);setError('');setOpenPopover(null);
     const project=expectedProject(snapshot?.projects);
     const record=outgoing.current||{id:crypto.randomUUID(),text:draft,...(project?{expectedProject:project}:{})};setOutgoing(record);
@@ -151,11 +156,14 @@ function App(){
     catch(e){setError(errorText(e));if(e.code&&e.code!=='network')setOutgoing(null);}
     finally{inflight.current=false;setSending(false);input.current?.focus();}
   }
-  async function openWork(event,taskId){
-    const path=taskId?'/workbench#/tasks/all/'+encodeURIComponent(taskId):'/workbench';
+  async function openWork(event,taskId,delivery){
+    const fragment=delivery ? deliveryHash(delivery.projectId,delivery.deliveryId) : null;
+    const target=fragment?{projectId:delivery.projectId,deliveryId:delivery.deliveryId}:taskId?{taskId}:{};
+    const path='/workbench'+(fragment||(taskId?'#/tasks/all/'+encodeURIComponent(taskId):''));
+    if(fragment)requestDeliveryFocus(target);
     const nativeWorkbench=window.webkit?.messageHandlers?.openNovaWorkbench;
     if(nativeWorkbench){
-      event?.preventDefault();nativeWorkbench.postMessage(taskId?{taskId}:'open');return;
+      event?.preventDefault();nativeWorkbench.postMessage(taskId||fragment?target:'open');return;
     }
     if(event&&(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey))return;
     if(!snapshot?.desktop?.browser?.connected||workLink){
@@ -164,25 +172,25 @@ function App(){
         try{
           if(previous.location.origin===location.origin&&['/workbench','/workbench/'].includes(previous.location.pathname)){
             event?.preventDefault();
-            if(taskId)previous.location.hash=path.split('#')[1];
+            if(taskId||fragment)previous.location.hash=path.split('#')[1];
             previous.focus();setWorkLink(null);return;
           }
         }catch{}
       }
       localWork.current=window.open(path,'opennova-workbench','popup,width=1080,height=800');
       if(localWork.current){event?.preventDefault();localWork.current.focus();setWorkLink(null);}
-      else if(!event)setWorkLink({path,taskId});
+      else if(!event)setWorkLink({path,taskId,delivery});
       return;
     }
     event?.preventDefault();
     if(openingWork)return;
     setOpeningWork(true);setError('');
     try{
-      const result=await api.call('desktop-open',taskId?{taskId}:{});
+      const result=await api.call('desktop-open',target);
       if(result.status!=='completed')throw Error(result.error||'browser_open_unknown');
-      if(!result.windows?.workbench||(taskId&&result.windows.taskId!==taskId)){setWorkLink({path,taskId});return;}
+      if(!result.windows?.workbench||Object.entries(target).some(([key,value])=>result.windows[key]!==value)){setWorkLink({path,taskId,delivery});return;}
       await refresh();
-    }catch(e){setError(errorText(e));setWorkLink({path,taskId});}finally{setOpeningWork(false);}
+    }catch(e){setError(errorText(e));setWorkLink({path,taskId,delivery});}finally{setOpeningWork(false);}
   }
   async function reopen(fileId){
     setError('');
@@ -213,8 +221,8 @@ function App(){
     setVoicePending(true);setError('');
     try{
       const commands=[];
-      if(snapshot.activeId)commands.push(api.call('cancel',{id:snapshot.activeId}));
-      if(needsVoiceStop(voice,snapshot.activeId))
+      if(presentation.stopRequestId)commands.push(api.call('cancel',{id:presentation.stopRequestId}));
+      if(needsVoiceStop(voice,presentation.stopRequestId))
         commands.push(api.call('voice-control',{id:crypto.randomUUID(),action:'stop',voiceInstanceId:voice.voiceInstanceId,generation:voice.generation,requestId:voice.requestId}));
       await Promise.all(commands);await refresh();
     }catch(e){setError(errorText(e));}finally{setVoicePending(false);}
@@ -259,7 +267,11 @@ function App(){
           </div>
         </header>
 
-        {workLink&&<div className="connection-banner"><a href={workLink.path} target="opennova-workbench" onClick={event=>openWork(event,workLink.taskId)}>{workLink.taskId?'在工作台查看任务':'直接打开工作台'}</a></div>}
+        {latestDelivery&&<div className="cc-delivery-notice" role="status">
+          <a href={'/workbench'+deliveryHash(latestDelivery.projectId,latestDelivery.deliveryId)} target="opennova-workbench"
+            onClick={event=>openWork(event,null,latestDelivery)}>查看「{latestDelivery.projectName}」的新结果 · {latestDelivery.title}</a>
+        </div>}
+        {workLink&&<div className="connection-banner"><a href={workLink.path} target="opennova-workbench" onClick={event=>openWork(event,workLink.taskId,workLink.delivery)}>{workLink.delivery?'在工作台查看结果':workLink.taskId?'在工作台查看任务':'直接打开工作台'}</a></div>}
         {!online&&<div className="connection-banner" role="status">
           <span>连接中断时可以继续编辑，草稿会保留。正在自动重连…</span>
           <button type="button" className="cc-offline-retry" onClick={()=>void refresh().catch(()=>{})}>重试连接</button>
@@ -342,6 +354,7 @@ function App(){
                     onOpenTask={openTask}
                     disabled={busy||!online}
                   />
+                  <ComposerModelSelect api={api} disabled={!online||busy||sending||!!outbox} onSwitching={setSwitchingModel}/>
                 </div>
                 <div className="wb-bar-right">
                   <VoiceDevices
@@ -382,7 +395,7 @@ function App(){
                       className="wb-send-btn"
                       title={outbox?'重试发送':'发送'}
                       aria-label={sending?'发送中':outbox?'重试发送':'发送'}
-                      disabled={!online||busy||sending||(!outbox&&!draft.trim())}
+                      disabled={!online||busy||sending||switchingModel||(!outbox&&!draft.trim())}
                       onClick={()=>void send()}
                     >
                       <Icon name="send" width="16" height="16"/>

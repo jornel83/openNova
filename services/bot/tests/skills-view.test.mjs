@@ -10,11 +10,11 @@ import {skillSelection,runSkills,reportCandidates,candidateSourceCurrent} from '
 const root=resolve(import.meta.dirname,'../../..'),require=createRequire(join(root,'engine/harness/packages/client/ui-primitives/package.json'));
 const {JSDOM}=require('jsdom'),dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'http://localhost/'});
 globalThis.window=dom.window;globalThis.document=dom.window.document;globalThis.HTMLElement=dom.window.HTMLElement;globalThis.IS_REACT_ACT_ENVIRONMENT=true;
-const React=require('react'),{render,fireEvent,act,cleanup,waitFor}=require('@testing-library/react');
+const React=require('react'),{render,fireEvent,act,cleanup,waitFor,within}=require('@testing-library/react');
 const directory=mkdtempSync(join(tmpdir(),'nova-skills-view-'));
-const bundle=await build({stdin:{contents:"export * from './services/bot/web/skills.jsx';export {AgentTaskForm} from './services/bot/web/agent-tasks.jsx';",resolveDir:root},bundle:true,write:false,platform:'node',format:'cjs',jsx:'automatic',plugins:[{name:'shared-react',setup(builder){builder.onResolve({filter:/^react(?:\/.*)?$/},args=>({path:require.resolve(args.path),external:true}));}}]});
+const bundle=await build({stdin:{contents:"export * from './services/bot/web/skills.jsx';export {FilmProduction} from './services/bot/web/film-production.jsx';export {AgentTaskForm} from './services/bot/web/agent-tasks.jsx';",resolveDir:root},bundle:true,write:false,platform:'node',format:'cjs',jsx:'automatic',plugins:[{name:'shared-react',setup(builder){builder.onResolve({filter:/^react(?:\/.*)?$/},args=>({path:require.resolve(args.path),external:true}));}}]});
 writeFileSync(join(directory,'views.cjs'),bundle.outputFiles[0].text);
-const {EmployeeSkills,SkillLibrary,ResultSkills,SkillCandidate,TaskSkillUsage,TaskVideoProgress,AgentTaskForm,SkillCatalogProblems}=require(join(directory,'views.cjs'));
+const {EmployeeSkills,SkillLibrary,ResultSkills,SkillCandidate,TaskSkillUsage,TaskVideoProgress,AgentTaskForm,SkillCatalogProblems,FilmProduction}=require(join(directory,'views.cjs'));
 afterEach(()=>cleanup());after(()=>{dom.window.close();rmSync(directory,{recursive:true,force:true});});
 const skill={name:'video-production',description:'按分镜生成并剪辑视频',version:'v1-original',revision:3,enabled:true,source:'bundled',assignedBotIds:['employee']};
 const catalog={skills:[skill],candidates:[],bindings:[{botId:'employee',names:['video-production'],revision:4}],policy:{revision:2,autoCandidate:true,autoEnable:false}};
@@ -111,6 +111,222 @@ test('video status distinguishes stopping local following from remote cancellati
   const view=render(React.createElement(TaskVideoProgress,{detail,currentRun:{id:'new'}}));
   assert.match(view.container.textContent,/生成中.*provider-123.*已停止本地跟进/s);assert.doesNotMatch(view.container.textContent,/已取消/);
   view.rerender(React.createElement(TaskVideoProgress,{detail,currentRun:{id:'another-old'}}));assert.equal(view.container.textContent,'');
+});
+
+test('film progress preserves downloaded shots after a failed run and binds review and local assembly to the displayed project',async()=>{
+  const task={id:'main',projectId:'p',canContinue:true,status:'failed',failurePhase:'model'};
+  const production={taskId:'main',runId:'last-run',revision:2,timelineSha256:'b'.repeat(64),taskStatus:'failed',version:'v1',target:{duration:10,width:720,height:1280,fps:30},
+    progress:{phase:'review_shots',label:'S02 待审阅',summary:'S02 的文件已就绪。',shotId:'S02',reviewShotIds:['S02'],canRequestEdit:true},
+    timelinePath:'timeline.json',exportPath:'cut.mp4',scope:{generateShots:['S02'],allowEdit:false},shots:[
+    {id:'S01',kind:'local',label:'片头'},
+    {id:'S02',kind:'generate',status:'succeeded',sourceTaskId:'original-task',recordId:'record',fileStatus:'available',artifact:{sha256:'a'.repeat(64)}}
+  ]};
+  const calls=[],updates=[];
+  const api={call:async(name,body)=>{
+    calls.push({name,body});
+    if(name==='background-video-preview')return new Blob(['test'],{type:'video/mp4'});
+    if(name==='background-film-production-compose')return {production:{...production,runId:'queued-run',progress:{phase:'edit_queued',label:'本地合成已排队'}},receipt:{runId:'queued-run'}};
+    return production;
+  }};
+  const props={api,task,production,projects:{state:{focus:'work',projectId:'p',revision:3}},onUpdate:v=>updates.push(v)};
+  const view=render(React.createElement(FilmProduction,props));
+  assert.match(view.container.textContent,/2 个分镜 · 1 个生成镜头 · 已下载 1 \/ 1/);
+  assert.match(view.container.textContent,/后续模型执行未完成/);
+  assert.ok(view.getByText('成片尚未导出'));
+  const stage=within(view.getByRole('region',{name:'当前制作阶段'}));
+  assert.ok(stage.getByRole('heading',{name:'S02 待审阅'}));
+  assert.equal(stage.queryByRole('button',{name:'仅用现有素材合成成片'}),null);
+  await act(async()=>fireEvent.click(stage.getByText('预览 S02')));
+  assert.deepEqual(calls[0],{name:'background-video-preview',body:{id:'original-task',recordId:'record'}});
+  await act(async()=>fireEvent.click(stage.getByText('认可 S02 样片')));
+  assert.deepEqual(calls[1],{name:'background-film-production-review',body:{id:'main',shotId:'S02',sha256:'a'.repeat(64),expectedProject:{projectId:'p',revision:3}}});
+  assert.equal(updates[0],production);
+  view.rerender(React.createElement(FilmProduction,{...props,production:{...production,shots:[production.shots[0],{...production.shots[1],review:{status:'accepted',sha256:'a'.repeat(64)}}],progress:{phase:'awaiting_edit',label:'样片已认可，待合成',summary:'1 个动态镜头已认可，2 镜成片待合成。',canRequestEdit:true}}}));
+  assert.ok(stage.getByText('1 个动态镜头已认可，2 镜成片待合成。'));
+  assert.equal(view.getAllByText('仅用现有素材合成成片').length,1);
+  await act(async()=>fireEvent.click(stage.getByText('仅用现有素材合成成片')));
+  await waitFor(()=>assert.equal(updates.length,2));
+  const {actionId,...body}=calls[2].body;
+  assert.match(actionId,/^compose-[0-9a-f]{64}$/);
+  assert.equal(calls[2].name,'background-film-production-compose');
+  assert.deepEqual(body,{id:'main',expectedProject:{projectId:'p',revision:3},runId:'last-run',filmRevision:2,version:'v1',timelineSha256:production.timelineSha256});
+  assert.equal(updates[1].runId,'queued-run');
+});
+
+test('an old authorization can resume with a busy conversation; remount and network retry bind the same dispatch',async()=>{
+  const initial={taskId:'film',version:'five',runId:'r1',revision:4,timelineSha256:'c'.repeat(64),shots:[],
+    progress:{phase:'edit_pending_dispatch',label:'已记录合成授权，尚未启动',canRequestEdit:true}};
+  const calls=[];
+  function App(){
+    const [production,onUpdate]=React.useState(initial);
+    return React.createElement(FilmProduction,{production,onUpdate,task:{id:'film',projectId:'p'},busy:true,projects:{state:{focus:'work',projectId:'p',revision:6}},
+      api:{call:async(name,body)=>{
+        assert.equal(name,'background-film-production-compose');calls.push(body);
+        if(calls.length===1)throw Object.assign(Error('disconnected'),{code:'network'});
+        return {receipt:{runId:'r2'},production:{...initial,runId:'r2',composeReceipt:{runId:'r2'},progress:{phase:'edit_queued',label:'本地合成已排队',canRequestEdit:false}}};
+      }}});
+  }
+  let view=render(React.createElement(App));
+  await act(async()=>fireEvent.click(view.getByText('继续本地合成')));
+  assert.ok(await view.findByRole('alert'));assert.equal(view.queryByText('本地合成已排队'),null);
+  view.unmount();view=render(React.createElement(App));
+  const button=view.getByRole('button',{name:'继续本地合成'});
+  await act(async()=>{fireEvent.click(button);fireEvent.click(button);});
+  assert.ok(await view.findByRole('heading',{name:'本地合成已排队'}));
+  assert.equal(calls.length,2);assert.deepEqual(calls[0],calls[1]);
+  assert.ok(view.getByText('执行编号 r2'));assert.equal(view.queryByRole('button',{name:'继续本地合成'}),null);
+});
+
+test('a film shot failure is visible once when the same cause is already in the production progress',()=>{
+  const failureMessage='Spark Veda 内存不足，S01 生成中断。';
+  const production={taskId:'film',version:'v8',shots:[{id:'S01',status:'failed',kind:'generate',failureMessage}],
+    progress:{phase:'generation_attention',label:'生成结果待核对',summary:failureMessage}};
+  const props={production,task:{id:'film',projectId:'p'}};
+  const view=render(React.createElement(FilmProduction,props));
+  assert.equal(view.getAllByText(failureMessage).length,1);
+  view.rerender(React.createElement(FilmProduction,{...props,production:{...production,progress:undefined}}));
+  assert.equal(view.getAllByText(failureMessage).length,1);
+});
+
+test('task detail opens a scoped video retake and treats exporting an updated film as a separate decision',async t=>{
+  const proto=window.HTMLDialogElement.prototype;
+  if(!proto.showModal){
+    proto.showModal=function(){this.open=true;};
+    proto.close=function(){this.open=false;};
+    t.after(()=>{delete proto.showModal;delete proto.close;});
+  }
+  const sha256='a'.repeat(64),manifestSha256='b'.repeat(64),expectedProject={projectId:'p',revision:3};
+  const production={projectId:'p',taskId:'film',runId:'original',revision:2,version:'v2',manifestSha256,
+    timelineSha256:'c'.repeat(64),outputStatus:'available',retakes:[{shotId:'S02',sha256,recordId:'r1'}],
+    shots:[{id:'S02',kind:'generate',recordId:'r1',status:'succeeded',fileStatus:'available',artifact:{sha256}}]};
+  const submitted=Promise.withResolvers();
+  const calls=[],updates=[],running={...production,runId:'take',revision:3,retakes:undefined};
+  const props={production,task:{id:'film',projectId:'p'},projects:{state:{focus:'work',...expectedProject}},
+    onUpdate:value=>updates.push(value),api:{call:async(name,body)=>{
+      calls.push({name,body});
+      await submitted.promise;
+      return {stage:'started',version:'v2',taskId:'film',projectId:'p',manifestSha256,production:running};
+    }}};
+  const view=render(React.createElement(FilmProduction,props));
+  fireEvent.click(view.getByRole('button',{name:'重新生成 S02 视频'}));
+  const submit=view.getByRole('button',{name:'确认重新生成 S02 视频'});
+  assert.equal(submit.disabled,true);
+  change(view,'S02 视频修改意见','动作放慢');
+  await act(async()=>fireEvent.click(submit));
+  assert.equal(view.queryByRole('dialog'),null);
+  assert.ok(view.getByText(/正在整理 S02 修改意见并提交/));
+  assert.ok(view.getByRole('button',{name:'认可 S02 样片'}).disabled);
+  assert.deepEqual(updates,[]);
+  await act(async()=>submitted.resolve());
+  assert.equal(view.queryByText(/正在整理 S02/),null);
+  assert.deepEqual(calls,[{name:'recast-storyboard-regenerate',body:{expectedProject,manifestSha256,taskId:'film',
+    runId:'original',filmRevision:2,shotId:'S02',sha256,recordId:'r1',text:'动作放慢'}}]);
+  assert.deepEqual(updates,[running]);
+  view.rerender(React.createElement(FilmProduction,{...props,production:{...running,outputStatus:'outdated',
+    progress:{phase:'review_shots',reviewShotIds:['S02'],canRequestEdit:true}}}));
+  assert.ok(view.getByRole('button',{name:'合成并另存新版'}));
+  assert.equal(calls.length,1);
+});
+
+test('an invalid input identifies the shot without claiming the edit was queued',async()=>{
+  const production={taskId:'film',version:'v1',runId:'r1',revision:2,timelineSha256:'a'.repeat(64),shots:[],
+    progress:{phase:'awaiting_edit',label:'待合成',canRequestEdit:true}};
+  const view=render(React.createElement(FilmProduction,{production,task:{id:'film',projectId:'p'},projects:{state:{focus:'work',projectId:'p',revision:6}},
+    onUpdate:()=>assert.fail('a rejected dispatch cannot advance the stage'),api:{call:async()=>{throw Error('film_edit_input_missing:S03');}}}));
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:'仅用现有素材合成成片'})));
+  assert.match((await view.findByRole('alert')).textContent,/S03 .*缺少本地素材/);
+  assert.ok(view.getByRole('heading',{name:'待合成'}));assert.equal(view.queryByText('本地合成执行记录'),null);
+});
+
+test('multiple pending shots can be selected at the top and accepting one advances to the next pending shot',async()=>{
+  const shots=['S04','S05','S06'].map((id,index)=>({id,kind:'generate',status:'succeeded',fileStatus:'available',
+    recordId:'record-'+id,artifact:{sha256:String(index+1).repeat(64)}}));
+  const reviewedId='S05',reviewedSha=shots[1].artifact.sha256;
+  const initial={taskId:'master',projectId:'film',version:'v1',shots,
+    progress:{phase:'review_shots',label:'样片待审阅',reviewShotIds:['S06','S05','S04'],canRequestEdit:true}};
+  const afterReview={...initial,shots:shots.map(s=>s.id===reviewedId?{...s,review:{status:'accepted',sha256:reviewedSha}}:s),
+    progress:{...initial.progress,reviewShotIds:['S06','S04']}};
+  const calls=[],api={call:async(name,body)=>{calls.push({name,body});return afterReview;}};
+  function Master(){
+    const [production,onUpdate]=React.useState(initial);
+    return React.createElement(FilmProduction,{api,task:{id:'master',projectId:'film'},projects:{state:{focus:'work',projectId:'film',revision:6}},production,onUpdate});
+  }
+  const view=render(React.createElement(Master));
+  const stage=within(view.getByRole('region',{name:'当前制作阶段'}));
+  assert.equal(stage.getByLabelText('选择待审镜头').value,'S06');assert.ok(stage.getByText('预览 S06'));
+  assert.equal(stage.queryByText('仅用现有素材合成成片'),null);
+  fireEvent.change(stage.getByLabelText('选择待审镜头'),{target:{value:reviewedId}});
+  assert.ok(stage.getByText('预览 S05'));
+  await act(async()=>fireEvent.click(stage.getByText('认可 S05 样片')));
+  assert.deepEqual(calls,[{name:'background-film-production-review',body:{id:'master',shotId:reviewedId,sha256:reviewedSha,expectedProject:{projectId:'film',revision:6}}}]);
+  assert.equal(stage.getByLabelText('选择待审镜头').value,'S06');
+  assert.equal(stage.queryByRole('option',{name:'S05'}),null);assert.ok(stage.getByRole('option',{name:'S04'}));
+  assert.ok(stage.getByText('认可 S06 样片'));assert.ok(view.getByText('已认可'));
+});
+
+test('final film preview and acceptance use a verified output digest; changed files and other projects cannot be accepted',async()=>{
+  const task={id:'main',projectId:'project',canContinue:true,status:'failed'};
+  const production={taskId:'main',version:'v1',taskStatus:'failed',shots:[{id:'S01',kind:'local'}],
+    output:{path:'/project/cut.mp4',sha256:'c'.repeat(64),metadata:{duration:9,width:720,height:1280,fps:30}},outputStatus:'available'};
+  const calls=[];
+  const props={task,production,projects:{state:{focus:'work',projectId:'project',revision:5}},onUpdate:()=>{},api:{call:async(name,body)=>{
+    calls.push({name,body});return name.endsWith('preview')?new Blob(['test'],{type:'video/mp4'}):production;
+  }}};
+  const view=render(React.createElement(FilmProduction,props));
+  assert.ok(view.getByText('成片已导出，规格已核对'));
+  assert.equal(view.queryByText('仅用现有素材合成成片'),null);
+  const stage=within(view.getByRole('region',{name:'当前制作阶段'}));
+  for(const label of ['预览成片','认可此版成片'])await act(async()=>fireEvent.click(stage.getByText(label)));
+  assert.deepEqual(calls.map(c=>c.name),['background-film-production-preview','background-film-production-review']);
+  for(const {body} of calls)assert.deepEqual(body,{id:'main',sha256:'c'.repeat(64),expectedProject:{projectId:'project',revision:5}});
+  view.rerender(React.createElement(FilmProduction,{...props,projects:{state:{focus:'work',projectId:'other',revision:6}}}));
+  assert.equal(view.getByText('认可此版成片').disabled,true);
+  view.rerender(React.createElement(FilmProduction,{...props,production:{...production,outputStatus:'changed'}}));
+  assert.ok(view.getByText('文件已变化，待重新核对'));assert.equal(view.queryByText('认可此版成片'),null);
+  view.rerender(React.createElement(FilmProduction,{...props,production:{...production,outputStatus:'outdated',progress:{phase:'edit_attention',label:'成片需更新',summary:'现有导出使用了旧素材。',canRequestEdit:false}}}));
+  assert.ok(stage.getByText('成片需更新'));assert.ok(view.getByText(/这份成片使用了早先的剪辑方案或镜头/));
+  for(const label of ['预览成片','认可此版成片','仅用现有素材合成成片','成片尚未导出'])assert.equal(view.queryByText(label),null);
+});
+
+test('available shots, including an accepted shot, open a bound revision draft through a read-only status check',async()=>{
+  const task={id:'master',projectId:'film',status:'failed'};
+  const makeShot=(id,digest)=>({id,kind:'generate',fileStatus:'available',status:'succeeded',artifact:{sha256:digest.repeat(64)}});
+  const s05=makeShot('S05','a'),s06=makeShot('S06','b');
+  s06.review={status:'accepted',sha256:s06.artifact.sha256};
+  const production={taskId:task.id,projectId:task.projectId,version:'v1',shots:[s05,s06,{id:'S07',kind:'local'}]};
+  const calls=[],opened=[];
+  const props={api:{call:async(name,body)=>{calls.push({name,body});return production;}},
+    task,production,projects:{state:{focus:'work',projectId:'film',revision:7}},busy:true,onRequestShotChange:ctx=>opened.push(ctx)};
+  const view=render(React.createElement(FilmProduction,props));
+  assert.equal(view.queryByRole('button',{name:'S07 提修改意见'}),null);
+  for(const shot of [s05,s06]){
+    await act(async()=>fireEvent.click(view.getByRole('button',{name:shot.id+' 提修改意见'})));
+  }
+  assert.deepEqual(opened,[s05,s06].map(shot=>({projectId:'film',taskId:'master',version:'v1',shotId:shot.id,sha256:shot.artifact.sha256})));
+  assert.deepEqual(calls,[s05,s06].map(()=>({name:'background-film-production-status',body:{id:'master',expectedProject:{projectId:'film',revision:7}}})));
+  assert.ok(view.getByText('已认可'));
+  view.rerender(React.createElement(FilmProduction,{...props,onRequestShotChange:undefined}));
+  assert.equal(view.getByText('到工作台选择镜头，填写修改意见').getAttribute('href'),'/workbench#/tasks/all/master');
+});
+
+test('a changed file or project switch during validation leaves a shot revision draft unopened',async()=>{
+  const task={id:'master',projectId:'film'},shot={id:'S06',kind:'generate',status:'succeeded',fileStatus:'available',artifact:{sha256:'a'.repeat(64)}};
+  const production={taskId:'master',projectId:'film',version:'edition',shots:[shot]};
+  let complete;const opened=[],updated=[];
+  const props={api:{call:()=>new Promise(resolve=>{complete=resolve;})},task,production,projects:{state:{focus:'work',projectId:'film',revision:7}},
+    onRequestShotChange:ctx=>opened.push(ctx),onUpdate:status=>updated.push(status)};
+  const view=render(React.createElement(FilmProduction,props));
+  const draft=()=>view.getByRole('button',{name:'S06 提修改意见'});
+  fireEvent.click(draft());
+  const changed={...production,shots:[{...shot,artifact:{sha256:'b'.repeat(64)}}]};
+  await act(async()=>complete(changed));
+  assert.deepEqual(updated,[changed]);assert.equal(opened.length,0);assert.match(view.getByRole('alert').textContent,/文件或制作回执已有变化/);
+  fireEvent.click(draft());
+  view.rerender(React.createElement(FilmProduction,{...props,projects:{state:{focus:'work',projectId:'other',revision:8}}}));
+  await act(async()=>complete(production));
+  assert.equal(draft().disabled,true);assert.equal(opened.length,0);
+  view.rerender(React.createElement(FilmProduction,{...props,production:{...production,shots:[{...shot,fileStatus:'changed'}]}}));
+  assert.equal(view.queryByRole('button',{name:'S06 提修改意见'}),null);
 });
 
 test('catalog synchronization distinguishes saved pending work, blocked bindings and unreadable bundles',()=>{

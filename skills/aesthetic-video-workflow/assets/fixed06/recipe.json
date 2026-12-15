@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "templateSha256": "7adfbea807aa444a61249feea5df7d9ff31d528a064df93e78a9366751a1aa92",
+  "target": {
+    "width": 720,
+    "height": 1280,
+    "fps": 30,
+    "duration": 13.5
+  },
+  "shots": [
+    {
+      "id": "S01",
+      "endFrame": 51,
+      "frameIndex": 0,
+      "label": "开场人物与动态示意图",
+      "motion": "上半格为前状态人像，在原图可实现的正面视角自然眨眼一次，视线平稳。固定镜头和分屏分界，保持五官、肤色、唇色、发型和背景连续。下方示意图由剪辑复用模板原片。",
+      "templateBelow": 732,
+      "personPanel": [
+        0,
+        0,
+        720,
+        731
+      ]
+    },
+    {
+      "id": "S02",
+      "endFrame": 122
+    },
+    {
+      "id": "S03",
+      "endFrame": 179,
+      "frameIndex": 140,
+      "label": "原片操作室画面",
+      "keepOriginal": true
+    },
+    {
+      "id": "S04",
+      "endFrame": 233,
+      "captionLines": [
+        [
+          196,
+          1045,
+          505,
+          1099
+        ],
+        [
+          214,
+          1109,
+          495,
+          1163
+        ]
+      ]
+    },
+    {
+      "id": "S05",
+      "endFrame": 285,
+      "captionLines": [
+        [
+          217,
+          965,
+          525,
+          1019
+        ],
+        [
+          234,
+          1028,
+          519,
+          1083
+        ]
+      ],
+      "transitionFrames": 4
+    },
+    {
+      "id": "S06",
+      "endFrame": 358,
+      "captionLines": [
+        [
+          217,
+          964,
+          525,
+          1019
+        ],
+        [
+          217,
+          1028,
+          528,
+          1082
+        ]
+      ],
+      "rebuildOutline": true,
+      "transitionFrames": 8
+    },
+    {
+      "id": "S07",
+      "endFrame": 405,
+      "frameIndex": 380,
+      "label": "黑底上前下后定格",
+      "labelBounds": [
+        58,
+        570,
+        254,
+        711
+      ],
+      "divider": 648
+    }
+  ]
+}

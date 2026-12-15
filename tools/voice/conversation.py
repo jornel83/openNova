@@ -110,7 +110,7 @@ async def check_cloud_tts(args):
 async def run(args, key):
     provider, voice = tts_options(args)
     agent = Agent()
-    report = {'mode':'file' if args.audio else 'microphone', 'model':'gpt-6.1-sol',
+    report = {'mode':'file' if args.audio else 'microphone', 'model':'gpt-6.2-sol',
               'harness':'DeepSeek Harness', 'tts_provider':provider, 'voice':voice, 'speed':default_speed(provider),
               'turn_taking':True, 'turns':[], 'success':False}
     try:
@@ -120,7 +120,7 @@ async def run(args, key):
         await agent.start()
         if args.check:
             SileroOnnx()
-            print('检查通过：VAD、ASR 密钥、Harness/GPT-6.1 Sol 授权、TTS 服务均已就绪；未开启麦克风。', flush=True)
+            print('检查通过：VAD、ASR 密钥、Harness/GPT-6.2 Sol High 授权、TTS 服务均已就绪；未开启麦克风。', flush=True)
             return
         attempts = len(args.audio) if args.audio else args.turns
         for turn in range(1, attempts+1):

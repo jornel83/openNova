@@ -121,6 +121,7 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             height: chatHeight
         )
         let workConfig = WKWebViewConfiguration(), chatConfig = WKWebViewConfiguration()
+        workConfig.preferences.isElementFullscreenEnabled = true
         let store = WKWebsiteDataStore.default()
         workConfig.websiteDataStore = store
         chatConfig.websiteDataStore = store
@@ -257,10 +258,19 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             return
         }
         guard message.name == "openNovaWorkbench", message.webView === chat.web, isLocalChat(url) else { return }
-        if let request = message.body as? [String: String], request.count == 1,
-           let id = request["taskId"], id.range(of: #"\A[A-Za-z0-9_-]{1,128}\z"#, options: .regularExpression) != nil,
-           let entry = work.url, var target = URLComponents(url: entry, resolvingAgainstBaseURL: false) {
-            target.fragment = "/tasks/all/" + id
+        if let request = message.body as? [String: String] {
+            func validID(_ value: String) -> Bool {
+                value.range(of: #"\A[A-Za-z0-9_-]{1,128}\z"#, options: .regularExpression) != nil
+            }
+            let fragment: String
+            if request.count == 1, let task = request["taskId"], validID(task) {
+                fragment = "/tasks/all/" + task
+            } else if request.count == 2, let project = request["projectId"], let delivery = request["deliveryId"],
+                      validID(project), validID(delivery), delivery.hasPrefix("delivery-"), delivery.count > 9 {
+                fragment = "/work/project/" + project + "/delivery/" + delivery
+            } else { return }
+            guard let entry = work.url, var target = URLComponents(url: entry, resolvingAgainstBaseURL: false) else { return }
+            target.fragment = fragment
             guard let destination = target.url else { return }
             if destination != work.web.url { work.web.load(URLRequest(url: destination)) }
         } else if (message.body as? String) != "open" { return }

@@ -2,7 +2,7 @@
 import {createHash,timingSafeEqual} from 'node:crypto';
 import {allowedTaskMediaTools} from './execution.mjs';
 import {taskDocumentEligibility} from './document-tools.mjs';
-const paths=new Set(['/task-runtime/admission','/task-runtime/check','/task-runtime/tool','/task-runtime/video','/task-runtime/media','/task-runtime/document']);
+const paths=new Set(['/task-runtime/admission','/task-runtime/check','/task-runtime/tool','/task-runtime/video','/task-runtime/film-edit','/task-runtime/recast-generate','/task-runtime/media','/task-runtime/document']);
 // Match the worker tool's timeout, allowing the executor to write its receipt
 // or recover the known remote task before the scoped connection closes.
 export const taskBridgeTimeout=route=>route==='media'||route==='document'?290000:route==='video'?180000:30000;
@@ -26,12 +26,19 @@ export function createTaskRuntimeBridge({tasks,actors,hostTools,foregroundBusy})
       const body=JSON.parse(Buffer.concat(chunks).toString('utf8')||'{}');
       const token=(req.headers.authorization??'').startsWith('Bearer ')?req.headers.authorization.slice(7):'';
       const {task,run}=authorize(body,token);
-      const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(taskBridgeTimeout(req.url.slice('/task-runtime/'.length)))]);
+      const signal=['/task-runtime/film-edit','/task-runtime/recast-generate'].includes(req.url)?controller.signal:
+        AbortSignal.any([controller.signal,AbortSignal.timeout(taskBridgeTimeout(req.url.slice('/task-runtime/'.length)))]);
       actor=actors?.issue({kind:task.managementReview?'supervisor':'worker',botId:task.assignedBotId,taskId:task.id,runId:run.id,assignmentVersion:run.assignmentVersion,request:{id:run.id,signal}});
       if(actor)actors.check(actor,task.id);
       interval=setInterval(()=>{try{authorize(body,token);if(actor)actors.check(actor,task.id);}catch(error){controller.abort(error);}},100);interval.unref();
       let result;
-      if(req.url==='/task-runtime/admission')result={foregroundBusy:!!foregroundBusy()};
+      if(run.recastGeneration||req.url==='/task-runtime/recast-generate'){
+        if(!run.recastGeneration||req.url!=='/task-runtime/recast-generate'||task.permission!=='full'||!tasks.video)throw Error('task_tool_denied');
+        result=await tasks.video.executeRecastShots(task,run,signal);
+      }else if(run.filmEditPlan||req.url==='/task-runtime/film-edit'){
+        if(!run.filmEditPlan||req.url!=='/task-runtime/film-edit'||task.permission!=='full'||!tasks.video)throw Error('task_tool_denied');
+        result=await tasks.video.executeFilmEdit(task,run,signal);
+      }else if(req.url==='/task-runtime/admission')result={foregroundBusy:!!foregroundBusy()};
       else if(req.url==='/task-runtime/document'){
         if(!tasks.documentTools||!taskDocumentEligibility(task,run,body.name))throw Error('task_tool_denied');
         result=await tasks.documentTools.execute({task,run,actionId:body.actionId,name:body.name,args:body.args,signal});

@@ -1,3 +1,4 @@
+import {isFixedRecast} from '../fixed-recast-policy.mjs';
 import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {usesSparkImage,hasSparkImageJob} from './providers.mjs';
@@ -127,17 +128,23 @@ export function createImageGenerator({home,ops,context,projects,getRequest,getRu
   function follow(initial,envelope,snapshot){
     if(lifetime.signal.aborted||followers.has(initial.id))return;
     const job=Promise.resolve().then(async()=>{
-      let record=initial;
+      let record=initial,unavailable=0;
       while(record.status==='pending'&&!lifetime.signal.aborted){
         await delay(retryDelayMs,undefined,{signal:lifetime.signal});
         try{
           const result=await runner(envelope,{recoverOnly:true,signal:lifetime.signal,snapshot});
           record=acceptSparkReceipt(record,result);
+          unavailable=record.status==='pending'&&['spark_image_submit_unconfirmed','spark_image_status_unavailable',
+            'spark_image_download_pending'].includes(record.error)?unavailable+1:0;
         }catch(error){
           if(lifetime.signal.aborted)return;
-          if(['image_executor_timeout','image_executor_interrupted','image_executor_receipt_missing','operation_in_progress'].includes(error.message))continue;
-          throw error;
+          if(error.message==='operation_in_progress')continue;
+          if(!['image_executor_timeout','image_executor_interrupted','image_executor_receipt_missing'].includes(error.message))throw error;
+          unavailable++;
         }
+        // Do not respawn a fresh CLI forever on persistent connection errors.
+        // The durable journal and original task ID remain available on restart.
+        if(unavailable>=3)throw Error('spark_image_follow_interrupted');
       }
     }).catch(error=>{
       if(!lifetime.signal.aborted)ops.put({...ops.get(initial.id),status:'interrupted',error:safeCode(error),finishedAt:Date.now()});
@@ -185,6 +192,7 @@ export function createImageGenerator({home,ops,context,projects,getRequest,getRu
     const live=()=>!lifetime.signal.aborted&&!signal?.aborted&&!request.signal?.aborted&&!request.cancelled&&!request.projectChanged&&getRequest()===request&&request.binding===binding&&
       projects.state().focus==='work'&&projects.state().projectId===binding.projectId&&projects.state().revision===binding.revision;
     if(!live())throw Error('project_request_mismatch');
+    if(isFixedRecast(projects,binding))throw Error('recast_local_first_frames_required');
     const id='image-'+hash([binding.projectId,request.id,callId].join('\0')).slice(0,40);
     const fingerprint=hash(JSON.stringify(canonicalObject([request.id,binding.projectId,binding.cwd,input])));
     // A replayed tool call can have a fresh provider call ID in the same turn.
@@ -235,7 +243,7 @@ export function createImageGenerator({home,ops,context,projects,getRequest,getRu
         if(usesSparkImage(args.arguments)&&!hasSparkImageJob(result.generation))throw Error('invalid_image_executor_receipt');
         outcome=complete(record,result);
         saveFile(record,outcome);
-        if(live()&&before===expected&&referenceIdentity(context.capture())===before){
+        if(live()&&!isFixedRecast(projects,binding)&&before===expected&&referenceIdentity(context.capture())===before){
           context.selectFile(outcome.file);
           request.fileReaderContextIdentity=referenceIdentity({kind:'file',file:outcome.file});
           request.objectReads??=new Map();request.objectReads.set(outcome.file.path,outcome.artifact.version);

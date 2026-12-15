@@ -27,7 +27,7 @@
 
 不能用历史项目的人像替代。约 3.68 GB 的原始 89 条源视频库也不在原迁移包中；已带分类、提示词、参考帧和选定成果，当前接续不需要先补整库。
 
-历史 Fast 的 `asset://` 人像首帧模式已接入。通过 `first_frame` 传已审核图片资产 URI，沿用生成、查询、下载与剪辑工具。显式设置的 `watermark` 和 `return_last_frame` 会传给方舟。详见[首帧生成步骤](../../skills/aesthetic-video-workflow/references/opennova.md#人像首帧生成)。
+历史 Fast 的 `asset://` 人像首帧模式已接入。通过 `first_frame` 传已审核图片资产 URI，沿用生成、查询、下载与剪辑工具。显式设置的 `watermark` 和 `return_last_frame` 会传给方舟。详见[历史任务接续](../../skills/aesthetic-video-workflow/references/opennova.md#接续历史方舟任务)。
 
 ## 在 OpenNova 中使用
 
@@ -37,7 +37,7 @@
 
 > 使用 aesthetic-video-workflow 检查工作资料、读取当前状态，继续医美视频项目；生成或剪辑时配合 video-production。
 
-新制作默认用 **Seedance 2.0 Fast**。若要在 Spark 生成，可直接说“用 MiniMax H3 Veda 生成这支片子的四个人物镜头”。Seedance 使用已入库的人像资产，Veda 使用本地 PNG/JPEG 首帧，每镜 4 秒。两种模型导出成片都默认关闭“AI 角色演示”角标；需要时可说“导出时加上 AI 角色演示”。详见[模型与导出参数](../../skills/aesthetic-video-workflow/references/opennova.md)。
+新制作的人物动态镜头统一使用 MiniMax H3 Veda（本地 Spark），首帧输入为本地 PNG/JPEG，每镜可生成 4 至 15 秒。历史制作继续使用已登记的素材、回执和时间线。导出成片默认关闭“AI 角色演示”角标；需要时可说“导出时加上 AI 角色演示”。详见[模型与导出参数](../../skills/aesthetic-video-workflow/references/opennova.md)。
 
 在 Codex 中可直接要求读取本仓库的 `skills/aesthetic-video-workflow/SKILL.md`。本次未做全局技能安装。
 

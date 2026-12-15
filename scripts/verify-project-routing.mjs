@@ -1,4 +1,5 @@
 /** Explicit manual network evaluation. Never imported by the default test suite. */
+import {NOVA_MODEL} from '../services/agent/model.mjs';
 import {writeFileSync,mkdirSync} from 'node:fs';
 import {dirname,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -29,7 +30,7 @@ export async function verifyProjectRouting({timeoutMs=30000,output,cases}={}) {
   }
   await Promise.all([worker(),worker()]);
   const ordered=results.map(result=>result.latencyMs).sort((a,b)=>a-b);
-  const report={evaluatedAt:new Date().toISOString(),model:'gpt-6.1-sol',synthetic:true,count:results.length,concurrency:2,timeoutMs,passed:results.filter(result=>result.passed).length,
+  const report={evaluatedAt:new Date().toISOString(),model:NOVA_MODEL,synthetic:true,count:results.length,concurrency:2,timeoutMs,passed:results.filter(result=>result.passed).length,
     latencyMs:{min:ordered[0],median:ordered[Math.floor(ordered.length/2)],p95:ordered[Math.ceil(ordered.length*.95)-1],max:ordered.at(-1)},
     failedCases:results.filter(result=>!result.passed),results};
   if(output){const path=resolve(output);mkdirSync(dirname(path),{recursive:true});writeFileSync(path,JSON.stringify(report,null,2)+'\n');}

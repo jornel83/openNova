@@ -5,15 +5,16 @@ import {join} from 'node:path';
 import {documentReviewChoices,documentUndoChoices} from '../documents/decision-tool.mjs';
 import {safeError} from '../../agent/errors.mjs';
 import {projectRoutingFailure} from './routing-failure.mjs';
+import {canContinueProjectRequest} from './continuation.mjs';
 
 const frozen=value=>{if(value&&typeof value==='object'){for(const x of Object.values(value))frozen(x);Object.freeze(value);}return value;};
 const stable=value=>Array.isArray(value)?value.map(stable):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().filter(key=>value[key]!==undefined).map(key=>[key,stable(value[key])])):value;
 const same=(a,b)=>a.projectId===b.projectId&&a.focus===b.focus;
 export class ProjectService {
-  constructor({store,sessions,router,ops,context,voice,events}){Object.assign(this,{store,sessions,router,ops,context,voice,events});ops.db.exec('CREATE TABLE IF NOT EXISTS opennova_project_command (id TEXT PRIMARY KEY,input TEXT NOT NULL,body TEXT NOT NULL)');}
-  state(){return this.store.state();}
+  constructor({store,sessions,router,ops,context,voice,events,executionState}){Object.assign(this,{store,sessions,router,ops,context,voice,events,executionState});ops.db.exec('CREATE TABLE IF NOT EXISTS opennova_project_command (id TEXT PRIMARY KEY,input TEXT NOT NULL,body TEXT NOT NULL)');}
+  state(){return this.executionState?.()??this.store.state();}
   availability(project){try{return statSync(project.workspace).isDirectory()?'available':'unavailable';}catch(error){return ['ENOENT','ENOTDIR'].includes(error.code)?'missing':'unavailable';}}
-  view(){return {...this.store.view(),projects:this.store.list().map(project=>({...project,availability:this.availability(project)}))};}
+  view(){return {state:this.state(),projects:this.store.list().map(project=>({...project,availability:this.availability(project)}))};}
   detail(id){const detail=this.store.detail(id);return {...detail,project:{...detail.project,availability:this.availability(detail.project)}};}
   project(){return this.store.get(this.state().projectId);}
   async initialize(){
@@ -33,10 +34,45 @@ export class ProjectService {
     if(expected!==undefined&&(!expected||expected.projectId!==state.projectId||expected.revision!==state.revision))throw Error('project_state_changed');
     return state;
   }
-  admit({expectedProject}){
+  admit({expectedProject,projectScoped,continuationOf,filmShot,deliveryRef,deliveryTitle,deliveryContext,images}){
     const state=this.validateExpected(expectedProject);
+    if(projectScoped&&(!expectedProject||state.focus!=='work'||this.store.get(state.projectId).status!=='active'))throw Error('project_state_changed');
+    if(continuationOf){
+      const latest=this.latestWorkRequest(state.projectId);
+      const session=this.sessions.capture();
+      if(latest?.id!==continuationOf||!canContinueProjectRequest(latest,state.projectId)||
+        session?.projectId!==state.projectId||session.focus!=='work'||
+        session.sessionId!==(latest.sessionId??latest.binding.sessionId))throw Error('project_continuation_unavailable');
+    }
     const context=this.context.capture();
-    return frozen({entryProject:{...state,projectRevision:this.store.get(state.projectId).revision},entryContext:context,context});
+    return frozen({...projectScoped?{projectScoped:true}:{},...continuationOf?{continuationOf}:{},...filmShot?{filmShot}:{},...deliveryRef?{deliveryRef,deliveryTitle,deliveryContext}:{},...images?{images}:{},entryProject:{...state,projectRevision:this.store.get(state.projectId).revision},entryContext:context,context});
+  }
+  latestWorkRequest(projectId){
+    const row=this.ops.db.prepare(`SELECT body FROM records WHERE kind='request' AND json_extract(body,'$.source') IS NOT 'project-panel'
+      AND (json_extract(body,'$.projectId')=? OR (json_extract(body,'$.projectId') IS NULL
+      AND json_extract(body,'$.entryProject.focus')='work' AND json_extract(body,'$.entryProject.projectId')=?))
+      ORDER BY rowid DESC LIMIT 1`).get(projectId,projectId);
+    return row&&JSON.parse(row.body);
+  }
+  networkResumeReason(record){
+    const {projectId,sessionId,binding}=record;
+    if(!projectId||!sessionId||binding?.focus!=='work'||binding.projectId!==projectId||
+       this.latestWorkRequest(projectId)?.id!==record.id)return 'stale';
+    const project=this.store.get(projectId),scope=this.sessions.scopeOf(projectId);
+    if(project.status!=='active'||scope?.sessionId!==sessionId||this.availability(project)!=='available'||
+       realpathSync(project.workspace)!==binding.cwd)return 'stale';
+    return null;
+  }
+  bindNetworkResume(record,active){
+    active.signal.throwIfAborted();
+    const current=this.sessions.capture();
+    if(!active.networkResume||record.id!==active.id||current?.focus!=='work'||
+       current.projectId!==record.projectId||current.sessionId!==record.sessionId||
+       current.cwd!==record.binding?.cwd||this.networkResumeReason(record))throw Error('network_resume_context_changed');
+    active.binding=frozen(record.binding);
+    active.projectId=record.projectId;
+    active.sessionId=current.sessionId;
+    return {binding:active.binding};
   }
   saveContext(state=this.state()){
     if(state.focus==='work')this.ops.put({id:'project-context-'+state.projectId,kind:'project_context',projectId:state.projectId,value:this.context.capture()});
@@ -142,14 +178,21 @@ export class ProjectService {
     if(!this.ops.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='background_task'").get())return [];
     return this.ops.db.prepare("SELECT body FROM background_task WHERE json_extract(body,'$.managementReview') IS NULL ORDER BY rowid DESC LIMIT 20").all().map(row=>{const t=JSON.parse(row.body);return {id:t.id,projectId:t.projectId,title:t.title?.slice(0,160),status:t.status};});
   }
-  async bind(record,active){
+  async bind(record,active,{useSelectedScope=false}={}){
+    if(record.id!==active.id||active.cancelled)throw Error('routing_request_required');
+    active.signal.throwIfAborted();
     if(record.binding||active.binding||this.ops.request(record.id).binding)throw Error('project_already_bound');
     const entry=record.entryProject??this.state();
     this.validateExpected(entry);
+    if(record.projectScoped&&(!record.entryProject||entry.focus!=='work'||this.store.get(entry.projectId).status!=='active'))throw Error('project_state_changed');
     const documentReviews=documentReviewChoices(this.ops,entry);
     const current=record.entryContext??record.context;
     const documentUndos=documentUndoChoices(this.ops,entry,current?.kind==='file'?current.file:null);
-    let route=await this.router.classify({record,active,projects:this.store.list(),context:{...entry,resumableProjectId:entry.projectId,tasks:this.routingTasks(),documentReviews,documentUndos},recent:this.recent()});
+    // Project conversations, shots and attachments have an explicit target.
+    let route;
+    if(record.projectScoped||record.filmShot||record.images?.length)route={focus:'work',projectId:entry.projectId};
+    else if(useSelectedScope)route={focus:entry.focus,projectId:entry.focus==='work'?entry.projectId:null};
+    else route=await this.router.classify({record,active,projects:this.store.list(),context:{...entry,resumableProjectId:entry.projectId,tasks:this.routingTasks(),documentReviews,documentUndos},recent:this.recent()});
     active.signal.throwIfAborted();
     this.validateExpected(entry);
     if(route.focus==='work'&&this.availability(this.store.get(route.projectId))!=='available')route={focus:'clarify',projectId:null,reason:'project_directory_unavailable',question:'这个项目的目录暂时不可用。请在项目概览修正目录，或先继续其他话题。'};
@@ -175,6 +218,8 @@ export class ProjectService {
     if(!projectId)throw Error('project_required');
     if(!same(entry,{projectId,focus:route.focus}))await this.transition({projectId,focus:route.focus,revision:entry.revision,actionId:'route-'+record.id,signal:active.signal});
     const project=this.store.get(projectId),session=this.sessions.capture();
+    if(record.projectScoped&&!record.filmShot&&!record.deliveryRef&&!record.images?.length&&(documentReviews.length||documentUndos.length))
+      active.documentChoices=frozen({documentReviews,documentUndos});
     const binding=frozen({...session,focus:route.focus,projectId:route.focus==='work'?projectId:null,
       resumableProjectId:projectId,revision:this.state().revision,projectRevision:project.revision,
       context:route.focus==='work'?(entry.focus==='work'&&projectId===entry.projectId?record.entryContext??record.context:this.context.capture()):{kind:'none'},
@@ -183,6 +228,22 @@ export class ProjectService {
     Object.assign(record,{projectId:binding.projectId,binding,context:binding.context});
     this.ops.finish(record.id,{projectId:binding.projectId,binding,context:binding.context});
     return {binding};
+  }
+  async documentDecision(active,input){
+    const choices=active.documentChoices;
+    const candidates=input.action==='undo'?choices?.documentUndos:choices?.documentReviews;
+    if(!candidates?.some(choice=>choice.id===input.id))return;
+    const record=this.ops.request(active.id),entry=record.entryProject;
+    this.validateExpected(entry);
+    // Verify only a requested decision, using the original user turn and the
+    // candidates visible before execution. Ignore project changes proposed by the model.
+    active.documentDecisionCheck??=this.router.classify({record,active,projects:[this.store.get(entry.projectId)],
+      context:{...entry,...choices}});
+    const route=await active.documentDecisionCheck;
+    active.signal.throwIfAborted();
+    this.validateExpected(entry);
+    if(route.failure)throw safeError(route.failure,'routing');
+    return route.focus==='work'&&route.projectId===entry.projectId?route.documentDecision:undefined;
   }
   taskBinding(requestId){
     if(requestId){

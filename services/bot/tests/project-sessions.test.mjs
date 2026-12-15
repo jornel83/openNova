@@ -35,7 +35,7 @@ test('project and daily conversations preserve one bot identity without carrying
   assert.equal(new Set([first.sessionId,daily.sessionId,second.sessionId]).size,3);
   assert.deepEqual(await f.sessions.activate({focus:'daily',project:b}),daily);
   assert.deepEqual(await f.sessions.activate({focus:'work',project:a}),first);
-  assert.equal(f.created.length,3);assert.ok(f.models.every(([,model])=>model.model==='gpt-6.1-sol'));
+  assert.equal(f.created.length,3);assert.ok(f.models.every(([,model])=>model.model==='gpt-6.2-sol'));
   assert.ok(f.permissions.every(([bot])=>bot.permission==='danger-full-access'));
   assert.equal(f.sessions.owns('legacy-id'),false);assert.equal(f.sessions.owns(second.sessionId),true);
   assert.equal(f.sessions.owns(second.sessionId,{activeOnly:true}),false);

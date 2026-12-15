@@ -1,10 +1,21 @@
 """MiniMax H3 FL2VA on the Spark's loopback-only vLLM-Omni P2 service."""
 import json
 import os
+from pathlib import Path
 import re
 import shlex
-import subprocess
+import sys
 import uuid
+
+if __package__ and '.' in __package__:
+    from .. import spark_transport as transport
+else:
+    # Standalone tool.py and archived skills run without a package root.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    try:
+        import spark_transport as transport
+    finally:
+        sys.path.pop(0)
 
 MODEL = 'minimax-h3-spark'
 STATES = {'queued': 'queued', 'in_progress': 'running', 'completed': 'succeeded', 'failed': 'failed'}
@@ -62,22 +73,23 @@ def request(hostname, path, *, body=None, boundary=None, output=None):
     if body is not None:
         command += ['--header', f'Content-Type: multipart/form-data; boundary={boundary}', '--data-binary', '@-']
     command.append('http://127.0.0.1:8000/v1/videos' + path)
-    return run_ssh(hostname, shlex.join(command), body=body, output=output)
+
+    def send():
+        return run_ssh(hostname, shlex.join(command), body=body, output=output)
+
+    if body is not None:
+        # The P2 service allocates the ID on POST. No reconciliation by
+        # client-generated ID is possible after the request may have arrived.
+        return transport.dispatch(hostname, send, probe=lambda: probe(hostname))
+    return transport.read(send, output=output)
 
 
 def run_ssh(hostname, command, *, body=None, output=None):
-    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9@._-]{0,250}', hostname):
-        raise ValueError('Invalid Spark SSH host in task record.')
-    try:
-        result = subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '--', hostname,
-                                 command], input=body or b'', stdout=output or subprocess.PIPE,
-                                stderr=subprocess.PIPE, timeout=105)
-    except subprocess.TimeoutExpired as error:
-        raise OSError('Spark SSH request timed out; check the existing job before retrying.') from error
-    if result.returncode:
-        raise OSError('Spark H3 request failed: ' + result.stderr.decode(errors='replace')[-500:])
-    if output is None:
-        return json.loads(result.stdout)
+    return transport.run_ssh(hostname, command, body=body, output=output)
+
+
+def probe(hostname):
+    return run_ssh(hostname, "printf '{}'")
 
 
 def status(hostname, task_id):

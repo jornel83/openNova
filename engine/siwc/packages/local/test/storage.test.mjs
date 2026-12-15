@@ -1,3 +1,5 @@
+// Modified by OpenNova: verify guarded selection of saved accounts.
+// Modifications use the SIWC Noncommercial License v1.0; see ../../../LICENSE.
 import assert from 'node:assert/strict';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { chmod, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
@@ -61,6 +63,28 @@ async function fixture(t, provider = encryption()) {
 const errorCode = (code) => (error) => error?.code === code;
 const read = (store) => store.withLock(() => store.read());
 const write = (store, value) => store.withLock(() => store.write(value));
+
+test('saved account switch validates the target grant under lock before making it active', async (t) => {
+  const { client, store } = await fixture(t);
+  const initial = savedState();
+  const other = { ...initial.profiles[0], id: 'profile-2', label: 'Other' };
+  initial.profiles.push(other);
+  for (const [status, scopes, code] of [
+    ['disconnected', [], 'model_authorization_required'],
+    ['connected', ['openid'], 'sharing_not_enabled'],
+    ['connected', ['openid', 'chatgpt.tokens.use.direct'], null],
+  ]) {
+    Object.assign(other, { status, scopes });
+    await write(store, initial);
+    if (code) {
+      await assert.rejects(client.selectProfile(other.id, { requireSharing: true }), { code });
+      assert.equal((await read(store)).activeProfileId, initial.activeProfileId);
+    } else {
+      assert.equal((await client.selectProfile(other.id, { requireSharing: true })).profileId, other.id);
+      assert.deepEqual((await client.listProfiles()).filter(profile => profile.active).map(profile => profile.id), [other.id]);
+    }
+  }
+});
 
 test('credentials and identity are encrypted; permissions and host identity remain correct', async (t) => {
   const { directory, filename, store } = await fixture(t);

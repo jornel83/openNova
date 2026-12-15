@@ -34,6 +34,14 @@ test('accepted reports render as Nova-only messages and open the original task w
   fireEvent.click(view.getByRole('button',{name:'查看任务：汇总任务'}));assert.deepEqual(opened,['task']);
 });
 
+test('legacy film notices explain the shot failure without changing the saved notification',()=>{
+  const message=Object.freeze({...notice,notificationObsolete:true,text:'本轮镜头生成未完成。film_generation_needs_review:S01'});
+  const view=render(timeline([message]));
+  assert.match(view.getByRole('region',{name:'历史任务汇报'}).textContent,/本轮未能生成 S01。/);
+  assert.doesNotMatch(view.container.textContent,/film_generation_needs_review/);
+  assert.match(message.text,/film_generation_needs_review:S01/);
+});
+
 test('mixed history preserves the real user bubble and assistant reply across refresh and pagination',()=>{
   const view=render(timeline([request,notice]));
   const originalUser=view.container.querySelector('.bt-ubody'),originalNotification=view.getByRole('region',{name:'任务汇报'});
@@ -99,4 +107,12 @@ test('the stop control can stop proactive playback with no conversational reques
   assert.equal(needsVoiceStop({connected:true,playback:'playing',requestId:'previous'},'active'),true);
   assert.equal(needsVoiceStop({connected:false,playback:'playing'},null),false);
   assert.equal(needsVoiceStop({connected:true,playback:'idle'},null),false);
+});
+
+test('handled shot reports replace the old action request and cover the same unread report',()=>{
+  const message={...notice,text:'需要你处理',displayText:'你已认可本轮交付的 S06 样片。',notificationObsolete:true,notificationResolution:'handled'};
+  const view=render(timeline([message]));
+  assert.ok(view.getByText('已处理'));assert.ok(view.getByText(/你已认可本轮交付/));assert.equal(view.queryByText('需要你处理'),null);
+  view.rerender(React.createElement(TaskNotices,{tasks:[{id:notice.taskId,runId:notice.runId,reportId:notice.reportId,unread:true}],messages:[message],onOpenTask:()=>{}}));
+  assert.equal(view.queryByText('后台任务有新结果'),null);
 });

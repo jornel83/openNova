@@ -15,10 +15,10 @@ export function inspectFileReference(file){
 export function createDocumentOpener({workspace,ops,context,spawnOpen=spawn,timeoutMs=10000}){
  const running=new Map();
  for(const record of ops.list('tool'))if(record.operation==='document_open'&&record.status==='running')ops.put({...record,status:'unknown',error:'host_restarted_after_dispatch',finishedAt:Date.now()});
- function open(command,{signal,selectContext=true,allowVideo=false}={}){
+ function open(command,{signal,selectContext=true,allowVideo=false,revealUnsupported=false,deliveryVersion}={}){
   const {id,requestId,path,applicationId}=command;
   if(typeof id!=='string'||!id||id.length>100)return Promise.reject(Error('invalid_command_id'));
-  const fingerprint=JSON.stringify({path,applicationId:applicationId||null,...(!selectContext?{selectContext:false}:{}),...(allowVideo?{allowVideo:true}:{})});
+  const fingerprint=JSON.stringify({path,applicationId:applicationId||null,...(!selectContext?{selectContext:false}:{}),...(allowVideo?{allowVideo:true}:{}),...(revealUnsupported?{revealUnsupported:true}:{}),...(deliveryVersion?{deliveryVersion}:{})});
   let old;try{old=ops.get(id);}catch(e){if(e.message!=='unknown_id')throw e;}
   if(old){
    if(old.operation!=='document_open'||old.fingerprint!==fingerprint)return Promise.reject(Error('command_id_conflict'));
@@ -33,11 +33,13 @@ export function createDocumentOpener({workspace,ops,context,spawnOpen=spawn,time
    if(/^[\w+.-]+:/.test(path)||path.startsWith('//'))throw Error('file_not_local');
    const absolute=realpathSync(resolve(typeof workspace==='function'?workspace():workspace,path)),stat=statSync(absolute),extension=extname(absolute).toLowerCase();
    if(!stat.isFile())throw Error('unsupported_file_type');accessSync(absolute,constants.R_OK);
-   if(!documents.has(extension)&&!sources.has(extension)&&!(allowVideo&&extension==='.mp4'))throw Error('unsupported_file_type');
+   const source=sources.has(extension)||(revealUnsupported&&['.patch','.diff','.tsv'].includes(extension));
+   const unsupported=!documents.has(extension)&&!source&&!(allowVideo&&extension==='.mp4');
+   if(unsupported&&!revealUnsupported)throw Error('unsupported_file_type');
    if(applicationId&&(typeof applicationId!=='string'||!/^\w[\w.-]{2,180}$/.test(applicationId)))throw Error('invalid_application_id');
-   if(sources.has(extension)&&applicationId&&!editors.has(applicationId))throw Error('source_requires_editor');
+   if(source&&applicationId&&!editors.has(applicationId))throw Error('source_requires_editor');
    file={id:'file-'+createHash('sha256').update(absolute).digest('hex'),path:absolute,name:basename(absolute),extension,size:stat.size,mtimeMs:stat.mtimeMs,ctimeMs:stat.ctimeMs,ino:stat.ino,applicationId,openStatus:'dispatched',contentAccess:['.md','.txt'].includes(extension)||sources.has(extension)?'text_file':nativeFileMime(absolute)?'native_file':'not_connected'};
-   args=[...(applicationId?['-b',applicationId]:sources.has(extension)?['-t']:[]),'--',absolute];
+   args=[...(unsupported?['-R']:applicationId?['-b',applicationId]:source?['-t']:[]),'--',absolute];
   }catch(e){return Promise.resolve(finish({status:'failed',error:errorCode(e)}));}
   ops.put(record); // Write before Launch Services can receive a side effect.
   const promise=new Promise(resolveResult=>{

@@ -5,10 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import tarfile
 
 from PIL import Image, ImageOps
+from tools import spark_transport as transport
 from tools.image.operations import MAX_INPUT_BYTES, OperationError, sha
 
 HERE = Path(__file__).resolve().parent
@@ -35,7 +35,7 @@ def _directory(task_id):
 
 
 def revision():
-    parts = [HERE / "spark_worker.py", *(HERE / "spark_profile" / name for name in PROFILE)]
+    parts = [Path(transport.__file__), HERE / "spark_worker.py", *(HERE / "spark_profile" / name for name in PROFILE)]
     return hashlib.sha256("".join(sha(p) for p in (Path(__file__), *parts)).encode()).hexdigest()
 
 
@@ -61,24 +61,8 @@ def prepare_reference(snapshot, requested_size):
         return buffer.getvalue(), native
 
 
-def _ssh(hostname, command, body=b"", *, output=None):
-    try:
-        proc = subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-                               "--", _hostname(hostname), command], input=body, timeout=60,
-                              stdout=output if output is not None else subprocess.PIPE,
-                              stderr=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
-        raise OSError("Spark image SSH unavailable") from None
-    if proc.returncode:
-        raise OSError("Spark image SSH unsuccessful")
-    if output is None:
-        try:
-            response = json.loads(proc.stdout)
-        except (UnicodeDecodeError, ValueError):
-            raise OSError("Invalid Spark image response") from None
-        if not isinstance(response, dict):
-            raise OSError("Invalid Spark image response")
-        return response
+def _ssh(hostname, command, body=None, *, output=None):
+    return transport.run_ssh(_hostname(hostname), command, body=body, output=output)
 
 
 def submit(hostname, task_id, mode, prompt, reference):
@@ -101,26 +85,41 @@ def submit(hostname, task_id, mode, prompt, reference):
     # user data, paths and the prompt are passed as file contents.
     cmd = (f"umask 077 && mkdir -p opennova-image && mkdir {directory} && cd {directory} && "
            "exec 9>dispatch.lock && flock -x 9 && mkdir profile && tar -xf - && python3 -B worker.py start")
-    return _ssh(hostname, cmd, archive.getvalue())
+    # Reuse the same archive and reserved ID for every safe dispatch attempt.
+    # A reconciliation lookup is a single read, not a nested retry loop.
+    payload = archive.getvalue()
+    return transport.dispatch(_hostname(hostname), lambda: _ssh(hostname, cmd, payload), task_id=task_id,
+                              lookup=lambda: _status_once(hostname, task_id),
+                              probe=lambda: _ssh(hostname, "printf '{}'"))
 
 
-def status(hostname, task_id):
+def _status_once(hostname, task_id):
     directory = _directory(task_id)
     # A visible directory may still be uploading/downloading the submitted archive.
     queued = json.dumps({"id": task_id, "status": "submitting"})
     missing = json.dumps({"id": task_id, "status": "missing"})
-    cmd = (f"if [ ! -d {directory} ]; then echo '{missing}'; else cd {directory} && "
+    # An existing directory, even one without a state file, is not proof of
+    # non-delivery. Neither is an inaccessible parent or a broken symlink.
+    absent = json.dumps({"id": task_id, "status": "missing", "absent": True})
+    cmd = ("if [ ! -e opennova-image ] && [ ! -L opennova-image ]; then "
+           f"echo '{absent}'; elif [ -x opennova-image ] && [ ! -e {directory} ] && [ ! -L {directory} ]; "
+           f"then echo '{absent}'; else cd {directory} && "
            f"if [ -f dispatch.lock ] && ! flock -n dispatch.lock true; then echo '{queued}'; "
            f"elif [ -f state.json ]; then python3 -B worker.py status; else echo '{missing}'; fi; fi")
     return _ssh(hostname, cmd)
+
+
+def status(hostname, task_id):
+    return transport.read(lambda: _status_once(hostname, task_id))
 
 
 def download(hostname, task_id, destination, expected_bytes):
     directory = _directory(task_id)
     if type(expected_bytes) is not int or not 0 < expected_bytes <= MAX_INPUT_BYTES:
         raise OperationError("invalid_generated_image")
+    cmd = (f"cd {directory} && test $(wc -c < output.png) -eq {expected_bytes} && "
+           f"head -c {expected_bytes} output.png")
     with destination.open("wb") as output:
-        _ssh(hostname, f"cd {directory} && test $(wc -c < output.png) -eq {expected_bytes} && "
-                       f"head -c {expected_bytes} output.png", output=output)
+        transport.read(lambda: _ssh(hostname, cmd, output=output), output=output)
         output.flush()
         os.fsync(output.fileno())

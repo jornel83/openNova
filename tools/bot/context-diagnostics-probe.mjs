@@ -1,4 +1,5 @@
 /** Isolated native Bot handoff using the real subscription provider. No microphone or daily history. */
+import {NOVA_MODEL,NOVA_MODEL_REF,NOVA_PROVIDER} from '../../services/agent/model.mjs';
 import {spawn} from 'node:child_process';
 import {mkdirSync,writeFileSync,readFileSync,openSync,closeSync} from 'node:fs';
 import {join,dirname} from 'node:path';
@@ -26,7 +27,7 @@ export async function apply(ctx,config){
   const {createUserMessage}=await import(pathToFileURL(join(config.harnessRoot,'packages/llm/llm/lib/index.js')));
   const rt=createRuntime(withoutNativeChannel(ctx),{home:join(config.home,'bot'),workspace:config.workspace,mainName:'Context Probe',mainRole:'隔离验证',memoryReview:false,browser:false,timeZone:'Asia/Shanghai'});
   await rt.bootstrap();assert.ok(!rt.readOnly());
-  const bot=rt.botOf(rt.state.mainBotIds[0]);rt.dropKickoff(bot.id);bot.model='opennova-chatgpt/gpt-6.1-sol';
+  const bot=rt.botOf(rt.state.mainBotIds[0]);rt.dropKickoff(bot.id);bot.model=NOVA_MODEL_REF;
   await rt.save();await rt.applyModel(bot);await bindProject(ctx,rt,bot,config.workspace);
   ctx.on('system-prompt/assemble',async(a,c,next)=>{const result=await next();return {...result,tools:result.tools.filter(t=>t.name==='read')};});
   ctx.tools.guard(e=>e.name==='read'?undefined:'This isolated probe only permits read.');
@@ -67,9 +68,9 @@ async function main(){
  writeFileSync(join(workspace,'handoff-fact.txt'),'测试项目名称：极光工坊\n接口端口：19327\n');
  const s=loadSettings(),b=setup(),port=await freePort();
  const patch=[...['llm-deepseek','llm-deepseek-account','llm-pi-ai','session-title-llm','llm-retry','hmr'].map(id=>({id,disabled:true})),
-  {id:'agent-default-model',config:{provider:'opennova-chatgpt',model:'gpt-6.1-sol'}},
+  {id:'agent-default-model',config:{provider:NOVA_PROVIDER,model:NOVA_MODEL}},
   {id:'preset-standard',config:{id:'standard',order:1,plugins:PROJECT_PLUGINS}},
-  {insert:[{id:'opennova-chatgpt',name:join(ROOT,'services/agent/provider.mjs'),config:{harnessRoot:s.harnessRoot,enableTools:true,allowedTools:['read'],modelBudget:MODEL_BUDGET}},
+  {insert:[{id:NOVA_PROVIDER,name:join(ROOT,'services/agent/provider.mjs'),config:{harnessRoot:s.harnessRoot,enableTools:true,allowedTools:['read'],modelBudget:MODEL_BUDGET}},
    {id:'context-probe',name:import.meta.filename,config:{home,workspace,nextWorkspace,report,plugin:b.plugin,harnessRoot:s.harnessRoot}}]}];
  const patchPath=join(home,'probe.patch.json');writeFileSync(patchPath,JSON.stringify(patch));
  const env={...process.env,DSH_HOME:join(home,'harness'),OPENNOVA_HARNESS_ROOT:s.harnessRoot,OPENNOVA_BOT_PLUGIN:b.plugin,

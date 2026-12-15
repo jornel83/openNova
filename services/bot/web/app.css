@@ -1,3 +1,5 @@
+@import "./film-production.css";
+
 /* ================= LUMINOUS OPTICAL STUDIO — COMPANION CHAT ================= */
 :root {
   color-scheme: light;
@@ -936,6 +938,7 @@ html[data-desktop-app="macos"] .cc-brand-dot {
   background: var(--surface-soft);
 }
 .generated-image-preview { width: 100%; max-height: 24rem; }
+.generated-image-preview > button { display:block; width:100%; height:100%; border:0; padding:0; background:transparent; cursor:zoom-in; }
 .generated-image-preview img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .generated-image figcaption, .generated-image-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; }
 .generated-image figcaption strong { font-size: 12.5px; color: var(--ink-strong); overflow-wrap: anywhere; }
@@ -1746,6 +1749,18 @@ html[data-desktop-app="macos"] .cc-brand-dot {
   .voice-device-fields { grid-template-columns: 1fr; gap: 7px; }
 }
 
+@media (max-width: 520px) {
+  .composer-area .wb-composer-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .composer-area .wb-bar-left { display: contents; }
+  .composer-area .composer-model { grid-area: 1 / 1 / 2 / -1; }
+  .composer-area .composer-model select { max-width: min(240px, 65vw); }
+  .composer-area .cc-proj-picker { grid-area: 2 / 1; justify-self: start; }
+  .composer-area .wb-bar-right { grid-area: 2 / 2; }
+}
+
 @media (min-width: 720px) {
   .chat-content { padding: 22px 28px 16px; }
   .chat-bottom.cc-dock { padding: 8px 24px 14px; }
@@ -1804,3 +1819,6 @@ html[data-desktop-app="macos"] .cc-brand-dot {
   font-size: 11px;
   color: var(--ink-secondary);
 }
+
+.cc-delivery-notice { padding: 7px 15px; font-size: 13px; border-bottom: 1px solid var(--line, #dbe2ed); }
+.cc-delivery-notice a { color: var(--accent, #2760cb); }

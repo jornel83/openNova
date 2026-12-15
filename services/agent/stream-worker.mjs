@@ -1,4 +1,5 @@
 /** Opt-in live voice bridge. Legacy worker remains a complete-result-only path. */
+import {NOVA_MODEL,NOVA_MODEL_UNAVAILABLE,NOVA_PROVIDER} from './model.mjs';
 import {createInterface} from 'node:readline';
 import {dirname,resolve,join} from 'node:path';
 import {homedir} from 'node:os';
@@ -44,7 +45,7 @@ try {
   if (session.status !== 'connected' || !session.sharing) throw new Error('chatgpt_authorization_required');
   stage='model_catalog';
   const models=await client.listModels({signal:AbortSignal.timeout(30000)});
-  if (!models.some(m => m.slug === 'gpt-6.1-sol')) throw new Error('gpt_6_1_sol_unavailable');
+  if (!models.some(m => m.slug === NOVA_MODEL)) throw new Error(NOVA_MODEL_UNAVAILABLE);
   stage='harness_start';
   control=await voiceSocket(event => {
     if (active && !active.cancelled && event.id === active.id) {
@@ -55,13 +56,13 @@ try {
   const {DeepSeekHarness}=await import(pathToFileURL(join(settings.harnessRoot,'packages/sdk/client/lib/index.js')).href);
   const env=childEnvironment(process.env,web);
   harness=new DeepSeekHarness({profile:'sdk-minimal',patches:[join(here,'voice.patch.yml'),join(here,'stream.patch.yml'),...(web.enabled?[join(here,'web.patch.yml')]:[])],
-    provider:'opennova-chatgpt',model:'gpt-6.1-sol',cwd:root,processCwd:root,
+    provider:NOVA_PROVIDER,model:NOVA_MODEL,cwd:root,processCwd:root,
     dshHome:join(homedir(),'.local/share/opennova/harness-home'),initializeTimeoutMs:30000,requestTimeoutMs:180000,
     env:{...env,OPENNOVA_HARNESS_ROOT:settings.harnessRoot,OPENNOVA_SIWC_ROOT:settings.siwcRoot,
       OPENNOVA_KEYCHAIN_HELPER:settings.keychainPath,OPENNOVA_SIWC_STORAGE:settings.storageDir,
       OPENNOVA_VOICE_SOCKET:control.path,OPENNOVA_WEB_LIMITS:JSON.stringify(web.limits)}});
   await harness.start();await control.ready();stage='conversation';
-  send({type:'ready',model:'gpt-6.1-sol',sessionId,streaming:!web.enabled,cancellation:true,tools:web.enabled,outputMode:web.enabled?'settled-answer':'incremental'});
+  send({type:'ready',model:NOVA_MODEL,sessionId,streaming:!web.enabled,cancellation:true,tools:web.enabled,outputMode:web.enabled?'settled-answer':'incremental'});
   input=createInterface({input:process.stdin,crlfDelay:Infinity});
   for await (const line of input) {
     let request;

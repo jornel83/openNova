@@ -4,6 +4,7 @@ import {mkdirSync,realpathSync,statSync} from 'node:fs';
 import {basename,extname,isAbsolute,join,resolve} from 'node:path';
 import {nativeFileMime} from '../desktop/file-types.mjs';
 import {projectScenes} from './scenes.mjs';
+import {filmOverview} from '../tasks/film-production.mjs';
 
 export const DEFAULT_PROJECT_ID='project-opennova';
 const ident=value=>typeof value==='string'&&/^[\w-]{1,128}$/.test(value);
@@ -53,7 +54,7 @@ function contextRecord({id,type,text,sourceRequestId,source,revision,supersedes}
 }
 function fitContext(result,maxChars,requestId){
   const {summary,references}=result;
-  const arrays=[summary.reports,summary.options,references,summary.tasks,summary.nextSteps,summary.questions,summary.decisions];
+  const arrays=[summary.reports,summary.options,references,summary.tasks,summary.imageGenerations??[],summary.nextSteps,summary.questions,summary.decisions];
   // Each group is newest first. Evict older background before a choice or
   // other record the user has just asked this worker to act on.
   const priority=group=>{
@@ -74,6 +75,7 @@ export class ProjectStore {
   constructor({ops,home,workspace,events,now=Date.now}){
     if(!ops?.db)throw Error('project_database_required');
     Object.assign(this,{ops,db:ops.db,home:resolve(home),workspace:directory(workspace),events,now,sequence:0});
+    this.filmFileCache=new Map();
     this.db.exec(`CREATE TABLE IF NOT EXISTS opennova_project (id TEXT PRIMARY KEY,body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS opennova_project_state (id TEXT PRIMARY KEY,body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS opennova_project_reference (id TEXT PRIMARY KEY,project_id TEXT NOT NULL,status TEXT NOT NULL,body TEXT NOT NULL);
@@ -140,7 +142,8 @@ export class ProjectStore {
     });
   }
   mutate(input){
-    fields(input,['action','actionId','projectId','revision','name','goal','directory','sceneId']);
+    fields(input,['action','actionId','projectId','revision','name','goal','directory','sceneId','recastMode']);
+    if(has(input,'recastMode')&&(input.action!=='create'||input.sceneId!=='film'||input.recastMode!=='fixed-template'))throw Error('invalid_project_scene');
     if(!['create','update','archive','restore'].includes(input.action))throw Error('invalid_project_action');
     if(has(input,'sceneId')&&(!['create','update'].includes(input.action)||typeof input.sceneId!=='string'||!has(projectScenes,input.sceneId)))throw Error('invalid_project_scene');
     return this.action('project',input,()=>{
@@ -148,14 +151,17 @@ export class ProjectStore {
         if(input.projectId!==undefined||input.revision!==undefined&&input.revision!==0)throw Error('invalid_project_action');
         const id='project-'+randomUUID(),name=text(input.name,160,'invalid_project_name'),goal=text(input.goal??'',2000,'invalid_project_goal',{empty:true}),external=directory(input.directory??null),workspace=external??join(this.home,'projects',id,'workspace');
         if(!external)mkdirSync(workspace,{recursive:true,mode:0o700});
-        return this.put('opennova_project',{id,name,goal,...(input.sceneId?{sceneId:input.sceneId}:{}),directory:external,workspace,managedWorkspace:external===null,status:'active',revision:1,createdAt:this.now(),updatedAt:this.now()});
+        return this.put('opennova_project',{id,name,goal,...(input.sceneId?{sceneId:input.sceneId}:{}),...(input.recastMode?{recastMode:input.recastMode}:{}),directory:external,workspace,managedWorkspace:external===null,status:'active',revision:1,createdAt:this.now(),updatedAt:this.now()});
       }
       const project=this.expected(input.projectId,input.revision,{archived:true});
       if(input.action==='update'&&project.status!=='active')throw Error('project_archived');
       if(input.action==='archive'&&project.status!=='active'||input.action==='restore'&&project.status!=='archived')throw Error('invalid_project_status');
       let next={...project};
       if(input.action==='update'){
-        if(has(input,'sceneId'))next.sceneId=input.sceneId;
+        if(has(input,'sceneId')){
+          next.sceneId=input.sceneId;
+          if(next.sceneId!=='film'){delete next.recastMode;delete next.recastPreparation;}
+        }
         if(has(input,'name'))next.name=text(input.name,160,'invalid_project_name');
         if(has(input,'goal'))next.goal=text(input.goal,2000,'invalid_project_goal',{empty:true});
         if(has(input,'directory')){
@@ -267,11 +273,30 @@ export class ProjectStore {
     });
   }
   hasTable(table){return !!this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table);}
+  imageGenerationViews(projectId,limit){
+    if(!this.hasTable('records'))return [];
+    return this.db.prepare(`SELECT body FROM records WHERE kind='tool' AND json_extract(body,'$.operation')='image_generate'
+      AND json_extract(body,'$.projectId')=? ORDER BY rowid DESC LIMIT ?`).all(projectId,limit).map(({body})=>{
+      const {id,requestId,status,generation,targetPath,artifact,error,createdAt,finishedAt}=JSON.parse(body);
+      return {id,requestId,status,provider:generation?.provider,model:generation?.model,providerTaskId:generation?.taskId,providerStatus:generation?.status,
+        targetPath,artifactPath:status==='completed'?artifact?.path:undefined,error,createdAt,finishedAt};
+    });
+  }
   taskViews(projectId,limit=20){
     if(!this.hasTable('background_task'))return [];
     return this.db.prepare("SELECT body FROM background_task WHERE json_extract(body,'$.projectId')=? AND json_extract(body,'$.managementReview') IS NULL ORDER BY rowid DESC LIMIT ?").all(projectId,limit).map(row=>{
-      const task=JSON.parse(row.body);return {id:task.id,projectId:task.projectId,title:task.title,status:task.status,cwd:task.cwd,runId:task.runId,requestId:task.requestId,parentTaskId:task.parentTaskId,createdAt:task.createdAt,updatedAt:task.updatedAt,closure:task.closure};
+      const task=JSON.parse(row.body);return {id:task.id,projectId:task.projectId,title:task.title,status:task.status,cwd:task.cwd,runId:task.runId,requestId:task.requestId,parentTaskId:task.parentTaskId,createdAt:task.createdAt,updatedAt:task.updatedAt,closure:task.closure,...task.filmProduction?{filmProduction:{version:task.filmProduction.version}}:{}};
     });
+  }
+  filmTaskViews(projectId){
+    if(!this.hasTable('background_task'))return [];
+    return this.db.prepare(`SELECT body FROM background_task
+      WHERE json_extract(body,'$.projectId')=? AND json_extract(body,'$.filmProduction.version') IS NOT NULL
+      AND coalesce(json_extract(body,'$.closure.status'),'') NOT IN ('closing','closed') ORDER BY rowid DESC LIMIT 50`).all(projectId)
+      .map(row=>{
+        const task=JSON.parse(row.body);
+        return {id:task.id,projectId,title:task.title,status:task.status,filmProduction:filmOverview(this.db,task,{cache:this.filmFileCache})};
+      });
   }
   reportViews(projectId,limit=10){
     if(!this.hasTable('team_report')||!this.hasTable('background_task'))return [];
@@ -282,16 +307,18 @@ export class ProjectStore {
   }
   summary(projectId){
     const project=this.get(projectId),tasks=this.taskViews(projectId,21),reports=this.reportViews(projectId,11),groups={};
+    const imageGenerations=this.imageGenerationViews(projectId,6);
     for(const type of recordTypes)groups[type]=this.db.prepare("SELECT body FROM opennova_project_record WHERE project_id=? AND status='active' AND json_extract(body,'$.type')=? ORDER BY json_extract(body,'$.updatedAt') DESC,rowid DESC LIMIT 9").all(projectId,type).map(row=>JSON.parse(row.body));
-    return {revision:project.revision,decisions:groups.decision.slice(0,8),options:groups.option.slice(0,8),questions:groups.question.slice(0,8),nextSteps:groups.next_step.slice(0,8),tasks:tasks.slice(0,20),reports:reports.slice(0,10),truncated:Object.values(groups).some(rows=>rows.length>8)||tasks.length>20||reports.length>10};
+    return {revision:project.revision,decisions:groups.decision.slice(0,8),options:groups.option.slice(0,8),questions:groups.question.slice(0,8),nextSteps:groups.next_step.slice(0,8),tasks:tasks.slice(0,20),reports:reports.slice(0,10),
+      imageGenerations:imageGenerations.slice(0,5),truncated:Object.values(groups).some(rows=>rows.length>8)||tasks.length>20||reports.length>10||imageGenerations.length>5};
   }
-  detail(projectId){const project=this.get(projectId),summary=this.summary(projectId);return {project,references:this.references(projectId),records:this.records(projectId),tasks:summary.tasks,reports:summary.reports,summary};}
+  detail(projectId){const project=this.get(projectId),summary=this.summary(projectId);return {project,references:this.references(projectId),records:this.records(projectId),tasks:summary.tasks,filmTasks:this.filmTaskViews(projectId),reports:summary.reports,summary};}
   context(projectId,{maxChars=16000}={}){
     const project=this.active(projectId);if(!Number.isSafeInteger(maxChars)||maxChars<2000||maxChars>64000)throw Error('invalid_project_context_limit');
     const summary=this.summary(projectId),allRefs=this.references(projectId,{limit:13}),references=allRefs.slice(0,12).map(({id,kind,title,purpose,path,url,version,availability,readCapability,readStatus,revision})=>({id,kind,title:clip(title,160),purpose:clip(purpose,240),path,url,version,availability,readCapability,readStatus,revision}));
     for(const group of Object.values(recordGroups))summary[group]=summary[group].map(contextRecord);
     summary.tasks=summary.tasks.slice(0,10);summary.reports=summary.reports.slice(0,3).map(({artifacts,...report})=>({...report,summary:clip(report.summary,500),artifacts:artifacts.map(({id,name,status})=>({id,name,status}))}));
-    return fitContext({project:{id:project.id,name:project.name,goal:clip(project.goal,500),...(project.sceneId?{sceneId:project.sceneId}:{}),directory:project.directory,workspace:project.workspace,revision:project.revision},references,summary,truncated:summary.truncated||allRefs.length>references.length},maxChars);
+    return fitContext({project:{id:project.id,name:project.name,goal:clip(project.goal,500),...(project.sceneId?{sceneId:project.sceneId}:{}),...(project.recastMode?{recastMode:project.recastMode}:{}),directory:project.directory,workspace:project.workspace,revision:project.revision},references,summary,truncated:summary.truncated||allRefs.length>references.length},maxChars);
   }
   taskContext(requestId,context){
     if(!context?.summary)return context;

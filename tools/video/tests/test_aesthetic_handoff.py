@@ -152,6 +152,15 @@ class HandoffTests(unittest.TestCase):
 
 
 class ShotConfigTests(unittest.TestCase):
+    def test_workflow_defaults_to_veda_and_rejects_cloud_models_and_assets(self):
+        command = [sys.executable, str(SCRIPT.with_name('shot_config.py')), '--prompt', 'Blink.']
+        result = subprocess.run(command + ['--first-frame', 'portrait.png'], check=True, capture_output=True, text=True)
+        config = json.loads(result.stdout)
+        self.assertEqual(config['model'], 'minimax-h3-veda')
+        self.assertEqual(config['first_frame_path'], str(Path('portrait.png').resolve()))
+        for args in (['--model', 'seedance', '--first-frame', 'portrait.png'], ['--first-frame', 'asset://asset-abc']):
+            self.assertNotEqual(subprocess.run(command + args, capture_output=True).returncode, 0)
+
     def test_minimax_first_frame_duration(self):
         command = [sys.executable, str(SCRIPT.with_name('shot_config.py')),
                    '--model', 'veda', '--first-frame', 'frame.png', '--prompt', 'Blink.']

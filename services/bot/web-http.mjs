@@ -2,13 +2,30 @@
 import {randomBytes,timingSafeEqual} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {resolve,extname,sep} from 'node:path';
+import {modelSettingsRoutes} from './model-settings-controls.mjs';
+import {mediaCredentialRoutes} from './images/ark-credentials.mjs';
 
 const routes=new Set(['team','team-member','desktop-open','voice-control','snapshot','context-clear','document-open','ask','result','cancel','approvals','approve','reject']);
+routes.add('project-delivery-inbox');
+routes.add('recast-storyboard');
+routes.add('recast-preparation-control');
+routes.add('recast-production-control');
+routes.add('recast-storyboard-revise');
+routes.add('recast-storyboard-confirm');
+routes.add('recast-storyboard-retry');
+routes.add('recast-storyboard-regenerate');
+routes.add('recast-storyboard-restore');
+routes.add('recast-storyboard-prepare');
+routes.add('project-delivery-seen');
 routes.add('document-proposal');
 routes.add('document-proposal-action');
+for(const name of ['delivery-preview','delivery-open','delivery-accept','delivery-apply','delivery-answer','delivery-cancel','delivery-review-run'])routes.add(name);
 for(const name of ['voice-devices','voice-device-settings','voice-devices-select'])routes.add(name);
-for(const name of ['background-video-preview','image-preview','image-select','image-open','gif-open','project-media-preview'])routes.add(name);
-for(const name of ['projects','project-detail','project-action','project-reference','project-record','project-directory-pick'])routes.add(name);
+for(const name of modelSettingsRoutes)routes.add(name);
+for(const name of mediaCredentialRoutes)routes.add(name);
+for(const name of ['background-video-preview','image-preview','image-select','image-open','gif-open','project-media-preview','project-chat-image-preview'])routes.add(name);
+for(const name of ['background-film-production-status','background-film-production-review','background-film-production-preview','background-film-production-compose','background-film-model-switch','background-film-planned-model'])routes.add(name);
+for(const name of ['projects','project-detail','project-deliveries','project-action','project-reference','project-record','project-directory-pick'])routes.add(name);
 for(const name of ['project-edition','project-edition-file','project-experiments','experiment-evidence'])routes.add(name);
 for(const name of ['skills','skill-action','skill-history','skill-candidate'])routes.add(name);
 for(const name of ['team-overview','team-watch','team-watch-policy','team-watch-ack'])routes.add(name);
@@ -42,7 +59,8 @@ export function browserHandler({assets,events},handle) {
       catch{json(res,404,{error:'web_assets_unavailable'});}
       return true;
     }
-    const isUpload=path==='/web/upload/project-asset';
+    const isChatUpload=path==='/web/upload/project-chat-image';
+    const isUpload=isChatUpload||path==='/web/upload/project-asset';
     if(req.method!=='POST'||req.headers.origin!==`http://${host}`||req.headers['x-opennova-web']!=='1'
       ||(req.headers['sec-fetch-site']&&req.headers['sec-fetch-site']!=='same-origin')
       ||(!isUpload&&!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))
@@ -61,7 +79,7 @@ export function browserHandler({assets,events},handle) {
     if(isUpload){
       try{
         const decodeHeader=raw=>{if(typeof raw!=='string')return '';try{return decodeURIComponent(raw);}catch{throw Error('invalid_project_asset_name');}};
-        const result=await handle('/project-asset-upload',{
+        const result=await handle(isChatUpload?'/project-chat-image-upload':'/project-asset-upload',{
           projectId:req.headers['x-opennova-project-id'],
           actionId:req.headers['x-opennova-action-id'],
           slot:req.headers['x-opennova-slot']||'asset',
@@ -82,13 +100,14 @@ export function browserHandler({assets,events},handle) {
     try{
       const chunks=[];let bytes=0;for await(const chunk of req){bytes+=chunk.length;if(bytes>100000)throw Error('request_too_large');chunks.push(chunk);}
       const raw=Buffer.concat(chunks).toString('utf8');
-      const body=JSON.parse(raw||'{}');
+      let body;
+      try{body=JSON.parse(raw||'{}');}catch{throw Error('invalid_request');}
       if(!body||typeof body!=='object'||Array.isArray(body))throw Error('invalid_request');
       if(path==='/web/events'){if(!events)throw Error('events_not_enabled');streamEvents(events,body.cursor,res);return true;}
       if(name==='ask')body.source='web';
       if(['ask','background-task-start'].includes(name))body.webClient=true;
       const result=await handle('/'+name,body);
-      if(['background-video-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview'].includes(name))sendArtifactBytes(res,result);
+      if(['delivery-preview','background-video-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview','project-chat-image-preview','background-film-production-preview'].includes(name))sendArtifactBytes(res,result);
       else json(res,200,result);
     }catch(error){json(res,error.message==='cursor_reset'?409:400,{error:String(error.message||'bot_error').slice(0,300)});}
     return true;

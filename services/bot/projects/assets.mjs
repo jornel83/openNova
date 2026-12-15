@@ -171,6 +171,7 @@ export async function uploadProjectAsset({ projects, requests }, input = {}) {
         kind: 'file',
         path: fullPath,
         title: cleanTitle,
+        ...(latest.sceneId === 'film' && ['template', 'before', 'after'].includes(slot) ? {source:{kind:'recast_upload',slot,sha256}} : {}),
         purpose: cleanPurpose || `初始上传素材（${slot}）`,
       });
     });

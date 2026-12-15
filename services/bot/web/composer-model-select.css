@@ -1,0 +1,25 @@
+.composer-model {
+  min-width: 0;
+  max-width: 100%;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.composer-model label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.composer-model select {
+  min-width: 0;
+  max-width: min(210px, 33vw);
+  padding: 4px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  color: var(--ink-body);
+  background: var(--surface-soft);
+  font: inherit;
+  text-overflow: ellipsis;
+}
+.composer-model-error { color: var(--danger, #b42318); }
+.composer-model-error button { color: inherit; text-decoration: underline; }

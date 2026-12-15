@@ -6,7 +6,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {SkillStore} from '../skills/store.mjs';
-import {verifySkillSnapshot} from '../skills/bundle.mjs';
+import {archiveBundle,captureBundle,verifySkillSnapshot} from '../skills/bundle.mjs';
+import {ROOT} from '../../runtime/sources.mjs';
 
 function fixture(t,{video=false}={}){
   const folder=mkdtempSync(join(tmpdir(),'nova-skills-')),root=join(folder,'project'),home=join(folder,'private'),events=[],bots={chief:{id:'chief',capabilities:[]},employee:{id:'employee',capabilities:[]}};
@@ -18,6 +19,7 @@ function fixture(t,{video=false}={}){
     writeFileSync(join(root,'skills','video-production','SKILL.md'),'---\nname: video-production\ndescription: Make video\n---\nUse the tools.\n');
     writeFileSync(join(root,'skills','video-production','scripts','video_tool.py'),readFileSync(new URL('../../../skills/video-production/scripts/video_tool.py',import.meta.url)));
     writeFileSync(join(root,'tools','video','tool.py'),"def main():\n print('original bundled video')\n return 0\n");
+    writeFileSync(join(root,'tools/spark_transport.py'),readFileSync(join(ROOT,'tools/spark_transport.py')));
     for(const file of ['spark_h3.py','spark_veda.py','veda_worker.py','veda_workflow.json','aesthetic_edit.py','aesthetic_timeline.ass'])
       writeFileSync(join(root,'tools','video',file),readFileSync(new URL('../../../tools/video/'+file,import.meta.url)));
     writeFileSync(join(root,'tools','video','tool-definitions.json'),'[]');
@@ -58,11 +60,36 @@ test('bundles archive instructions and references outside the source and old sna
 
 test('video launcher remains functional in a frozen repository-shaped bundle without reading later tool changes',t=>{
   const f=fixture(t,{video:true});f.assign(['video-production']);const saved=f.store.snapshot({assignedBotId:'employee'})[0];
+  const helper='tools/spark_transport.py';
+  assert.deepEqual(readFileSync(join(saved.archiveRoot,helper)),readFileSync(join(f.root,helper)));
+  writeFileSync(join(f.root,helper),'raise AssertionError("later transport")\n');
+  assert.notEqual(f.reopen().snapshot({assignedBotId:'employee'})[0].version,saved.version);
   for(const file of ['spark_veda.py','veda_worker.py','veda_workflow.json','aesthetic_edit.py','aesthetic_timeline.ass'])
     assert.deepEqual(readFileSync(join(saved.archiveRoot,'tools','video',file)),readFileSync(join(f.root,'tools','video',file)));
   writeFileSync(join(f.root,'tools','video','tool.py'),"raise RuntimeError('CHANGED_TOOL_MUST_NOT_RUN')\n");
   const result=spawnSync('python3.11',[join(saved.resourceBase.path,'scripts','video_tool.py')],{encoding:'utf8',env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}});
   assert.equal(result.status,0,result.stderr);assert.match(result.stdout,/original bundled video/);verifySkillSnapshot(saved);
+});
+
+test('frozen video CLI uses the bundled Spark transport and old executors never acquire the helper',t=>{
+  const f=fixture(t),helper='tools/spark_transport.py';
+  const bundle=captureBundle(join(ROOT,'skills/video-production'),{root:ROOT,source:'bundled'});
+  const current=archiveBundle(f.home,bundle);
+  verifySkillSnapshot(current);
+  const result=spawnSync('python3.11',['-B',join(current.archiveRoot,'tools/video/tool.py'),'--request','-'],{
+    cwd:f.home,encoding:'utf8',env:{PATH:process.env.PATH},
+    input:JSON.stringify({action:'validate',config:{model:'minimax-h3-veda',prompt:'A still landscape',duration:4}}),
+  });
+  assert.equal(result.status,0,result.stderr||result.stdout);
+  assert.equal(JSON.parse(result.stdout).result.status,'validated');
+  bundle.files.delete(helper);
+  const incomplete=archiveBundle(f.home,bundle);
+  assert.throws(()=>verifySkillSnapshot(incomplete),/skill_snapshot_changed/);
+  for(const file of ['tool','spark_h3','spark_veda'])bundle.files.set('tools/video/'+file+'.py',Buffer.from('# prior embedded transport\n'));
+  const previous=archiveBundle(f.home,bundle);
+  verifySkillSnapshot(previous);
+  writeFileSync(join(previous.archiveRoot,helper),'raise AssertionError("untracked")\n');
+  assert.throws(()=>verifySkillSnapshot(previous),/skill_snapshot_changed/);
 });
 
 test('Bot capability state is authoritative, explicit empty selection disables skills, unknown and unbound names fail',t=>{

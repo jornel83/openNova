@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {setTimeout as delay} from 'node:timers/promises';
 import {createProjectRouter,routingAuthorization,validateProjectRoute} from '../projects/routing.mjs';
 import {installModelGate} from '../model-gate.mjs';
 import {diagnosticHint} from '../../agent/errors.mjs';
@@ -107,6 +108,12 @@ test('routing never accepts tool calls or incomplete model output',async()=>{
 });
 
 const sameNameProjects=[{id:'growth-home',name:'增长',goal:'国内业务',status:'active'},{id:'growth-abroad',name:'增长',goal:'海外业务',status:'active'}];
+test('routing preserves a provider retry deadline beyond its own time budget',async()=>{
+  const f=fixture(null,{timeoutMs:300,chunks:[{type:'finish',reason:{kind:'error',failure:{code:'model_service_unavailable',status:503,providerRetryAfterMs:5000}}}]});
+  const result=await f.classify();
+  assert.equal(f.count(),1);
+  assert.equal(result.failure.providerRetryAfterMs,5000);
+});
 test('same-name goal selection is tied to unique words from this user turn',()=>{
   for(const [text,projectId,goalQuote] of [['切到增长项目的海外业务','growth-abroad','海外'],['国内','growth-home','国内']]){
     const route={focus:'work',projectId,goalQuote};
@@ -201,6 +208,16 @@ test('the terminal provider failure takes precedence over an earlier retry failu
   assert.equal(result.diagnostics.failures.length,2);assert.ok(!JSON.stringify(result).includes('private-token'));
 });
 
+test('routing gives recoverable stream and connection failures one retry and reports a filter or output limit immediately',async()=>{
+  for (const [code,attempts] of [['model_empty_response',2],['model_stream_interrupted',2],
+    ['model_connection_interrupted',2],['model_content_filtered',1],['model_output_limit',1]]) {
+    const f=fixture(null,{chunks:[{type:'finish',reason:{kind:'error',failure:{code}}}]});
+    const result=await f.classify();
+    assert.equal(result.failure.code,code);
+    assert.equal(f.count(),attempts);
+  }
+});
+
 test('invalid routing protocol fails without granting a binding or retrying model output',async()=>{
   for(const chunks of [
     [{type:'text-delta',index:0,text:'not json'},{type:'finish',reason:{kind:'stop'}}],
@@ -236,6 +253,25 @@ test('classification retries share one deadline and never swallow cancellation',
   assert.equal(interrupted.failure.stage,'routing');
 });
 
+test('a stalled Neon classifier can recover inside the original deadline without binding the partial route',async()=>{
+  const signals=[];
+  const ctx={llm:{async *stream({signal}){
+    signals.push(signal);
+    if(signals.length===1){
+      yield {type:'text-delta',index:0,text:'{"focus":"work","projectId":"project-b"}'};
+      await delay(5000,undefined,{signal});
+    }
+    yield {type:'block-end',index:0,block:{type:'text',text:'{"focus":"work","projectId":"project-a"}'}};
+    yield {type:'finish',reason:{kind:'stop'}};
+  }}};
+  const router=createProjectRouter({ctx,activeProvider:()=>({id:'google',model:'google/gemini-4-neon'}),timeoutMs:300});
+  const result=await router.classify({record:{id:'request',input:'现在正在生成图片吗？怎么没看到任务'},active:active(),projects});
+  assert.equal(result.projectId,'project-a');
+  assert.equal(signals.length,2);assert.equal(signals[0].aborted,true);assert.equal(signals[1].aborted,false);
+  assert.equal(result.diagnostics.recovered,true);
+  assert.deepEqual(result.diagnostics.failures.map(f=>f.diagnostic.code),['routing_timeout']);
+});
+
 test('an archived project is only admitted for a validated restore management intent',async()=>{
   const archived=[{...projects[0],status:'archived'}],restore={focus:'manage',projectId:'project-a',action:'restore'};
   assert.deepEqual(await fixture(restore).classify({projects:archived}),restore);
@@ -267,8 +303,8 @@ test('model outage clarifies while cancellation never returns an actionable rout
 
 test('a stale project session cannot borrow an active request even without an owner index',async()=>{
   const f=fixture({focus:'daily',projectId:null});
-  for(const sessionId of ['old-project','identity','current',undefined])assert.throws(()=>f.hook()({provider:'opennova-chatgpt',model:'gpt-6.1-sol',sessionId,messages:[]},()=>[]),/bridge_request_required/);
+  for(const sessionId of ['old-project','identity','current',undefined])assert.throws(()=>f.hook()({provider:'opennova-chatgpt',model:'gpt-6.2-sol',sessionId,messages:[]},()=>[]),/bridge_request_required/);
   f.current().binding={focus:'work',projectId:'project-a',sessionId:'current'};
-  assert.deepEqual(f.hook()({provider:'opennova-chatgpt',model:'gpt-6.1-sol',sessionId:'current',messages:[]},()=>[]),[]);
-  assert.throws(()=>f.hook()({provider:'opennova-chatgpt',model:'gpt-6.1-sol',sessionId:'old-project',purpose:'compaction',messages:[]},()=>[]),/bridge_request_required/);
+  assert.deepEqual(f.hook()({provider:'opennova-chatgpt',model:'gpt-6.2-sol',sessionId:'current',messages:[]},()=>[]),[]);
+  assert.throws(()=>f.hook()({provider:'opennova-chatgpt',model:'gpt-6.2-sol',sessionId:'old-project',purpose:'compaction',messages:[]},()=>[]),/bridge_request_required/);
 });

@@ -200,3 +200,61 @@ test('notification speech is brief and excludes code, credential values and loca
   f.review(task,'accepted');const record=f.ops.list('task_notification')[0];
   assert.ok(record.speechText.length<=240);assert.doesNotMatch(record.text,/DO_NOT_SPEAK|very-private-token|hidden-token|example\/private/);assert.match(record.speechText,/整理月报/);
 });
+
+test('an incomplete review notification follows only the exact shot files delivered by that report',t=>{
+  const f=fixture(t);f.publish();
+  const task=f.add({projectId:'film',filmProduction:{version:'v1'}}),report=f.reports.get(task.id);
+  const shots=['S01','S02','S03'].map((id,i)=>({id,recordId:'receipt-'+id,sourceTaskId:task.id,fileStatus:'available',
+    artifact:{path:'/project/'+id+'.mp4',sha256:String(i+1).repeat(64),size:10}}));
+  f.tasks.filmStatus=()=>({shots});
+  const scope={generateShots:['S01','S02'],allowEdit:false};
+  task.filmActions=[{scope,at:8000},{scope:{generateShots:['S03'],allowEdit:true},at:12000}];
+  const delivered=shots.slice(0,2);
+  Object.assign(report,{projectId:'film',createdAt:9000,status:'completed',
+    artifacts:delivered.map(s=>({id:'file-'+s.id,name:'video.mp4',media:true,status:'available',sourcePath:s.artifact.path,...s.artifact})),
+    evidence:{execution:{status:'completed',cleanupConfirmed:true},video:delivered.map(s=>({tool:'video_generate',status:'succeeded',
+      result:{path:s.artifact.path,size_bytes:10,sha256:s.artifact.sha256,videoRecordId:s.recordId}}))}});
+  const review=f.review(task,'needs_user',{source:'supervisor',decision:undefined,error:'management_review_incomplete',finishedAt:10000});
+  const stored=f.ops.list('task_notification')[0];
+  // Pre-upgrade notifications retain their original wording and bindings on disk.
+  const original={...stored,text:'自动验收未能完成，需要你处理。'};f.ops.put(original);
+  const presented=()=>f.notifications.present(original),accept=(s,at)=>s.review={status:'accepted',at,sha256:s.artifact.sha256};
+  assert.equal(presented().notificationResolution,'needs_review');
+  assert.deepEqual(presented().filmReviewTargets,delivered.map(shot=>({shotId:shot.id,sha256:shot.artifact.sha256})));
+  assert.match(presented().displayText,/请预览 S01、S02/);
+  assert.match(f.notifications.next({voiceInstanceId:'voice-1'}).notification.speechText,/请预览/);
+  accept(shots[2],10500);accept(shots[0],10500);accept(shots[1],9999);
+  assert.match(presented().displayText,/请预览 S02，/);
+  // Approval in the conversation can precede the report and still refers to its exact delivery.
+  shots[1].review.recordId=shots[1].recordId;
+  assert.equal(presented().notificationResolution,'handled');
+  assert.equal(presented().filmReviewTargets,undefined);
+  shots[1].review.recordId='another-take';
+  assert.deepEqual(presented().filmReviewTargets,[{shotId:'S02',sha256:shots[1].artifact.sha256}]);
+  accept(shots[1],11100);shots[1].review.sha256='f'.repeat(64);
+  assert.equal(presented().notificationResolution,'needs_review');
+  accept(shots[1],11100);
+  assert.equal(presented().notificationResolution,'handled');assert.equal(presented().handledAt,11100);
+  assert.equal(presented().notificationObsolete,true);assert.equal(presented().text,original.text);
+  assert.equal(f.notifications.present({...original,createdAt:12000}).notificationResolution,'handled','recovering text after acceptance cannot reopen its outstanding action');
+  assert.equal(f.notifications.next({voiceInstanceId:'voice-1'}).notification,null);
+  f.notifications.changed(task);assert.equal(f.ops.get(original.id).voiceStatus,'skipped');
+  const [context]=f.notifications.context();assert.match(context.text,/样片确认已处理/);assert.equal(context.notificationResolution,'handled');
+  assert.equal(f.ops.get(original.id).notificationStatus,'needs_user');assert.equal(review.status,'needs_user');
+
+  // An authorization to edit, failed check, question, foreign file, or new take
+  // leaves the review independent, even if the identified shot files were accepted.
+  for(const problem of [
+    ()=>{report.evidence.filmScope={...scope,allowEdit:true};return ()=>delete report.evidence.filmScope;},
+    ()=>{report.evidence.checks=[{status:'failed'}];return ()=>delete report.evidence.checks;},
+    ()=>{report.question='还需提供音乐授权';return ()=>delete report.question;},
+    ()=>{report.artifacts.push({name:'side.txt',status:'available'});return ()=>report.artifacts.pop();},
+    ()=>{shotSwap();return ()=>shotSwap();},
+  ]){
+    const restore=problem();assert.equal(presented().notificationResolution,undefined);restore();
+  }
+  function shotSwap(){shots[0].recordId=shots[0].recordId==='receipt-S01'?'new-take':'receipt-S01';}
+  const next=f.review(task,'needs_user',{source:'supervisor',decision:{summary:'请确认音轨权利。'}});
+  assert.notEqual(next.id,review.id);assert.equal(presented().notificationObsolete,false);
+  assert.equal(presented().notificationResolution,undefined);assert.match(presented().displayText,/音轨/);
+});

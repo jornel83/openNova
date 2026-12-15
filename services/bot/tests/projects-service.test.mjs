@@ -9,6 +9,8 @@ import {ProjectStore,DEFAULT_PROJECT_ID} from '../projects/store.mjs';
 import {ProjectService} from '../projects/service.mjs';
 import {projectTools} from '../projects/tools.mjs';
 import {createProjectRouter} from '../projects/routing.mjs';
+import {createDocumentDecisionTool} from '../documents/decision-tool.mjs';
+import {createControls} from '../controls.mjs';
 import {TaskManager,taskTools} from '../tasks/manager.mjs';
 
 async function fixture(t){
@@ -20,10 +22,86 @@ async function fixture(t){
   const service=new ProjectService({store,ops,sessions,context,router});await service.initialize();
   t.after(()=>{ops.close();rmSync(home,{recursive:true,force:true});});
   return {home,workspace,other,ops,store,b,service,sessions,calls,context,get classifications(){return classifications;},get session(){return session;},setContext(value){current=structuredClone(value);},route(value){route=value;},fail(value){fail=value;},
-    entry(id='request-1',input='read work'){const admission=service.admit({expectedProject:service.state()});return ops.submit(id,input,'text',admission.context,admission);},
+    entry(id='request-1',input='read work',fields={}){const admission=service.admit({expectedProject:service.state(),...fields});return ops.submit(id,input,'text',admission.context,admission);},
     active(id='request-1'){const controller=new AbortController();return {id,signal:controller.signal,controller};},
     async select(projectId,focus='work',actionId='select-'+Math.random().toString(36).slice(2)){return service.transition({projectId,focus,revision:service.state().revision,actionId});}};
 }
+
+test('an explicit project conversation binds the expected work session without running the classifier',async t=>{
+  const f=await fixture(t);
+  const request=f.entry('scoped','看看生成状态',{projectScoped:true});
+  f.route(()=>{throw Error('offline');});
+  const {binding}=await f.service.bind(request,f.active(request.id));
+  assert.equal(binding.projectId,DEFAULT_PROJECT_ID);assert.equal(binding.cwd,f.workspace);
+  assert.equal(f.classifications,0);
+  const stale=f.entry('stale','继续',{projectScoped:true});
+  await f.select(f.b.id);
+  await assert.rejects(f.service.bind(stale,f.active(stale.id)),/project_state_changed/);
+  assert.equal(f.ops.request(stale.id).binding,undefined);
+  assert.throws(()=>f.service.admit({projectScoped:true}),/project_state_changed/);
+  const cancelled=f.entry('cancelled','继续',{projectScoped:true}),active=f.active(cancelled.id);
+  active.controller.abort(Error('cancelled'));
+  await assert.rejects(f.service.bind(cancelled,active),/cancelled/);
+  const missing=f.entry('missing','继续',{projectScoped:true});rmSync(f.other,{recursive:true});
+  assert.ok((await f.service.bind(missing,f.active(missing.id))).question);
+  assert.equal(f.ops.request(missing.id).binding.focus,'clarify');
+  await f.select(DEFAULT_PROJECT_ID,'daily');
+  assert.throws(()=>f.service.admit({projectScoped:true,expectedProject:f.service.state()}),/project_state_changed/);
+  assert.equal(f.classifications,0);
+});
+
+test('continuation admits a legacy timeout only in its original current project session',async t=>{
+  const f=await fixture(t);
+  const origin=f.entry('before-update');
+  await f.service.bind(origin,f.active(origin.id));
+  f.ops.finish(origin.id,{status:'failed',error:'model_endpoint_timeout'});
+  const admission=()=>f.service.admit({expectedProject:f.service.state(),projectScoped:true,continuationOf:origin.id});
+  assert.equal(admission().continuationOf,origin.id);
+  await f.select(f.b.id);
+  assert.throws(admission,/project_continuation_unavailable/);
+  await f.select(DEFAULT_PROJECT_ID);
+  f.ops.finish(origin.id,{status:'cancelled'});
+  assert.throws(admission,/project_continuation_unavailable/);
+  f.ops.finish(origin.id,{status:'failed',sessionId:'old-project-session'});
+  assert.throws(admission,/project_continuation_unavailable/);
+});
+
+test('project document decisions are independently checked only on use against the original turn and prior candidates',async t=>{
+  const f=await fixture(t),projectId=DEFAULT_PROJECT_ID,id='first-review';
+  const candidate={id,kind:'document_proposal',basePath:join(f.workspace,'预算.pdf'),status:'pending',format:'pdf',projectId};
+  f.ops.put(candidate);
+  let active,applied=0;
+  const [,,,decide]=createDocumentDecisionTool({projects:f.service,getRequest:()=>active,generator:{decide:()=>++applied}});
+  for(const [text,approve] of [['先说说进度',false],['确认预算.pdf',true]]){
+    const request=f.entry('turn-'+approve,text,{projectScoped:true});active=f.active(request.id);
+    await f.service.bind(request,active);
+    assert.equal(f.classifications,approve?1:0);
+    await assert.rejects(decide({id:'future-review',action:'confirm'}),/document_decision_not_authorized/);
+    f.route(({record,context,projects})=>{
+      assert.equal(record.input,text);assert.deepEqual(projects.map(p=>p.id),[projectId]);
+      assert.deepEqual(context.documentReviews.map(c=>c.id),[id]);
+      return {focus:'work',projectId,...approve?{documentDecision:{action:'confirm',id,quote:text}}:{}};
+    });
+    if(approve){
+      await assert.rejects(decide({id,action:'discard'}),/document_decision_not_authorized/);
+      assert.equal(await decide({id,action:'confirm'}),1);
+    }else await assert.rejects(decide({id,action:'confirm'}),/document_decision_not_authorized/);
+  }
+  assert.equal(f.classifications,2);assert.equal(applied,1);
+});
+
+test('a scoped ask replay must refer to the same project selection and request mode',async t=>{
+  const f=await fixture(t),requests=new Requests(f.ops,(record,active)=>f.service.bind(record,active),{admit:entry=>f.service.admit(entry)});
+  const handle=createControls({ops:f.ops,projects:f.service,requests});
+  const input={id:'local',text:'帮我看一下',source:'web',projectScoped:true,expectedProject:f.service.state()};
+  await handle('/ask',input);await requests.active?.work;
+  await f.select(f.b.id);
+  assert.equal((await handle('/ask',input)).duplicate,true);
+  for(const patch of [{projectScoped:undefined},{expectedProject:f.service.state()}])
+    await assert.rejects(handle('/ask',{...input,...patch}),/request_conflict/);
+  await assert.rejects(handle('/ask',{...input,id:'no-target',expectedProject:undefined}),/project_state_changed/);
+  assert.equal(f.classifications,0);
+});
 
 test('ingress references are frozen independently of the resolved target and retained per-project on return',async t=>{
   const f=await fixture(t),reference={kind:'file',file:{id:'A-file',path:join(f.workspace,'same.md'),mtimeMs:1}};f.setContext(reference);

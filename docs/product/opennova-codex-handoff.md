@@ -42,10 +42,10 @@ OpenNova 是一款面向持续协同与专业内容生产的 macOS 双窗口 AI 
 
 ### 2.2 大模型与多模态工具分层（含硬门禁说明）
 
-- **唯一 Agent 推理主模型：`opennova-chatgpt / gpt-6.1-sol`（GPT-6.1 Sol）**
+- **唯一 Agent 推理主模型：`opennova-chatgpt / gpt-6.2-sol`（GPT-6.2 Sol High）**
   - **授权链路**：通过 `services/agent/chatgpt.mjs` 调用 SIWC OAuth 独立订阅登录，凭据经 `output/bin/siwc-keychain` 存入 macOS Keychain（不读取环境变量通用 `OPENAI_API_KEY`）。
-  - **硬门禁锁定**：`services/bot/configuration.mjs` 显式禁用了 Harness 自带的 `llm-deepseek`、`llm-deepseek-account`、`llm-pi-ai`；`services/bot/model-gate.mjs`、`services/bot/host.mjs`、`services/bot/team/registry.mjs` 对**主对话、项目意图路由、上下文压缩、后台员工任务（`background_agent_start`）**强制校验 `provider === 'opennova-chatgpt' && model === 'gpt-6.1-sol'`，更改模型名会直接抛出 `bot_model_not_allowed`。
-  - **本地多模态附件读取（`document_read`）**：`services/agent/native-file-reader.mjs` 同样使用 `gpt-6.1-sol` 原生读取 PNG/JPEG/WebP、PDF、DOCX、XLSX（单文件上限 `20 MiB`）。
+  - **硬门禁锁定**：`services/bot/configuration.mjs` 显式禁用了 Harness 自带的 `llm-deepseek`、`llm-deepseek-account`、`llm-pi-ai`；`services/bot/model-gate.mjs`、`services/bot/host.mjs`、`services/bot/team/registry.mjs` 对**主对话、项目意图路由、上下文压缩、后台员工任务（`background_agent_start`）**强制校验 `provider === 'opennova-chatgpt' && model === 'gpt-6.2-sol'`，其他模型会触发 `bot_model_not_allowed`。所有模型请求固定发送 `reasoning.effort: high`。
+  - **本地多模态附件读取（`document_read`）**：`services/agent/native-file-reader.mjs` 同样使用 GPT-6.2 Sol High 原生读取 PNG/JPEG/WebP、PDF、DOCX、XLSX（单文件上限 `20 MiB`）。
 - **非推理专项工具模型（仅在 Agent 调用对应工具时内部触发）**
   - **视频生成（`services/bot/skills/video.mjs`）**：火山方舟豆包 Seedance 系列（动态小样默认 `doubao-seedance-2-0-fast-260128`，成片默认 `doubao-seedance-2-5-260628`，密钥读取 `ark.key`；另支持 Spark / MiniMax H3 Veda）。
   - **图片与动图生成（`services/bot/images/generator.mjs`）**：`image_generate` / `gif_generate` 角色定稿生图、改图与 GIF 合成抽帧。
@@ -216,7 +216,7 @@ open output/macos/workbench-candidate/stage/OpenNova.app
 
 ## 7. 关键工程守则（Guardrails）
 
-1. **模型门禁不可绕过**：不要私自修改 `services/bot/model-gate.mjs` 或 `configuration.mjs` 中的 `opennova-chatgpt / gpt-6.1-sol`，所有前台与后台 Agent 均绑定该订阅适配器。
+1. **模型门禁不可绕过**：不要私自修改 `services/bot/model-gate.mjs` 或 `configuration.mjs` 中的 `opennova-chatgpt / gpt-6.2-sol`，所有前台与后台 Agent 均绑定该订阅适配器。
 2. **本地 Web 安全边界**：`services/bot/web-http.mjs` 暴露在本地回环端口，任何新增 HTTP/上传/预览端点必须保留 Loopback `Host` 校验、Same-Origin 校验、Session Cookie 校验与 `X-OpenNova-CSRF` / `X-OpenNova-Web: 1` 头部校验；所有项目内文件读写必须通过 `realpathSync` 校验位于 `project.workspace` 目录树内并配合 `O_NOFOLLOW` 防止软链逃逸。
 3. **语音播报与动态卡片隔离**：`services/agent/speech-text.mjs` 会自动跳过三反引号代码块（```` ```...``` ````），因此动态界面协议必须保持在 ```` ```json-render ```` 代码块中输出，切勿改为裸 JSON 混入正文，否则会导致 TTS 朗读原始 JSON。
 4. **意图路由措辞**：`services/bot/projects/routing.mjs` 会根据消息语义判断路由，前端自动组装的项目内交互回传消息（如卡片提交 Prompt）应使用「围绕当前项目『…』…」等承接措辞，避免出现「我新建了一个项目…」触发重复建项分支。

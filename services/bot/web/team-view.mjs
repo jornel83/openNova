@@ -1,3 +1,4 @@
+import {reportReadiness} from '../team/report-readiness.mjs';
 import {taskUnavailable,taskClosureStatus} from './task-view.mjs';
 export const reviewLabels={pending:'待处理',queued:'待总管检查',reviewing:'总管检查中',accepted:'已验收',changes_requested:'需要返工',answered:'已补充要求',needs_user:'待你处理',paused:'跟进已暂停',budget_exhausted:'跟进额度已用尽',stale:'已有新成果',failed:'检查未完成'};
 export const priorityLabels={low:'低',normal:'普通',high:'高'};
@@ -8,15 +9,7 @@ export function reviewView(detail,runId=detail?.task?.runId){
   const reviews=(team.reviews??[]).filter(r=>r.reportId===report?.id).sort((a,b)=>(b.createdAt??0)-(a.createdAt??0));
   const latest=!!report&&report.id===team.current?.id&&report.runId===task.runId&&report.assignmentVersion===task.assignmentVersion;
   const review=latest&&team.currentReview?.reportId===report.id?team.currentReview:reviews[0]??null;
-  const evidence=report?.evidence??{},candidate=evidence.candidateReview;
-  const covered=new Set(candidate?.status==='passed'?candidate.coveredStepIds:[]);
-  const failed=item=>item.status!=='completed'||(candidate||item.exitCode!=null)&&item.exitCode!==0;
-  const candidateChanged=candidate&&(candidate.patchCurrent===false||latest&&review?.status==='stale');
-  const evidenceChanged=!!report&&(!!candidateChanged||evidence.captureIncomplete||(report.artifacts??[]).some(file=>file.status!=='available'||file.sourceStatus&&file.sourceStatus!=='available'));
-  const unresolvedStep=candidate&&evidence.steps?.some(step=>step.status!=='completed'&&!(step.tool==='task_command'&&covered.has(step.id)));
-  const verificationFailed=!!(candidate&&candidate.status!=='passed'||unresolvedStep||
-    evidence.execution?.exitCode!=null&&evidence.execution.exitCode!==0||
-    evidence.commands?.some(item=>failed(item)&&!covered.has(item.stepId))||evidence.checks?.some(failed));
+  const {covered,evidenceChanged,verificationFailed}=reportReadiness(report,review,latest);
   const actionable=latest&&!taskUnavailable(task)&&!evidenceChanged&&['completed','failed','waiting_input'].includes(task.status)&&report.evidence?.execution?.cleanupConfirmed===true;
   return {report,review,reviews,covered,management:team.management??task.management??null,latest,actionable,evidenceChanged,verificationFailed,
     canAccept:actionable&&!verificationFailed&&report.status==='completed'&&review?.status!=='accepted',

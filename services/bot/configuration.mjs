@@ -1,4 +1,5 @@
 /** Product composition shared by the launcher and offline runtime smoke tests. */
+import {NOVA_MODEL,NOVA_PROVIDER} from '../agent/model.mjs';
 import {join} from 'node:path';
 import {ROOT} from '../runtime/sources.mjs';
 import {ALLOWED_TOOLS,MODEL_BUDGET} from './policy.mjs';
@@ -11,12 +12,13 @@ return [
   {id:'llm-retry',disabled:false},
   {id:'skill-filesystem',disabled:true},
   {id:'tool-skill',disabled:false},
-  {id:'agent-default-model',config:{provider:'opennova-chatgpt',model:'gpt-6.1-sol'}},
+  {id:'agent-default-model',config:{provider:NOVA_PROVIDER,model:NOVA_MODEL}},
+  {id:'system-prompt',config:{personaPrefix:'You are a coding agent powered by the {{opennova_model}} model.'}},
   {id:'bash-sandbox',config:{timeoutMs:120000}},
   {id:'preset-standard',config:{id:'standard',order:1,plugins:PROJECT_PLUGINS}},
   {insert:[
     ...researchPlugins({harnessRoot:s.harnessRoot,enabled:research.httpAvailable,searchAvailable:research.available,mode:research.mode,limits:research.limits}),
-    {id:'opennova-chatgpt',name:join(root,'services/agent/provider.mjs'),config:{harnessRoot:s.harnessRoot,enableTools:true,replyMode:b.replyMode??'streaming',allowedTools:researchTools(ALLOWED_TOOLS,research),modelBudget:MODEL_BUDGET,requestFilter:join(root,'services/bot/model-policy.mjs'),retiredMemoryPath:join(b.home,'retired.json'),projectMemory:true}},
+    {id:'opennova-chatgpt',name:join(root,'services/agent/provider.mjs'),config:{harnessRoot:s.harnessRoot,modelProviderHome:b.home,enableTools:true,replyMode:b.replyMode??'streaming',allowedTools:researchTools(ALLOWED_TOOLS,research),modelBudget:MODEL_BUDGET,requestFilter:join(root,'services/bot/model-policy.mjs'),retiredMemoryPath:join(b.home,'retired.json'),projectMemory:true}},
     {id:'opennova-bot',name:join(root,'services/bot/host.mjs'),config:{...b,research:publicResearchConfig(research),harnessRoot:s.harnessRoot,webAssets,desktop}},
   ]},
 ];

@@ -1,11 +1,16 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { deliveryHash } from '../projects/delivery-destination.mjs';
+import { PROJECT_CONTINUATION_TEXT } from '../projects/continuation.mjs';
+import { isRecastProductionBusy, isRecastTaskBusy } from '../recast-activity.mjs';
 import { projectScenes } from '../projects/scenes.mjs';
 import { Icon } from './icons.jsx';
 import { errorText } from './api.mjs';
 import { api, useProjectConversation, useWorkbenchRead } from './workbench-data.mjs';
 import { ProjectSummary } from './project-summary.jsx';
 import { WorkbenchComposer } from './workbench-composer.jsx';
-import { ProjectConversationStream } from './workbench-conversation.jsx';
+import { ImageGenerationCardView, ProjectConversationStream } from './workbench-conversation.jsx';
+import { useProjectDeliveries } from './use-project-deliveries.mjs';
+import { imageGenerationCard } from './workbench-conversation-spec.mjs';
 import {
   clearSessionMedia,
   composeBriefKickoffPrompt,
@@ -40,7 +45,7 @@ export function ReadState({ read }) {
 }
 
 /* ================= SIDEBAR PROJECT TREE WITH INLINE HOVER ACTIONS ================= */
-function ProjectRow({ project, active, pinned, isPinSection, openMenuId, setOpenMenuId, onTogglePin, onArchive, onInspectInfo, onOpenTasks }) {
+function ProjectRow({ project, unread, active, pinned, isPinSection, openMenuId, setOpenMenuId, onTogglePin, onArchive, onInspectInfo, onOpenTasks }) {
   const menuOpen = openMenuId === (isPinSection ? 'pin:' : 'row:') + project.id;
   const menuKey = (isPinSection ? 'pin:' : 'row:') + project.id;
 
@@ -50,9 +55,10 @@ function ProjectRow({ project, active, pinned, isPinSection, openMenuId, setOpen
       aria-current={active ? 'page' : undefined}
       data-menu-open={menuOpen ? 'true' : 'false'}
     >
-      <a className="wb-project-main" href={projectLink(project.id)} title={project.name}>
+      <a className="wb-project-main" href={unread ? deliveryHash(project.id, unread.deliveryId) : projectLink(project.id)} title={project.name}>
         <Icon name={isPinSection ? 'pin' : 'folder'} width="15" height="15" />
         <span>{project.name}</span>
+        {unread && <small className="wb-project-unread" aria-label="有新结果">新结果</small>}
       </a>
       {pinned && !isPinSection && (
         <span className="wb-row-tail" title="已置顶">
@@ -131,7 +137,7 @@ function ProjectRow({ project, active, pinned, isPinSection, openMenuId, setOpen
   );
 }
 
-export function ProjectNav({ route, projects, pins, onTogglePin, onArchive, onInspectInfo, onOpenTasks }) {
+export function ProjectNav({ route, projects, unreadDeliveries = [], pins, onTogglePin, onArchive, onInspectInfo, onOpenTasks }) {
   const [expanded, setExpanded] = useState({ film: true, social: true, general: true, other: true });
   const [openMenuId, setOpenMenuId] = useState(null);
   const selected = projects.find((p) => p.id === route.id);
@@ -148,6 +154,8 @@ export function ProjectNav({ route, projects, pins, onTogglePin, onArchive, onIn
     return () => document.removeEventListener('click', close);
   }, [openMenuId]);
 
+  const unread = new Map(unreadDeliveries.map(item => [item.projectId, item]));
+  if (route.menu === 'work' && route.view === 'project') unread.delete(route.id);
   const pinnedProjects = pins.map((id) => projects.find((p) => p.id === id)).filter(Boolean);
   const unclassified = projects.filter((p) => !p.sceneId || !Object.hasOwn(projectScenes, p.sceneId));
 
@@ -160,6 +168,7 @@ export function ProjectNav({ route, projects, pins, onTogglePin, onArchive, onIn
             <ProjectRow
               key={'pin-' + p.id}
               project={p}
+              unread={unread.get(p.id)}
               active={false}
               pinned={true}
               isPinSection={true}
@@ -206,6 +215,7 @@ export function ProjectNav({ route, projects, pins, onTogglePin, onArchive, onIn
                 <ProjectRow
                   key={p.id}
                   project={p}
+                  unread={unread.get(p.id)}
                   active={route.view === 'project' && route.id === p.id}
                   pinned={pins.includes(p.id)}
                   isPinSection={false}
@@ -231,6 +241,7 @@ export function ProjectNav({ route, projects, pins, onTogglePin, onArchive, onIn
                 <ProjectRow
                   key={p.id}
                   project={p}
+                  unread={unread.get(p.id)}
                   active={route.view === 'project' && route.id === p.id}
                   pinned={pins.includes(p.id)}
                   isPinSection={false}
@@ -294,10 +305,9 @@ function saveKickoff(projectId, request) {
   } catch {}
 }
 
-async function selectProjectForKickoff(projectId, initialState) {
-  const state = Number.isSafeInteger(initialState?.revision) ? initialState : (await api.call('projects', {})).state;
+async function selectProjectForMessage(projectId, state, onSelect) {
   if (!Number.isSafeInteger(state?.revision)) throw Error('project_state_changed');
-  if (state.projectId === projectId && state.focus === 'work') return state.revision;
+  if (state.projectId === projectId && state.focus === 'work') return { projectId, revision:state.revision };
   const selected = await api.call('project-action', {
     action: 'select',
     actionId: crypto.randomUUID(),
@@ -305,22 +315,33 @@ async function selectProjectForKickoff(projectId, initialState) {
     revision: state.revision,
     focus: 'work',
   });
-  if (!Number.isSafeInteger(selected.state?.revision)) throw Error('project_state_changed');
-  return selected.state.revision;
+  if (selected.state?.projectId !== projectId || selected.state.focus !== 'work' ||
+      !Number.isSafeInteger(selected.state.revision)) throw Error('project_state_changed');
+  onSelect?.();
+  return { projectId, revision:selected.state.revision };
 }
 
-async function sendProjectKickoff({ projectId, text, initialState, requestId = crypto.randomUUID() }) {
-  const request = { text, requestId };
+async function sendProjectKickoff({ projectId, text, initialState, requestId = crypto.randomUUID(), expectedProject }, canSend) {
+  const request = { text, requestId, projectScoped:true };
+  if (expectedProject?.projectId === projectId && Number.isSafeInteger(expectedProject.revision)) {
+    request.expectedProject = expectedProject;
+  }
   saveKickoff(projectId, { ...request, unconfirmed: true });
   let submitting = false;
   try {
-    const revision = await selectProjectForKickoff(projectId, initialState);
+    if (!request.expectedProject) {
+      const state = Number.isSafeInteger(initialState?.revision) ? initialState : (await api.call('projects', {})).state;
+      request.expectedProject = await selectProjectForMessage(projectId, state);
+      saveKickoff(projectId, { ...request, unconfirmed: true });
+    }
+    if (canSend && !canSend()) throw Object.assign(Error('recast_production_busy'),{code:'recast_production_busy'});
     submitting = true;
-    await api.call('ask', { id: requestId, text, source: 'web', expectedProject: { projectId, revision } });
+    await api.call('ask', { id: requestId, text, source: 'web', projectScoped:true, expectedProject:request.expectedProject });
   } catch (error) {
     if (!readPendingKickoff(projectId)) return null;
     const unconfirmed = submitting && (!error.code || error.code === 'network');
     const pending = { ...request, unconfirmed, error: errorText(error) };
+    if (!unconfirmed) delete pending.expectedProject;
     saveKickoff(projectId, pending);
     return pending;
   }
@@ -486,6 +507,7 @@ function RecastStudioForm({ onCreated, onToast }) {
       action: 'create',
       actionId: crypto.randomUUID(),
       sceneId: 'film',
+      recastMode: 'fixed-template',
       name: cleanTitle,
       goal: composeRecastGoal({ assets: draft.assets, source: cleanSource }),
       ...(dir ? { directory: dir } : {}),
@@ -519,20 +541,25 @@ function RecastStudioForm({ onCreated, onToast }) {
         latestState = uploaded.state ?? latestState;
       }
 
-      setStatusStep('正在唤醒 Nova 实读素材…');
-      const kickoffPrompt = composeRecastKickoffPrompt({
-        title: cleanTitle,
-        source: cleanSource,
-        uploaded: uploadedMapRef.current,
-      });
-      const pendingKickoff = await sendProjectKickoff({ projectId: id, text: kickoffPrompt, initialState: latestState });
+      setStatusStep('正在识别模板…');
+      const state = latestState ?? (await api.call('projects', {})).state;
+      const expectedProject = await selectProjectForMessage(id, state);
+      const board = await api.call('recast-storyboard-prepare', {expectedProject});
+      let pendingKickoff = null;
+      if (board.stage === 'unsupported_template') {
+        const text = composeRecastKickoffPrompt({title:cleanTitle, source:cleanSource, uploaded:uploadedMapRef.current});
+        pendingKickoff = await sendProjectKickoff({projectId:id, text, expectedProject});
+      } else if (!['preparing','ready','started'].includes(board.stage)) {
+        throw Error('recast_preparation_failed');
+      }
 
       clearSessionMedia(draft.pool);
       recastDraftCache = null;
       submissionRef.current = null;
       createdIdRef.current = null;
       uploadedMapRef.current = {};
-      onToast?.(pendingKickoff ? '项目和三份素材已保存' : '三份素材已保存，已提交分镜分析请求');
+      onToast?.(board.stage==='unsupported_template' ? (pendingKickoff ? '项目和三份素材已保存' : '三份素材已保存，已提交分镜分析请求')
+        : board.stage==='preparing' ? '素材已保存，正在按模板制作分镜' : '分镜已准备好');
       onCreated(id);
     } catch (failure) {
       setError(errorText(failure));
@@ -549,7 +576,7 @@ function RecastStudioForm({ onCreated, onToast }) {
         <a className="wb-back" href="#/work/new/film">‹ 返回</a>
         <div>
           <h1 className="wb-page-title">参考片换角色</h1>
-          <p className="wb-page-desc">上传模板视频和人物前后状态图，Nova 会先逐镜核对原片的构图、节奏与结尾，再和你确认换角色方案。</p>
+          <p className="wb-page-desc">上传模板视频和人物前后状态图。需要换场景、换装或重建特殊造型时，系统用本地 Spark 的 MiniMax H3 Image 制作首帧。确认一次整版分镜后自动出片。</p>
         </div>
 
         {/* 1. Optical Media Trio Bench */}
@@ -975,15 +1002,80 @@ export function NewProject({ scene, mode, catalogState, draftScene, setDraftScen
 }
 
 /* ================= PROJECT PAGE (CONVERSATION + DRAWER) ================= */
-export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange, onTask }) {
+function recentImageRecords(projectId, summary, operations) {
+  const records = new Map();
+  for (const item of summary?.imageGenerations || []) {
+    records.set(item.id, {
+      ...item, projectId, operation: 'image_generate',
+      generation: { provider: item.provider, taskId: item.providerTaskId, status: item.providerStatus },
+      artifact: { path: item.artifactPath },
+    });
+  }
+  for (const record of operations) {
+    if (record.projectId === projectId && record.operation === 'image_generate') records.set(record.id, record);
+  }
+  return [...records.values()].sort((a,b) => b.createdAt - a.createdAt).slice(0,5);
+}
+
+export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProject, catalogState, onChange, onTask, projectDrafts, feedback, onEndFeedback, onRequestShotChange }) {
   const detail = useWorkbenchRead('project-detail', { projectId: id });
   const conv = useProjectConversation(id, { limit: 60 });
   const project = detail.value?.project;
-  const [draft, setDraft] = useState('');
+  const reviewState = conv.value?.projects?.state ?? catalogState;
+  // Use this project's catalog entry on first paint, then its summary until
+  // the first storyboard read for the current selection has completed.
+  const [production,setProduction] = useState(null);
+  const selected = project ?? conv.value?.projects?.projects?.find(item => item.id === id) ??
+    (detail.loading && catalogProject?.id === id ? catalogProject : undefined);
+  const revision = reviewState?.projectId === id && reviewState.focus === 'work' ? reviewState.revision : null;
+  const productionBusy = Boolean(selected?.id === id && selected.recastMode === 'fixed-template' && (
+    production?.id === id && production.revision === revision
+    ? production.busy
+    : isRecastProductionBusy(selected.recastPreparation) ||
+      detail.value?.filmTasks?.some(task => task.projectId === id && isRecastTaskBusy(task.status))));
+  const productionLock = useRef(productionBusy);
+  useLayoutEffect(() => { productionLock.current = productionBusy; }, [productionBusy]);
+  const onProductionBusyChange = useCallback(busy => {
+    productionLock.current = busy;
+    setProduction({id,revision,busy});
+  }, [id,revision]);
+  const [pageDrafts] = useState(() => new Map());
+  const drafts = projectDrafts ?? pageDrafts;
+  const shot = feedback?.projectId === id ? feedback : null;
+  const [deliveryTarget,setDeliveryTarget] = useState(null);
+  const activeShot = deliveryTarget ? null : shot;
+  const normalKey = JSON.stringify([id]);
+  const deliveryDraftKey = item => JSON.stringify([id,'delivery',item.id,item.version]);
+  const draftKey = deliveryTarget ? deliveryDraftKey(deliveryTarget) :
+    activeShot ? JSON.stringify([id,activeShot.taskId,activeShot.shotId,activeShot.sha256]) : normalKey;
+  const [draftEntry, setDraftEntry] = useState(() => drafts.get(draftKey) ?? {text:''});
+  const {text:draft, images=[]} = draftEntry;
+  function openDeliveryFeedback(item) {
+    if (sendingRequest.current) return;
+    setError('');
+    setDeliveryTarget(item);
+    setDraftEntry(drafts.get(deliveryDraftKey(item)) ?? {text:''});
+  }
+  function leaveDeliveryFeedback() {
+    setDeliveryTarget(null);
+    if (shot) onEndFeedback?.();
+    setDraftEntry(drafts.get(normalKey) ?? {text:''});
+  }
+  const sendingRequest = useRef(false);
+  const mounted = useRef(false);
+  useEffect(() => { mounted.current=true; return () => { mounted.current=false; }; }, []);
+  const canSendMessage = () => mounted.current && !productionLock.current;
+  function updateDraft(text,files) {
+    const entry={text,images:files,uploaded:draftEntry.uploaded??new WeakMap()};
+    if (text || files.length) drafts.set(draftKey, entry);
+    else drafts.delete(draftKey);
+    setDraftEntry(entry);
+  }
   const [kickoff, setKickoff] = useState(() => readPendingKickoff(id));
   const [saving, setSaving] = useState(false);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const cancelPending = useRef(false);
   const [error, setError] = useState('');
   const scrollRef = useRef(null);
   const stickBottom = useRef(true);
@@ -992,6 +1084,9 @@ export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange,
     setError('');
     stickBottom.current = true;
   }, [id]);
+
+  const delivery = useProjectDeliveries({projectId:id,page:conv.value?.deliveries,deliveryId,scrollRef,stickBottom,
+    rendered:!!project,showInfo});
 
   async function classifyScene(sceneId) {
     if (!sceneId || saving || !project) return;
@@ -1014,47 +1109,76 @@ export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange,
     }
   }
 
-  async function sendProjectMessage(text) {
+  async function sendProjectMessage(text, fromComposer = false, continuationOf) {
     const clean = String(text || '').trim();
-    if (!clean || sending) return;
+    const files=fromComposer?images:[];
+    if ((!clean && !files.length) || sendingRequest.current || !canSendMessage()) return;
+    const target = fromComposer ? activeShot : null;
+    const deliveryRef = fromComposer && deliveryTarget ? {id:deliveryTarget.id,version:deliveryTarget.version} : null;
+    const key = fromComposer ? draftKey : JSON.stringify(continuationOf ? [id, 'continue', continuationOf] : [id, 'card', clean]);
+    const previous = drafts.get(key) ?? (fromComposer ? draftEntry : {});
+    const entry = {...previous, uploaded:previous.uploaded ?? new WeakMap(), requestId:previous.requestId || crypto.randomUUID()};
+    drafts.set(key, entry);
+    sendingRequest.current = true;
     setSending(true);
     setError('');
     try {
-      let state = conv.value?.projects?.state ?? catalogState;
-      try {
-        const fresh = await api.call('projects', {});
-        if (fresh?.state) state = fresh.state;
-      } catch {}
-      let revision = state?.revision;
-      if (state?.projectId !== id || state?.focus !== 'work') {
-        const selected = await api.call('project-action', {
-          action: 'select',
-          actionId: crypto.randomUUID(),
-          projectId: id,
-          revision,
-          focus: 'work',
-        });
-        revision = selected.state?.revision;
-        onChange();
+      if (!entry.submission) {
+        let state = conv.value?.projects?.state ?? catalogState;
+        try {
+          state = (await api.call('projects', {})).state;
+        } catch (error) {
+          if (target || deliveryRef || continuationOf || files.length) throw error;
+        }
+        if (!canSendMessage()) return;
+        if ((target || deliveryRef) && (state?.projectId !== id || state.focus !== 'work')) throw Error('project_state_changed');
+        const expectedProject = await selectProjectForMessage(id, state, onChange);
+        const imageIds = [];
+        for (const file of files) {
+          if (!canSendMessage()) return;
+          let image = entry.uploaded.get(file);
+          if (!image) {
+            image = await api.uploadProjectChatImage({projectId:id, file});
+            entry.uploaded.set(file,image);
+          }
+          if (!imageIds.includes(image.id)) imageIds.push(image.id);
+        }
+        entry.submission = {
+          id:entry.requestId, text:clean, source:'web', projectScoped:true, expectedProject,
+          ...(continuationOf ? {continuationOf} : {}),
+          ...(imageIds.length ? {imageIds} : {}),
+          ...(deliveryRef ? {deliveryRef} : {}),
+          ...(target ? {filmShot:{taskId:target.taskId, version:target.version, shotId:target.shotId, sha256:target.sha256}} : {}),
+        };
       }
-      await api.call('ask', {
-        id: crypto.randomUUID(),
-        text: clean,
-        source: 'web',
-        ...(Number.isSafeInteger(revision) ? { expectedProject: { projectId: id, revision } } : {}),
-      });
-      setDraft('');
+      if (!canSendMessage()) return;
+      await api.call('ask', entry.submission);
+      if (drafts.get(key)?.requestId === entry.requestId) {
+        drafts.delete(key);
+        if (fromComposer && mounted.current) {
+          setDraftEntry({text:''});
+          if (deliveryRef) leaveDeliveryFeedback();
+          if (target) onEndFeedback?.();
+        }
+      }
       stickBottom.current = true;
       conv.reload();
     } catch (e) {
-      setError(errorText(e));
+      if (e.code && e.code !== 'network') delete entry.submission;
+      if (e.code === 'chat_image_not_found') {
+        for (const file of files) entry.uploaded.delete(file);
+      }
+      if (mounted.current) setError(errorText(e));
+      if (e.code === 'project_continuation_unavailable') conv.reload();
     } finally {
-      setSending(false);
+      sendingRequest.current = false;
+      if (mounted.current) setSending(false);
     }
   }
 
   async function cancelProjectRequest(requestId) {
-    if (!requestId || stopping) return;
+    if (!requestId || cancelPending.current) return;
+    cancelPending.current = true;
     setStopping(true);
     setError('');
     try {
@@ -1063,8 +1187,16 @@ export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange,
     } catch (e) {
       setError(errorText(e));
     } finally {
+      cancelPending.current = false;
       setStopping(false);
     }
+  }
+
+  async function activateProject() {
+    const {state} = await api.call('projects', {});
+    if (!mounted.current) return;
+    await selectProjectForMessage(id, state, onChange);
+    if (mounted.current) conv.reload();
   }
 
   async function decideOperation(actionName, approvalId) {
@@ -1087,17 +1219,48 @@ export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange,
     }
   }, [id, kickoffReceived]);
   const approvals = conv.value?.approvals || [];
+  const imageTasks = showInfo ? recentImageRecords(id, detail.value?.summary, approvals) : [];
   const busy = !!conv.value?.busy;
   const runningMessage = [...messages].reverse().find((m) => m.kind !== 'task_notification' && ['queued', 'running'].includes(m.status));
-  const activeRequestId = runningMessage?.id || (busy ? conv.value?.activeId : null);
-  const tasks = detail.value?.tasks || conv.value?.tasks?.tasks || [];
-  const streamDraftText = conv.replyStream?.draft?.text || '';
-
+  const activeRequestId = runningMessage?.id;
+  const recentTasks = detail.value?.tasks || [];
+  const tasksById = new Map(recentTasks.map(task => [task.id,task]));
+  for (const task of detail.value?.filmTasks ?? []) {
+    tasksById.set(task.id,{...tasksById.get(task.id),...task});
+  }
+  for (const task of conv.value?.tasks?.tasks ?? []) {
+    if (task.projectId !== id) continue;
+    const detailTask = tasksById.get(task.id);
+    // Snapshots follow task.updated events; detail also contains older film masters.
+    tasksById.set(task.id,{...detailTask,...task,filmProduction:task.filmProduction ?? detailTask?.filmProduction});
+  }
+  const tasks = [...tasksById.values()];
   async function retryKickoff() {
-    if (!kickoff || sending || busy) return;
+    if (!kickoff || sending || busy || !canSendMessage()) return;
     setSending(true);
     try {
-      setKickoff(await sendProjectKickoff({ projectId: id, ...kickoff }));
+      // A pre-upgrade request may already have been admitted with semantic routing.
+      if (kickoff.unconfirmed && !kickoff.projectScoped) {
+        try {
+          const existing = await api.call('result', {id:kickoff.requestId});
+          if (existing.id !== kickoff.requestId || existing.input !== kickoff.text || existing.source !== 'web' ||
+              (existing.entryProject?.projectId ?? existing.projectId) !== id) throw Error('request_conflict');
+          saveKickoff(id, null);
+          setKickoff(null);
+          conv.reload();
+          return;
+        } catch (error) {
+          if (error.code !== 'unknown_id') {
+            if (!readPendingKickoff(id)) return;
+            const pending = {...kickoff, error:errorText(error)};
+            saveKickoff(id, pending);
+            setKickoff(pending);
+            return;
+          }
+        }
+      }
+      if (!canSendMessage()) return;
+      setKickoff(await sendProjectKickoff({ ...kickoff, projectId: id }, canSendMessage));
       conv.reload();
     } finally {
       setSending(false);
@@ -1106,27 +1269,27 @@ export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange,
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (el && stickBottom.current) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [messages.length, messages.at(-1)?.status, messages.at(-1)?.text, streamDraftText]);
+    if (showInfo || !el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(delivery.pinToEnd);
+    observer.observe(el);
+    observer.observe(el.firstElementChild);
+    return () => observer.disconnect();
+  }, [id, showInfo, delivery.pinToEnd]);
 
-  function handleScroll(e) {
-    const el = e.currentTarget;
-    stickBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 72;
-  }
+  useEffect(() => {
+    if (showInfo && scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [showInfo, id]);
 
   return (
     <section className="wb-chat-view">
-      <div className="wb-chat-scroll" ref={scrollRef} onScroll={handleScroll}>
+      <div className="wb-chat-scroll" ref={scrollRef} onScroll={event=>delivery.scrolled(event.currentTarget)}>
         <div className="wb-chat-col">
           <ReadState read={detail} />
           {conv.error && !detail.error && <p className="wb-error" role="alert" style={{ margin: 0 }}>{conv.error}</p>}
-          {error && <p className="wb-error" role="alert" style={{ margin: 0 }}>{error}</p>}
           {kickoff && !kickoffReceived && (
             <div className="wb-alert" role="alert">
               <span>项目已保存，{kickoff.unconfirmed ? '首条消息的送达状态待确认。' : '首条消息未能提交。'}{kickoff.error}</span>
-              <button type="button" className="wb-btn-secondary" disabled={sending || busy} onClick={retryKickoff}>
+              <button type="button" className="wb-btn-secondary" disabled={sending || busy || productionBusy} onClick={retryKickoff}>
                 重试发送首条消息
               </button>
             </div>
@@ -1135,10 +1298,10 @@ export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange,
           {project && showInfo && (
             <div className="wb-project-drawer">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                <strong style={{ fontSize: 14, color: 'var(--ink-strong)' }}>项目资料与接续摘要</strong>
+                <strong style={{ fontSize: 14, color: 'var(--ink-strong)' }}>{showInfo === 'tasks' ? '项目关联任务' : '项目资料与接续摘要'}</strong>
                 <button type="button" className="wb-btn-secondary" style={{ padding: '4px 10px', fontSize: 12 }} onClick={onCloseInfo}>收起</button>
               </div>
-              <dl className="wb-meta-grid">
+              {showInfo !== 'tasks' && <dl className="wb-meta-grid">
                 <div>
                   <dt>所属场景</dt>
                   <dd>
@@ -1164,18 +1327,25 @@ export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange,
                   <dt>关联资料</dt>
                   <dd>{detail.value?.references?.length ? `${detail.value.references.length} 份已关联资料` : '暂未关联文件'}</dd>
                 </div>
-              </dl>
-              {project.goal && (
+              </dl>}
+              {showInfo !== 'tasks' && project.goal && (
                 <div>
                   <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink-muted)', marginBottom: 4 }}>项目目标</div>
                   <div style={{ fontSize: 13, color: 'var(--ink-body)', whiteSpace: 'pre-wrap' }}>{project.goal}</div>
                 </div>
               )}
-              {detail.value?.summary && (
+              {showInfo !== 'tasks' && detail.value?.summary && (
                 <div className="wb-content" style={{ padding: 0, maxWidth: 'none' }}>
                   <ProjectSummary summary={detail.value.summary} onOpenTask={onTask} />
                 </div>
               )}
+              {!!imageTasks.length && (
+                <section aria-label="最近图片生成" className="wb-project-image-tasks">
+                  <strong>最近图片生成</strong>
+                  {imageTasks.map(record => <ImageGenerationCardView key={record.id} props={imageGenerationCard(record).props} />)}
+                </section>
+              )}
+              {showInfo === 'tasks' && !imageTasks.length && !tasks.length && <p className="subtle">项目还没有关联任务。</p>}
               {!!tasks.length && (
                 <div>
                   <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink-muted)', marginBottom: 6 }}>关联任务（{tasks.length}）</div>
@@ -1183,7 +1353,7 @@ export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange,
                     {tasks.map((t) => (
                       <button key={t.id} type="button" onClick={() => onTask(t.id)}>
                         <Icon name="tasks" width="15" height="15" />
-                        <span>{t.title}</span>
+                        <span>{t.title}{t.filmProduction&&<small> · {t.filmProduction.version}{t.filmProduction.progress?.label&&' · '+t.filmProduction.progress.label}</small>}</span>
                         <Icon name="chevron" width="14" height="14" />
                       </button>
                     ))}
@@ -1193,7 +1363,13 @@ export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange,
             </div>
           )}
 
+          {delivery.cursor && !showInfo && <button type="button" className="wb-btn-secondary jr-delivery-history"
+            disabled={delivery.pending} onClick={delivery.older}>{delivery.pending?'正在读取…':'查看更早交付'}</button>}
+          {delivery.error && <p role="alert" className="wb-error">{delivery.error}</p>}
           <ProjectConversationStream
+            deliveries={delivery.items}
+            onDeliveryFeedback={openDeliveryFeedback}
+            onFocusDelivery={delivery.focus}
             project={project}
             sceneLabel={projectScenes[project?.sceneId] || '通用'}
             messages={messages}
@@ -1201,12 +1377,37 @@ export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange,
             approvals={approvals}
             replyStream={conv.replyStream}
             busy={busy || sending}
+            stopping={stopping}
             online={conv.online}
             loading={conv.loading}
+            filmReview={{
+              state:reviewState,
+              productionBusy,
+              onProductionBusyChange:project?.recastMode === 'fixed-template' ? onProductionBusyChange : undefined,
+              onActivate:activateProject,
+              onAnalyzeTemplate:kickoff ? undefined : async expectedProject => {
+                // A template mismatch hands off from preparation to analysis
+                // before the preparation spinner is dismissed.
+                if (!mounted.current || expectedProject.projectId !== id) return;
+                const text=composeRecastKickoffPrompt({title:project.name,source:'沿用当前项目登记的素材来源'});
+                setKickoff(await sendProjectKickoff({projectId:id,text,expectedProject}));
+                conv.reload();
+              },
+              onRequestShotChange,
+              onUpdate:() => { conv.reload(); detail.reload(); },
+            }}
             onOpenTask={onTask}
             onSendPrompt={(text) => void sendProjectMessage(text)}
-            onFillDraft={(text) => setDraft(text)}
+            onFillDraft={(text) => {
+              if (productionLock.current) return;
+              if (shot || deliveryTarget) {
+                drafts.set(normalKey, {...drafts.get(normalKey),text,requestId:undefined,submission:undefined});
+                if (deliveryTarget) leaveDeliveryFeedback(); else onEndFeedback?.();
+              } else updateDraft(text,images);
+            }}
             onCancelRequest={(requestId) => void cancelProjectRequest(requestId)}
+            onActivateProject={() => void activateProject().catch(e=>setError(errorText(e)))}
+            onContinueRequest={(requestId) => void sendProjectMessage(PROJECT_CONTINUATION_TEXT, false, requestId)}
             onApproveOperation={(approvalId) => void decideOperation('approve', approvalId)}
             onRejectOperation={(approvalId) => void decideOperation('reject', approvalId)}
           />
@@ -1215,13 +1416,33 @@ export function ProjectPage({ id, showInfo, onCloseInfo, catalogState, onChange,
 
       <div className="wb-chat-dock">
         <div className="wb-chat-dock-inner">
+          {delivery.arrival && !showInfo && <button type="button" className="wb-btn-secondary wb-delivery-arrival"
+            onClick={delivery.showArrival}>有新结果 · 查看</button>}
+          {deliveryTarget && <div className="wb-shot-feedback-context">
+            <span>反馈对象 · <strong>{deliveryTarget.title}</strong> · {deliveryTarget.version.slice(0,12)}</span>
+            <button type="button" className="wb-btn-secondary" disabled={sending} onClick={leaveDeliveryFeedback}>返回普通对话</button>
+          </div>}
+          {activeShot && <div className="wb-shot-feedback-context">
+            <span>给 <strong>{shot.shotId}</strong> 提修改意见 · {shot.version}</span>
+            <button type="button" className="wb-btn-secondary" disabled={sending} onClick={onEndFeedback}>返回普通对话</button>
+          </div>}
+          {error && <p className="wb-error" role="alert">{error}</p>}
+          {productionBusy && <div role="status" className="wb-shot-feedback-context">
+            <span>正在制作，当前项目暂时不能发送消息。{draft || images.length ? '已保留草稿，' : ''}本轮结束后可继续输入。</span>
+          </div>}
           <WorkbenchComposer
             value={draft}
-            onChange={setDraft}
-            onSubmit={(text) => void sendProjectMessage(text)}
+            onChange={(text)=>updateDraft(text,images)}
+            images={images}
+            onImagesChange={(files)=>updateDraft(draft,files)}
+            onSubmit={(text) => void sendProjectMessage(text, true)}
+            key={draftKey}
+            focusOnMount={Boolean(activeShot || deliveryTarget)}
             onStop={activeRequestId && conv.online ? () => void cancelProjectRequest(activeRequestId) : null}
             stopping={stopping}
-            placeholder="继续围绕当前项目提要求…"
+            placeholder={productionBusy ? '制作中，请稍候…' : deliveryTarget ? '你希望这一版怎么修改？' : activeShot ? '哪一处画面需要改？你希望改成什么样？' : '继续围绕当前项目提要求…'}
+            inputLocked={productionBusy}
+            disabled={sending}
             pending={sending || busy}
           />
         </div>

@@ -101,7 +101,7 @@ export function createTaskDocumentTools({home,ops,tasks,readNative,runner}){
     const root=realpathSync(join(tasks.agentHome(task),'workspace'));
     if(root!==readJson(join(tasks.agentHome(task),'workspace.json'))?.path)throw Error('task_workspace_missing');
     const namespace=hash(JSON.stringify([task.projectId,task.id,task.assignmentVersion]));
-    const request={id:'task-doc-'+namespace,projectId:task.projectId,signal,binding:{focus:'work',projectId:task.projectId,cwd:root,context:{kind:'none'}}};
+    const request={id:'task-doc-'+namespace,modelProviderRef:run.modelProviderRef,projectId:task.projectId,signal,binding:{focus:'work',projectId:task.projectId,cwd:root,context:{kind:'none'}}};
     const state={task,run,request,actionId};
     return local.run(state,async()=>{
       let record;
@@ -137,8 +137,8 @@ export function createTaskDocumentTools({home,ops,tasks,readNative,runner}){
         }
       }
       // Private caches, original request arguments and internal staging locations are not worker results.
-      const {id,status,readStatus,readScope,content,limitation,recovery,error,source,artifact,contentValidation,layoutValidation,output}=record;
-      return {id,status,taskId:task.id,projectId:task.projectId,readStatus,readScope,content,limitation,recovery,error,output,
+      const {id,status,readStatus,readScope,readerProvider,readerModel,content,limitation,recovery,error,source,artifact,contentValidation,layoutValidation,output}=record;
+      return {id,status,taskId:task.id,projectId:task.projectId,readStatus,readScope,readerProvider,readerModel,content,limitation,recovery,error,output,
         ...(source?{source:{sourceId:source.sourceId,path:source.path,name:source.name,sha256:source.sha256,version:source.version,entry:source.entry}}:{}),
         ...(artifact?{artifact:{id:artifact.id,path:artifact.path,format:artifact.format,size:artifact.size,sha256:artifact.sha256},contentValidation,layoutValidation}:{})};
     });

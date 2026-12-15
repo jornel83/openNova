@@ -6,12 +6,14 @@ import {taskPages} from './team-overview-view.mjs';
 import {TeamResults,TaskCoordination} from './team-results.jsx';
 import {reviewLabels,reviewConflict,employeeTask} from './team-view.mjs';
 import {errorText} from './api.mjs';
-import {taskLabels,activeTask,taskReason,taskDuration,appendTaskLog,taskActivityText,taskClosureStatus,taskClosureLabel,taskUnavailable} from './task-view.mjs';
-import {SkillLibrary} from './skills.jsx';
+import {taskLabels,activeTask,taskReason,taskDuration,appendTaskLog,taskActivityText,taskClosureStatus,taskClosureLabel,taskUnavailable,filmTaskSummary} from './task-view.mjs';
+import {SkillLibrary,TaskVideoProgress} from './skills.jsx';
+import {FilmProduction} from './film-production.jsx';
 
 export function TaskCard({task,onOpen}){
   return <button type="button" className="task-card" onClick={()=>onOpen(task.id)}>
     <span className="task-card-title">{task.title}{task.unread&&<i aria-label="未读结果"/>}</span>
+    {task.filmProduction&&<span className="task-card-hint">{task.filmProduction.progress?.label&&<strong>{task.filmProduction.progress.label} · </strong>}{filmTaskSummary(task)}</span>}
     {task.ownerName&&<span className="task-card-hint">负责人：{task.ownerName}{!employeeTask(task)?' · 总管亲自执行':''}{task.ownershipOrigin==='legacy'?' · 历史任务':''}</span>}
     <span className={'task-status '+task.status}>{taskClosureLabel(task)&&taskClosureLabel(task)+' · '}{task.kind==='agent'?'Agent · ':''}{taskLabels[task.status]||task.status} · {taskDuration(task)}</span>
     {task.reviewStatus&&<span className={'team-review-status '+task.reviewStatus}>{reviewLabels[task.reviewStatus]||task.reviewStatus}</span>}
@@ -20,7 +22,7 @@ export function TaskCard({task,onOpen}){
   </button>;
 }
 
-export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,projects,workbenchSection}){
+export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,projects,workbenchSection,onRequestShotChange}){
   const [detail,setDetail]=useState(null),[error,setError]=useState(''),[pending,setPending]=useState(false);
   const [connectionError,setConnectionError]=useState(''),[notice,setNotice]=useState('');
   const [owner,setOwner]=useState('all');
@@ -32,6 +34,7 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
   const projectBinding=useTaskProjectBinding(projects),submitting=useRef(false);
   const submission=useRef(null),retryAction=useRef(null),closureAction=useRef(null),closureBusy=useRef(false),detailVersion=useRef(0),logRef=useRef(null),selectedRef=useRef(selectedId);
   selectedRef.current=selectedId;
+  const projectState=useRef(projects?.state);projectState.current=projects?.state;
   const detailProject=selectedId===detail?.task.id?detail?.task.projectId:null;
   useEffect(()=>{const timer=setInterval(()=>setClock(Date.now()),1000);return()=>clearInterval(timer);},[]);
   useEffect(()=>{
@@ -54,16 +57,30 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
   useEffect(()=>{
     setDetail(null);setRunId(null);setError('');setConnectionError('');setNotice('');retryAction.current=null;closureAction.current=null;detailVersion.current++;
     if(!selectedId)return;
-    let stopped=false,timer;
+    let stopped=false,timer,lastFull,lastReadAt=0,lastFullVersion;
     const refresh=async()=>{
       try{
         const version=detailVersion.current;
-        const value=await api.call('background-task',{id:selectedId});
+        const state=projectState.current;
+        let value;
+        if(lastFullVersion===version&&lastFull?.filmProduction&&state?.focus==='work'&&state.projectId===lastFull.task.projectId&&Number.isSafeInteger(state.revision)&&Date.now()-lastReadAt<30000){
+          const production=await api.call('background-film-production-status',{id:selectedId,expectedProject:{projectId:state.projectId,revision:state.revision}});
+          const sameProgress=JSON.stringify(production.progress)===JSON.stringify(lastFull.filmProduction.progress);
+          if(production.runId===lastFull.task.runId&&production.taskStatus===lastFull.task.status&&sameProgress)value={...lastFull,filmProduction:production};
+        }
+        if(!value){
+          value=await api.call('background-task',{id:selectedId});
+          lastReadAt=Date.now();
+        }
         if(stopped)return;
-        if(version===detailVersion.current){setDetail(value);setConnectionError('');}
-        if(value.task.unread)await api.call('background-task-read',{id:selectedId,runId:value.task.runId});
+        if(version===detailVersion.current){lastFull=value;lastFullVersion=version;setDetail(value);setConnectionError('');}
+        else lastFull=null;
+        if(value.task.unread){
+          await api.call('background-task-read',{id:selectedId,runId:value.task.runId});
+          if(lastFull===value)lastFull={...value,task:{...value.task,unread:false}};
+        }
       }catch(e){if(!stopped)setConnectionError(errorText(e));}
-      if(!stopped)timer=setTimeout(refresh,1000);
+      if(!stopped)timer=setTimeout(refresh,lastFull?.filmProduction?3000:1000);
     };
     void refresh();return()=>{stopped=true;clearTimeout(timer);};
   },[selectedId]);
@@ -175,6 +192,10 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
       {!workbenchSection&&createForms}
     </>:detail?<>
       <h3 className="task-title">{detail.task.title}</h3>
+      {detail.filmProduction&&<FilmProduction key={detail.task.id+':'+detail.filmProduction.version} api={api} task={detail.task} production={detail.filmProduction} projects={projects} disabled={!online||pending} busy={busy} onRequestShotChange={onRequestShotChange} onUpdate={production=>{
+        detailVersion.current++;
+        setDetail(current=>current?.task.id===production.taskId?{...current,filmProduction:production}:current);
+      }}/>}
       {detail.task.documentResearch&&detail.task.inputSnapshot?.version===2&&<details className="task-command"><summary>启动时的资料版本 · {detail.task.inputSnapshot.files.length} 份</summary>
         {detail.task.inputSnapshot.files.map(f=><p key={f.path}>{f.path} · <code title={f.sha256}>{f.sha256.slice(0,12)}</code></p>)}
         {detail.task.documentOutputPath&&<p>指定交付位置：{detail.task.documentOutputPath}</p>}</details>}
@@ -182,6 +203,7 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
       {currentRun?.employee&&<details className="task-command"><summary>本轮职责快照</summary><p>{currentRun.employee.name} · {currentRun.employee.role}</p><p>{currentRun.employee.instructions}</p></details>}
       <p className={'task-status '+detail.task.status} role="status">{taskClosureLabel(detail.task)&&taskClosureLabel(detail.task)+' · '}{taskLabels[detail.task.status]} · {taskDuration(detail.task,clock)}</p>
       {taskReason(detail.task)&&<p className="task-intro">{taskReason(detail.task)}</p>}
+      {!detail.filmProduction&&detail.task.awaiting?.kind==='video'&&currentRun?.id===detail.task.runId&&<TaskVideoProgress api={api} detail={detail} currentRun={currentRun}/>}
       <div className="task-actions">
         {!taskUnavailable(detail.task)&&activeTask(detail.task)&&<button type="button" disabled={!online||pending||detail.task.status==='cancelling'} onClick={()=>void action('background-task-cancel',{id:detail.task.id,runId:detail.task.runId})}>{detail.task.status==='cancelling'?'正在停止…':'取消执行'}</button>}
         {!taskUnavailable(detail.task)&&detail.task.canRetry&&<button type="button" disabled={!online||pending} onClick={()=>void retry()}>重新执行</button>}
@@ -192,6 +214,10 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
       {detail.task.kind!=='agent'&&<details className="task-command"><summary>执行命令与目录</summary><pre>{detail.task.command}</pre><p>{detail.task.cwd}</p><p>任务 ID：{detail.task.id}</p><p>执行 ID：{detail.task.runId}</p><p>最长运行 {detail.task.timeoutMs/60000} 分钟</p></details>}
       <label className="task-attempt">执行记录<select value={logRun||''} onChange={e=>setRunId(e.target.value)}>{detail.runs.map(run=><option key={run.id} value={run.id}>第 {run.number} 次 · {taskLabels[run.status]}</option>)}</select></label>
       {!taskUnavailable(detail.task)&&taskActivityText(currentRun,clock)&&<p className="task-intro" aria-label="执行活动">{taskActivityText(currentRun,clock)}</p>}
+      {!detail.filmProduction&&detail.filmMasters?.map(master=><div className="task-actions" key={master.taskId}>
+        <span>{master.shotIds.join('、')} 的样片已关联至 {master.version}。</span>
+        <button type="button" aria-label={'查看镜头并提修改意见 · '+master.version} onClick={()=>onSelect(master.taskId)}>查看镜头并提修改意见</button>
+      </div>)}
       <TeamResults api={api} detail={detail} currentRun={currentRun} action={action} disabled={!online||pending} busy={busy}/>
       <TaskCoordination key={'coordination:'+detail.task.id} detail={detail} team={team} tasks={choices} action={action} disabled={!online||pending}/>
       {detail.task.kind==='agent'&&<AgentTaskDetail api={api} key={detail.task.id} detail={detail} currentRun={currentRun} action={action} disabled={!online||pending} busy={busy} onSelect={onSelect}/>}

@@ -41,6 +41,15 @@ class RetryableVideoError(VideoError):
     """A known task can be queried or downloaded again after this failure."""
 
 
+class VideoPreflightError(VideoError):
+    """Generation validation failed before any submission was attempted."""
+
+
+class ArkSubmissionRejected(VideoError):
+    # Allowlist only structured, definitive POST rejections, not HTTP 400 in general.
+    code = 'InputImageSensitiveContentDetected.PrivacyInformation'
+
+
 def safe_message(value, key=''):
     message = str(value)
     if key:
@@ -61,12 +70,26 @@ def request_json(method, path, key, payload=None):
     except HTTPError as error:
         raw = error.read().decode('utf-8', errors='replace')
         try:
-            detail = json.loads(raw).get('error', raw)
+            envelope = json.loads(raw)
         except ValueError:
-            detail = raw
+            envelope = None
+        detail = envelope.get('error', raw) if isinstance(envelope, dict) else raw
+        message = f'HTTP {error.code}: {safe_message(detail, key)}'
+        if method == 'POST' and path == TASKS and isinstance(envelope, dict):
+            # Ark documents a top-level generation id. Even on an unexpected HTTP
+            # error it takes precedence over classification as a refused submission.
+            task_id = envelope.get('id')
+            if isinstance(task_id, str) and re.fullmatch(r'[A-Za-z0-9_-]+', task_id):
+                return {'id': task_id}
+            if (error.code == 400 and isinstance(detail, dict)
+                    and detail.get('code') == ArkSubmissionRejected.code
+                    and isinstance(detail.get('message'), str) and detail['message'].strip()
+                    and all(source.get(field) is None for source in (envelope, detail)
+                            for field in ('id', 'task_id'))):
+                raise ArkSubmissionRejected(message) from None
         errtype = RetryableVideoError if error.code in (408, 429) or error.code >= 500 else VideoError
-        raise errtype(f'HTTP {error.code}: {safe_message(detail, key)}') from None
-    except (URLError, TimeoutError, ValueError) as error:
+        raise errtype(message) from None
+    except (URLError, TimeoutError, HTTPException, ValueError) as error:
         raise RetryableVideoError(f'API request interrupted: {safe_message(error, key)}. '
                                   'Submission is not automatically retried.') from None
 
@@ -285,19 +308,53 @@ def spark_provider(model):
     return None
 
 
+VEDA_METRICS = ('error_code', 'memory_limit_gib', 'memory_peak_bytes', 'exit_code', 'oom_killed', 'oom_source')
+SparkError = spark_h3.transport.SparkError
+
+
+def veda_metrics(task):
+    if task.get('provider') != spark_veda.MODEL:
+        return {}
+    return {key: task[key] for key in VEDA_METRICS if key in task}
+
+
+def spark_result(task, directory):
+    return {'task_id': task['id'], 'status': task['status'], 'task': task, 'output_dir': str(directory),
+            **veda_metrics(task), **({'error': safe_message(task['error'])} if task.get('error') else {})}
+
+
+def record_spark_status(task_id, directory, spark, remote):
+    status = spark_h3.STATES.get(remote.get('status'))
+    if remote.get('id') != task_id or status is None:
+        raise SparkError('spark_invalid_response')
+    task = {name: remote[name] for name in ('id', 'model', 'created_at', 'completed_at',
+            'inference_time_s', 'stage_durations', 'peak_memory_mb', 'error', 'request_id',
+            'first_frame_sha256', 'image_id', 'veda_runs', 'sha256') if name in remote}
+    task.update(provider=spark.MODEL, host=spark_h3.host(), status=status)
+    if spark is spark_veda:
+        task.update({key: remote[key] for key in (*VEDA_METRICS, 'container_id') if key in remote})
+        # Older, already submitted workers only saved a numeric Docker exit and log tail.
+        if status == 'failed' and str(task.get('error', '')).startswith('Spark Veda exited 137:'):
+            task.update(exit_code=137, error_code='spark_veda_killed',
+                        error='Spark Veda 进程被终止（退出码 137），旧任务未记录终止原因。')
+    save_json(directory / 'task.json', task)
+    return spark_result(task, directory)
+
+
 def query_task(task_id, key, directory, spark=None):
     if spark:
+        if spark is spark_veda:
+            saved = json.loads((directory / 'task.json').read_text())
+            if saved.get('not_accepted') is True and saved.get('status') == 'failed':
+                return spark_result(saved, directory)
         remote = spark.status(spark_h3.host(), task_id)
-        status = spark_h3.STATES.get(remote.get('status'))
-        if remote.get('id') != task_id or status is None:
-            raise VideoError('Unexpected job ID or status from Spark H3.')
-        task = {name: remote[name] for name in ('id', 'model', 'created_at', 'completed_at',
-                'inference_time_s', 'stage_durations', 'peak_memory_mb', 'error', 'request_id',
-                'first_frame_sha256', 'image_id', 'veda_runs', 'sha256') if name in remote}
-        task.update(provider=spark.MODEL, host=spark_h3.host(), status=status)
-        save_json(directory / 'task.json', task)
-        return {'task_id': task_id, 'status': status, 'task': task, 'output_dir': str(directory),
-                **({'error': safe_message(task['error'])} if task.get('error') else {})}
+        if spark is spark_veda and remote.get('id') == task_id and remote.get('status') == 'missing':
+            # A later read cannot prove an earlier submission never ran. Do
+            # not replace a receipt, or authorize a fresh attempt from here.
+            if saved.get('status') == 'failed':
+                return spark_result(saved, directory)
+            raise SparkError('spark_submit_unconfirmed')
+        return record_spark_status(task_id, directory, spark, remote)
     task = request_json('GET', f'{TASKS}/{task_id}', key)
     task['id'] = task_id
     if isinstance(task.get('error'), dict):
@@ -348,8 +405,10 @@ def binary(name):
     return found
 
 
-def probe_video(path, *, still=False):
+def probe_video(path, *, still=False, local_mp4=False, expected_frames=None):
     probe_input = ['-f', 'image2', '-pattern_type', 'none'] if still else []
+    if local_mp4:
+        probe_input = ['-protocol_whitelist', 'file', '-f', 'mov']
     result = subprocess.run([binary('ffprobe'), '-v', 'error', '-show_streams', '-show_format',
                              '-of', 'json', *probe_input, str(path)], capture_output=True, text=True)
     if result.returncode:
@@ -358,6 +417,8 @@ def probe_video(path, *, still=False):
     stream = next((s for s in metadata['streams'] if s['codec_type'] == 'video'), None)
     if not stream:
         raise VideoError(f'No video stream: {path.name}')
+    if expected_frames is not None and str(stream.get('nb_frames')) != str(expected_frames):
+        raise VideoError(f'Export frame count differs from timeline ({stream.get("nb_frames")} vs {expected_frames}).')
     if still:
         if stream.get('codec_name') not in ('png', 'mjpeg') or not (stream.get('width') and stream.get('height')):
             raise VideoError(f'Expected a PNG or JPEG still: {path.name}')
@@ -372,8 +433,32 @@ def probe_video(path, *, still=False):
             'has_audio': any(s['codec_type'] == 'audio' for s in metadata['streams'])}
 
 
+
+def soundtrack_info(path):
+    # Read only local media demuxers (including audio-only M4A and WAV).
+    options = ['-protocol_whitelist', 'file', '-format_whitelist', 'mov,mp3,wav,flac,aac,ogg,matroska']
+    result = subprocess.run([binary('ffprobe'), '-v', 'error', '-select_streams', 'a:0',
+                             '-show_entries', 'stream=codec_name,duration,start_time:format=duration',
+                             '-of', 'json', *options, str(path)], capture_output=True, text=True)
+    if result.returncode:
+        raise VideoError(f'Cannot inspect local soundtrack: {path.name}')
+    metadata = json.loads(result.stdout)
+    streams = metadata.get('streams', [])
+    if not streams:
+        raise VideoError(f'No audio stream in soundtrack: {path.name}')
+    stream = streams[0]
+    try:
+        duration = float(stream.get('duration', metadata.get('format', {}).get('duration')))
+        start = float(stream.get('start_time', 0))
+    except (ValueError, TypeError):
+        raise VideoError(f'Cannot determine soundtrack timing: {path.name}') from None
+    if not math.isfinite(duration) or duration <= 0 or not math.isfinite(start):
+        raise VideoError(f'Invalid soundtrack timing: {path.name}')
+    return {'path': str(path), 'codec': stream.get('codec_name'), 'duration': duration, 'start': start}
+
+
 def plan_edit(config, directory):
-    fields = {'clips', 'aesthetic_timeline', 'output', 'width', 'height', 'fps', 'crf', 'show_ai_badge'}
+    fields = {'clips', 'aesthetic_timeline', 'output', 'width', 'height', 'fps', 'crf', 'show_ai_badge', 'mute', 'soundtrack'}
     if not isinstance(config, dict) or set(config) - fields:
         raise VideoError('Unsupported edit configuration.')
     if ('clips' in config) == ('aesthetic_timeline' in config):
@@ -386,7 +471,15 @@ def plan_edit(config, directory):
     badge = config.get('show_ai_badge', False)
     if not isinstance(badge, bool):
         raise VideoError('show_ai_badge must be boolean.')
+    mute = config.get('mute', False)
+    if not isinstance(mute, bool):
+        raise VideoError('mute must be boolean.')
+    if 'soundtrack' in config and (mute or 'aesthetic_timeline' in config or
+                                   not isinstance(config['soundtrack'], str) or not config['soundtrack'].strip()):
+        raise VideoError('soundtrack requires an unmuted clips timeline and a local file path.')
     if 'aesthetic_timeline' in config:
+        if mute:
+            raise VideoError('The preset aesthetic_timeline includes template audio.')
         if any(config.get(key, size) != size for key, size in [('width', 720), ('height', 1280), ('fps', 30)]):
             raise VideoError('aesthetic_timeline exports 720x1280 at 30 fps.')
         crf = number(config.get('crf', 17), 0, 51, 'crf')
@@ -407,52 +500,182 @@ def plan_edit(config, directory):
             raise VideoError(f'{label} must be an even integer.')
     fps = number(config.get('fps', 24), 1, 60, 'fps')
     crf = number(config.get('crf', 18), 0, 51, 'crf')
-    prepared = []
-    for clip in clips:
-        path = (directory / clip['path']).resolve()
+    def medium(source):
+        path = (directory / source['path']).resolve()
         if not path.is_file():
             raise VideoError(f'Clip missing: {path}')
-        metadata = probe_video(path)
-        start = number(clip.get('start', 0), 0, metadata['duration'], 'start')
-        duration = number(clip.get('duration', metadata['duration'] - start), 0.001,
-                          metadata['duration'] - start, 'duration')
-        # Express trims in output frames so video/audio share exact boundaries.
+        still = path.suffix.lower() in ('.png', '.jpg', '.jpeg')
+        metadata = probe_video(path, still=True) if still else probe_video(path)
+        start = number(source.get('start', 0), 0, metadata.get('duration', 0), 'start')
+        return {**metadata, 'path': str(path), 'start': start, 'still': still,
+                'has_audio': metadata.get('has_audio', False)}
+
+    prepared = []
+    for clip in clips:
+        source = medium(clip)
+        available = None if source['still'] else source['duration'] - source['start']
+        duration = number(clip.get('duration', available), 0.001, 86400 if available is None else available + 0.000001, 'duration')
         duration = round(duration * fps) / fps
-        if duration <= 0 or start + duration > metadata['duration'] + 1 / fps:
-            raise VideoError('Clip trim is shorter than one output frame or exceeds source.')
-        prepared.append({**metadata, 'path': str(path), 'start': start, 'duration': duration})
-    return {'clips': prepared, 'output': str(output), 'width': int(width), 'height': int(height),
-            'fps': fps, 'crf': crf, 'show_ai_badge': badge, 'duration': sum(c['duration'] for c in prepared)}
+        if duration <= 0:
+            raise VideoError('Clip trim is shorter than one output frame.')
+        fade = clip.get('transitionFrames', 0)
+        if type(fade) is not int or not 0 <= fade <= round(duration * fps) or (fade and not prepared):
+            raise VideoError(f'Invalid transitionFrames in shot {len(prepared) + 1}.')
+        if fade:
+            source['transitionFrames'] = fade
+        if 'right' in clip or 'leftWidth' in clip:
+            left = clip.get('leftWidth')
+            if (type(left) is not int or left % 2 or not 2 <= left <= width - 2
+                    or not isinstance(clip.get('right'), dict) or not clip['right'].get('path')
+                    or any(k in clip for k in ('bottom', 'topHeight', 'topCrop', 'bottomCrop'))):
+                raise VideoError('Invalid side-by-side geometry.')
+            right = medium(clip['right'])
+            if not right['still'] and right['start'] + duration > right['duration'] + 1 / fps:
+                raise VideoError('Right panel is shorter than the shot.')
+            source.update(right=right, leftWidth=left)
+        elif 'bottom' in clip:
+            top = clip.get('topHeight')
+            if (type(top) is not int or top % 2 or not 2 <= top <= height - 2
+                    or clip.get('topCrop') not in (None, 'top') or clip.get('bottomCrop') not in (None, 'bottom')):
+                raise VideoError('Invalid split-screen geometry.')
+            bottom = medium(clip['bottom'])
+            if not bottom['still'] and bottom['start'] + duration > bottom['duration'] + 1 / fps:
+                raise VideoError('Bottom panel is shorter than the shot.')
+            source.update(bottom=bottom, topHeight=top, topCrop=clip.get('topCrop'), bottomCrop=clip.get('bottomCrop'))
+        elif any(key in clip for key in ('topHeight', 'topCrop', 'bottomCrop')):
+            raise VideoError('Split-screen geometry needs a bottom panel.')
+        if 'caption' in clip:
+            caption = clip['caption']
+            if not isinstance(caption, str) or not caption.strip() or len(caption) > 100 or any(
+                    c in '{}\\' or not c.isprintable() for c in caption):
+                raise VideoError('Invalid shot caption.')
+            source['caption'] = caption
+        if 'overlay' in clip:
+            layer = clip['overlay']
+            if (not isinstance(layer, dict) or set(layer) != {'path'} or
+                    not isinstance(layer['path'], str) or not layer['path'].lower().endswith('.png')):
+                raise VideoError('Invalid overlay reference.')
+            path = (directory / layer['path']).resolve()
+            if not path.is_file():
+                raise VideoError('Overlay file missing.')
+            # A full-canvas RGBA still has a 13-byte IHDR with colour type 6.
+            # The compositor must never scale or crop a template text layer.
+            with path.open('rb') as f:
+                header = f.read(26)
+            if not (header.startswith(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR')
+                    and header[24:] == b'\x08\x06'
+                    and int.from_bytes(header[16:20], 'big') == width
+                    and int.from_bytes(header[20:24], 'big') == height):
+                raise VideoError('Overlay must be an 8-bit RGBA PNG matching output dimensions.')
+            source['overlay'] = {'path': str(path)}
+        prepared.append({**source, 'duration': duration})
+    duration = sum(c['duration'] for c in prepared)
+    plan = {'clips': prepared, 'output': str(output), 'width': int(width), 'height': int(height),
+            'fps': fps, 'crf': crf, 'show_ai_badge': badge, 'mute': mute, 'duration': duration}
+    if 'soundtrack' in config:
+        path = (directory / config['soundtrack']).resolve()
+        if not path.is_file():
+            raise VideoError(f'Soundtrack missing: {path.name}')
+        track = soundtrack_info(path)
+        if track['duration'] < duration - 1 / fps:
+            raise VideoError(f'Soundtrack is shorter than timeline: {track["duration"]:.3f}s for {duration:.3f}s.')
+        track['copy'] = (track['codec'] == 'aac' and abs(track['start']) < 0.001
+                         and abs(track['duration'] - duration) <= 1 / fps)
+        plan['soundtrack'] = track
+    return plan
 
 
 def concat_command(plan, executable, destination):
     command = [executable, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y']
-    for clip in plan['clips']:
-        command += ['-i', clip['path']]
     filters = []
     width, height, fps = plan['width'], plan['height'], plan['fps']
+    input_count = 0
+
+    def panel(source, duration, panel_height, label, crop=None, panel_width=width):
+        nonlocal input_count
+        index = input_count
+        input_count += 1
+        if source['still']:
+            command.extend(['-f', 'image2', '-loop', '1', '-framerate', str(fps), '-pattern_type', 'none'])
+        command.extend(['-i', source['path']])
+        fit = height if crop else panel_height
+        scale = (f'scale={panel_width}:{fit}:force_original_aspect_ratio=decrease,'
+                 f'pad={panel_width}:{fit}:(ow-iw)/2:(oh-ih)/2')
+        if crop:
+            y = 0 if crop == 'top' else height - panel_height
+            scale += f',crop={width}:{panel_height}:0:{y}'
+        frames = round(duration * fps)
+        filters.append(f"[{index}:v]trim=start={source['start']}:duration={duration},setpts=PTS-STARTPTS,"
+                       f'fps={fps},tpad=stop_mode=clone:stop_duration={1/fps:.9f},trim=end_frame={frames},'
+                       f'{scale},setsar=1,format=yuv420p[{label}]')
+        return index
+
+    track = plan.get('soundtrack')
+    audio = not plan.get('mute') and not track
     for i, clip in enumerate(plan['clips']):
         start, duration = clip['start'], clip['duration']
-        filters.append(f'[{i}:v]trim=start={start}:duration={duration},setpts=PTS-STARTPTS,'
-                       f'fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,'
-                       f'pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{i}]')
-        if clip['has_audio']:
-            source = f'[{i}:a]atrim=start={start}:duration={duration},asetpts=PTS-STARTPTS,'
+        if 'right' in clip:
+            left = clip['leftWidth']
+            index = panel(clip, duration, height, f'left{i}', panel_width=left)
+            panel(clip['right'], duration, height, f'right{i}', panel_width=width - left)
+            filters.append(f'[left{i}][right{i}]hstack[v{i}]')
+        elif 'bottom' in clip:
+            top = clip['topHeight']
+            index = panel(clip, duration, top, f'top{i}', clip.get('topCrop'))
+            panel(clip['bottom'], duration, height - top, f'bottom{i}', clip.get('bottomCrop'))
+            filters.append(f'[top{i}][bottom{i}]vstack[v{i}]')
         else:
-            source = f'anullsrc=r=48000:cl=stereo,atrim=duration={duration},'
-        filters.append(source + 'aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,'
-                       f'apad,atrim=duration={duration},afade=t=in:st=0:d=0.025,'
-                       f'afade=t=out:st={max(0, duration-0.025)}:d=0.025[a{i}]')
-    filters.append(''.join(f'[v{i}][a{i}]' for i in range(len(plan['clips']))) +
-                   f'concat=n={len(plan["clips"])}:v=1:a=1[v][a]')
+            index = panel(clip, duration, height, f'v{i}')
+        if 'overlay' in clip:
+            command.extend(['-f', 'image2', '-pattern_type', 'none', '-i', clip['overlay']['path']])
+            filters.append(f'[v{i}][{input_count}:v]overlay=0:0:repeatlast=1[layered{i}]')
+            input_count += 1
+        if audio:
+            if clip['has_audio']:
+                source = f'[{index}:a]atrim=start={start}:duration={duration},asetpts=PTS-STARTPTS,'
+            else:
+                source = f'anullsrc=r=48000:cl=stereo,atrim=duration={duration},'
+            filters.append(source + 'aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,'
+                           f'apad,atrim=duration={duration},afade=t=in:st=0:d=0.025,'
+                           f'afade=t=out:st={max(0, duration-0.025)}:d=0.025[a{i}]')
+    if track:
+        command.extend(['-protocol_whitelist', 'file', '-format_whitelist', 'mov,mp3,wav,flac,aac,ogg,matroska',
+                        '-i', track['path']])
+        if not track['copy']:
+            filters.append(f"[{input_count}:a:0]asetpts=PTS-STARTPTS,atrim=duration={plan['duration']}[score]")
+    count = len(plan['clips'])
+    labels = []
+    for i, clip in enumerate(plan['clips']):
+        video = f'layered{i}' if 'overlay' in clip else f'v{i}'
+        fade = clip.get('transitionFrames', 0)
+        if fade:
+            # Blend the first N incoming frames against the last displayed
+            # outgoing frame. This preserves both source trims and shot timing.
+            weight = f'N/{fade + 1}'
+            filters.append(f"[{video}][tail{i-1}]blend=all_expr='A*({weight})+B*(1-{weight})':"
+                           f"enable='lt(n,{fade})'[mixed{i}]")
+            video = f'mixed{i}'
+        if i + 1 < count and plan['clips'][i + 1].get('transitionFrames'):
+            end_frame = round(clip['duration'] * fps) - 1
+            filters.append(f'[{video}]split[show{i}][last{i}]')
+            filters.append(f'[last{i}]trim=start_frame={end_frame},setpts=PTS-STARTPTS[tail{i}]')
+            video = f'show{i}'
+        labels.append(f'[{video}][a{i}]' if audio else f'[{video}]')
+    filters.append(''.join(labels) + f'concat=n={count}:v=1:a={int(audio)}[joined]' + ('[a]' if audio else ''))
+    # A single-frame segment can have zero observed duration in concat.
+    # Give every decoded frame a unique timestamp on the target frame clock.
+    filters.append(f'[joined]settb=expr=1/{fps},setpts=N[v]')
     video = '[v]'
-    if plan.get('show_ai_badge', False):
+    if plan.get('show_ai_badge') or any('caption' in c for c in plan['clips']):
         filters.append('[v]ass=filename=overlay.ass[marked]')
         video = '[marked]'
-    command += ['-filter_complex', ';'.join(filters), '-map', video, '-map', '[a]',
-                '-r', str(fps), '-c:v', 'libx264', '-preset', 'fast', '-crf', str(plan['crf']),
-                '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart',
-                str(destination)]
+    command += ['-filter_complex', ';'.join(filters), '-map', video]
+    if track and track['copy']:
+        command += ['-map', f'{input_count}:a:0', '-c:a', 'copy']
+    elif track or audio:
+        command += ['-map', '[score]' if track else '[a]', '-c:a', 'aac', '-b:a', '160k']
+    command += ['-r', str(fps), '-c:v', 'libx264', '-preset', 'fast', '-crf', str(plan['crf']),
+                '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(destination)]
     return command
 
 
@@ -462,17 +685,22 @@ def edit_video(plan):
     with tempfile.TemporaryDirectory(dir=output.parent, prefix='.edit-') as directory:
         temporary = Path(directory) / 'export.mp4'
         aesthetic = 'aesthetic_timeline' in plan
-        if aesthetic or plan.get('show_ai_badge', False):
+        if aesthetic or plan.get('show_ai_badge') or any('caption' in c for c in plan.get('clips', [])):
             (Path(directory) / 'overlay.ass').write_text(aesthetic_edit.subtitles(plan), encoding='utf-8')
         build = aesthetic_edit.command if aesthetic else concat_command
         command = build(plan, binary('ffmpeg'), temporary)
         result = subprocess.run(command, cwd=directory, capture_output=True, text=True)
         if result.returncode:
             raise VideoError(f'FFmpeg failed: {result.stderr[:1500]}')
-        metadata = probe_video(temporary)
-        tolerance = 0.001 if aesthetic else max(0.1, len(plan['clips']) / plan['fps'])
+        frames = 405 if aesthetic else sum(round(c['duration'] * plan['fps']) for c in plan['clips'])
+        metadata = probe_video(temporary, expected_frames=frames)
+        tolerance = 0.001 if aesthetic else 1 / plan['fps'] + 0.001
         if abs(metadata['duration'] - plan['duration']) > tolerance:
             raise VideoError('Export duration differs from planned timeline.')
+        if plan.get('soundtrack'):
+            audio = soundtrack_info(temporary)
+            if abs(audio['duration'] - plan['duration']) > 1 / plan['fps'] + 0.001:
+                raise VideoError('Exported soundtrack duration differs from timeline.')
         publish(temporary, output)
         return {'status': 'completed', 'path': str(output), 'metadata': metadata,
                 'size_bytes': output.stat().st_size}
@@ -557,6 +785,7 @@ def run(request, base_dir=None):
         if spark is spark_veda:
             # The ID is chosen before the SSH handoff so even a lost acknowledgement can be reconciled.
             origin['id'] = 'veda_' + uuid.uuid4().hex
+            origin['memory_limit_gib'] = fields['memory_limit_gib']
         try:
             with state.open('x') as file:
                 json.dump({**origin, 'status': 'submitting'}, file)
@@ -568,14 +797,21 @@ def run(request, base_dir=None):
                 save_json(output / 'request.json', {**fields, **({'input_reference': str(frame)} if frame else {})})
                 if spark is spark_veda:
                     task_id = origin['id']
-                    if spark.submit(origin['host'], task_id, frame, fields).get('id') != task_id:
-                        raise VideoError('Spark Veda returned an unexpected job ID.')
+                    receipt = spark.submit(origin['host'], task_id, frame, fields)
+                    if receipt.get('id') != task_id or receipt.get('status') == 'missing':
+                        raise SparkError('spark_submit_unconfirmed')
+                    if receipt.get('status') == 'failed':
+                        # Lost acknowledgement, followed by a real worker
+                        # failure (e.g. OOM). Preserve that actual receipt.
+                        result = record_spark_status(task_id, output, spark, receipt)
+                        result.pop('task')
+                        return result
                 else:
                     task_id = spark.submit(origin['host'], frame, fields).get('id')
                     if not isinstance(task_id, str) or not re.fullmatch(r'video_gen_[a-fA-F0-9]{32}', task_id):
                         raise VideoError('Unconfirmed Spark task ID; check existing Spark jobs before resubmitting.')
                 save_json(state, {**origin, 'id': task_id, 'status': 'submitted'})
-                return {'task_id': task_id, 'status': 'submitted', 'output_dir': str(output)}
+                return {'task_id': task_id, 'status': 'submitted', 'output_dir': str(output), **veda_metrics(origin)}
             saved_config = dict(config)
             if 'first_frame_path' in config:
                 saved_config['first_frame_path'] = str((config_dir/config['first_frame_path']).resolve())
@@ -597,9 +833,26 @@ def run(request, base_dir=None):
                 save_json(output / 'reference_uploads.json', uploaded)
                 item['video_url']['url'] = media['download_url']
             task = request_json('POST', TASKS, key, payload)
-            task_id = task.get('id')
+            task_id = task.get('id') if isinstance(task, dict) else None
             if not isinstance(task_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', task_id):
                 raise VideoError('No valid task ID; check Ark task history before trying again.')
+        except ArkSubmissionRejected as error:
+            rejection = {'provider': 'ark', 'http_status': 400, 'code': error.code}
+            receipt = {'status': 'failed', 'submission_rejection': rejection, 'error': safe_message(error, key)}
+            save_json(state, receipt)
+            return {**receipt, 'output_dir': str(output)}
+        except SparkError as error:
+            # The dispatch layer alone can certify that no request was
+            # accepted. Unknown IDs must never be treated as a retry permit.
+            known = error.before_dispatch
+            record = {**origin, 'status': 'failed' if known else 'submission_not_confirmed',
+                      'error': error.code, 'error_code': error.code, 'not_accepted': known}
+            save_json(state, record)
+            if spark is not spark_veda:
+                raise
+            return {'task_id': origin['id'], 'output_dir': str(output), 'error': error.code,
+                    'status': 'failed' if known else 'running', **veda_metrics(record),
+                    **({} if known else {'phase': 'polling'})}
         except Exception as error:
             save_json(state, {**origin, 'status': 'submission_not_confirmed', 'error': safe_message(error, key)})
             raise
@@ -684,13 +937,21 @@ def generate_input(request, directory):
     return config, hashlib.sha256(identity).hexdigest()
 
 
+class VideoRecoveryError(VideoError):
+    """Stop following this receipt until a user has checked its local files."""
+
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
 def replay_clip(record, destination, task_id):
     if not destination.exists() and not destination.is_symlink():
         return None
     artifact = record.get('artifact', {})
     if (destination.is_symlink() or not destination.is_file() or artifact.get('task_id') != task_id
             or destination.stat().st_size != artifact.get('size_bytes') or digest_file(destination) != artifact.get('sha256')):
-        raise VideoError('Destination already exists or changed; cannot overwrite or replay it.')
+        raise VideoRecoveryError('video_file_conflict', 'Destination already exists or changed; cannot overwrite or replay it.')
     return {**artifact, 'status': 'succeeded', 'output_dir': str(destination.parent), 'path': str(destination)}
 
 
@@ -709,7 +970,7 @@ def generate_video(request, directory):
     config, fingerprint = (None, None) if 'task_id' in request else generate_input(request, directory)
     output = (directory / request['output_dir']).resolve()
     if 'task_id' in request and not output.is_dir():
-        raise VideoError('Resume requires the output_dir and task_id of the original task.')
+        raise VideoRecoveryError('video_receipt_invalid', 'Resume requires the output_dir and task_id of the original task.')
     output.mkdir(parents=True, exist_ok=True)
     journal, state, destination = output/'generate.json', output/'task.json', output/filename
     with (output/'.generate.lock').open('a+b') as lock:
@@ -717,7 +978,7 @@ def generate_video(request, directory):
         if 'task_id' in request:
             if (not isinstance(request['task_id'], str) or not request['task_id'] or not state.is_file()
                     or json.loads(state.read_text()).get('id') != request['task_id']):
-                raise VideoError('Resume requires the output_dir and task_id of the original task.')
+                raise VideoRecoveryError('video_receipt_invalid', 'Resume requires the output_dir and task_id of the original task.')
         if journal.exists():
             record = json.loads(journal.read_text())
             if record['filename'] != filename or fingerprint and record['fingerprint'] != fingerprint:
@@ -730,16 +991,24 @@ def generate_video(request, directory):
             if destination.exists() or destination.is_symlink():
                 raise VideoError('Destination already exists; choose another output path.')
             if config is not None:
-                run({'action': 'validate', 'config': config}, directory)
-                if not spark_provider(config.get('model')):
-                    credential()
+                try:
+                    run({'action': 'validate', 'config': config}, directory)
+                    if not spark_provider(config.get('model')):
+                        credential()
+                except (VideoError, OSError, ValueError) as error:
+                    raise VideoPreflightError(str(error)) from None
             record = {'filename': filename, 'fingerprint': fingerprint}
             save_json(journal, record)
+        immediate = None
         if not state.exists():
             if config is None:
                 raise VideoError('Cannot create a new video task from a resume request.')
             try:
-                run({'action': 'submit', 'config': config, 'output_dir': str(output)}, directory)
+                submitted = run({'action': 'submit', 'config': config, 'output_dir': str(output)}, directory)
+                if submitted.get('submission_rejection'):
+                    return submitted
+                if submitted.get('status') in ('running', 'failed'):
+                    immediate = submitted
             except (VideoError, OSError):
                 # Spark assigns the job ID before dispatch. Reconcile a lost SSH reply;
                 # Ark POST without a returned ID remains unconfirmed and cannot be replayed.
@@ -747,10 +1016,12 @@ def generate_video(request, directory):
                     raise
         task_id = resolve_task(request, output)
         if record.get('task_id') and record['task_id'] != task_id:
-            raise VideoError('Task record no longer matches the original generation.')
+            raise VideoRecoveryError('video_receipt_invalid', 'Task record no longer matches the original generation.')
         if 'task_id' not in record:
             record['task_id'] = task_id
             save_json(journal, record)
+        if immediate is not None:
+            return immediate
         replayed = replay_clip(record, destination, task_id)
         if replayed:
             return replayed
@@ -761,11 +1032,13 @@ def generate_video(request, directory):
     try:
         result = run(query, directory)
     except (RetryableVideoError, OSError) as error:
-        return {**args, 'status': 'running', 'phase': 'polling', 'error': safe_message(error)}
+        return {**args, 'status': 'running', 'phase': 'polling', 'error': safe_message(error),
+                **({'error_code': error.code} if isinstance(error, SparkError) else {})}
     status = result['status']
     if status != 'succeeded':
         detail = result.get('error') or result['task'].get('error')
-        return {**args, 'status': status, **({'timed_out': True} if result.get('timed_out') else {}),
+        return {**args, 'status': status, **veda_metrics(result['task']),
+                **({'timed_out': True} if result.get('timed_out') else {}),
                 **({'error': safe_message(detail)} if detail else {})}
     with (output/'.generate.lock').open('a+b') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -779,14 +1052,18 @@ def generate_video(request, directory):
             try:
                 fetch_clip(result, clip, spark)
             except (RetryableVideoError, OSError) as error:
-                return {**args, 'status': 'running', 'phase': 'downloading', 'error': safe_message(error)}
-            metadata = result.get('metadata') or probe_video(clip)
+                return {**args, 'status': 'running', 'phase': 'downloading', 'error': safe_message(error),
+                        **({'error_code': error.code} if isinstance(error, SparkError) else {})}
+            try:
+                metadata = result.get('metadata') or probe_video(clip)
+            except (VideoError, ValueError, KeyError) as error:
+                raise VideoRecoveryError('video_clip_unreadable', str(error)) from error
             if spark:
                 # Native H3 emits extra tail frames. The public artifact has the
                 # requested playback duration; video_download still returns the raw clip.
                 seconds = json.loads((output/'config.json').read_text()).get('duration', 4)
                 if metadata['duration'] < seconds - 0.001:
-                    raise VideoError('Spark output is shorter than the requested duration.')
+                    raise VideoRecoveryError('video_clip_too_short', 'Spark output is shorter than the requested duration.')
                 if metadata['duration'] > seconds + 0.001:
                     trimmed = Path(tmp)/'delivery.mp4'
                     command = [binary('ffmpeg'), '-nostdin', '-v', 'error', '-i', str(clip),
@@ -794,13 +1071,13 @@ def generate_video(request, directory):
                                '-c:a', 'aac', '-movflags', '+faststart', str(trimmed)]
                     encoded = subprocess.run(command, capture_output=True, text=True)
                     if encoded.returncode:
-                        raise VideoError('FFmpeg could not trim the Spark clip: ' + encoded.stderr[:500])
+                        raise VideoRecoveryError('video_clip_trim_failed', 'FFmpeg could not trim the Spark clip: ' + encoded.stderr[:500])
                     clip = trimmed
                     metadata = probe_video(clip)
                     if abs(metadata['duration'] - seconds) > 0.001:
-                        raise VideoError('Trimmed Spark output differs from the requested duration.')
+                        raise VideoRecoveryError('video_clip_trim_failed', 'Trimmed Spark output differs from the requested duration.')
             artifact = {'task_id': task_id, 'metadata': metadata, 'sha256': digest_file(clip),
-                        'size_bytes': clip.stat().st_size}
+                        'size_bytes': clip.stat().st_size, **veda_metrics(result['task'])}
             # Save proof before publishing. A crash on either side of link() can be
             # recovered without trusting some other pre-existing MP4.
             save_json(journal, {**record, 'artifact': artifact})
@@ -836,7 +1113,16 @@ def main():
         print(safe_message_json({'ok': True, 'result': result}, os.environ.get('ARK_API_KEY', '')))
         return 0
     except (VideoError, OSError, ValueError, KeyError, TypeError) as error:
-        print(json.dumps({'ok': False, 'error': safe_message(error, os.environ.get('ARK_API_KEY', ''))}, ensure_ascii=False))
+        result = {'ok': False, 'error': safe_message(error, os.environ.get('ARK_API_KEY', ''))}
+        if isinstance(error, VideoPreflightError):
+            result['before_submit'] = True
+        elif isinstance(error, VideoRecoveryError):
+            result['resume_code'] = error.code
+        elif isinstance(error, SparkError):
+            result['error_code'] = error.code
+            if error.before_dispatch and request.get('action') in ('submit', 'generate') and 'task_id' not in request:
+                result['before_submit'] = True
+        print(json.dumps(result, ensure_ascii=False))
         return 1
 
 

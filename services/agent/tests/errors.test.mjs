@@ -10,6 +10,10 @@ test('routing gives an actionable cause; diagnostic details are kept out of the 
     [{code:'api_error',status:403},/访问权限/],
     [{code:'api_error',status:429},/请求受限/],
     [{code:'model_service_unavailable',status:503},/服务暂时不可用/],
+    [{code:'invalid_replay'},/工具或对话记录/],
+    [{code:'unsupported_model_output'},/模型返回的内容/],
+    [{code:'context_length_exceeded',status:400},/上下文长度/],
+    [{code:'refresh_not_ready'},/暂时无法续期/],
     [{code:'routing_timeout'},/超时/],
     [{code:'invalid_route_response'},/话题识别结果无法使用/],
   ];

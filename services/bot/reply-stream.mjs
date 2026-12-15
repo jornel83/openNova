@@ -11,8 +11,10 @@ export function createReplyStream({events,enabled=true,now=Date.now,delayMs=40}=
     state.draft.status='abandoned';state.draft.reason=reason;emit(state);};
   return {
     enabled,
-    begin(id){
-      if(closed)return;const state={id,revision:0,timings:{submittedAt:now()}};states.set(id,state);latest=id;
+    begin(id,priorRevision=0){
+      if(closed)return;
+      const revision=Math.max(states.get(id)?.revision??0,priorRevision);
+      const state={id,revision,timings:{submittedAt:now()}};states.set(id,state);latest=id;
       while(states.size>32){const key=states.keys().next().value;clearTimeout(states.get(key).timer);states.delete(key);}
     },
     observe(frame,active){
@@ -20,18 +22,35 @@ export function createReplyStream({events,enabled=true,now=Date.now,delayMs=40}=
         frame.purpose==='compaction'||frame.sessionId!==active.sessionId)return;
       const state=states.get(active.id);if(!state||state.finished)return;
       if(frame.type==='start'){
-        if(state.attemptId!==frame.attemptId)state.outputChars=0;
+        if(state.attemptId!==frame.attemptId){
+          state.progress={outputChars:0,progressChars:0};
+          delete state.timings.lastModelAttempt;
+        }
         if(state.draft&&state.attemptId!==frame.attemptId)abandon(state,'attempt_replaced');
         state.attemptId=frame.attemptId;state.timings.modelRequestedAt??=frame.at;
       }
       if(frame.attemptId!==state.attemptId)return;
-      if(frame.type==='model-text'){
-        state.timings.firstModelTextAt??=frame.at;
-        if(Number.isSafeInteger(frame.outputChars)&&frame.outputChars>state.outputChars){
-          state.outputChars=frame.outputChars;active.deadline?.progress();
+      if(frame.type==='request-dispatched')state.timings.lastModelAttempt={startedAt:frame.at,phase:'first_response'};
+      const attempt=state.timings.lastModelAttempt;
+      if(attempt){
+        if(frame.type==='response-headers')attempt.headersAt=frame.at;
+        if(frame.type==='model-completed')attempt.phase='complete';
+        if(frame.type==='request-ended')attempt.endedAt=frame.at;
+      }
+      if(frame.type==='model-text')state.timings.firstModelTextAt??=frame.at;
+      if(state.progress&&(frame.type==='model-text'||frame.type==='model-progress')){
+        const key=frame.type==='model-text'?'outputChars':'progressChars';
+        if(Number.isSafeInteger(frame[key])&&frame[key]>state.progress[key]){
+          state.progress[key]=frame[key];active.deadline?.progress();
+          if(attempt){
+            attempt.phase='stream';
+            attempt.firstProgressAt??=frame.at;
+            attempt.lastProgressAt=frame.at;
+          }
         }
       }
       if(frame.type==='model-completed')state.timings.modelCompletedAt=frame.at;
+      if(['model-completed','abandoned','settled'].includes(frame.type))delete state.progress;
       if(!enabled)return;
       if(frame.type==='answer-start'){
         state.draft={requestId:state.id,attemptId:frame.attemptId,revision:state.revision,status:'streaming',text:'',speechText:'',speechEligible:true};

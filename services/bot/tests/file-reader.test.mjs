@@ -338,3 +338,23 @@ test('cancelling while a recovery slice is prepared discards late bytes without 
   assert.equal(result.status,'cancelled');assert.equal(result.error,'cancelled');assert.equal(state.requests.length,1);
   assert.equal(state.context.capture().kind,'none');assert.equal(state.ops.list('file').length,0);assert.deepEqual(readFileSync(state.path),state.original);
 });
+
+test('an endpoint rejection retains safe status metadata without provider error text',async t=>{
+  const f=fixture(t,{readNative:async()=>{throw Object.assign(Error('secret upstream body'),{code:'model_endpoint_rejected',status:401});}});
+  f.save('fixture.pdf');
+  const result=await f.reader.read({path:'fixture.pdf',question:'核对内容'});
+  assert.equal(result.status,'failed');assert.equal(result.error,'model_endpoint_rejected');
+  assert.equal(result.diagnostic.status,401);assert.ok(!JSON.stringify(result).includes('secret upstream body'));
+});
+
+test('a slow configured model can recover a PDF read with the existing smaller-page retry',async t=>{
+  for(const reason of ['model_first_response_timeout','model_stream_idle_timeout']){
+    const state=pdfReadFixture(t,{model:(input,number)=>{
+      if(number===1){input.onTiming({stage:'model'});throw Error(reason);}
+      return {status:'read',content:'页段已核对',limitation:null};
+    }});
+    const record=await state.reader.read({path:state.path,question:'核对内容'});
+    assert.equal(record.status,'completed');assert.equal(record.readStatus,'partial');
+    assert.equal(record.recovery.reason,reason);assert.equal(state.requests.length,2);
+  }
+});

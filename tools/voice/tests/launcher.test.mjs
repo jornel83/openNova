@@ -59,7 +59,7 @@ async function fixture(t) {
         }
       }
       const data=tts?{paths:{'/v1/audio/speech':{post:{}}}}:
-        {ready:true,runtimeId:'fixture-boot',workspace:process.env.FIXTURE_WORKSPACE,model:'opennova-chatgpt/gpt-6.1-sol'};
+        {ready:true,runtimeId:'fixture-boot',workspace:process.env.FIXTURE_WORKSPACE,model:'opennova-chatgpt/gpt-6.2-sol'};
       res.end(JSON.stringify(data));
     });
     server.listen(Number(tts?process.env.FIXTURE_TTS_PORT:process.env.OPENNOVA_BOT_PORT),'127.0.0.1');

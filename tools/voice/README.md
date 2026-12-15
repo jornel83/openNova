@@ -76,7 +76,7 @@ Air 启动日志位于 `output/voice/launcher/` 下的 `bot.log`、`studio.log`�
 
 以下为旧模式和手动启动说明，`--web` 是旧语音模式的联网搜索开关，不是网页入口，也不与 `--bot` 同时使用。
 
-运行链路：**Air 原生音频 / Silero VAD → 豆包流式 ASR 2.0 → DeepSeek Harness / GPT-6.1 Sol → Studio Vivian → Air 1.5 倍保调播放**。
+运行链路：**Air 原生音频 / Silero VAD → 豆包流式 ASR 2.0 → DeepSeek Harness / GPT-6.2 Sol High → Studio Vivian → Air 1.5 倍保调播放**。
 
 2026-10-12 新增 `--continuous` 持续交流模式：持续拾音、增量文本分段合成、候选插话暂停、确认插话后取消旧生成和播报，以及静音、停止和重新开始。原来的轮流说话模式继续保留。2026-10-13 新增可选 `--web` 只读搜索和网页读取；视觉、文件和命令执行仍关闭。
 

@@ -72,6 +72,17 @@ test('chat task links open the selected task in the same workbench window',async
  assert.equal(f.tabs.get(first.workTabId).url,f.base+'/workbench#/tasks/all/task-2');
  assert.equal(f.tabs.get(f.page.tabId).url,f.page.url);
 });
+test('delivery notifications open an exact version in the existing workbench',async()=>{
+ const f=await fixture(),args={workbench:true,activate:true,chatUrl:f.base+'/'};
+ const first=await f.windows.ensureWindows(args);
+ const target={projectId:'project-a',deliveryId:'delivery-v1'};
+ const second=await f.windows.ensureWindows({...args,...target});
+ assert.equal(second.workTabId,first.workTabId);
+ assert.equal(second.deliveryId,target.deliveryId);
+ assert.equal(f.tabs.get(first.workTabId).url,f.base+'/workbench#/work/project/project-a/delivery/delivery-v1');
+ await assert.rejects(f.windows.ensureWindows({...args,...target,projectId:'../bad'}),/invalid_delivery_destination/);
+ assert.equal(f.tabs.get(f.page.tabId).url,f.page.url);
+});
 test('closing one work tab retains remaining tab and reuses same work window',async()=>{
  const f=await fixture();f.tabs.set(99,{id:99,windowId:f.pair.workWindowId,url:'https://example.com/other',title:'Other',active:false});
  const r=await f.execute();assert.equal(r.page.tabId,99);assert.equal(f.tabs.size,2);

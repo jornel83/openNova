@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -11,6 +12,7 @@ import time
 IMAGE = 'sha256:21e9f227ef218a667d34689c508b97fc39cfc191f8461eb1dd0ec74b0a5d84e6'
 STATE = Path('state.json')
 CLIP = Path('output/clip_00001_.mp4')
+CONTAINER_ID = Path('container.id')
 
 
 def write_state(job, status, **extra):
@@ -54,9 +56,14 @@ def status(job):
 def docker_command(job):
     home, work = Path.home(), Path.cwd()
     uid, gid = os.getuid(), os.getgid()
-    command = ['docker', 'run', '--name', 'nova-' + job['id'], '--rm', '--init', '--gpus', 'all',
+    limit = job.get('memory_limit_gib', 64)
+    if type(limit) is not int or not 48 <= limit <= 80:
+        raise ValueError('Invalid Veda memory limit.')
+    # Equal memory and combined memory+swap limits keep swap disabled.
+    command = ['docker', 'run', '--name', 'nova-' + job['id'], '--cidfile', str(CONTAINER_ID),
+               '--rm', '--init', '--gpus', 'all',
                '--network', 'none', '--user', f'{uid}:{gid}', '--cap-drop', 'ALL',
-               '--security-opt', 'no-new-privileges', '--read-only', '--memory', '48g', '--memory-swap', '48g',
+               '--security-opt', 'no-new-privileges', '--read-only', '--memory', f'{limit}g', '--memory-swap', f'{limit}g',
                '--cpus', '8', '--pids-limit', '4096', '--shm-size', '1g',
                '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=268435456,mode=1777',
                '--tmpfs', f'/run/veda-jit:rw,exec,nosuid,nodev,size=2g,mode=700,uid={uid},gid={gid}']
@@ -80,6 +87,75 @@ def docker_command(job):
     return command + ['--entrypoint', 'python3', IMAGE, '/run/job/worker.py', 'generate']
 
 
+def sample_memory(metrics):
+    # Capture the cgroup high-water mark while --rm still leaves it observable.
+    # Neither missing cgroup v2 counters nor their removal can fail generation.
+    try:
+        if 'container_id' not in metrics:
+            cid = CONTAINER_ID.read_text().strip()
+            if not re.fullmatch('[a-f0-9]{64}', cid):
+                return
+            metrics['container_id'] = cid
+        cid = metrics['container_id']
+        scope = Path('/sys/fs/cgroup/system.slice') / f'docker-{cid}.scope'
+        peak = int((scope / 'memory.peak').read_text())
+        if peak > 0:
+            metrics['memory_peak_bytes'] = max(peak, metrics.get('memory_peak_bytes', 0))
+        for line in (scope / 'memory.events').read_text().splitlines():
+            event, _, value = line.partition(' ')
+            if event == 'oom_kill' and int(value) > 0:
+                metrics['oom_source'] = 'cgroup_memory_events'
+    except (OSError, ValueError):
+        pass
+
+
+def docker_oom(job, metrics, started):
+    # Usually --rm deletes the cgroup before our last sample. Docker retains
+    # recent events even for removed containers. An external kill also exits 137.
+    name = 'nova-' + job['id']
+    try:
+        events = subprocess.check_output(
+            ['docker', 'events', '--since', str(started), '--until', str(time.time()),
+             '--filter', 'type=container', '--filter', 'container=' + name, '--filter', 'event=oom',
+             '--format', '{{.Action}} {{.Actor.ID}} {{index .Actor.Attributes "name"}}'],
+            text=True, timeout=8, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return False
+    for line in events.splitlines():
+        action, _, rest = line.partition(' ')
+        cid, _, actual = rest.partition(' ')
+        if (action == 'oom' and re.fullmatch('[a-f0-9]{64}', cid) and actual == name
+                and metrics.get('container_id', cid) == cid):
+            metrics.update(container_id=cid, oom_source='docker_events')
+            return True
+    return False
+
+
+def run_container(job, gpu, log):
+    started = int(time.time())
+    metrics = {}
+    with subprocess.Popen(docker_command(job), stdout=log, stderr=subprocess.STDOUT,
+                          pass_fds=(gpu.fileno(),)) as process:
+        while True:
+            try:
+                metrics['exit_code'] = process.wait(timeout=1)
+                break
+            except subprocess.TimeoutExpired:
+                sample_memory(metrics)
+    if metrics['exit_code'] == 137:
+        if metrics.get('oom_source') or docker_oom(job, metrics, started):
+            limit = job.get('memory_limit_gib', 64)
+            metrics.update(error_code='spark_veda_oom', oom_killed=True,
+                           error=f'Spark Veda 内存不足（上限 {limit} GiB），系统已终止本次生成（退出码 137）。')
+        else:
+            metrics.update(error_code='spark_veda_killed',
+                           error='Spark Veda 进程被终止（退出码 137），未查到内存不足的证据。')
+    elif metrics['exit_code']:
+        detail = Path('generation.log').read_bytes()[-1200:].decode(errors='replace')
+        metrics.update(error=f"Spark Veda exited {metrics['exit_code']}: {detail}")
+    return metrics
+
+
 def run(job):
     try:
         # Share the scheduler lock used by the deployed Spark P2/Veda experiments.
@@ -89,16 +165,14 @@ def run(job):
                 raise RuntimeError('The Spark GPU is occupied by another application.')
             write_state(job, 'in_progress')
             with open('generation.log', 'xb') as log:
-                process = subprocess.run(docker_command(job), stdout=log, stderr=subprocess.STDOUT,
-                                         pass_fds=(gpu.fileno(),))
-            if process.returncode:
-                # The last lines contain ComfyUI's exception or Docker's startup error.
-                detail = Path('generation.log').read_bytes()[-1200:].decode(errors='replace')
-                raise RuntimeError(f'Spark Veda exited {process.returncode}: {detail}')
+                metrics = run_container(job, gpu, log)
+            if metrics['exit_code']:
+                write_state(job, 'failed', **metrics)
+                return
         receipt = json.loads(Path('output/receipt.json').read_text())
         if receipt.get('first_frame_sha256') != job.get('first_frame_sha256') or not CLIP.stat().st_size:
             raise RuntimeError('Veda output does not match the job.')
-        write_state(job, 'completed', **receipt, sha256=hashlib.sha256(CLIP.read_bytes()).hexdigest())
+        write_state(job, 'completed', **receipt, **metrics, sha256=hashlib.sha256(CLIP.read_bytes()).hexdigest())
     except Exception as error:
         write_state(job, 'failed', error=str(error)[-1500:])
 

@@ -1,4 +1,5 @@
 import {errorEvent,diagnosticText} from '../../agent/errors.mjs';
+import {MODEL_RETRY_POLICY} from '../../agent/model-retry.mjs';
 import {existsSync} from 'node:fs';
 
 // Keep only allowlisted diagnostics. Provider messages, bodies and credentials
@@ -12,7 +13,10 @@ export function taskFailure(error,{phase='model',steps=[],management=false}={}){
 }
 export function recoverableModelFailure(value){
   const d=value?.diagnostic??value;
-  return ['network_error','connection_error','stream_interrupted','incomplete_model_response','incomplete_agent_turn','model_service_unavailable'].includes(d?.code??value?.error)||d?.code==='api_error'&&(d.status===429||d.status>=500);
+  const code=d?.code??value?.error;
+  return MODEL_RETRY_POLICY.retryableCodes.includes(code)||
+    ['network_error','connection_error','stream_interrupted','incomplete_model_response','incomplete_agent_turn'].includes(code)||
+    code==='api_error'&&(d.status===429||d.status>=500);
 }
 export function canSummarizeFailure(task,job,report){
   return task.kind==='agent'&&!task.managementReview&&task.status==='failed'&&job.cleanupConfirmed===true&&recoverableModelFailure(job.agentResult)&&

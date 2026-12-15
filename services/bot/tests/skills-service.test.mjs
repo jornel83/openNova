@@ -25,6 +25,7 @@ test('an existing install discovers image-production once without changing emplo
   cpSync(join(ROOT,'skills/image-production'),join(f.root,'skills/image-production'),{recursive:true});
   cpSync(join(ROOT,'tools/image'),join(f.root,'tools/image'),{recursive:true});
   cpSync(join(ROOT,'tools/__init__.py'),join(f.root,'tools/__init__.py'));
+  cpSync(join(ROOT,'tools/spark_transport.py'),join(f.root,'tools/spark_transport.py'));
   if(f.service.store.row('head:image-production'))assert.fail('fixture should simulate an earlier install');
   await f.restart();
   assert.deepEqual(f.service.store.assignment('chief').names,['image-production','sample']);

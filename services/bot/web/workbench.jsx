@@ -2,7 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { projectScenes } from '../projects/scenes.mjs';
 import { Icon } from './icons.jsx';
+import { WorkbenchSettings } from './workbench-settings.jsx';
+import { OpenSettingsContext } from './ark-credential-notice.jsx';
 import { menus, staffViews, taskViews, workbenchRoute } from './workbench-navigation.mjs';
+import { useDeliveryInbox } from './delivery-inbox.mjs';
 import { api, useWorkbenchRead } from './workbench-data.mjs';
 import { errorText } from './api.mjs';
 import { NewProject, ProjectHome, ProjectNav, ProjectPage, ReadState } from './workbench-projects.jsx';
@@ -47,7 +50,7 @@ function StaffArea({ onTask }) {
   );
 }
 
-function TasksArea({ route, snapshot }) {
+function TasksArea({ route, snapshot, onRequestShotChange }) {
   const data = snapshot.value;
   const select = (id) => { location.hash = '#/tasks/' + route.view + (id ? '/' + id : ''); };
   return (
@@ -63,6 +66,7 @@ function TasksArea({ route, snapshot }) {
           team={data.team}
           selectedId={route.id}
           onSelect={select}
+          onRequestShotChange={onRequestShotChange}
           online={!snapshot.error}
           busy={data.busy}
           workbenchSection={route.view}
@@ -168,9 +172,12 @@ function Workbench() {
   const [drawer, setDrawer] = useState(false);
   const [collapsed, setCollapsed] = useState(() => preference('collapsed', false) === true);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState(null);
   const [draftScene, setDraftScene] = useState('general');
   const [drafts, setDrafts] = useState({ general: '', film: '', social: '' });
-  const [showInfoProjectId, setShowInfoProjectId] = useState(null);
+  const projectDrafts = useRef(new Map());
+  const [shotFeedback, setShotFeedback] = useState(null);
+  const [projectPanel, setProjectPanel] = useState(null);
   const [toast, setToast] = useState('');
   const [pins, setPins] = useState(() => {
     const ids = preference('pins', []);
@@ -183,8 +190,18 @@ function Workbench() {
   const snapshot = useWorkbenchRead(route.menu === 'tasks' ? 'snapshot' : 'projects', route.menu === 'tasks' ? { limit: 20 } : {});
   const catalog = route.menu === 'tasks' ? { ...snapshot, value: snapshot.value?.projects } : snapshot;
   const projects = (catalog.value?.projects || []).filter((p) => p.status === 'active');
+  const unreadDeliveries = useDeliveryInbox(route.menu === 'work' && route.view === 'project' ? route.id : null);
   const activeProject = projects.find((p) => p.id === route.id);
   const sidebar = compact ? drawer : !collapsed;
+  const feedback = route.menu==='work' && route.view==='project' && route.id===shotFeedback?.projectId ? shotFeedback : null;
+
+  function openShotFeedback(shot) {
+    const current = workbenchRoute(window.location.hash);
+    const inProject = current.menu === 'work' && current.view === 'project' && current.id === shot.projectId;
+    if (!inProject && (current.menu !== 'tasks' || current.id !== shot.taskId)) throw Error('project_state_changed');
+    setShotFeedback(shot);
+    if (!inProject) location.hash = '#/work/project/' + encodeURIComponent(shot.projectId);
+  }
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -226,7 +243,12 @@ function Workbench() {
       setDrawer(false);
     };
     const onKey = (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+        e.preventDefault();
+        setSearchOpen(false);
+        setDrawer(false);
+        setSettingsSection(current => current ?? 'models');
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && !document.querySelector('dialog[open]')) {
         e.preventDefault();
         setSearchOpen((v) => !v);
       } else if (e.key === 'Escape') {
@@ -336,6 +358,7 @@ function Workbench() {
   const connected = !snapshot.error;
 
   return (
+    <OpenSettingsContext.Provider value={setSettingsSection}>
     <div className="wb-shell" data-sidebar={sidebar ? 'open' : 'closed'}>
       <div className="wb-scrim" onClick={() => setDrawer(false)} />
 
@@ -355,6 +378,13 @@ function Workbench() {
           </a>
         ))}
         <div className="wb-rail-footer">
+          <button type="button" className="wb-rail-item" title="设置 (⌘ / Ctrl + ,)" aria-haspopup="dialog" onClick={() => {
+            setDrawer(false);
+            setSettingsSection('models');
+          }}>
+            <Icon name="settings" width="19" height="19" />
+            <span>设置</span>
+          </button>
           <div className="wb-avatar-chip" title="OpenNova Studio">N</div>
         </div>
       </aside>
@@ -398,15 +428,19 @@ function Workbench() {
             <ProjectNav
               route={route}
               projects={projects}
+              unreadDeliveries={unreadDeliveries}
               pins={pins}
               onTogglePin={togglePin}
               onArchive={(p) => void archiveProject(p)}
               onInspectInfo={(id) => {
-                setShowInfoProjectId(id);
+                setProjectPanel({id, view:'info'});
+                setDrawer(false);
                 location.hash = '#/work/project/' + id;
               }}
-              onOpenTasks={() => {
-                location.hash = '#/tasks/all';
+              onOpenTasks={(id) => {
+                setProjectPanel({id, view:'tasks'});
+                setDrawer(false);
+                location.hash = '#/work/project/' + id;
               }}
             />
           )}
@@ -525,10 +559,16 @@ function Workbench() {
                 )}
                 {route.view === 'project' && (
                   <ProjectPage
-                    key={route.id}
+                    key={JSON.stringify([route.id, feedback?.taskId, feedback?.shotId, feedback?.sha256])}
                     id={route.id}
-                    showInfo={showInfoProjectId === route.id}
-                    onCloseInfo={() => setShowInfoProjectId(null)}
+                    catalogProject={activeProject}
+                    deliveryId={route.deliveryId}
+                    projectDrafts={projectDrafts.current}
+                    feedback={feedback}
+                    onRequestShotChange={openShotFeedback}
+                    onEndFeedback={() => setShotFeedback(current => current === feedback ? null : current)}
+                    showInfo={projectPanel?.id === route.id && projectPanel.view}
+                    onCloseInfo={() => setProjectPanel(null)}
                     catalogState={catalog.value?.state}
                     onChange={catalog.reload}
                     onTask={onTask}
@@ -538,7 +578,7 @@ function Workbench() {
             )}
 
             {route.menu === 'staff' && <StaffArea onTask={onTask} />}
-            {route.menu === 'tasks' && <TasksArea route={route} snapshot={snapshot} />}
+            {route.menu === 'tasks' && <TasksArea route={route} snapshot={snapshot} onRequestShotChange={openShotFeedback} />}
           </div>
 
           {toast && <div className="wb-toast" role="status" aria-live="polite">{toast}</div>}
@@ -553,7 +593,9 @@ function Workbench() {
         onOpenStaff={() => { location.hash = '#/staff/roster'; }}
         onOpenTasks={() => { location.hash = '#/tasks/all'; }}
       />
+      {settingsSection && <WorkbenchSettings initialSection={settingsSection} theme={theme} onThemeChange={setTheme} onClose={() => setSettingsSection(null)} />}
     </div>
+    </OpenSettingsContext.Provider>
   );
 }
 

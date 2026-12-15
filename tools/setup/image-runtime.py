@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Provision a separate Pillow environment keyed by the exact dependency lock."""
+"""Provision a separate image-processing environment keyed by the exact dependency lock."""
 import argparse
 import hashlib
 import os
@@ -19,14 +19,21 @@ def install(lock, runtime_root):
         raise ValueError('image runtime requires Python 3.11')
     raw = lock.read_bytes()
     lines = [line.strip() for line in raw.decode().splitlines() if line.strip() and not line.strip().startswith('#')]
-    requirement = re.fullmatch(r'(?i:pillow)==(\d+\.\d+\.\d+)', lines[0]) if len(lines) == 1 else None
-    if not requirement:
+    packages = {}
+    for line in lines:
+        match = re.fullmatch(r'(pillow|numpy)==(\d+\.\d+\.\d+)', line, flags=re.IGNORECASE)
+        if not match or match[1].lower() in packages:
+            raise ValueError('invalid image dependency lock')
+        packages[match[1].lower()] = match[2]
+    if 'pillow' not in packages:
         raise ValueError('invalid image dependency lock')
     runtime_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = runtime_root / ('py311-' + hashlib.sha256(raw).hexdigest())
     python = path / 'bin/python'
-    check = ['-I', '-B', '-c', 'import sys, PIL; from PIL import Image; '
-             'sys.exit(sys.version_info[:2] != (3, 11) or PIL.__version__ != sys.argv[1])', requirement[1]]
+    imports = 'from PIL import Image; ' + ('import numpy; ' if 'numpy' in packages else '')
+    check = ['-I', '-B', '-c', imports + 'import sys; from importlib.metadata import version; '
+             'sys.exit(sys.version_info[:2] != (3, 11) or not all(version(k) == v for k, v in '
+             ' (arg.split("==") for arg in sys.argv[1:])))', *lines]
     if path.exists() or path.is_symlink():
         if path.is_symlink() or not python.is_file() or subprocess.run([python, *check], check=False).returncode:
             raise ValueError('installed image runtime is incompatible; preserve it and restore a matching environment')
@@ -43,7 +50,7 @@ def install(lock, runtime_root):
         subprocess.run([uv, '--no-config', 'venv', '--python', base_python, stage], check=True)
         candidate = stage / 'bin/python'
         subprocess.run([uv, '--no-config', 'pip', 'install', '--python', candidate,
-                        '--no-deps', '--only-binary', ':all:', 'Pillow==' + requirement[1]], check=True)
+                        '--no-deps', '--only-binary', ':all:', *lines], check=True)
         subprocess.run([candidate, *check], check=True)
         try:
             os.rename(stage, path)
@@ -59,11 +66,14 @@ def install(lock, runtime_root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--lock', type=Path, default=ROOT / 'tools/image/requirements.lock.txt',
+    parser.add_argument('--lock', type=Path,
                         help='restore a saved skill version using its archived lock')
     options = parser.parse_args()
     try:
-        print(install(options.lock, ROOT / 'output/image/runtime'))
+        locks = [options.lock] if options.lock else [ROOT / 'tools/image/requirements.lock.txt',
+            ROOT / 'skills/aesthetic-video-workflow/requirements.lock.txt']
+        for lock in locks:
+            print(install(lock, ROOT / 'output/image/runtime'))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'OpenNova image runtime setup failed: {error}\n')
 

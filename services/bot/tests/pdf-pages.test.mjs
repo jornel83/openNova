@@ -92,3 +92,25 @@ test('cancellation and deadline remove the private directory and terminate the h
   await assert.rejects(preparePdfPages({bytes:mixedPdf(),timeoutMs:1}),/pdf_pages_timeout/);
   assert.deepEqual(readdirSync(root),[]);
 });
+
+test('document model input retains page order, text and rendered scans, and supports text-only readers', {skip:!mac,timeout:120000},async()=>{
+  const {prepareModelDocument}=await import('../desktop/model-document.mjs');
+  const bytes=mixedPdf();
+  const visual=await prepareModelDocument({bytes,mime:'application/pdf',vision:true});
+  assert.equal(visual.parts.filter(p=>p.type==='image').length,4,JSON.stringify(visual.limitation));
+  assert.match(visual.parts[0].text,/第 1 页\nFIRST-EXCLUDED/);
+  assert.match(visual.parts[2].text,/第 2 页/);
+  assert.equal(visual.parts[3].bytes[0],0xff);
+  const imageText=await prepareModelDocument({bytes:visual.parts[1].bytes,mime:'image/jpeg',vision:false});
+  assert.match(imageText.parts[0]?.text??'',/FIRST.?EXCLUDED/i,JSON.stringify(imageText));
+  assert.match(imageText.limitation,/OCR/);
+  const noText=await prepareModelDocument({bytes:visual.parts[3].bytes,mime:'image/jpeg',vision:false});
+  assert.equal(noText.parts.length,0);assert.match(noText.limitation,/视觉模型/);
+  const textOnly=await prepareModelDocument({bytes,mime:'application/pdf',vision:false});
+  assert.equal(textOnly.parts.some(p=>p.type==='image'),false);
+  assert.match(textOnly.parts.map(p=>p.text).join('\n'),/第 3 页\nTHIRD-INCLUDED/);
+  assert.match(textOnly.limitation,/OCR/);
+  const controller=new AbortController();
+  const cancelled=prepareModelDocument({bytes,mime:'application/pdf',vision:true,signal:controller.signal});
+  controller.abort();await assert.rejects(cancelled,{name:'AbortError'});
+});

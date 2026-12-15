@@ -340,6 +340,8 @@ def assemble(candidate=False):
         'opennova-audio': ['tools/voice/native/PlaybackQueue.swift', 'tools/voice/native/AudioDevices.swift', 'tools/voice/native/AudioBridge.swift'],
         'opennova-active-document': ['tools/desktop/active-document.swift'],
         'opennova-pdf-pages': ['tools/documents/read_pdf_pages.swift'],
+        'opennova-portrait-geometry': ['skills/aesthetic-video-workflow/scripts/portrait_geometry.swift'],
+        'opennova-model-document': ['tools/documents/model_document.swift'],
         'opennova-pdf-evidence': ['tools/documents/pdf_evidence.swift'],
         'opennova-generate-pdf': ['tools/documents/generate_pdf.swift'],
     }
@@ -357,7 +359,7 @@ def assemble(candidate=False):
          ROOT / 'packaging/macos/Launcher.swift', ROOT / 'packaging/macos/ProductWindows.swift', '-o', executable])
     info = plistlib.loads((ROOT / 'packaging/macos/Info.plist').read_bytes())
     if candidate:
-        info.update(CFBundleIdentifier='local.opennova.workbench-candidate', OpenNovaNativeWindows=True,
+        info.update(CFBundleIdentifier='local.opennova.workbench-candidate', CFBundleVersion='31', OpenNovaNativeWindows=True,
                     NSAppTransportSecurity={'NSAllowsLocalNetworking': True})
     (APP / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
     run(['/usr/bin/swift', ROOT / 'packaging/macos/make-icon.swift', RESOURCES / 'OpenNova.icns'])

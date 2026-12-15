@@ -22,7 +22,16 @@ pnpm run test:bot
 
 请使用 **`pnpm run setup`**：`pnpm setup` 是 pnpm 自身的命令。`setup` 安装根工程、三个引擎和桌面桥接各自锁定的依赖；`build` 构建 Harness、Bot、SIWC 和 OpenNova 网页。`doctor` 只检查本地源码与构建，不登录、不访问模型、不打开麦克风。上述测试使用本地模拟模型和临时数据目录。
 
-当前产品模型适配使用 OpenNova 独立的 Sign in with ChatGPT。SDK 已随默认构建生成；在 macOS 上准备 Keychain helper，再由本人授权：
+启动后打开[本地工作台](http://127.0.0.1:18560/workbench)，点击左侧底部的 **设置 → 模型**（快捷键 `⌘,`）。在「添加模型提供商」中连接账号或填写密钥，保存后可以将该提供商设为默认。工作台的项目对话直接在所选项目中执行，切换项目时从侧栏打开目标项目。伴随窗和语音对话使用所选模型识别话题归属。
+
+- **ChatGPT Auth** 复用 OpenNova 已有的 ChatGPT 授权。首次使用可在设置中打开官方授权页并登录；模型 ID 需在该账号可用范围内。
+- **Google AI Pro（Antigravity）** 使用个人订阅的 Antigravity 额度。安装官方 `agy` 命令行工具，用订阅账号登录，在工作台添加此模式。OpenNova 将当前对话任务交给 Antigravity CLI 的 Gemini 4 Neon 执行。额度耗尽时会停止。专用文档读取、图片附件和依赖 OpenNova 工具的操作需要另选模式。[官方安装说明](https://antigravity.google/docs/install/?tab=cli)
+- **Google Gemini（Vertex AI）** 通过 Google Cloud 项目调用 Gemini，按 API 用量计费。在已启用 Vertex AI API 的项目中，填入项目 ID 和桌面应用类型的 OAuth 客户端 ID、客户端密钥，再用有该项目 Vertex AI 权限的账号授权。
+- **DeepSeek、OpenAI 和 OpenAI 兼容 API** 使用提供商签发的 API 密钥。兼容服务还需填写支持 Chat Completions 的 API 基础地址和模型 ID。编辑已有提供商时，密钥留空即可沿用；更换兼容服务地址后须重新填写密钥。
+
+“读取文档”使用所选模型。支持视觉输入的 Gemini、ChatGPT、OpenAI 和兼容模型可直接查看项目里的 PNG、JPEG、WebP，也可审阅 GIF 抽出的样本帧。DeepSeek 等纯文本通道可读取本地提取的文档文字和图片 OCR 文字。PDF 可以按页段读取，DOCX、XLSX 的提取范围及限制会随读取结果返回。
+
+以下命令可准备 macOS Keychain helper 并发起 ChatGPT 授权。
 
 ```sh
 pnpm run setup -- --chatgpt

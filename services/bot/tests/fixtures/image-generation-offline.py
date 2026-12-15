@@ -1,4 +1,4 @@
-"""Narrow, test-process-only replacement for the Ark transport."""
+"""Test-process-only replacements for media provider transports."""
 import base64
 from functools import partial
 import hashlib
@@ -22,13 +22,32 @@ socket.create_connection = deny_network
 assert sys.argv[1:3] == ['-I', '-B'] and Path(sys.argv[3]).parts[-3:] == ('tools', 'image', 'tool.py')
 root = Path(sys.argv[3]).resolve(strict=True).parents[2]
 sys.path.insert(0, str(root))
-from tools.image.providers import ark_provider as ark
+from tools.image.providers import ark_provider as ark, spark_provider as spark
 from tools.image import gif_generation, tool
 
 key_file = os.environ.get('OPENNOVA_IMAGE_ARK_KEY_FILE')
 fixture_home = Path(key_file).parent if key_file else None
 task_id = 'offline-seedance-task'
 fixture_url = 'https://fixture.test/private-offline-video'
+
+# All Spark tests use a synthetic native PNG and never start an SSH subprocess.
+spark._ssh = deny_network
+if os.environ.get('OPENNOVA_SPARK_SSH_HOST') == 'offline-spark':
+    with io.BytesIO() as buffer:
+        Image.new('RGB', (864, 1536), 'navy').save(buffer, 'PNG')
+        native_png = buffer.getvalue()
+
+    def submit_spark(host, task_id, mode, prompt, reference):
+        assert host == 'offline-spark' and mode == 'edit'
+        with Image.open(io.BytesIO(reference)) as im:
+            assert im.size == (720, 1280)
+        return {'id': task_id, 'mode': mode, 'status': 'succeeded',
+                'promptSha256': hashlib.sha256(prompt.encode()).hexdigest(),
+                'referenceSha256': hashlib.sha256(reference).hexdigest(),
+                'bytes': len(native_png), 'sha256': hashlib.sha256(native_png).hexdigest()}
+
+    spark.submit = submit_spark
+    spark.download = lambda host, task_id, destination, expected: destination.write_bytes(native_png)
 
 
 def log_video_event(event, value):

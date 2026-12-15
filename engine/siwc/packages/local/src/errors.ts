@@ -1,3 +1,5 @@
+// Modified by OpenNova: retain safe local network evidence and service retry hints.
+// Modifications use the SIWC Noncommercial License v1.0; see ../../../LICENSE.
 import type { SessionError } from "./types.js";
 
 interface ErrorDiagnostics {
@@ -124,7 +126,9 @@ export function apiError(body: unknown, status?: number, requestId?: string | nu
   }
   // OAuth errors use a string `error`; Responses errors use `error.code`.
   // In particular, admission `detail` text is not a machine-readable code.
-  const code = safeIdentifier(typeof detail.error === "string" ? detail.error : detail.code, 100) ?? "api_error";
+  const remoteCode = safeIdentifier(typeof detail.error === "string" ? detail.error : detail.code, 100) ?? "api_error";
+  const localOnly = ["model_network_unavailable", "model_first_response_timeout", "model_stream_idle_timeout"];
+  const code = localOnly.includes(remoteCode) ? "api_error" : remoteCode;
   const safeRequestId = safeIdentifier(requestId);
   const param = safeIdentifier(detail.param);
   const diagnostics: ErrorDiagnostics = {
@@ -162,14 +166,38 @@ export function requiresReauthentication(error: ChatGPTError): boolean {
   return ["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"].includes(error.code);
 }
 
+// Only failed local fetches reach this boundary. HTTP and SSE error bodies cannot
+// manufacture the symbol. Carry just OS error identifiers, never the cause message.
+export function localNetworkError(cause: unknown, interrupted = false): ChatGPTError {
+  const failure = interrupted
+    ? new ChatGPTError("stream_interrupted", "The connection was interrupted. You can keep the partial text or try again.", true)
+    : new ChatGPTError("network_error", "Could not reach ChatGPT. Check your connection and try again.", true);
+  const source = isObject(cause) && cause.cause ? cause.cause : cause;
+  const attempts = isObject(source) && Array.isArray(source.errors) ? source.errors : [source];
+  if (attempts.length && attempts.length <= 32) {
+    const codes = attempts.map(entry => isObject(entry) && typeof entry.code === "string" && /^[A-Z0-9_]{1,48}$/.test(entry.code) ? entry.code : "");
+    Object.defineProperty(failure, Symbol.for("opennova.siwc.localNetworkCodes"), { value: codes });
+  }
+  return failure;
+}
+
+export function retryHint(error: ChatGPTError, headers?: Headers): ChatGPTError {
+  const header = headers?.get("retry-after");
+  if (error.status !== 503 || !header) return error;
+  const ms = /^\d+$/.test(header) ? Math.min(Number.MAX_SAFE_INTEGER, Number(header) * 1000)
+    : /^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(header) ? Date.parse(header) - Date.now() : NaN;
+  if (Number.isSafeInteger(ms)) Object.defineProperty(error, "providerRetryAfterMs", { value: Math.max(1, ms) });
+  return error;
+}
+
 export async function fetchRemote(url: string, init: RequestInit = {}, timeoutMs = 30_000): Promise<Response> {
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
   try {
     return await fetch(url, { ...init, signal, redirect: "error" });
-  } catch {
+  } catch (error) {
     if (init.signal?.aborted) throw new ChatGPTError("cancelled", "The request was cancelled.");
-    throw new ChatGPTError("network_error", "Could not reach ChatGPT. Check your connection and try again.", true);
+    throw localNetworkError(error);
   }
 }
 

@@ -14,11 +14,12 @@ export function createBridge({token,handle,web,extension,events,taskRuntime}) {
     try {
       const chunks=[];let bytes=0;for await(const chunk of req){bytes+=chunk.length;if(bytes>100000)throw Error('request_too_large');chunks.push(chunk);}
       const raw=Buffer.concat(chunks).toString('utf8');
-      const body=JSON.parse(raw||'{}');
+      let body;
+      try{body=JSON.parse(raw||'{}');}catch{throw Error('invalid_request');}
       if(!body||typeof body!=='object'||Array.isArray(body))throw Error('invalid_request');
       if(req.url==='/events'){if(!events)throw Error('events_not_enabled');streamEvents(events,body.cursor,res);return;}
       const result=await handle(req.url,body);
-      if(['/background-video-preview','/project-edition-file','/experiment-evidence'].includes(req.url))sendArtifactBytes(res,result);
+      if(['/delivery-preview','/background-video-preview','/project-edition-file','/experiment-evidence'].includes(req.url))sendArtifactBytes(res,result);
       else reply(200,result);
     }catch(error){reply(error.message==='cursor_reset'?409:400,{error:String(error.message||'bot_error').slice(0,300)});}
   });

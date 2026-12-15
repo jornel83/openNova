@@ -50,6 +50,21 @@
           "path": "patches/siwc/0001-stream-items.patch",
           "sha256": "5bd4c030e8550e294e4814f3ab75c742e110b1e0bdac77e8846dd14c854629c6",
           "description": "Authenticated structured response streaming; already applied to tracked source"
+        },
+        {
+          "path": "patches/siwc/0002-reasoning-effort.patch",
+          "sha256": "77f02177b3ceb78ffd61bd95b0bbdd938b9ab4ccc4057e26c9041a9827950a28",
+          "description": "Forward optional Responses reasoning settings to the SDK; already applied to tracked source"
+        },
+        {
+          "path": "patches/siwc/0003-account-switch.patch",
+          "sha256": "67443b4ea4f6cd20e3411ccca3e187d5eabd160d72fc1416e1129936d5c89348",
+          "description": "Verify and activate user-selected ChatGPT accounts atomically; already applied to tracked source"
+        },
+        {
+          "path": "patches/siwc/0004-stream-recovery.patch",
+          "sha256": "fc18f2937904585d3b8c0c3b0819238b2ebbdb24f553da64e5f955eaea63e281",
+          "description": "Track stream progress deadlines and local network failures; already applied to tracked source"
         }
       ]
     }

@@ -6,7 +6,7 @@ export const name='task-recovery-fixture';export const inject=['llm'];
 export async function apply(ctx,config){
   const {LlmAdapter,LlmError}=await import(pathToFileURL(join(config.harnessRoot,'packages/llm/llm/lib/index.js')));
   class Mock extends LlmAdapter{
-    info(){return {provider:'opennova-chatgpt',id:'gpt-6.1-sol',name:'Task recovery fixture',inputModalities:['text'],context:{contextWindow:64000},defaultMaxTokens:4096};}
+    info(){return {provider:'opennova-chatgpt',id:'gpt-6.2-sol',name:'Task recovery fixture',inputModalities:['text'],context:{contextWindow:64000},defaultMaxTokens:4096};}
     async listModels(){return [this.info()];}async resolveModel(){return this.info();}
     async *stream(options){
       const current=options.messages.slice(options.messages.findLastIndex(m=>m.role==='user')),history=JSON.stringify(current),prior=current.filter(m=>m.role==='tool').length,names=(options.tools??[]).map(t=>t.name);

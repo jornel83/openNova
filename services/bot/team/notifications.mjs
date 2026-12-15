@@ -1,6 +1,8 @@
 /** Durable assistant-only task reports. Speech is claimed once, never replayed. */
 import {createHash} from 'node:crypto';
+import {filmReportNotice} from './film-report-notice.mjs';
 import {taskIsClosed} from '../tasks/closure.mjs';
+export {filmReportNotice};
 
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const terminalReview=new Set(['needs_user','budget_exhausted','failed']);
@@ -12,6 +14,12 @@ const clean=(value,max=180)=>String(value??'').replace(/```[\s\S]*?```/g,'[代�
   .replace(/\b(?:Bearer\s+\S+|(?:sk-|sk_)[A-Za-z0-9_-]{12,})/gi,'[凭据已隐藏]')
   .replace(/\b(?:api[_-]?key|token|password|secret)\s*[:=]\s*[^\s,;]+/gi,'[凭据已隐藏]')
   .replace(/[*#`<>]/g,'').replace(/\s+/g,' ').trim().slice(0,max);
+
+function incompleteReviewText(report){
+  if(report.question)return '自动检查没有给出结论。本轮还需要你回答：'+clean(report.question);
+  if(report.status==='completed')return '本轮工作已结束，自动检查没有给出结论。请打开这次汇报，核对交付结果。';
+  return '自动检查没有给出结论。请打开这次汇报，查看执行记录和仍待处理的问题。';
+}
 
 export class TaskNotifications {
   constructor({ops,tasks,events,voice,projects,foregroundBusy=()=>false,now=Date.now,voiceTtlMs=120000}){
@@ -52,7 +60,7 @@ export class TaskNotifications {
       status='accepted';reason=clean(report.summary,160);
     }else if(terminalReview.has(review?.status)&&['completed','waiting_input','failed','interrupted','paused'].includes(task.status)){
       status='needs_user';reason=review.status==='budget_exhausted'?'自动处理已达到本任务的执行预算，需要你决定是否继续。':
-        clean(review.decision?.summary)||'自动验收未能完成，需要你查看任务详情并决定下一步。';
+        clean(review.decision?.summary)||(review.error==='management_review_incomplete'?incompleteReviewText(report):'自动验收未能完成，需要你查看任务详情并决定下一步。');
     }else if(task.status==='interrupted'||(!task.management?.enabled||task.management.paused)&&['completed','waiting_input','failed'].includes(task.status)){
       status='needs_user';reason=task.status==='completed'?'任务已执行完成，自动检查未开启，请查看成果并验收。':clean(report.question||report.summary||'任务需要你确认下一步。');
     }
@@ -69,10 +77,11 @@ export class TaskNotifications {
     const artifacts=(report.artifacts??[]).filter(a=>a.status==='available').map(a=>({id:a.id,name:clean(a.name,100)})).slice(0,10);
     const projectName=task.projectId&&this.projects?.store.get(task.projectId)?.name;
     const subject=(projectName?`「${clean(projectName,60)}」`:'')+(ownerName?ownerName+'的':'')+`“${title}”`,heading=status==='accepted'?`${subject}已完成并通过验收。`:`${subject}需要你处理。`;
+    const filmNotice=filmReportNotice(this.tasks,task,report,review);
     const files=artifacts.length?'成果：'+artifacts.map(a=>a.name).join('、')+'。':'';
     const currentVoice=this.voice?.snapshot(),target=!recovery&&this.inFocus(task)&&currentVoice?.connected?currentVoice.voiceInstanceId:null;
-    const record={id,kind:'task_notification',role:'assistant',source:'task',status:'completed',text:[heading,reason,files].filter(Boolean).join('\n'),
-      speechText:[heading,clean(reason,90),artifacts.length?'成果已保存在任务详情。':''].filter(Boolean).join(' ').slice(0,240),createdAt:this.now(),
+    const record={id,kind:'task_notification',role:'assistant',source:'task',status:'completed',text:filmNotice?.text??[heading,reason,files].filter(Boolean).join('\n'),
+      speechText:filmNotice?clean(filmNotice.text,240):[heading,clean(reason,90),artifacts.length?'成果已保存在任务详情。':''].filter(Boolean).join(' ').slice(0,240),createdAt:this.now(),
       projectId:task.projectId,projectName,taskId:task.id,taskTitle:title,runId:task.runId,reportId:report.id,assignmentVersion:task.assignmentVersion??1,assignedBotId:task.assignedBotId,ownerName,
       notificationStatus:status,reviewId:review?.id,originRequestId:task.requestId,artifacts,
       voiceInstanceId:target,voiceStatus:target?'pending':'skipped',voiceExpiresAt:this.now()+this.voiceTtlMs,...(!target?{voiceReason:recovery?'recovered_text_only':'voice_not_connected'}:{})};
@@ -82,10 +91,38 @@ export class TaskNotifications {
     this.remember(id);this.events?.publish('task.notification',{id,taskId:task.id});
     return this.ops.get(id);
   }
-  valid(record){
-    try{return this.current(this.tasks.row('task',record.taskId),{verify:true})?.id===record.id;}catch{return false;}
+  presentation(record){
+    const task=this.tasks.row('task',record.taskId);
+    if(record.projectId!==task.projectId)return {notificationObsolete:true};
+    if(record.notificationStatus==='film_queued'){
+      return {notificationObsolete:task.runId!==record.runId||task.status!=='queued'||taskIsClosed(task)};
+    }
+    const current=this.current(task,{verify:true});
+    const obsolete=current?.id!==record.id;
+    if(record.notificationStatus!=='needs_user'||!record.reviewId)return {notificationObsolete:obsolete};
+    if(!obsolete&&current.review?.id!==record.reviewId)return {notificationObsolete:false,displayText:current.reason};
+    const review=obsolete?this.tasks.supervisor?.history(task.id).find(r=>r.id===record.reviewId):current.review;
+    if(review?.error!=='management_review_incomplete'||review.runId!==record.runId||review.reportId!==record.reportId||
+        review.assignmentVersion!==record.assignmentVersion||review.decision)return {notificationObsolete:obsolete};
+    const report=this.tasks.reports.raw(record.reportId);
+    // Text may be recovered after the user already reviewed the files. Bind the
+    // decision to the original review, not the later recovery insertion time.
+    const since=Math.min(record.createdAt,review.finishedAt??record.createdAt);
+    const notice=filmReportNotice(this.tasks,task,report,review,{since});
+    const handled=notice?.state==='handled';
+    if(obsolete&&!handled)return {notificationObsolete:true,displayText:'当时的自动检查没有给出结论。后续进度请查看任务详情。'};
+    return {notificationObsolete:obsolete||handled,displayText:notice?.text??incompleteReviewText(report),
+      ...(notice?{notificationResolution:notice.state,...handled?{handledAt:notice.handledAt}:{filmReviewTargets:notice.pendingTargets}}:{})};
   }
-  present(record){return {...record,notificationObsolete:!this.valid(record)};}
+  valid(record){
+    try{return !this.presentation(record).notificationObsolete;}catch{return false;}
+  }
+  present(record){
+    try{
+      const fields=this.presentation(record);
+      return {...record,...fields,...fields.displayText?{speechText:clean(fields.displayText,240)}:{}};
+    }catch{return {...record,notificationObsolete:true};}
+  }
   conversation(limit=50,{projectId,unclassified=false,includeProjectEntries=false}={}){
     let clause='',params=[];
     if(unclassified){
@@ -108,7 +145,7 @@ export class TaskNotifications {
     if(this.projects&&projectId==null)return [];
     const clause=this.projects?" AND json_extract(body,'$.projectId')=?":'';
     return this.db.prepare("SELECT body FROM records WHERE kind='task_notification' AND json_extract(body,'$.createdAt')<=?"+clause+" ORDER BY json_extract(body,'$.createdAt') DESC,rowid DESC LIMIT 5").all(before,...(this.projects?[projectId]:[])).map(row=>{
-      const r=this.present(JSON.parse(row.body));return {id:r.id,taskId:r.taskId,taskTitle:r.taskTitle,runId:r.runId,reportId:r.reportId,notificationStatus:r.notificationStatus,notificationObsolete:r.notificationObsolete,text:r.text};
+      const r=this.present(JSON.parse(row.body));return {id:r.id,taskId:r.taskId,taskTitle:r.taskTitle,runId:r.runId,reportId:r.reportId,notificationStatus:r.notificationStatus,notificationObsolete:r.notificationObsolete,...r.notificationResolution?{notificationResolution:r.notificationResolution}:{},text:r.displayText??r.text};
     });
   }
   inFocus(record){const state=this.projects?.state();return !state||state.focus==='work'&&record.projectId===state.projectId;}

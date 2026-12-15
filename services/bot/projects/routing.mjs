@@ -1,5 +1,8 @@
+import {isGoogleNeon,NOVA_MODEL,NOVA_PROVIDER} from '../../agent/model.mjs';
+import {MODEL_RETRY_POLICY} from '../../agent/model-retry.mjs';
 import {diagnosticHint,errorEvent,requiresChatGPTAuthorization} from '../../agent/errors.mjs';
 import {validateDocumentDecision} from '../documents/decision-tool.mjs';
+import {setTimeout as delay} from 'node:timers/promises';
 
 const calls=new WeakMap();
 const FIELDS=new Set(['focus','projectId','action','reason','question','goalQuote','documentDecision']);
@@ -7,7 +10,7 @@ const clean=(value,max)=>typeof value==='string'?value.trim().slice(0,max):'';
 const clarify=(reason='route_uncertain',question='你希望继续哪个项目，还是先聊聊日常？')=>({focus:'clarify',projectId:null,reason,question});
 const failed=(reason,diagnostic)=>{const failure=errorEvent(diagnostic,'routing');return {...clarify(reason,diagnosticHint(failure)),failure};};
 const invalid=reason=>failed(reason,{code:'invalid_route_response'});
-const transient=new Set(['network_error','connection_error','stream_interrupted','incomplete_model_response','model_service_unavailable']);
+const transient=new Set([...MODEL_RETRY_POLICY.retryableCodes,'network_error','connection_error','stream_interrupted','incomplete_model_response']);
 const unavailable=diagnostic=>failed(requiresChatGPTAuthorization(diagnostic)?'route_authorization_required':'route_unavailable',diagnostic);
 
 const SYSTEM=`你是 OpenNova 的话题与项目路由器，只分析用户本轮意图，不执行任务、不回答用户，不调用工具。只输出一个 JSON 对象，不能有 Markdown 或其他文本：{"focus":"work|daily|clarify|manage","projectId":"已列出项目的 id 或 null","reason":"简短判断依据","question":"仅需澄清时的一句问题","action":"仅manage时为restore，其他focus必须省略","goalQuote":"仅按目标区分同名项目时填写本轮用户原话中唯一对应目标的连续片段，否则省略"}。
@@ -53,11 +56,7 @@ export function validateProjectRoute(value,{projects,context={},text=''}={}) {
   return {focus:value.focus,projectId:project.id,...(value.focus==='manage'?{action:'restore'}:{}),...(value.reason?{reason:value.reason}:{}),...(goalQuote?{goalQuote}:{}),...(documentDecision?{documentDecision}:{})};
 }
 
-function envelope({record,projects,context={},recent=[]}) {
-  const text=record.input??record.text;
-  if(typeof text!=='string'||!text.trim())throw Error('routing_user_input_required');
-  const tasks=(Array.isArray(context.tasks)?context.tasks:[]).filter(task=>typeof task.id==='string'&&typeof task.projectId==='string').slice(0,20)
-    .map(task=>({id:clean(task.id,128),projectId:clean(task.projectId,128),title:clean(task.title,160),status:clean(task.status,40)}));
+export function documentRoutingChoices(context,text){
   const reviews=(context.documentReviews??[]).map(({id,name,format})=>({id:clean(id,128),name:clean(name,255),format}));
   const named=reviews.filter(r=>text.includes(r.name)||text.includes(r.id));
   const documentReviews=[...new Set([...named,...reviews])].slice(0,20);
@@ -65,20 +64,32 @@ function envelope({record,projects,context={},recent=[]}) {
     id:clean(id,128),name:clean(name,255),appliedName:clean(appliedName,255),format,status,...(selected?{selected:true}:{})}));
   const mentioned=undos.filter(r=>r.selected||text.includes(r.name)||text.includes(r.appliedName)||text.includes(r.id));
   const documentUndos=[...new Set([...mentioned,...undos])].slice(0,20);
-  return {currentUserText:text.slice(0,16000),context:{focus:context.focus??null,projectId:context.projectId??null,resumableProjectId:context.resumableProjectId??null,...(tasks.length?{tasks}:{}),...(documentReviews.length?{documentReviews,reviewCount:reviews.length}:{}),...(documentUndos.length?{documentUndos,undoCount:undos.length}:{})},
+  return {...(documentReviews.length?{documentReviews,reviewCount:reviews.length}:{}),
+    ...(documentUndos.length?{documentUndos,undoCount:undos.length}:{})};
+}
+
+function envelope({record,projects,context={},recent=[]}) {
+  const text=record.input??record.text;
+  if(typeof text!=='string'||!text.trim())throw Error('routing_user_input_required');
+  const tasks=(Array.isArray(context.tasks)?context.tasks:[]).filter(task=>typeof task.id==='string'&&typeof task.projectId==='string').slice(0,20)
+    .map(task=>({id:clean(task.id,128),projectId:clean(task.projectId,128),title:clean(task.title,160),status:clean(task.status,40)}));
+  return {currentUserText:text.slice(0,16000),context:{focus:context.focus??null,projectId:context.projectId??null,resumableProjectId:context.resumableProjectId??null,...(tasks.length?{tasks}:{}),...documentRoutingChoices(context,text)},
     projects:projects.slice(0,100).map(project=>({id:project.id,name:clean(project.name,160),goal:clean(project.goal,240),status:project.status==='archived'||project.archivedAt?'archived':'active'})),
     recent:recent.filter(item=>['user','assistant'].includes(item.role)&&typeof item.text==='string').slice(-6).map(item=>({role:item.role,text:clean(item.text,800)}))};
 }
 
 /** This call has no agent, tools, project documents, or persistent model history. */
-export function createProjectRouter({ctx,provider='opennova-chatgpt',model='gpt-6.1-sol',timeoutMs=30000}={}) {
+export function createProjectRouter({ctx,provider=NOVA_PROVIDER,model=NOVA_MODEL,activeProvider,timeoutMs}={}) {
   return {async classify({record,active,projects=[],context={},recent=[]}) {
     if(!active||active.cancelled||active.id!==record.id)throw Error('routing_request_required');
     active.signal?.throwIfAborted();
     if((record.input??record.text??'').length>16000)return {...clarify('route_input_too_large','这条消息较长，请先指定本次要继续哪个项目或话题。'),failure:null};
     if(projects.length>100)return {...clarify('project_catalog_too_large','项目较多，请先选择本次要继续的项目。'),failure:null};
     const input=envelope({record,projects,context,recent});
-    const signal=AbortSignal.any([AbortSignal.timeout(timeoutMs),...(active.signal?[active.signal]:[])]);
+    const neon=isGoogleNeon(activeProvider?.());
+    const budget=timeoutMs??(neon?60_000:30_000);
+    const end=performance.now()+budget;
+    const deadline=AbortSignal.any([AbortSignal.timeout(budget),...(active.signal?[active.signal]:[])]);
     const failures=[];
     const result=(route,attempt,finishKind='missing')=>{
       if(route.focus==='clarify'&&!Object.hasOwn(route,'failure'))route={...route,failure:null};
@@ -88,6 +99,9 @@ export function createProjectRouter({ctx,provider='opennova-chatgpt',model='gpt-
     // Only this identity-free, no-tool classification may retry. A request's
     // work binding and execution still happen once, after a complete result.
     for(let attempt=1;attempt<=2;attempt++){
+      // Reserve part of Neon's longer budget for a fresh stream if the first stalls.
+      const signal=neon&&attempt===1
+        ? AbortSignal.any([deadline,AbortSignal.timeout(Math.ceil(budget*2/3))]) : deadline;
       const messages=[{role:'user',content:[{type:'text',text:JSON.stringify(input)}]}];
       calls.set(messages,{requestId:active.id,active,signal,provider,model});
       const blocks=new Map();let finish,total=0,route,retry=false,diagnostic;
@@ -119,10 +133,15 @@ export function createProjectRouter({ctx,provider='opennova-chatgpt',model='gpt-
         if(active.cancelled||active.signal?.aborted)throw active.signal?.reason??error;
         diagnostic=errorEvent(signal.aborted?{code:'routing_timeout'}:error,'routing');
         route=signal.aborted?failed('route_timeout',diagnostic):unavailable(diagnostic);
-        retry=!signal.aborted&&!requiresChatGPTAuthorization(diagnostic)&&(transient.has(diagnostic.code)||diagnostic.status===503);
+        retry=!deadline.aborted&&(signal.aborted||(!requiresChatGPTAuthorization(diagnostic)&&(transient.has(diagnostic.code)||diagnostic.status===503)));
       } finally {calls.delete(messages);}
       failures.push({attempt,reason:route.reason,finishKind:['error','aborted','max-tokens','tool-calls'].includes(finish?.kind)?finish.kind:'missing',diagnostic});
       if(!retry||attempt===2)return result(route,attempt);
+      if(diagnostic?.providerRetryAfterMs){
+        if(diagnostic.providerRetryAfterMs>=end-performance.now())return result(route,attempt);
+        try{await delay(diagnostic.providerRetryAfterMs,undefined,{signal:deadline});}
+        catch{active.signal?.throwIfAborted();return result(route,attempt);}
+      }
     }
   }};
 }

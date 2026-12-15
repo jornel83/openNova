@@ -49,3 +49,10 @@ test('cancellation propagates, timeout degrades, and neither leaves the snapshot
   await assert.rejects(pending,/cancelled/);assert.deepEqual(readdirSync(dir),[]);
   assert.equal((await verifyPdfQuote({...input,timeoutMs:1})).reason,'pdf_evidence_timeout');assert.deepEqual(readdirSync(dir),[]);
 });
+
+test('delivery review extracts only a bounded excerpt of the first physical page',{skip:!mac},async()=>{
+  const {pdfExcerpt}=await import('../desktop/pdf-evidence.mjs');
+  const first=await pdfExcerpt(fixture());
+  assert.match(first,/Finding: Cedar\s+received 42 samples/);
+  assert.doesNotMatch(first,/24 samples/);
+});

@@ -33,7 +33,12 @@ export function createWindowManager(chrome){
   if(Number.isInteger(b.workWindowId)&&!await isWorkValid(b))b=await repair(b);
   const taskId=options.taskId;
   if(taskId!==undefined&&(!options.workbench||typeof taskId!=='string'||!/^[\w-]{1,128}$/.test(taskId)))throw Error('invalid_task_id');
-  const workbenchUrl=new URL(taskId?'/workbench#/tasks/all/'+taskId:'/workbench',chatUrl).href;
+  const {projectId,deliveryId}=options;
+  const hasDelivery=projectId!==undefined||deliveryId!==undefined;
+  if(hasDelivery&&(!options.workbench||taskId||typeof projectId!=='string'||!/^[\w-]{1,128}$/.test(projectId)||
+    typeof deliveryId!=='string'||!/^delivery-[\w-]{1,119}$/.test(deliveryId)))throw Error('invalid_delivery_destination');
+  const fragment=hasDelivery?'#/work/project/'+projectId+'/delivery/'+deliveryId:taskId?'#/tasks/all/'+taskId:'';
+  const workbenchUrl=new URL('/workbench'+fragment,chatUrl).href;
   const isWorkbench=tab=>isWorkbenchPage(tab.pendingUrl||tab.url,chatUrl);
   let target;
   if(options.workbench){
@@ -42,7 +47,7 @@ export function createWindowManager(chrome){
    target=tabs.find(t=>t.windowId===b.workWindowId&&isWorkbench(t))||tabs.find(isWorkbench);
   }
   if(target){
-   if(taskId&&(target.pendingUrl||target.url)!==workbenchUrl)await chrome.tabs.update(target.id,{url:workbenchUrl,active:true});
+   if(fragment&&(target.pendingUrl||target.url)!==workbenchUrl)await chrome.tabs.update(target.id,{url:workbenchUrl,active:true});
    else if(!target.active)await chrome.tabs.update(target.id,{active:true});
    if(target.id!==b.workTabId)b={...b,bindingId:crypto.randomUUID(),workWindowId:target.windowId,workTabId:target.id};
   }else if(!await isWorkValid(b)){
@@ -82,7 +87,7 @@ export function createWindowManager(chrome){
   }
   b.chatUrl=chatUrl;await save(b);
   if(options.activate){for(const id of (options.workbench?[b.chatWindowId,b.workWindowId]:[b.workWindowId,b.chatWindowId])){const w=await chrome.windows.get(id);await chrome.windows.update(id,{focused:true,...(w.state==='minimized'?{state:'normal'}:{})});}}
-  return {workWindowId:b.workWindowId,workTabId:b.workTabId,chatWindowId:b.chatWindowId,...(options.workbench?{workbench:true}:{}),...(taskId?{taskId}:{})};
+  return {workWindowId:b.workWindowId,workTabId:b.workTabId,chatWindowId:b.chatWindowId,...(options.workbench?{workbench:true}:{}),...(taskId?{taskId}:{}),...(hasDelivery?{projectId,deliveryId}:{})};
  }
  async function bind(tab){const b=await get();if(tab.windowId===b.chatWindowId||isChatPage(tab.url,b.chatUrl))throw Error('chat_page_cannot_be_work_page');if(!/^https?:\/\//.test(tab.url||''))throw Error('unsupported_page');return save({...b,bindingId:crypto.randomUUID(),workWindowId:tab.windowId,workTabId:tab.id});}
  return {binding:get,bind:tab=>serial(()=>bind(tab)),

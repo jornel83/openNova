@@ -109,6 +109,26 @@ test('chief results distinguish waiting for automatic review, paused review and 
   assert.equal(view.getByRole('button',{name:'验收通过'}).disabled,false);
 });
 
+test('a handled shot notice keeps the independent check and its optional controls with the matching report',()=>{
+  const detail=chiefDetail(true),report=detail.teamReview.current;
+  detail.filmProduction={version:'test'};
+  const review={id:'check',reportId:report.id,status:'needs_user',canRetry:true};
+  detail.teamReview.currentReview=review;
+  const notice={reportId:report.id,reviewId:review.id,state:'handled',text:'你已认可本轮交付的 S06 样片。'};
+  detail.teamReview.filmNotice=notice;
+  const props={detail,action:async()=>assert.fail('viewing the delivery must not retry or accept it')};
+  const view=render(React.createElement(TeamResults,props));
+  assert.ok(view.getByText(notice.text));
+  assert.ok(view.getByText('自动验收未完成'));
+  const optional=view.getByText('处理本轮执行报告').closest('details');
+  assert.equal(optional.open,false);
+  assert.ok(optional.contains(view.getByText('仅重试验收')));
+  detail.teamReview.filmNotice={...notice,reviewId:'earlier'};
+  view.rerender(React.createElement(TeamResults,props));
+  assert.equal(view.queryByText(notice.text),null);
+  assert.ok(view.getByText('验收：待你处理'));
+});
+
 test('the original task card opens its captured receipt and distinguishes technical approval from activation',async()=>{
   const detail=chiefDetail(true),report=detail.teamReview.current,sent=[];
   report.artifacts=[{id:'receipt',name:'candidate/receipt.json',status:'available'}];
@@ -151,4 +171,29 @@ test('successful commands followed by a failed model turn are not labeled failed
  const detail=chiefDetail(true);detail.task.status='failed';const report=detail.teamReview.current;report.status='failed';report.evidence={execution:{status:'failed',exitCode:1,cleanupConfirmed:true},commands:[{status:'completed',exitCode:0,command:'node check.mjs'}],checks:[]};
  const view=render(React.createElement(TeamResults,{detail,action:async()=>{}}));
  assert.match(view.container.textContent,/工作会话未成功结束/);assert.match(view.container.textContent,/已记录的命令均成功/);assert.doesNotMatch(view.container.textContent,/命令或检查没有全部成功/);
+});
+
+test('film report feedback identifies its run and preserves the separate route for shot comments',async()=>{
+  const detail=chiefDetail(false),sent=[];
+  detail.task.projectId='film-project';
+  detail.filmProduction={version:'v1',shots:[{id:'S05'}]};
+  const renderReport=()=>React.createElement(TeamResults,{detail,action:async(name,body)=>{sent.push({name,body});return {};}});
+  const view=render(renderReport());
+  const report=within(view.getByRole('region',{name:'本轮执行报告与验收'}));
+  assert.equal(report.getByRole('link',{name:'项目对话'}).getAttribute('href'),'/workbench#/work/project/film-project');
+  assert.ok(report.getByRole('button',{name:'通过本轮验收'}));
+  fireEvent.change(report.getByRole('textbox',{name:'本轮执行报告的问题或返工要求'}),{target:{value:'请补上本轮交付清单。'}});
+  await act(async()=>fireEvent.click(report.getByRole('button',{name:'要求本轮返工'})));
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].name,'tasks/review');
+  const {actionId,...review}=sent[0].body;
+  assert.ok(actionId);
+  assert.deepEqual(review,{id:'chief-task',runId:'original-run',reportId:'report',assignmentVersion:1,
+    action:'request_changes',text:'请补上本轮交付清单。'});
+  delete detail.filmProduction;
+  view.rerender(renderReport());
+  assert.ok(view.getByRole('region',{name:'成果与验收'}));
+  assert.equal(view.queryByRole('link',{name:'项目对话'}),null);
+  assert.ok(view.getByRole('button',{name:'要求返工'}));
+  assert.ok(view.getByRole('textbox',{name:'回答问题或说明返工要求'}));
 });

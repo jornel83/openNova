@@ -1,5 +1,8 @@
+// Modified by OpenNova: forward the selected Responses reasoning settings.
+// Modifications use the SIWC Noncommercial License v1.0; see ../../../LICENSE.
 import OpenAI from "openai";
-import { apiError, ChatGPTError, isObject } from "./errors.js";
+import { streamDeadline } from "./stream-transport.js";
+import { apiError, ChatGPTError, isObject, localNetworkError, retryHint } from "./errors.js";
 import type { StreamResponseOptions } from "./types.js";
 
 export async function streamResponse(
@@ -34,18 +37,20 @@ export async function streamResponse(
       "openai-project": null,
     },
   });
-  // The SDK's timeout ends at headers; keep the existing deadline on the body too.
-  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
+  const deadline = streamDeadline(signal, options.onTransport);
+  const requestSignal = deadline.signal;
   let response: Response | undefined;
   try {
     const result = await client.responses.create({
       model: options.model,
       input: input.map((message) => ({ role: message.role, content: message.content })),
       ...(options.instructions !== undefined ? { instructions: options.instructions } : {}),
+      ...(options.reasoning !== undefined ? { reasoning: options.reasoning } : {}),
       store: false,
       stream: true,
     }, { signal: requestSignal, headers: { accept: "text/event-stream" } }).withResponse();
     response = result.response;
+    deadline.headers();
     const contentType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
     // The direct route can return valid SSE without Content-Type. In that case,
     // validate the events below and still require response.completed for success.
@@ -59,6 +64,7 @@ export async function streamResponse(
     for await (const event of result.data) {
       requestSignal.throwIfAborted();
       if (!isObject(event)) continue;
+      deadline.progress(event);
       if (event.type === "response.output_text.delta" && typeof event.delta === "string") {
         text += event.delta;
         if (text.length > 16 * 1024 * 1024) throw new ChatGPTError("response_too_large", "The response was too large. Try a smaller request.");
@@ -79,16 +85,19 @@ export async function streamResponse(
     return { text };
   } catch (error) {
     if (signal.aborted) throw new ChatGPTError("cancelled", "The response was cancelled.");
+    deadline.checkTimeout();
     if (error instanceof ChatGPTError) throw error;
     // SDK errors can contain submitted text. Only expose our sanitized diagnostics,
     // including errors the SDK raises while decoding an SSE 'error' event.
     if (error instanceof OpenAI.APIError && !(error instanceof OpenAI.APIConnectionError) && !(error instanceof OpenAI.APIUserAbortError)) {
       // The SDK also unwraps the string in an OAuth { error: "code" } response.
       const detail = typeof error.error === "string" ? { error: error.error } : error.error;
-      throw apiError(detail, error.status ?? response?.status, error.requestID ?? response?.headers.get("x-request-id"));
+      throw retryHint(apiError(detail, error.status ?? response?.status, error.requestID ?? response?.headers.get("x-request-id")), error.headers);
     }
-    if (!response) throw new ChatGPTError("network_error", "Could not reach ChatGPT. Check your connection and try again.", true);
+    if (!response) throw localNetworkError(error instanceof OpenAI.APIConnectionError ? error.cause : error);
     if (error instanceof SyntaxError) throw new ChatGPTError("invalid_stream", "The response stream contained an invalid event. Try again.", true);
-    throw new ChatGPTError("stream_interrupted", "The connection was interrupted. You can keep the partial text or try again.", true);
+    throw localNetworkError(error, true);
+  } finally {
+    deadline.close();
   }
 }

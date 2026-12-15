@@ -1,0 +1,244 @@
+diff --git a/packages/local/src/index.ts b/packages/local/src/index.ts
+index abb8c89..b59f38f 100644
+--- a/packages/local/src/index.ts
++++ b/packages/local/src/index.ts
+@@ -1,4 +1,4 @@
+-// Modified by OpenNova (2026-10-27): authenticated structured response streaming.
++// Modified by OpenNova: authenticated structured response streaming and account switching.
+ // Modifications use the SIWC Noncommercial License v1.0; see ../../../LICENSE.
+ import { randomUUID } from "node:crypto";
+ import { homedir } from "node:os";
+@@ -36,6 +36,7 @@ function safeProfiles(saved: StoredState): LoginProfile[] {
+   return [
+     ...saved.profiles.map((profile) => ({
+       id: profile.id, label: profile.label, status: profile.status,
++      ...(profile.id === saved.activeProfileId ? { active: true } : {}),
+       sharing: profile.status === "connected" && Boolean(profile.credentials) && profile.scopes.includes(SHARING_SCOPE),
+       ...(profile.identity ? { identity: { ...profile.identity } } : {}),
+       ...(profile.requiresNewRegistration ? { requiresNewRegistration: true } : {}),
+@@ -170,6 +171,7 @@ export function createChatGPT(config: ChatGPTConfig): ChatGPTClient {
+     async signIn(options = {}) {
+       assertIdle();
+       if (options.newProfile && options.profileId) throw new ChatGPTError("invalid_config", "Choose either a new profile or a saved profile.");
++      if (options.selectAccount && !options.newProfile) throw new ChatGPTError("invalid_config", "Start a new registration to connect a different ChatGPT account.");
+       const controller = new AbortController();
+       pendingSignIn = controller;
+       cancelRequests();
+@@ -203,7 +205,8 @@ export function createChatGPT(config: ChatGPTConfig): ChatGPTClient {
+         for (let attempt = 0; attempt < 2; attempt++) {
+           try {
+             record = await authorize(config, previous, prepared.hostId, signal, {
+-              reconsent: options.reconsent,
++              // Dynamic registration presents the new account's consent screen itself.
++              reconsent: !options.selectAccount && options.reconsent,
+               onRegistration: async (clientId) => {
+                 issuedClientId = clientId;
+                 await store.withLock(async () => {
+@@ -247,6 +250,17 @@ export function createChatGPT(config: ChatGPTConfig): ChatGPTClient {
+           }
+           const pending = latest.pendingRegistrations.find((entry) => entry.id === prepared.id);
+           if (pending && pending.clientId !== result.clientId) throw new ChatGPTError("connection_changed", "The pending ChatGPT registration changed. Try again.");
++          if (options.selectAccount) {
++            const sameAccount = selectedProfile(latest)?.subject === result.subject;
++            if (sameAccount || !result.scopes.includes(SHARING_SCOPE)) {
++              // This completed registration belongs to the declined account; it must
++              // not be reused as a pending registration for a different account.
++              latest.pendingRegistrations = latest.pendingRegistrations.filter((entry) => entry.id !== prepared.id);
++              await store.write(latest);
++              if (sameAccount) throw new ChatGPTError("same_account_selected", "The current ChatGPT account was selected again. Choose a different account.");
++              throw new ChatGPTError("sharing_not_enabled", "The selected ChatGPT account did not enable plan usage.");
++            }
++          }
+           const profile: StoredProfile = { ...result, id: prepared.id, label: current?.label ?? pending?.label ?? prepared.label };
+           latest.profiles = [...latest.profiles.filter((entry) => entry.id !== profile.id), profile];
+           latest.pendingRegistrations = latest.pendingRegistrations.filter((entry) => entry.id !== profile.id);
+@@ -281,14 +295,19 @@ export function createChatGPT(config: ChatGPTConfig): ChatGPTClient {
+ 
+     async listProfiles() { return safeProfiles(await read()); },
+ 
+-    async selectProfile(id) {
++    async selectProfile(id, options = {}) {
+       assertIdle();
+       changingProfile = true;
+       cancelRequests();
+       try {
+         const saved = await store.withLock(async () => {
+           const latest = (await store.read()) ?? emptyState();
+-          if (!latest.profiles.some((entry) => entry.id === id)) throw new ChatGPTError("profile_not_found", "The saved ChatGPT profile could not be found.");
++          const profile = latest.profiles.find((entry) => entry.id === id);
++          if (!profile) throw new ChatGPTError("profile_not_found", "The saved ChatGPT profile could not be found.");
++          if (options.requireSharing) {
++            if (profile.status !== "connected" || !profile.credentials) throw new ChatGPTError("model_authorization_required", "Sign in to this ChatGPT account again.");
++            if (!profile.scopes.includes(SHARING_SCOPE)) throw new ChatGPTError("sharing_not_enabled", "The selected ChatGPT account did not enable plan usage.");
++          }
+           latest.activeProfileId = id;
+           await store.write(latest);
+           return latest;
+diff --git a/packages/local/src/types.ts b/packages/local/src/types.ts
+index f1fe74e..2e929d0 100644
+--- a/packages/local/src/types.ts
++++ b/packages/local/src/types.ts
+@@ -1,4 +1,4 @@
+-// Modified by OpenNova (2026-10-27): authenticated structured response streaming.
++// Modified by OpenNova: authenticated structured response streaming and account switching.
+ // Modifications use the SIWC Noncommercial License v1.0; see ../../../LICENSE.
+ export interface SessionIdentity {
+   name?: string;
+@@ -27,6 +27,7 @@ export interface SessionState {
+ 
+ export interface LoginProfile {
+   id: string;
++  active?: boolean;
+   label: string;
+   status: SessionState["status"];
+   sharing: boolean;
+@@ -97,6 +98,8 @@ export interface SignInOptions {
+   signal?: AbortSignal;
+   /** Register another account instead of reauthorizing the selected profile. */
+   newProfile?: boolean;
++  /** Switch to a different ChatGPT account only after its plan permission is verified. */
++  selectAccount?: boolean;
+   profileId?: string;
+   label?: string;
+   /** Only set after an explicit user choice to enable or reconnect token sharing. */
+@@ -108,7 +111,7 @@ export interface ChatGPTClient {
+   cancelSignIn(): void;
+   getSession(): Promise<SessionState>;
+   listProfiles(): Promise<LoginProfile[]>;
+-  selectProfile(id: string): Promise<SessionState>;
++  selectProfile(id: string, options?: { requireSharing?: boolean }): Promise<SessionState>;
+   listModels(options?: { signal?: AbortSignal }): Promise<ChatGPTModel[]>;
+   subscribe(listener: (session: SessionState) => void): () => void;
+   /** Sign out of the selected profile. Its registration and identity remain saved. */
+diff --git a/packages/local/test/authorization.test.mjs b/packages/local/test/authorization.test.mjs
+index f89e007..1dcb23b 100644
+--- a/packages/local/test/authorization.test.mjs
++++ b/packages/local/test/authorization.test.mjs
+@@ -1,3 +1,5 @@
++// Modified by OpenNova: exercise account switches against a simulated issuer.
++// Modifications use the SIWC Noncommercial License v1.0; see ../../../LICENSE.
+ import assert from 'node:assert/strict';
+ import childProcess from 'node:child_process';
+ import { createHash } from 'node:crypto';
+@@ -6,6 +8,8 @@ import { get } from 'node:http';
+ import { syncBuiltinESMExports } from 'node:module';
+ import test from 'node:test';
+ import { exportJWK, generateKeyPair, SignJWT } from 'jose';
++import { createChatGPT } from '../dist/index.js';
++import { ConnectionStore } from '../dist/storage.js';
+ import { authorize } from '../dist/oauth.js';
+ 
+ const issuer = 'https://auth.openai.com';
+@@ -20,9 +24,9 @@ function identity(claims = {}) {
+     .setProtectedHeader({ alg: 'RS256', kid: 'authorization-test-key' }).sign(privateKey);
+ }
+ 
+-function visitCallback(authorization) {
++function visitCallback(authorization, parameters = { code: 'synthetic-authorization-code' }) {
+   const callback = new URL(authorization.searchParams.get('redirect_uri'));
+-  callback.searchParams.set('code', 'synthetic-authorization-code');
++  for (const [name, value] of Object.entries(parameters)) callback.searchParams.set(name, value);
+   callback.searchParams.set('state', authorization.searchParams.get('state'));
+   return new Promise((resolve, reject) => {
+     const request = get(callback, (response) => {
+@@ -118,3 +122,61 @@ test('reauthorization without an ID-token hint still rejects a different verifie
+ test('reauthorization without an ID-token hint still rejects an invalid nonce', async (t) => {
+   await assert.rejects(reauthorize(t, { claims: { nonce: 'unrelated-authorization-nonce' } }), { code: 'invalid_id_token' });
+ });
++
++for (const [selectedSubject, sharing, expectedError] of [
++  ['other', true, null],
++  [subject, true, 'same_account_selected'],
++  ['other', false, 'sharing_not_enabled'],
++  ['other', true, 'access_denied'],
++]) {
++  test(`switching accounts: ${expectedError ?? 'activate a verified different account'}`, async (t) => {
++    const original = { version: 1, id: 'old', label: 'Original', clientId: 'original-client', subject,
++      identity: { email: 'old@example.invalid' }, status: 'connected', savedAt: new Date().toISOString(),
++      scopes: ['chatgpt.tokens.use.direct'], credentials: { accessToken: 'old-token', expiresAt: Date.now() + 3600000 } };
++    let state = { version: 2, activeProfileId: original.id, profiles: [original], pendingRegistrations: [] };
++    t.mock.method(ConnectionStore.prototype, 'withLock', operation => operation());
++    t.mock.method(ConnectionStore.prototype, 'read', () => structuredClone(state));
++    t.mock.method(ConnectionStore.prototype, 'write', value => { state = structuredClone(value); });
++    t.mock.method(ConnectionStore.prototype, 'getHostId', () => 'synthetic-host');
++    let authorization;
++    let tokenCount = 0;
++    t.mock.method(globalThis, 'fetch', async (url, options) => {
++      if (url === `${issuer}/.well-known/openid-configuration`) return Response.json({
++        issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/oauth/token`, jwks_uri: `${issuer}/jwks` });
++      if (url === `${issuer}/jwks`) return Response.json(jwks);
++      assert.equal(url, `${issuer}/oauth/token`);
++      assert.equal(options.body.get('client_id'), clientId);
++      assert.equal(state.activeProfileId, original.id);
++      ++tokenCount;
++      return Response.json({ access_token: 'synthetic-new', expires_in: 3600, token_type: 'Bearer',
++        scope: sharing ? 'openid chatgpt.tokens.use.direct' : 'openid',
++        id_token: await identity({ sub: selectedSubject, nonce: authorization.searchParams.get('nonce') }) });
++    });
++    const client = createChatGPT({ appName: 'Switch Test', appId: 'switch-test', redirectPort: 0, sendHostId: true,
++      credentialEncryption: { id: 'test', isAvailable: () => false, encrypt: assert.fail, decrypt: assert.fail },
++      openBrowser: async url => {
++        authorization = new URL(url);
++        assert.equal(authorization.searchParams.get('client_id'), 'dynamic_agent_client');
++        assert.equal(authorization.searchParams.get('agent_name_hint'), 'Switch Test');
++        assert.equal(authorization.searchParams.get('ext_agent_host_id'), 'synthetic-host');
++        for (const hint of ['login_hint', 'id_token_hint', 'prompt']) assert.equal(authorization.searchParams.has(hint), false);
++        await visitCallback(authorization, expectedError === 'access_denied' ? { error: expectedError } :
++          { code: 'synthetic-code', client_id: clientId });
++      } });
++    const switched = client.signIn({ newProfile: true, selectAccount: true, reconsent: true });
++    if (expectedError) {
++      await assert.rejects(switched, { code: expectedError });
++      assert.equal(state.activeProfileId, original.id);
++      assert.deepEqual(state.profiles, [original]);
++    } else {
++      const session = await switched;
++      assert.equal(session.sharing, true);
++      assert.notEqual(session.profileId, original.id);
++      assert.equal(state.activeProfileId, session.profileId);
++      assert.deepEqual(state.profiles[0], original);
++      assert.equal(state.profiles[1].subject, selectedSubject);
++    }
++    assert.equal(tokenCount, expectedError === 'access_denied' ? 0 : 1);
++    assert.deepEqual(state.pendingRegistrations, []);
++  });
++}
+diff --git a/packages/local/test/storage.test.mjs b/packages/local/test/storage.test.mjs
+index 4c8bf15..d1dd7e3 100644
+--- a/packages/local/test/storage.test.mjs
++++ b/packages/local/test/storage.test.mjs
+@@ -1,3 +1,5 @@
++// Modified by OpenNova: verify guarded selection of saved accounts.
++// Modifications use the SIWC Noncommercial License v1.0; see ../../../LICENSE.
+ import assert from 'node:assert/strict';
+ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+ import { chmod, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+@@ -62,6 +64,28 @@ const errorCode = (code) => (error) => error?.code === code;
+ const read = (store) => store.withLock(() => store.read());
+ const write = (store, value) => store.withLock(() => store.write(value));
+ 
++test('saved account switch validates the target grant under lock before making it active', async (t) => {
++  const { client, store } = await fixture(t);
++  const initial = savedState();
++  const other = { ...initial.profiles[0], id: 'profile-2', label: 'Other' };
++  initial.profiles.push(other);
++  for (const [status, scopes, code] of [
++    ['disconnected', [], 'model_authorization_required'],
++    ['connected', ['openid'], 'sharing_not_enabled'],
++    ['connected', ['openid', 'chatgpt.tokens.use.direct'], null],
++  ]) {
++    Object.assign(other, { status, scopes });
++    await write(store, initial);
++    if (code) {
++      await assert.rejects(client.selectProfile(other.id, { requireSharing: true }), { code });
++      assert.equal((await read(store)).activeProfileId, initial.activeProfileId);
++    } else {
++      assert.equal((await client.selectProfile(other.id, { requireSharing: true })).profileId, other.id);
++      assert.deepEqual((await client.listProfiles()).filter(profile => profile.active).map(profile => profile.id), [other.id]);
++    }
++  }
++});
++
+ test('credentials and identity are encrypted; permissions and host identity remain correct', async (t) => {
+   const { directory, filename, store } = await fixture(t);
+   const expected = savedState();

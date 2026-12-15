@@ -1,0 +1,6 @@
+{
+  "S02": {"frameIndex": 73, "portrait": "before", "purpose": "wardrobe"},
+  "S04": {"frameIndex": 195, "portrait": "before", "purpose": "state"},
+  "S05": {"frameIndex": 275, "portrait": "before", "purpose": "state"},
+  "S06": {"frameIndex": 315, "portrait": "after", "purpose": "wardrobe"}
+}

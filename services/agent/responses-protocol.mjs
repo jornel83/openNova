@@ -1,21 +1,23 @@
 /** Stateless Responses projection. Only completed output is executable by Harness. */
-import {safeError} from './errors.mjs';
+import {visionUserContent} from './chat-vision.mjs';
+import {NOVA_MODEL,NOVA_REASONING} from './model.mjs';
+import {modelResponseError} from './model-response-error.mjs';
 import {createResponsePreview} from './response-preview.mjs';
 const FORMAT='opennova-responses-v1';
 const DEFAULT_TOOLS=['web_search','web_fetch'];
-const textOf=content => {
+export const textOf=content => {
   if (!Array.isArray(content) || content.some(b=>b.type!=='text')) throw Error('unsupported_content');
   return content.map(b=>b.text).join('');
 };
-function call(item, allowed) {
+export function toolCallBlock(item, allowed) {
   if (!item.call_id || typeof item.call_id!=='string' || !allowed.has(item.name) ||
       (item.namespace && item.namespace!=='opennova') || typeof item.arguments!=='string') throw Error('invalid_tool_call');
   let args;try {args=JSON.parse(item.arguments);} catch {throw Error('invalid_tool_arguments');}
   if (!args || Array.isArray(args) || typeof args!=='object') throw Error('invalid_tool_arguments');
   return {type:'tool-call',id:item.call_id,name:item.name,arguments:item.arguments};
 }
-export function projectToolRequest(options, allowedTools=DEFAULT_TOOLS) {
-  if (options.model!=='gpt-6.1-sol') throw Error('unsupported_model');
+export function projectToolRequest(options, allowedTools=DEFAULT_TOOLS, selectedModel=NOVA_MODEL) {
+  if (options.model!==NOVA_MODEL) throw Error('unsupported_model');
   const allowed=new Set(allowedTools);
   const tools=(options.tools??[]).map(t=>{
     if (!allowed.has(t.name) || t.deferLoading) throw Error('unsupported_tools');
@@ -28,7 +30,7 @@ export function projectToolRequest(options, allowedTools=DEFAULT_TOOLS) {
       input.push({type:'function_call_output',call_id:m.toolCallId,output:textOf(m.content)});
     } else if (m.role==='assistant') {
       const replay=m.source?.replayState;
-      if (replay?.response?.format===FORMAT) {
+      if (replay?.response?.format===FORMAT && (replay.response.model ?? NOVA_MODEL)===selectedModel) {
         if (replay.blocks?.length!==m.content.length) throw Error('invalid_replay');
         for (const b of replay.blocks) {
           if (!Array.isArray(b?.items)) throw Error('invalid_replay');
@@ -39,25 +41,25 @@ export function projectToolRequest(options, allowedTools=DEFAULT_TOOLS) {
           if (b.type==='text') input.push({role:'assistant',content:b.text});
           else if (b.type==='tool-call') {
             const item={type:'function_call',call_id:b.id,name:b.name,namespace:'opennova',arguments:b.arguments};
-            call(item,allowed);input.push(item);
+            toolCallBlock(item,allowed);input.push(item);
           } else throw Error('unsupported_content');
         }
       }
     } else if (['system','developer','user'].includes(m.role)) {
-      input.push({role:m.role==='system'?'developer':m.role,content:textOf(m.content)});
+      input.push({role:m.role==='system'?'developer':m.role,content:(m.role==='user'&&visionUserContent(m.content,'responses'))||textOf(m.content)});
     } else throw Error('unsupported_role');
   }
-  return {model:options.model,input,...(options.system?{instructions:options.system}:{}),
+  return {model:selectedModel,...(selectedModel===NOVA_MODEL?{reasoning:NOVA_REASONING}:{}),input,...(options.system?{instructions:options.system}:{}),
     ...(tools.length&&options.purpose!=='compaction'?{tools:[{type:'namespace',name:'opennova',description:'OpenNova tools',tools}]}:{})};
 }
-export async function* responseToolChunks(client, options, allowedTools=DEFAULT_TOOLS, onPreview, previewOptions) {
-  const request=projectToolRequest(options,allowedTools);
+export async function* responseToolChunks(client, options, allowedTools=DEFAULT_TOOLS, onPreview, previewOptions, selectedModel=NOVA_MODEL) {
+  const request=projectToolRequest(options,allowedTools,selectedModel);
   const preview=onPreview&&options.purpose!=='compaction'?createResponsePreview(onPreview,previewOptions):undefined;
   try {
   let result;
-  try { result=await client.streamItems({...request,signal:options.signal,...(preview?{onEvent:event=>preview.event(event)}:{})}); }
+  try { result=await client.streamItems({...request,signal:options.signal,...(preview?{onEvent:event=>preview.event(event),onTransport:event=>onPreview({...event,at:Date.now()})}:{})}); }
   catch(error) {
-    throw safeError(error);
+    throw modelResponseError(error);
   }
   options.signal?.throwIfAborted();
   if (!Array.isArray(result?.output)) throw Error('incomplete_model_response');
@@ -67,7 +69,7 @@ export async function* responseToolChunks(client, options, allowedTools=DEFAULT_
     if (item.type==='reasoning') {pending.push(item);continue;}
     let block;
     if (item.type==='function_call') {
-      block=call(item,allowed);
+      block=toolCallBlock(item,allowed);
       if (ids.has(block.id)) throw Error('duplicate_tool_call');
       ids.add(block.id);
     } else if (item.type==='message' && item.role==='assistant' && item.status==='completed') {
@@ -81,12 +83,16 @@ export async function* responseToolChunks(client, options, allowedTools=DEFAULT_
   if (!ids.size && !blocks.some(block=>block.text.trim())) throw Error('incomplete_model_response');
   if (pending.length) replay.at(-1).items.push(...pending);
   preview?.settle(result.output);
+  yield* blockChunks(blocks);
+  yield {type:'finish',reason:{kind:ids.size?'tool-calls':'stop'},replayState:{response:{format:FORMAT,model:selectedModel},blocks:replay}};
+  } finally { preview?.abandon(options.signal?.aborted?'cancelled':'response_interrupted'); }
+}
+
+export function* blockChunks(blocks) {
   for (const [index,block] of blocks.entries()) {
     yield {type:'block-start',index,blockType:block.type};
     if(block.type==='text')yield {type:'text-delta',index,text:block.text};
     else yield {type:'tool-call-delta',index,id:block.id,name:block.name,argumentsDelta:block.arguments};
     yield {type:'block-end',index,block};
   }
-  yield {type:'finish',reason:{kind:ids.size?'tool-calls':'stop'},replayState:{response:{format:FORMAT},blocks:replay}};
-  } finally { preview?.abandon(options.signal?.aborted?'cancelled':'response_interrupted'); }
 }

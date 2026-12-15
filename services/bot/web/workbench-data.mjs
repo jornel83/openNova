@@ -4,6 +4,20 @@ import {emptyReplyStream,receiveReplyEvent,receiveReplySnapshot} from './reply-s
 
 export const api=new WebApi();
 
+function hasConversationRequest(snapshot,id){
+  return !!id&&snapshot?.messages?.some(message=>message.id===id);
+}
+
+function projectConversationSnapshot(previous,projectId,next){
+  const snapshot=next.replyStream&&!hasConversationRequest(next,next.replyStream.requestId)
+    ?{...next,replyStream:null}:next;
+  return {
+    projectId,snapshot,
+    replyStream:receiveReplySnapshot(previous.projectId===projectId?previous.replyStream:emptyReplyStream(),snapshot),
+    error:'',online:true,
+  };
+}
+
 // Keep the last successful read visible during refreshes, only for the same query.
 export function useWorkbenchRead(name,body={}){
   const query=JSON.stringify(body),key=name+'/'+query;
@@ -51,16 +65,10 @@ export function useProjectConversation(projectId,{limit=60}={}){
     async function refresh(){
       const order=++countRef.current;
       try{
-        const next=await api.call('snapshot',{limit,projectId,includeProjectEntries:true});
+        const next=await api.call('snapshot',{limit,projectId,includeProjectEntries:true,includeDeliveries:true});
         if(stopped||order<appliedRef.current)return null;
         appliedRef.current=order;
-        setState(prev=>({
-          projectId,
-          snapshot:next,
-          replyStream:receiveReplySnapshot(prev.projectId===projectId?prev.replyStream:emptyReplyStream(),next),
-          error:'',
-          online:true,
-        }));
+        setState(prev=>projectConversationSnapshot(prev,projectId,next));
         return next;
       }catch(e){
         if(!stopped&&order>=appliedRef.current){
@@ -84,7 +92,8 @@ export function useProjectConversation(projectId,{limit=60}={}){
     const onEvent=event=>{
       if(stopped)return;
       if(event.type==='reply.stream'){
-        setState(prev=>prev.projectId===projectId?{...prev,replyStream:receiveReplyEvent(prev.replyStream,event)}:prev);
+        setState(prev=>prev.projectId===projectId&&hasConversationRequest(prev.snapshot,event.requestId)
+          ?{...prev,replyStream:receiveReplyEvent(prev.replyStream,event)}:prev);
       }else if(event.type!=='task.log'){
         invalidate();
       }
@@ -121,16 +130,10 @@ export function useProjectConversation(projectId,{limit=60}={}){
     if(!projectId||version===0)return;
     let cancelled=false;
     const order=++countRef.current;
-    api.call('snapshot',{limit,projectId,includeProjectEntries:true}).then(next=>{
+    api.call('snapshot',{limit,projectId,includeProjectEntries:true,includeDeliveries:true}).then(next=>{
       if(cancelled||order<appliedRef.current)return;
       appliedRef.current=order;
-      setState(prev=>({
-        projectId,
-        snapshot:next,
-        replyStream:receiveReplySnapshot(prev.projectId===projectId?prev.replyStream:emptyReplyStream(),next),
-        error:'',
-        online:true,
-      }));
+      setState(prev=>projectConversationSnapshot(prev,projectId,next));
     }).catch(()=>{});
     return ()=>{cancelled=true;};
   },[projectId,limit,version]);

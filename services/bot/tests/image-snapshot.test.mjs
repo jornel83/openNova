@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
 import {copyFileSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
@@ -79,7 +80,51 @@ test('older image skill snapshots still pin their original executor; Spark requi
   const fields=defs.find(item=>item.function.name==='image_generate').function.parameters.properties;
   fields.provider.enum=['ark'];fields.model.enum=fields.model.enum.filter(value=>value!=='minimax-h3-image');
   bundle.files.set(path,Buffer.from(JSON.stringify(defs)));
+  bundle.files.set('tools/image/generation.py',Buffer.from('# Original Ark-only generator\n'));
   const old=archiveBundle(home,bundle);
   assert.equal(pinImageRuntime(old).runtime.skillVersion,old.version);
   assert.throws(()=>pinImageRuntime(old,{spark:true}),/image_snapshot_model_unavailable/);
+});
+
+test('the image executor and provider fingerprints both include the frozen shared transport',t=>{
+  const {root,archive}=fixtures(t),helper='tools/spark_transport.py';
+  const revision=snapshot=>{
+    const {python,archiveRoot,env}=pinImageRuntime(snapshot,{spark:true});
+    const result=spawnSync(python,['-I','-B','-c',
+      'import sys; sys.path.insert(0, sys.argv[1]); from tools.image import generation; print(generation._runtime("spark")["providerRevision"])',archiveRoot],
+      {cwd:archiveRoot,env,encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);
+    return result.stdout.trim();
+  };
+  const first=archive(),before=revision(first);
+  assert.match(before,/^[a-f0-9]{64}$/);
+  const file=join(root,helper);
+  writeFileSync(file,readFileSync(file,'utf8')+'\n# Transport-only change\n');
+  const second=archive();
+  assert.notEqual(second.version,first.version);
+  assert.notEqual(revision(second),before);
+  assert.equal(revision(first),before);
+  rmSync(join(second.archiveRoot,helper));
+  assert.throws(()=>pinImageRuntime(second,{spark:true}),/skill_snapshot_changed/);
+});
+
+test('old Spark manifests remain self-contained and incomplete or extended executors are rejected',t=>{
+  const {root,home}=fixtures(t),helper='tools/spark_transport.py';
+  const bundle=captureBundle(join(root,'skills/image-production'),{root,source:'bundled'});
+  bundle.files.delete(helper);
+  const check=()=>pinImageRuntime(archiveBundle(home,bundle),{spark:true});
+  assert.throws(check,/invalid_image_executor_snapshot/);
+  bundle.files.set('tools/image/providers/spark_provider.py',Buffer.from('# Embedded SSH implementation\n'));
+  assert.throws(check,/invalid_image_executor_snapshot/); // generation.py still imports the helper.
+  bundle.files.set('tools/image/generation.py',Buffer.from('# Original provider implementation\n'));
+  const old=archiveBundle(home,bundle);
+  assert.equal(pinImageRuntime(old,{spark:true}).runtime.skillVersion,old.version);
+  assert.equal(readdirSync(join(old.archiveRoot,'tools')).includes('spark_transport.py'),false);
+  bundle.files.set(helper,Buffer.from('# Unexpected additional module\n'));
+  assert.throws(check,/invalid_image_executor_snapshot/);
+  bundle.files.delete(helper);
+  bundle.files.set('tools/image/providers/extra.py',Buffer.from('# Unexpected additional provider\n'));
+  assert.throws(check,/invalid_image_executor_snapshot/);
+  writeFileSync(join(old.archiveRoot,helper),'# Unmanifested helper\n');
+  assert.throws(()=>pinImageRuntime(old,{spark:true}),/skill_snapshot_changed/);
 });

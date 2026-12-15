@@ -1,4 +1,5 @@
 /** A trusted local tool process. Only its structured receipt crosses the bridge. */
+import {observeSpark} from '../spark-connection.mjs';
 import {spawn} from 'node:child_process';
 import {accessSync,constants} from 'node:fs';
 import {join,isAbsolute} from 'node:path';
@@ -8,7 +9,7 @@ import {imageRuntimeEnv,legacyImagePython,pinImageRuntime} from './runtime.mjs';
 
 export {pinImageRuntime} from './runtime.mjs';
 
-export function runImageGenerator(envelope,{signal,recoverOnly=false,snapshot}={}){
+export function runImageGenerator(envelope,{signal,recoverOnly=false,snapshot,onSparkProgress}={}){
   signal?.throwIfAborted();
   const spark=envelope.tool==='image_generate'&&usesSparkImage(envelope.arguments);
   const credentials=envelope.tool!=='media_export'&&!spark;
@@ -22,7 +23,9 @@ export function runImageGenerator(envelope,{signal,recoverOnly=false,snapshot}={
   const complete=result=>pin?{...result,runtime:{...result.runtime,...pin.runtime}}:result;
   return new Promise((resolve,reject)=>{
     const args=['-I','-B',join(root,'tools/image/tool.py'),'--request','-',...(recoverOnly?['--recover-only']:[])];
-    const child=spawn(python,args,{cwd:root,env,stdio:['pipe','pipe','ignore']});
+    const child=spawn(python,args,{cwd:root,env:spark?{...env,OPENNOVA_SPARK_BRIDGE:'1'}:env,
+      stdio:['pipe','pipe',spark?'pipe':'ignore']});
+    if(spark)observeSpark(child.stderr,onSparkProgress);
     let bytes=0,buffers=[],stopReason;
     const stop=reason=>{stopReason??=reason;child.kill('SIGKILL');};
     const abort=()=>stop('image_executor_interrupted');

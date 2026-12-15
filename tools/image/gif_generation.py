@@ -376,14 +376,14 @@ def _run(record, path, directory, workspace, state_dir, factory, cancel_check, h
     try:
         if cancel_check and cancel_check():
             raise OperationError('media_cancelled')
-        if stage == 'created':
-            _prepare(record, directory, workspace, state_dir)
-            _save(record, path)
-        if record['stage'] == 'prepared':
+        if stage in ('created', 'prepared'):
+            credential = _credential()
+            if stage == 'created':
+                _prepare(record, directory, workspace, state_dir)
+                _save(record, path)
             if record['runtime'] != _runtime():
                 raise OperationError('media_runtime_changed')
             with _output(record, workspace, state_dir):
-                credential = _credential()
                 record['generation']['credentialScope'] = credential.scope
                 with closing(factory(credential)) as client:
                     return _submit(record, path, client, credential.secret, hook)

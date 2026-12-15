@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {responseToolChunks} from '../responses-protocol.mjs';
 import {createResponsePreview} from '../response-preview.mjs';
 
-const opts={model:'gpt-6.1-sol',sessionId:'owned',messages:[{role:'user',content:[{type:'text',text:'解释'}]}],tools:[]};
+const opts={model:'gpt-6.2-sol',sessionId:'owned',messages:[{role:'user',content:[{type:'text',text:'解释'}]}],tools:[]};
 const message=(text,phase='final_answer')=>({type:'message',id:'m',role:'assistant',phase,status:'completed',content:[{type:'output_text',text,annotations:[]}]});
 const added=(onEvent,phase='final_answer')=>onEvent({type:'response.output_item.added',output_index:0,item:{...message('',phase),status:'in_progress'}});
 const delta=(onEvent,text)=>onEvent({type:'response.output_text.delta',output_index:0,content_index:0,item_id:'m',delta:text});

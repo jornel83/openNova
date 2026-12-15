@@ -177,3 +177,10 @@ test('expanded values are loaded from the bound project and stale responses afte
   assert.equal(view.getByText('1845').tagName,'DD');
   assert.equal(view.queryByRole('button',{name:'查看完整对照'}),null);
 });
+
+test('companion uses the saved document failure hint and suppresses failed result output',()=>{
+  const view=render(React.createElement(OperationCard,{record:{id:'read-1',kind:'tool',tool:'document_read',operation:'document_read',
+    status:'failed',path:'frame.png',error:'private low-level detail',content:'unconfirmed data',limitation:'图片中的文字过小。'}}));
+  assert.ok(view.getByText('图片中的文字过小。'));
+  assert.doesNotMatch(view.container.textContent,/private low-level detail|unconfirmed data/);
+});

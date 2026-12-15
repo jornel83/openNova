@@ -69,3 +69,13 @@ test('verified report video can be dispatched without selecting the archived fil
  assert.equal(opened.status,'dispatched');assert.equal(f.calls.length,1);
  assert.equal(f.context.capture().kind,'none');
 });
+test('delivery files with unsupported types are revealed and immutable open keys distinguish versions',async t=>{
+ const f=fixture(t);writeFileSync(join(f.workspace,'export.bin'),'delivery');
+ const command={id:'delivery-open',path:'export.bin'},options={selectContext:false,revealUnsupported:true,deliveryVersion:'v1'};
+ assert.equal((await f.opener.open(command,options)).status,'dispatched');
+ assert.equal((await f.opener.open(command,options)).status,'dispatched');
+ assert.equal(f.calls.length,1);
+ assert.deepEqual(f.calls[0].args[1],['-R','--',join(f.workspace,'export.bin')]);
+ await assert.rejects(f.opener.open(command,{...options,deliveryVersion:'v2'}),/command_id_conflict/);
+ assert.equal(f.context.capture().kind,'none');
+});

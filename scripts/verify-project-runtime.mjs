@@ -1,4 +1,5 @@
 /** Explicit manual network acceptance in disposable homes; never starts the user's bot. */
+import {NOVA_MODEL} from '../services/agent/model.mjs';
 import assert from 'node:assert/strict';
 import {mkdtempSync,mkdirSync,writeFileSync,rmSync,realpathSync} from 'node:fs';
 import {join,dirname,resolve} from 'node:path';
@@ -91,7 +92,7 @@ export async function verifyProjectRuntime({output}={}) {
     rmSync(home,{recursive:true,force:true});
   }
   // Generated model session identifiers are only needed inside the temporary run.
-  const report={evaluatedAt:new Date().toISOString(),synthetic:true,model:'gpt-6.1-sol',passed:!failure,turns:steps.length,toolBoundary:'temporary_project_metadata_only',assertions,
+  const report={evaluatedAt:new Date().toISOString(),synthetic:true,model:NOVA_MODEL,passed:!failure,turns:steps.length,toolBoundary:'temporary_project_metadata_only',assertions,
     steps:steps.map(({sessionId,...step})=>step),...(failure?{failure}:{})};
   if(output){const path=resolve(output);mkdirSync(dirname(path),{recursive:true});writeFileSync(path,JSON.stringify(report,null,2)+'\n');}
   console.log(JSON.stringify({summary:{passed:report.passed,turns:report.turns,assertions:report.assertions,failure}}));return report;

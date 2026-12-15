@@ -4,8 +4,11 @@ import {accessSync,constants,existsSync,readFileSync,readdirSync,realpathSync} f
 import {isAbsolute,join,posix} from 'node:path';
 import {ROOT} from '../../runtime/sources.mjs';
 import {runtimePaths} from '../../runtime/paths.mjs';
-import {digest,IMAGE_EXECUTOR_RESOURCES,LEGACY_IMAGE_EXECUTOR_RESOURCES,verifySkillSnapshot} from '../skills/bundle.mjs';
+import {digest,IMAGE_EXECUTOR_RESOURCES,LEGACY_IMAGE_EXECUTOR_RESOURCES,LEGACY_SPARK_IMAGE_EXECUTOR_RESOURCES,
+  usesSparkTransport,verifySkillSnapshot} from '../skills/bundle.mjs';
 import {imageLockName as lockName,installedImagePython} from './runtime-path.mjs';
+import {absoluteArkPath} from './ark-credentials.mjs';
+import {homedir} from 'node:os';
 
 export {installedImagePython} from './runtime-path.mjs';
 const probe='import json, platform, PIL; from PIL import Image; print(json.dumps({"python": platform.python_version(), "pillow": PIL.__version__}))';
@@ -17,6 +20,9 @@ export function imageRuntimeEnv({credentials=true,spark=false,source=process.env
   if(spark)keys.push('OPENNOVA_SPARK_SSH_HOST','SSH_AUTH_SOCK');
   if(credentials&&!spark)keys.push('OPENNOVA_IMAGE_ARK_KEY_FILE','OPENNOVA_ARK_KEY_FILE','ARK_API_KEY','HTTPS_PROXY','https_proxy','NO_PROXY','no_proxy');
   for(const key of keys)if(source[key])env[key]=source[key];
+  for(const key of ['OPENNOVA_IMAGE_ARK_KEY_FILE','OPENNOVA_ARK_KEY_FILE']){
+    if(env[key])env[key]=absoluteArkPath(env[key],source.HOME||homedir());
+  }
   if(credentials&&!spark)env.OPENNOVA_IMAGE_REPOSITORY_ROOT=ROOT;
   return env;
 }
@@ -35,9 +41,12 @@ function inventory(snapshot){
   const imageSchema=definitions.find(entry=>entry.function?.name==='image_generate')?.function.parameters;
   if(!imageSchema)throw Error('invalid_image_executor_snapshot');
   const supportsSpark=imageSchema.properties?.provider?.enum?.includes('spark')===true;
-  const required=supportsSpark?IMAGE_EXECUTOR_RESOURCES:LEGACY_IMAGE_EXECUTOR_RESOURCES;
+  const shared=usesSparkTransport(snapshot,files,['tools/image/providers/spark_provider.py','tools/image/generation.py']);
+  if(shared&&!supportsSpark)throw Error('invalid_image_executor_snapshot');
+  const required=!supportsSpark?LEGACY_IMAGE_EXECUTOR_RESOURCES:shared?IMAGE_EXECUTOR_RESOURCES:LEGACY_SPARK_IMAGE_EXECUTOR_RESOURCES;
   if(files.size!==snapshot.resources.length||required.some(path=>!files.has(path))||
-      [...files].some(path=>typeof path!=='string'||path.includes('\\')||path.split('/').some(part=>!part||part==='.'||part==='..')))
+      [...files].some(path=>typeof path!=='string'||path.includes('\\')||path.split('/').some(part=>!part||part==='.'||part==='..')||
+        (!path.startsWith('skills/image-production/')&&!required.includes(path))))
     throw Error('invalid_image_executor_snapshot');
   const folders=new Set();
   for(const path of files)for(let dir=posix.dirname(path);dir!=='.';dir=posix.dirname(dir))folders.add(dir);

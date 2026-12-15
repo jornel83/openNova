@@ -1,9 +1,13 @@
 /** External Cordis provider; the Harness continues to own history and turn settlement. */
+import {NOVA_MODEL,NOVA_MODEL_NAME,NOVA_PROVIDER,isGoogleNeon} from './model.mjs';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { createClient } from './chatgpt.mjs';
 import { responseChunks } from './provider-core.mjs';
 import { responseToolChunks } from './responses-protocol.mjs';
+import {prepareVisionRequest,supportsChatImages} from './chat-vision.mjs';
+import {chatCompletionChunks} from './chat-completions.mjs';
+import {createModelProviderStore} from '../bot/model-providers.mjs';
 import {errorEvent} from './errors.mjs';
 import {MODEL_RETRY_POLICY} from './model-retry.mjs';
 import {randomUUID} from 'node:crypto';
@@ -14,40 +18,66 @@ export const inject = ['llm'];
 export async function apply(ctx, config) {
   if (!config?.harnessRoot) throw new Error('harnessRoot_required');
   const llm = await import(pathToFileURL(join(config.harnessRoot, 'packages/llm/llm/lib/index.js')).href);
-  const client = await createClient({capabilities:config.enableTools?'tools':'text'});
+  let session;
+  const getClient = () => session ??= createClient({capabilities:config.enableTools?'tools':'text'}).catch(error => {
+    session = undefined;
+    throw error;
+  });
+  const client = {
+    streamItems:async request => (await getClient()).streamItems(request),
+    streamResponse:async request => (await getClient()).streamResponse(request),
+  };
   const filter=config.requestFilter?(await import(pathToFileURL(config.requestFilter).href)).filterRequest:options=>options;
-  ctx.effect(() => ctx.llm.registerAdapter(['opennova-chatgpt'], createSubscriptionAdapter(llm,client,config,filter,
-    frame=>ctx.emit('opennova/reply-stream',frame))));
+  ctx.effect(() => ctx.llm.registerAdapter([NOVA_PROVIDER], createSubscriptionAdapter(llm,client,config,filter,
+    frame=>ctx.emit('opennova/reply-stream',frame),()=>ctx.get('attachments'))));
 }
 
-export function createSubscriptionAdapter({LlmAdapter,LlmError},client,config,filter=options=>options,onPreview){
+export function createSubscriptionAdapter({LlmAdapter,LlmError},client,config,filter=options=>options,onPreview,getAttachments=()=>undefined){
+  const store = config.modelProviderHome && createModelProviderStore(config.modelProviderHome);
+  const pinned = config.pinModelProvider && (config.modelProviderRef ? store.resolveRef(config.modelProviderRef) : store?.active());
+  const selection = () => pinned || store?.active() || {id:'chatgpt',model:NOVA_MODEL};
   return new class SubscriptionAdapter extends LlmAdapter {
     providerRetryPolicy(provider){
-      return provider==='opennova-chatgpt'?MODEL_RETRY_POLICY:undefined;
+      return provider===NOVA_PROVIDER?MODEL_RETRY_POLICY:undefined;
     }
-    info(provider,id='gpt-6.1-sol') {
+    info(provider,id=NOVA_MODEL,selected=selection()) {
       const budget=config.modelBudget;
-      return {provider,id,name:'GPT-6.1 Sol',inputModalities:['text'],
-        ...(budget?{context:{contextWindow:budget.contextWindow},defaultMaxTokens:budget.defaultMaxTokens}:{})};
+      const defaultMaxTokens=isGoogleNeon(selected) && budget?.googleNeonDefaultMaxTokens!==undefined
+        ? budget.googleNeonDefaultMaxTokens : budget?.defaultMaxTokens;
+      const name=selected.id==='chatgpt'&&selected.model===NOVA_MODEL ? NOVA_MODEL_NAME : selected.model;
+      return {provider,id,name,inputModalities:config.enableTools&&supportsChatImages(selected)?['text','image']:['text'],
+        ...(budget?{context:{contextWindow:budget.contextWindow},defaultMaxTokens}:{})};
     }
     async listModels(provider) {
       return [this.info(provider)];
     }
     async resolveModel(provider, model) {
-      if (model !== 'gpt-6.1-sol') throw new Error('unsupported_model');
+      if (model !== NOVA_MODEL) throw new Error('unsupported_model');
       return this.info(provider,model);
     }
-    async *stream(options) {
+    async prepareCall(provider,model) {
+      if (model !== NOVA_MODEL) throw Error('unsupported_model');
+      const selected = selection();
+      return {model:this.info(provider,model,selected),stream:options=>this.stream(options,selected)};
+    }
+    async *stream(options,selected=selection()) {
       try{
-        const request=filter(options,config);
+        // Antigravity owns its agent loop. Internal model calls must never send its tasks to an API.
+        if(selected.id==='antigravity')throw Error('antigravity_host_tools_unsupported');
+        const filtered=filter(options,config,selected);
+        const request=await prepareVisionRequest(filtered,selected,getAttachments());
+        if(request.model!==NOVA_MODEL)throw Error('unsupported_model');
         const attemptId=randomUUID();
         const preview=onPreview?event=>onPreview({sessionId:options.sessionId,purpose:options.purpose,attemptId,...event}):undefined;
-        yield* config.enableTools?responseToolChunks(client,request,config.allowedTools,preview,{enabled:config.replyMode!=='settled'}):responseChunks(client,request);
+        if(selected.id!=='chatgpt') yield* chatCompletionChunks(selected,request,config,preview);
+        else if(config.enableTools) yield* responseToolChunks(client,request,config.allowedTools,preview,{enabled:config.replyMode!=='settled'},selected.model);
+        else yield* responseChunks(client,request,selected.model,preview);
       }catch(error){
         // Native LlmError preserves safe provider facts through finish and turn/end.
-        const {code,status,requestId}=errorEvent(error,'conversation');
-        const failureCode=status===503?'model_service_unavailable':code==='model_service_unavailable'?'agent_runtime_failed':code;
-        throw new LlmError(failureCode,failureCode,{status,requestId});
+        const {code,status,requestId,providerRetryAfterMs}=errorEvent(error,'conversation');
+        const unavailable = status===503 && (selected.id!=='chatgpt' || ['api_error','server_error','model_service_unavailable','subscription_sharing_usage_unavailable'].includes(code));
+        const failureCode=unavailable?'model_service_unavailable':code==='model_service_unavailable'?'agent_runtime_failed':code;
+        throw new LlmError(failureCode,failureCode,{status,requestId,providerRetryAfterMs});
       }
     }
   }();

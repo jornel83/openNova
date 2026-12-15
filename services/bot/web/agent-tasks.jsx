@@ -4,6 +4,8 @@ import {EventRules} from './event-rules.jsx';
 import {ResearchSources} from './research-sources.jsx';
 import {TaskPlanningFields} from './team-results.jsx';
 import {errorText} from './api.mjs';
+import {arkCredentialNotice} from './operation-view.mjs';
+import {ArkCredentialNotice} from './ark-credential-notice.jsx';
 import {activeTask,taskLabels,appendTaskLog,taskUnavailable,taskMediaLabels,taskMediaStatus} from './task-view.mjs';
 import {agentExecutionBudget,executionBudgetLabel} from './task-budget.mjs';
 import {TaskSkillSelect,TaskSkillUsage,TaskVideoProgress} from './skills.jsx';
@@ -88,7 +90,7 @@ export function AgentTaskDetail({api,detail,currentRun,action,disabled,busy,onSe
     {!readonly&&!research&&!(task.policyVersion>=2)&&<p className="subtle">此任务保留创建时的工具权限。新建任务可使用通用执行能力。</p>}
     <details className="task-command" open><summary>目标与约束</summary><p>{task.goal}</p>{task.constraints&&<p>{task.constraints}</p>}</details>
     <TaskSkillUsage detail={detail} currentRun={currentRun}/>
-    <TaskVideoProgress api={api} detail={detail} currentRun={currentRun}/>
+    {(detail.filmProduction||task.awaiting?.kind!=='video'||currentRun?.id!==task.runId)&&<TaskVideoProgress api={api} detail={detail} currentRun={currentRun}/>}
     <TaskMediaProgress detail={detail} currentRun={currentRun}/>
     {currentRun?.researchResume&&<p className="subtle">服务重启后已接续本轮研究，沿用原文件版本和已确认的工具结果。</p>}
     {currentRun?.instruction&&<p className="task-intro">本轮接续要求：{currentRun.instruction}</p>}
@@ -117,12 +119,13 @@ export function AgentTaskDetail({api,detail,currentRun,action,disabled,busy,onSe
 function TaskMediaProgress({detail,currentRun}){
   const records=(detail.media?.records??[]).filter(item=>item.runId===currentRun?.id||item.id===currentRun?.mediaResume?.operationId||item.id===currentRun?.result?.awaiting?.mediaOperationId);
   if(!records.length)return null;
+  const credentialNotice=arkCredentialNotice(records);
   return <details className="task-video-progress" open><summary>图片与 GIF 进度</summary>{records.map(item=><article key={item.id}>
     <strong>{taskMediaLabels[item.operation]||'媒体处理'} · {taskMediaStatus(item)}</strong>
     {item.generation?.taskId&&<p className="subtle">{item.generation.provider==='spark'?'Spark':'Seedance'} 任务 {item.generation.taskId}</p>}
     {item.error&&<p className="error">{errorText({message:item.error})}</p>}
     {item.localFollow==='stopped'&&<p className="subtle">远端任务可能仍在运行；接续时可以跟进以前的任务。</p>}
-  </article>)}</details>;
+  </article>)}{credentialNotice&&<ArkCredentialNotice {...credentialNotice}/>}</details>;
 }
 
 function AgentStep({api,taskId,runId,job}){

@@ -47,6 +47,21 @@ def subtitles(plan):
         scale = 720 / min(plan['width'], plan['height'])
         text = text.replace('PlayResX: 720', f'PlayResX: {round(plan["width"] * scale)}')
         text = text.replace('PlayResY: 1280', f'PlayResY: {round(plan["height"] * scale)}')
+        width, height = round(plan['width'] * scale), round(plan['height'] * scale)
+        elapsed = 0
+        for clip in plan.get('clips', []):
+            start = elapsed
+            elapsed += clip['duration']
+            if 'caption' in clip:
+                def stamp(value):
+                    cs = round(value * 100)
+                    return f'{cs // 360000}:{cs // 6000 % 60:02}:{cs // 100 % 60:02}.{cs % 100:02}'
+                interval = f'{stamp(start)},{stamp(elapsed)}'
+                text += (f'Dialogue: 0,{interval},Graphics,,0,0,0,,'
+                         rf'{{\an7\pos(0,{height - 58})\p1\bord0\shad0\1c&H000000&}}'
+                         f'm 0 0 l {width} 0 {width} 58 0 58\n'
+                         f'Dialogue: 1,{interval},Mark,,0,0,0,,'
+                         rf'{{\an5\pos({width // 2},{height - 29})}}' + clip['caption'] + '\n')
     if plan.get('show_ai_badge', False):
         cent = math.ceil(plan['duration'] * 100)
         end = f'{cent // 360000}:{cent // 6000 % 60:02}:{cent // 100 % 60:02}.{cent % 100:02}'

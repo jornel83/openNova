@@ -21,6 +21,20 @@ test('research phase is visible in Nova ring without requiring microphone connec
  data.desktop.voice={connected:true,playback:'playing'};assert.equal(voicePresentation(data,true).label,'正在播报');
 });
 
+test('companion presence and stop name the recovered project even when its turn is outside loaded history',()=>{
+ const view=snapshot({connected:false},{busy:true,activeId:'a',projects:{state:{projectId:'b'}},
+   messages:[{id:'b'}],activeRecoveryProject:{id:'a-project',name:'医美05'}});
+ const p=voicePresentation(view,true);
+ assert.equal(p.label,'正在接续「医美05」的任务');assert.equal(p.stopLabel,'停止「医美05」的任务');assert.equal(p.canStop,true);
+ assert.equal(p.stopRequestId,'a');
+ for (const requestId of ['b',null]){
+   const playing=voicePresentation({...view,desktop:{voice:{connected:true,playback:'playing',requestId}}},true);
+   assert.equal(playing.label,'正在播报');assert.equal(playing.stopLabel,'停止播报');assert.equal(playing.stopRequestId,null);
+ }
+ const finished=voicePresentation({...view,activeRecoveryProject:null,activeId:null,busy:false},true);
+ assert.equal(finished.canStop,false);assert.equal(finished.label,'与你继续交流');
+});
+
 test('microphone help and stop labels keep capture independent from active replies',()=>{
  const muted=voicePresentation(snapshot({capture:'muted'}),true);
  assert.equal(muted.canStop,false);assert.match(muted.micHint,/任务汇报仍会播报/);

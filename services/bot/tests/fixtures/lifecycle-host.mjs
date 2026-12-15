@@ -18,7 +18,7 @@ export async function lifecycleHost(t,{provider='task-provider.mjs',foregroundPr
   const b={...botSettings({OPENNOVA_BOT_HOME:home,OPENNOVA_BOT_PORT:String(port),OPENNOVA_BOT_WEB_PORT:String(webPort)}),workspace:join(home,'workspace')};
   mkdirSync(b.workspace);writeFileSync(join(b.workspace,'sample.txt'),'original\n');writeFileSync(b.tokenPath,'offline-fixture-token');
   const patch=runtimePatch({bot:b,agent:{harnessRoot:sources.harnessRoot},webAssets:join(ROOT,'output/bot/web'),desktop:true}),insert=patch.find(row=>row.insert).insert;
-  insert.find(plugin=>plugin.id==='opennova-chatgpt').name=join(ROOT,'services/bot/tests/fixtures',foregroundProvider);
+  if(foregroundProvider)insert.find(plugin=>plugin.id==='opennova-chatgpt').name=join(ROOT,'services/bot/tests/fixtures',foregroundProvider);
   insert.find(plugin=>plugin.id==='opennova-bot').config.agentProviderModule=join(ROOT,'services/bot/tests/fixtures',provider);
   if(videoTransportModule)insert.find(plugin=>plugin.id==='opennova-bot').config.videoTransportModule=join(ROOT,'services/bot/tests/fixtures',videoTransportModule);
   if(nativeFileReaderModule)insert.find(plugin=>plugin.id==='opennova-bot').config.nativeFileReaderModule=join(ROOT,'services/bot/tests/fixtures',nativeFileReaderModule);
@@ -41,7 +41,7 @@ export async function lifecycleHost(t,{provider='task-provider.mjs',foregroundPr
     try{await exit;}finally{clearTimeout(timer);}
   }
   async function start(){
-    child=spawn(process.execPath,[join(sources.harnessRoot,'apps/cli/lib/bin.js'),'--profile','web','--patch',patchPath,'--host','127.0.0.1','--port',String(webPort),'--no-open'],{cwd:b.workspace,stdio:['ignore','pipe','pipe'],env:{...process.env,...hostEnv,DSH_HOME:join(home,'harness'),OPENNOVA_BOT_PLUGIN:sources.botRoot,OPENNOVA_HARNESS_ROOT:sources.harnessRoot,NODE_OPTIONS:'--import='+JSON.stringify(join(ROOT,'services/bot/resolve.mjs')),PATH:dirname(process.execPath)+':'+process.env.PATH}});
+    child=spawn(process.execPath,[join(sources.harnessRoot,'apps/cli/lib/bin.js'),'--profile','web','--patch',patchPath,'--host','127.0.0.1','--port',String(webPort),'--no-open'],{cwd:b.workspace,stdio:['ignore','pipe','pipe'],env:{...process.env,OPENNOVA_SIWC_STORAGE:join(home,'siwc'),...hostEnv,DSH_HOME:join(home,'harness'),OPENNOVA_BOT_PLUGIN:sources.botRoot,OPENNOVA_HARNESS_ROOT:sources.harnessRoot,NODE_OPTIONS:'--import='+JSON.stringify(join(ROOT,'services/bot/resolve.mjs')),PATH:dirname(process.execPath)+':'+process.env.PATH}});
     const collect=data=>{logs=(logs+data).slice(-20000);};child.stdout.on('data',collect);child.stderr.on('data',collect);
     return until(async()=>{if(child.exitCode!==null||child.signalCode!==null)throw Error('fixture host stopped\n'+logs);try{const health=await api('/health');return health.ready&&health;}catch{return false;}});
   }

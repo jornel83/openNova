@@ -1,12 +1,29 @@
 /** One command path for voice, terminal and browser clients. */
+import {isFixedRecast} from './fixed-recast-policy.mjs';
+import {createDeliveryInbox} from './projects/delivery-inbox.mjs';
+import {listProjectDeliveries} from './projects/deliveries.mjs';
+import {validDesktopDestination} from './projects/delivery-destination.mjs';
 import {randomUUID,createHash} from 'node:crypto';
+import {supportsChatImages} from '../agent/chat-vision.mjs';
 import {generatedImageVersion} from './images/preview.mjs';
 import {readDocumentProposal} from './documents/proposals.mjs';
 import {documentUndoChoices} from './documents/decision-tool.mjs';
 import {readProjectEdition,readProjectEditionArtifact} from './projects/edition-export.mjs';
+import {readChatImage,requestChatImages,uploadChatImage} from './projects/chat-images.mjs';
 import {uploadProjectAsset,readProjectMediaPreview} from './projects/assets.mjs';
 import {experimentControl} from './experiments/service.mjs';
 import {isProjectResult} from './operations.mjs';
+import {modelSettingsRoutes} from './model-settings-controls.mjs';
+import {mediaCredentialControl,mediaCredentialRoutes} from './images/ark-credentials.mjs';
+import {acceptFilmArtifact,filmShotFeedback,previewFilmArtifact} from './tasks/film-production-evidence.mjs';
+import {deliveryControl,prepareDeliveryFeedback} from './projects/delivery-actions.mjs';
+import {composeFilm} from './tasks/film-compose.mjs';
+import {prepareRecastStoryboard} from './tasks/recast-preparation.mjs';
+import {assertRecastChatAllowed,trackDispatch} from './tasks/recast-session.mjs';
+import {controlRecastPreparation} from './tasks/recast-preparation.mjs';
+import {recastStoryboard} from './tasks/recast-storyboard.mjs';
+import {reviseRecastStoryboard} from './tasks/recast-revision.mjs';
+import {PROJECT_CONTINUATION_TEXT} from './projects/continuation.mjs';
 
 function approvalPreview(record) {
   if(record.kind==='tool'||record.operation!=='file')return record;
@@ -25,13 +42,29 @@ function operationRecords(ops,state){
     .sort((a,b)=>b.createdAt-a.createdAt);
 }
 
-export function createControls({ops,requests,tasks,team,skills,notifications,memory,projects,health,memoryView,shutdown,desktopOpen,pickDirectory,context,documents,documentGenerator,events,voice,voiceDevices,research,replyStream,browserState=()=>({connected:false}),voiceState=()=>({connected:false})}) {
+export function createControls({ops,requests,tasks,team,skills,notifications,memory,projects,health,memoryView,shutdown,desktopOpen,pickDirectory,context,documents,documentGenerator,events,voice,voiceDevices,research,replyStream,modelSettings,activeModelProvider,validateChatImage,browserState=()=>({connected:false}),voiceState=()=>({connected:false})}) {
+  let deliveryInbox;
   return async(path,body)=>{
+    if(path==='/project-delivery-inbox'||path==='/project-delivery-seen'){
+      deliveryInbox??=createDeliveryInbox({ops,tasks,projects},listProjectDeliveries);
+      return path==='/project-delivery-inbox'?deliveryInbox.read():deliveryInbox.seen(body);
+    }
+    if(modelSettingsRoutes.includes(path.slice(1)))return modelSettings(path,body);
+    if(mediaCredentialRoutes.includes(path.slice(1)))return mediaCredentialControl(path,body);
     if(path==='/projects')return projects.view();
+    if(path==='/project-deliveries'){
+      projects.store.get(body.projectId);
+      return listProjectDeliveries({ops,tasks,projects},body);
+    }
     if(path==='/project-detail')return projects.detail(body.projectId??body.id);
     if(path==='/project-action')return requests.exclusive(()=>projects.action(body));
     if(path==='/project-reference')return requests.exclusive(()=>projects.reference(body));
     if(path==='/project-record')return requests.exclusive(()=>projects.record(body));
+    if(path==='/project-chat-image-upload')return uploadChatImage(ops,projects,body,validateChatImage);
+    if(path==='/project-chat-image-preview'){
+      projects.store.get(body.projectId);
+      return readChatImage(ops,body.projectId,body.id);
+    }
     if(path==='/project-asset-upload')return uploadProjectAsset({projects,requests},body);
     if(path==='/project-media-preview')return readProjectMediaPreview({projects},body);
     if(path==='/project-directory-pick'){
@@ -62,6 +95,65 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
     if(path==='/team-watch-ack')return requests.exclusive(()=>tasks.watch.acknowledge(body));
     if(path==='/background-tasks')return tasks.list({...body,...(projects&&!body.allProjects&&body.projectId===undefined?{projectId:projects.state().projectId}:{})});
     if(path==='/background-video-preview')return tasks.video.preview(body.id,body.recordId);
+    if(path==='/background-film-production-compose')return trackDispatch(tasks,body?.expectedProject?.projectId,'compose',
+      ()=>composeFilm(tasks,projects,body));
+    if(path==='/recast-storyboard')return recastStoryboard(tasks,projects,body);
+    if(path==='/recast-preparation-control')return controlRecastPreparation(tasks,projects,body,recastStoryboard);
+    if(path==='/recast-production-control'){
+      if(!body?.expectedProject)throw Error('project_state_changed');
+      const state=projects.validateExpected(body.expectedProject);
+      if(state.focus!=='work'||tasks.row('task',body.taskId).projectId!==state.projectId)throw Error('project_task_mismatch');
+      await tasks.controlRecastProduction(body);
+      return recastStoryboard(tasks,projects,{expectedProject:body.expectedProject});
+    }
+    if(path==='/recast-storyboard-prepare')return prepareRecastStoryboard(tasks,projects,body,recastStoryboard);
+    if(path==='/recast-storyboard-revise')return trackDispatch(tasks,body?.expectedProject?.projectId,'revise',
+      ()=>reviseRecastStoryboard(tasks,projects,body));
+    if(path==='/recast-storyboard-confirm')return trackDispatch(tasks,body?.expectedProject?.projectId,'confirm',
+      ()=>recastStoryboard(tasks,projects,body,{confirm:true}));
+    if(path==='/recast-storyboard-retry')return trackDispatch(tasks,body?.expectedProject?.projectId,'retry',
+      ()=>recastStoryboard(tasks,projects,body,{retry:true}));
+    if(path==='/recast-storyboard-restore')return recastStoryboard(tasks,projects,body,{restore:true});
+    if(path==='/recast-storyboard-regenerate')return trackDispatch(tasks,body?.expectedProject?.projectId,'retake',
+      ()=>recastStoryboard(tasks,projects,body,{regenerate:true}));
+    if(path==='/background-film-planned-model'){
+      if(!body?.expectedProject)throw Error('project_state_changed');
+      const state=projects.validateExpected(body.expectedProject);
+      if(state.focus!=='work'||tasks.row('task',body.id).projectId!==state.projectId)throw Error('project_task_mismatch');
+      const {id,version,runId,filmRevision,shotIds,model}=body;
+      return tasks.setPlannedFilmModel({id,version,runId,filmRevision,shotIds,model,projectId:state.projectId});
+    }
+    if(path==='/background-film-model-switch'){
+      // This dedicated workbench click has no model-facing tool. Build the only
+      // permissible scope here; generic continuation payloads cannot supply authority.
+      const fields=['expectedProject','id','version','runId','filmRevision','shotId','model','outputDir','confirmation'];
+      if(!body?.expectedProject||Object.keys(body).some(k=>!fields.includes(k))||
+          fields.filter(k=>!['expectedProject','filmRevision'].includes(k)).some(k=>typeof body[k]!=='string'||!body[k]||body[k].length>600)||
+          !Number.isSafeInteger(body.filmRevision))throw Error('invalid_film_retry');
+      const {id,version,runId,filmRevision,shotId,model,outputDir,confirmation}=body;
+      const state=projects.validateExpected(body.expectedProject),task=tasks.row('task',id);
+      if(state.focus!=='work'||task.projectId!==state.projectId)throw Error('project_task_mismatch');
+      if(task.filmProduction?.version!==version)throw Error('film_revision_changed');
+      const actionId='switch-'+createHash('sha256').update(confirmation).digest('hex');
+      if(!task.filmActions?.some(a=>a.id===actionId)&&task.filmProduction.shots.find(s=>s.id===shotId)?.model===model)
+        throw Error('invalid_film_retry');
+      return tasks.continue({id,runId,filmRevision,actionId,expectedProjectId:state.projectId,text:confirmation,
+        filmScope:{generateShots:[shotId],allowEdit:false,retries:[{shotId,model,outputDir}]}},
+        {workbenchConfirmation:confirmation}).filmProduction;
+    }
+    if(['/background-film-production-status','/background-film-production-review','/background-film-production-preview'].includes(path)){
+      if(!body.expectedProject)throw Error('project_state_changed');
+      const state=projects.validateExpected(body.expectedProject);
+      if(state.focus!=='work'||tasks.row('task',body.id).projectId!==state.projectId)throw Error('project_task_mismatch');
+      if(path==='/background-film-production-status')return tasks.filmStatus(body.id,{shotId:body.shotId,forReview:true});
+      if(path==='/background-film-production-review'){
+        return acceptFilmArtifact(tasks,state.projectId,{id:body.id,sha256:body.sha256,shotId:body.shotId,
+          sourceId:'workbench-'+randomUUID(),quote:body.shotId?'用户在工作台认可此版本镜头。':'用户在工作台认可此版本完整小样。'});
+      }
+      const result=await previewFilmArtifact(tasks,body);
+      projects.validateExpected(body.expectedProject);
+      return result;
+    }
     if(path==='/background-task')return tasks.detail(body.id);
     if(path==='/background-task-start')return requests.exclusive(()=>{
       let prior;try{prior=tasks.row('task',body.id);}catch{}
@@ -81,10 +173,16 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
     if(path==='/background-task-check')return tasks.createCheck(body);
     if(path==='/background-task-message')return tasks.message(body);
     if(path==='/background-task-pause')return tasks.pause(body);
-    if(path==='/background-task-continue')return tasks.continue(body);
+    if(path==='/background-task-continue'){
+      if(body.filmScope===undefined)return tasks.continue(body);
+      if(!body.expectedProject)throw Error('project_state_changed');
+      const state=projects.validateExpected(body.expectedProject);
+      if(state.focus!=='work'||tasks.row('task',body.id).projectId!==state.projectId)throw Error('project_task_mismatch');
+      return tasks.continue({...body,expectedProjectId:state.projectId});
+    }
     if(path==='/background-task-diff')return tasks.diff(body);
     if(path==='/background-task-apply')return requests.exclusive(()=>tasks.applyChanges(body));
-    if(path==='/tasks/review')return tasks.review(body);
+    if(path==='/tasks/review')return tasks.review(body,{trustedNativeSpecAnswer:true});
     if(path==='/tasks/management')return tasks.configureManagement(body);
     if(path==='/tasks/reassign')return tasks.reassign(body);
     if(path==='/tasks/dependencies')return tasks.setDependencies(body);
@@ -118,8 +216,7 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
       return receipt;
     }
     if(path==='/desktop-open'){
-      if(Object.keys(body).some(key=>key!=='taskId')||(Object.hasOwn(body,'taskId')&&
-        !(typeof body.taskId==='string'&&/^[\w-]{1,128}$/.test(body.taskId))))throw Error('invalid_desktop_request');
+      if(!validDesktopDestination(body))throw Error('invalid_desktop_request');
       if(!desktopOpen)throw Error('browser_not_enabled');
       return desktopOpen(body);
     }
@@ -145,7 +242,12 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
       }):null;
       const conversation=notifications?.conversation(limit,{projectId:body.projectId,unclassified:body.unclassified===true,includeProjectEntries:body.includeProjectEntries===true})??{messages:filteredRecords.slice(0,limit).reverse(),hasMore:filteredRecords.length>limit};
       const workContext=context?.capture()??{kind:'none'};
-      return {projects:projects?.view()??null,team:team?.view()??null,tasks:tasks?.list({limit:50,...(projects?{projectId:projects.state().projectId}:{})})??null,replyStream:replyStream?.snapshot()??null,workContext,desktop:{context:workContext,browser:browserState(),voice:voice?.snapshot()??voiceState()},health:health(),busy:!!(requests.active||requests.mutation),activeId:requests.active?.id??null,
+      const binding=requests.active?.networkResume&&(requests.active.binding??requests.active.savedBinding);
+      const activeRecoveryProject=binding?.projectId?{id:binding.projectId,name:binding.projectContext?.project?.name??null}:null;
+      const stream=replyStream?.snapshot();
+      const scoped=body.projectId!==undefined||body.unclassified===true;
+      return {activeRecoveryProject,projects:projects?.view()??null,team:team?.view()??null,tasks:tasks?.list({limit:50,...(projects?{projectId:projects.state().projectId}:{})})??null,replyStream:stream&&(!scoped||conversation.messages.some(m=>m.id===stream.requestId))?stream:null,workContext,desktop:{context:workContext,browser:browserState(),voice:voice?.snapshot()??voiceState()},health:health(),busy:!!(requests.active||requests.mutation),activeId:requests.active?.id??null,
+        ...(body.includeDeliveries===true&&typeof body.projectId==='string'?{deliveries:listProjectDeliveries({ops,tasks,projects},{projectId:body.projectId})}:{}),
         messages:conversation.messages.map(r=>r.kind==='request'?(research?.refresh(r)??r):r),hasMore:conversation.hasMore,
         approvals:approvals.filter((r,i)=>i<30||conversation.messages.some(m=>m.id===r.requestId)||recentDecisions.has(r.proposal?.id)||['pending','conflict'].includes(r.proposal?.status)||['pending','applying','running'].includes(r.status)).map(r=>
           r.operation==='document_generate'&&r.proposal?.status==='applied'?{...r,proposal:{...r.proposal,undoAvailable:undoable.has(r.proposal.id)}}:approvalPreview(r))};};
@@ -172,7 +274,7 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
       if(result.contextSelected&&isCurrent())projects.saveContext();
       return result;
     });
-    if(path==='/image-preview')return generatedImageVersion({ops,projects},body,{allowGif:true});
+    if(path==='/image-preview')return generatedImageVersion({ops,projects},body,{allowGif:true,allowProjectId:true});
     if(path==='/gif-open')return requests.exclusive(async()=>{
       if(Object.keys(body).some(key=>!['operationId','expectedProject'].includes(key)))throw Error('invalid_image_preview');
       const {artifact}=await generatedImageVersion({ops,projects},{...body,artifact:'gif'},{allowGif:true});
@@ -182,22 +284,52 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
     });
     if(path==='/image-select'||path==='/image-open')return requests.exclusive(async()=>{
       const {file}=await generatedImageVersion({ops,projects},body);
+      const fixed=isFixedRecast(projects,body.expectedProject);
+      if(fixed&&path==='/image-select')throw Error('recast_local_first_frames_required');
       if(path==='/image-open'){
-        const opened=await documents.open({id:randomUUID(),path:file.path});
+        const opened=await documents.open({id:randomUUID(),path:file.path},fixed?{selectContext:false}:undefined);
         if(opened.status!=='dispatched')throw Error(opened.error||'open_failed');
       }
-      context.selectFile(file);
-      projects.saveContext();
+      if(!fixed){context.selectFile(file);projects.saveContext();}
       return {file};
     });
+    if(path==='/delivery-apply')return requests.exclusive(()=>deliveryControl(path,{ops,tasks,projects,events},body));
+    if(['/delivery-preview','/delivery-open','/delivery-accept','/delivery-answer','/delivery-cancel','/delivery-review-run'].includes(path))
+      return deliveryControl(path,{ops,tasks,projects,documents,events},body);
     if(path==='/document-open'){
       if(!documents)throw Error('documents_not_enabled');
       if(typeof body.id!=='string'||typeof body.fileId!=='string'||Object.keys(body).some(k=>!['id','fileId'].includes(k)))throw Error('invalid_document_request');
       return requests.exclusive(()=>{const file=documents.file(body.fileId);return documents.open({id:body.id,path:file.path,applicationId:file.applicationId});});
     }
     if(path==='/ask'){
-      if(projects&&body.webClient&&!body.expectedProject){let prior;try{prior=ops.request(body.id);}catch{}if(!prior)throw Error('project_state_changed');}
-      return requests.submit(body.id,body.text,body.source||'text',{expectedProject:body.expectedProject});
+      if(typeof body.id!=='string'||!body.id)throw Error('invalid_request');
+      let prior;try{prior=ops.request(body.id);}catch(error){if(error.message!=='unknown_id')throw error;}
+      const {expectedProject,filmShot,projectScoped,continuationOf,deliveryRef}=body;
+      if(projectScoped!==undefined&&projectScoped!==true)throw Error('invalid_request');
+      if(projectScoped&&(!projects||!expectedProject))throw Error('project_state_changed');
+      if(prior&&prior.continuationOf!==continuationOf)throw Error('request_conflict');
+      if(continuationOf!==undefined&&(!projectScoped||typeof continuationOf!=='string'||!continuationOf||
+        body.text!==PROJECT_CONTINUATION_TEXT||filmShot!==undefined||deliveryRef!==undefined||body.imageIds!==undefined))throw Error('invalid_request');
+      if(prior&&(!!prior.projectScoped!==!!projectScoped||(projectScoped&&(
+        expectedProject.projectId!==prior.entryProject?.projectId||expectedProject.revision!==prior.entryProject?.revision))))throw Error('request_conflict');
+      if(projects&&body.webClient&&!expectedProject&&!prior)throw Error('project_state_changed');
+      if(deliveryRef!==undefined&&(!projectScoped||filmShot!==undefined))throw Error('invalid_delivery_action');
+      if(prior?.deliveryRef&&deliveryRef===undefined)throw Error('request_conflict');
+      if(prior?.filmShot&&filmShot===undefined)throw Error('request_conflict');
+      if(prior?.images&&body.imageIds===undefined)throw Error('request_conflict');
+      if(!prior&&projects?.validateExpected&&expectedProject)
+        assertRecastChatAllowed(tasks,projects,projects.validateExpected(expectedProject));
+      const images=body.imageIds===undefined?undefined:requestChatImages(ops,projects,expectedProject,body.imageIds,prior);
+      if(images&&!prior&&activeModelProvider&&!supportsChatImages(activeModelProvider()))throw Error('chat_image_model_unsupported');
+      const input=images&&typeof body.text==='string'&&!body.text.trim()?'请分析这些参考图片。':body.text;
+      const feedback=deliveryRef===undefined?null:prepareDeliveryFeedback({ops,tasks,projects},{expectedProject,deliveryRef,prior,input});
+      const text=filmShot===undefined?(feedback?.text??input):filmShotFeedback({tasks,projects,prior,expectedProject,filmShot,text:input});
+      const record=requests.submit(body.id,text,body.source||'text',{expectedProject,...projectScoped?{projectScoped}:{},...continuationOf?{continuationOf}:{},...filmShot?{filmShot}:{},...feedback?{deliveryRef:feedback.ref,deliveryTitle:feedback.title,deliveryContext:feedback.context}:{},...images?{images}:{}});
+      if(images){
+        const retain=ops.db.prepare('UPDATE project_chat_image SET staged_at=NULL WHERE id=? AND project_id=?');
+        for(const image of images)retain.run(image.id,image.projectId);
+      }
+      return record;
     }
     if(path==='/result'){const record=ops.request(body.id);return research?.refresh(record)??record;}
     if(path==='/cancel'){

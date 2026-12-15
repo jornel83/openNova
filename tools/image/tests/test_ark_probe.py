@@ -3,6 +3,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -17,6 +18,8 @@ from PIL import Image
 
 from tools.image import ark_probe
 from tools.image.providers import ark_provider as provider
+from tools.image.generation import run_image
+from tools.image.gif_generation import run_gif
 
 KEY = "ark-offline-fake-secret"
 ENV = {"ARK_API_KEY": KEY}
@@ -400,9 +403,11 @@ class ArkProviderTests(unittest.TestCase):
         image_default = provider.IMAGE_GIF_KEY_FILE
         image_default.write_text(KEY)
         image_default.chmod(0o600)
-        with self.assertRaises(provider.ConfigurationError):
-            provider.resolve_credential(repo_root=self.repo, environ={
-                **ENV, "OPENNOVA_IMAGE_ARK_KEY_FILE": str(self.root / "missing.key")})
+        missing = self.root / "missing.key"
+        # The packaged app points here even before the user saves a key.
+        # Older keys may exist, but the selected source wins.
+        self.assertIsNone(provider.resolve_credential(repo_root=self.repo, environ={
+            **ENV, "OPENNOVA_IMAGE_ARK_KEY_FILE": str(missing)}))
         image_default.chmod(0o644)
         with self.assertRaises(provider.ConfigurationError):
             provider.resolve_credential(repo_root=self.repo, environ=ENV)
@@ -410,6 +415,29 @@ class ArkProviderTests(unittest.TestCase):
         image_default.symlink_to(self.root / "missing.key")
         with self.assertRaises(provider.ConfigurationError):
             provider.resolve_credential(repo_root=self.repo, environ=ENV)
+
+    def test_packaged_key_path_reports_local_failure_before_any_submission(self):
+        key_file = self.root / "ark.key"
+        self.enterContext(patch.dict(os.environ, {**ENV, "OPENNOVA_IMAGE_ARK_KEY_FILE": str(key_file)}))
+        Image.new("RGB", (96, 48)).save(self.repo / "approved.png")
+        client = Mock(side_effect=AssertionError("local credential failure must not create a client"))
+        host = dict(base_dir=self.repo, state_dir=self.root / "state",
+                    binding={"projectId": "project", "requestId": "turn"}, client_factory=client)
+        for failure in ("missing", "invalid"):
+            if failure == "invalid":
+                key_file.write_text("two tokens")
+                key_file.chmod(0o600)
+            for name, run, args in (
+                ("image", run_image, dict(mode="create", prompt="A landscape", outputPath="new.png")),
+                ("gif", run_gif, dict(sourcePath="approved.png", outputDir="version", motion="Blink",
+                                      width=96, height=48)),
+            ):
+                with self.subTest(tool=name, failure=failure):
+                    result = run(args, operation_id=f"{name}-{failure}", **host)
+                    self.assertEqual(result["error"]["code"], f"{name}_credential_{failure}")
+                    self.assertEqual(result["generation"]["remoteCalls"], 0)
+        self.assertFalse((self.repo / "version").exists())
+        client.assert_not_called()
 
     def test_key_sources_permissions_and_no_fallback(self):
         key_file = provider.DEFAULT_KEY_FILE

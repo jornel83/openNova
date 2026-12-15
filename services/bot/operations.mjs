@@ -1,4 +1,7 @@
 /** Durable mutation journal shared by direct tools and legacy manual controls. */
+import {initDeliveryInbox} from './projects/delivery-inbox.mjs';
+import {initDeliveryDecisions} from './projects/delivery-decisions.mjs';
+import {initChatImages} from './projects/chat-images.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {mkdirSync,readFileSync,writeFileSync,renameSync,lstatSync,realpathSync,existsSync,unlinkSync} from 'node:fs';
 import {join,resolve,relative,dirname,isAbsolute} from 'node:path';
@@ -16,6 +19,15 @@ export class Operations {
     this.workspace=realpathSync(workspace);this.events=events;this.getRequestId=getRequestId;
     this.db=new DatabaseSync(join(home,'bridge.sqlite'));
     this.db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, kind TEXT NOT NULL, body TEXT NOT NULL)');
+    this.db.exec(`CREATE INDEX IF NOT EXISTS project_delivery_operations ON records(json_extract(body,'$.projectId'),coalesce(json_extract(body,'$.finishedAt'),json_extract(body,'$.deliveredAt'),json_extract(body,'$.createdAt'),0))
+      WHERE kind IN ('tool','task_media') AND json_extract(body,'$.operation') IN ('image_generate','gif_generate','media_export','document_generate');
+      CREATE INDEX IF NOT EXISTS project_delivery_editions ON records(json_extract(body,'$.projectId'),json_extract(body,'$.createdAt'))
+      WHERE kind IN ('project_handoff_edition','experiment_run')`);
+    initChatImages(this.db);
+    initDeliveryDecisions(this.db);
+    initDeliveryInbox(this.db);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS project_image_operations ON records(json_extract(body,'$.projectId'))
+      WHERE kind='tool' AND json_extract(body,'$.operation')='image_generate'`);
     // Also indexes pre-existing editions; ordinary text edits must never replace a managed Word/PDF.
     this.db.exec("CREATE INDEX IF NOT EXISTS document_artifact_path ON records(json_extract(body,'$.path')) WHERE kind='document_artifact'");
     this.documentArtifactAtPath=this.db.prepare("SELECT 1 FROM records WHERE kind='document_artifact' AND json_extract(body,'$.path')=? LIMIT 1");

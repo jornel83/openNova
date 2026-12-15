@@ -24,6 +24,7 @@ function setup(t){
   let persisted;
   const projects={
     validateExpected(e){if(e.projectId!==state.projectId||e.revision!==state.revision)throw Error('project_state_changed');return state;},
+    store:{get(id){assert.equal(id,'p1');return {workspace};}},
     project:()=>({workspace}),saveContext(){persisted=context.capture();},
   };
   return {context,ops,projects,workspace,file,record,state,body:{operationId:record.id,expectedProject},saved:()=>persisted};
@@ -74,6 +75,26 @@ test('preview rejects arbitrary paths, cross-project records, symlinks, and unfi
   x.record.status='completed';
   writeFileSync(join(x.workspace,'moved.png'),png);unlinkSync(x.file.path);symlinkSync(join(x.workspace,'moved.png'),x.file.path);
   await assert.rejects(generatedImageVersion(x,x.body),/image_artifact_changed/);
+});
+
+test('workbench reads only the saved image version for its project, independently of current focus',async t=>{
+  const x=setup(t);
+  x.state.projectId='p2';
+  const {post,auth}=await connectWeb(t,x);
+  const body={operationId:x.record.id,projectId:'p1'};
+  const response=await post('/web/api/image-preview',body,auth);
+  assert.equal(response.headers.get('content-type'),'image/png');
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()),png);
+  for(const action of ['image-open','image-select','gif-open']){
+    assert.equal((await (await post('/web/api/'+action,body,auth)).json()).error,'invalid_image_preview');
+  }
+  for(const change of [{path:x.file.path},{artifact:'video'},{expectedProject:x.body.expectedProject}]){
+    assert.equal((await (await post('/web/api/image-preview',{...body,...change},auth)).json()).error,'invalid_image_preview');
+  }
+  assert.equal((await (await post('/web/api/image-preview',{...body,projectId:'p2'},auth)).json()).error,'project_state_changed');
+  writeFileSync(x.file.path,Buffer.alloc(png.length));
+  assert.equal((await (await post('/web/api/image-preview',body,auth)).json()).error,'image_artifact_changed');
+  assert.equal(x.saved(),undefined);
 });
 
 test('GIF downloads are resolved by project, operation and artifact type while the selected image stays in place',async t=>{

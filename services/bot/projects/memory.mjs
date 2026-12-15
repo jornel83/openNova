@@ -40,7 +40,8 @@ export class ProjectMemory {
           }
           return {...block,text:JSON.stringify(value)};
         }
-        return direct?block:mask(block);
+        // Durable image IDs and content metadata must remain intact when replaying the turn.
+        return direct||block.type==='image'?block:mask(block);
       }).filter(Boolean);
       return {...message,content,...(!direct&&message.source?{source:mask(message.source)}:{})};
     }).filter(message=>!Array.isArray(message.content)||message.content.length);

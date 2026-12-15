@@ -1,0 +1,24 @@
+.jr-image-dialog {
+  box-sizing: border-box;
+  max-width: 96vw;
+  max-height: 96vh;
+  margin: auto;
+  padding: 12px;
+  border: 1px solid var(--line-strong, #b6c1d1);
+  border-radius: 12px;
+  color: var(--ink-strong, #142238);
+  background: var(--surface-elevated, white);
+}
+.jr-image-dialog::backdrop { background: rgba(0, 0, 0, .64); }
+.jr-image-dialog header { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 8px; }
+.jr-image-dialog strong { overflow-wrap: anywhere; }
+.jr-image-dialog button { flex: none; cursor: pointer; }
+.jr-image-dialog img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 80vh;
+  margin: auto;
+  object-fit: contain;
+}

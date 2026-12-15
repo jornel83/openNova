@@ -65,17 +65,21 @@ export function validateDocumentDecision(value,{projectId,context,text}){
 }
 
 export function createDocumentDecisionTool({generator,getRequest,projects}){
-  return ['document_proposal_decide','用户本轮已明确决定时，确认或放弃待处理的 Word/PDF 修改，或撤销最近一次已应用的修改并将旧内容另存为新版。只处理本轮宿主绑定的动作及修改编号。',{
-    id:{type:'string',required:true,description:'宿主绑定的 documentDecision.id。'},
+  return ['document_proposal_decide','用户本轮已明确决定时，确认或放弃待处理的 Word/PDF 修改，或撤销最近一次已应用的修改并将旧内容另存为新版。宿主核验本轮用户决定及目标。',{
+    id:{type:'string',required:true,description:'宿主提供的 documentDecision.id 或本轮文档候选的 id。'},
     action:{type:'string',enum:['confirm','discard','undo'],required:true,description:'与用户本轮的决定一致。undo 用于已应用的修改。'},
-  },(input,exec)=>{
-    const request=getRequest(),binding=request?.binding,decision=binding?.documentDecision;
-    if(!decision||decision.action!==input.action||decision.id!==input.id)throw Error('document_decision_not_authorized');
+  },async(input,exec)=>{
+    const request=getRequest(),binding=request?.binding;
+    if(binding?.focus!=='work')throw Error('document_decision_not_authorized');
     const isCurrent=()=>{
       const state=projects.state();
       return getRequest()===request&&!request.cancelled&&!request.projectChanged&&state.focus==='work'&&state.projectId===binding.projectId&&state.revision===binding.revision;
     };
     if(!isCurrent())throw Error('project_state_changed');
+    const decision=binding.documentDecision??(request.documentChoices&&await projects.documentDecision(request,input));
+    if(!decision||decision.action!==input.action||decision.id!==input.id)throw Error('document_decision_not_authorized');
+    if(!isCurrent())throw Error('project_state_changed');
+    exec?.signal?.throwIfAborted();
     const id='document-chat-decision-'+createHash('sha256').update(request.id+'\0'+decision.id+'\0'+decision.action).digest('hex');
     return generator.decide(input,{id,request,isCurrent,signal:exec?.signal??request.signal});
   }];

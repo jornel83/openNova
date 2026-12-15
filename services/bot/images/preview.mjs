@@ -9,16 +9,18 @@ const gifParts=new Map([['gif','gif'],['firstFrame','png'],['video','mp4']]);
 const gifContentTypes=new Map([['gif','image/gif'],['png','image/png'],['mp4','video/mp4']]);
 const maxPreviewBytes=64*1024*1024;
 
-export async function generatedImageVersion({ops,projects},input,{allowGif=false}={}){
+export async function generatedImageVersion({ops,projects},input,{allowGif=false,allowProjectId=false}={}){
   const part=input?.artifact;
-  const allowedKeys=allowGif?['operationId','expectedProject','artifact']:['operationId','expectedProject'];
+  const byId=allowProjectId&&input?.projectId!==undefined;
+  const allowedKeys=byId?['operationId','projectId']:allowGif?['operationId','expectedProject','artifact']:['operationId','expectedProject'];
   if(typeof input?.operationId!=='string'||!input.operationId||input.operationId.length>200||
-      Object.keys(input).some(key=>!allowedKeys.includes(key))||!input.expectedProject||
+      Object.keys(input).some(key=>!allowedKeys.includes(key))||
+      (byId?typeof input.projectId!=='string'||!input.projectId:!input.expectedProject)||
       (part!==undefined&&!gifParts.has(part)))
     throw Error('invalid_image_preview');
-  const state=projects.validateExpected(input.expectedProject);
+  const state=byId?null:projects.validateExpected(input.expectedProject);
   const record=ops.get(input.operationId);
-  if(state.focus!=='work'||state.projectId!==record.projectId)throw Error('project_state_changed');
+  if((state&&state.focus!=='work')||(byId?input.projectId:state.projectId)!==record.projectId)throw Error('project_state_changed');
   if(record.kind!=='tool'||record.status!=='completed')throw Error('image_preview_unavailable');
   const file=part===undefined?record.file:undefined;
   const artifact=part===undefined?record.artifact:record.artifacts?.[part];
@@ -29,12 +31,15 @@ export async function generatedImageVersion({ops,projects},input,{allowGif=false
       !artifact?.path||!contentType||
       !/^[a-f0-9]{64}$/.test(artifact.sha256))throw Error('image_preview_unavailable');
 
-  const workspace=await realpath(projects.project().workspace);
+  const project=byId?projects.store.get(input.projectId):projects.project();
+  const workspace=await realpath(project.workspace);
   const path=await realpath(artifact.path).catch(()=>{throw Error('image_artifact_changed');});
   const local=relative(workspace,path);
   if(artifact.path!==path||!local||local==='..'||local.startsWith('..'+sep)||isAbsolute(local))throw Error('image_artifact_changed');
   const bytes=await readPreviewBytes(artifact,'image_artifact_changed');
-  projects.validateExpected(input.expectedProject);
+  if(byId){
+    if(projects.store.get(input.projectId).workspace!==project.workspace)throw Error('project_state_changed');
+  }else projects.validateExpected(input.expectedProject);
   return {bytes,contentType,file,...(part!==undefined?{artifact}:{})};
 }
 

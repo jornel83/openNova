@@ -1,4 +1,4 @@
-// Modified by OpenNova (2026-10-27): authenticated structured response streaming.
+// Modified by OpenNova: authenticated structured response streaming and account switching.
 // Modifications use the SIWC Noncommercial License v1.0; see ../../../LICENSE.
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -36,6 +36,7 @@ function safeProfiles(saved: StoredState): LoginProfile[] {
   return [
     ...saved.profiles.map((profile) => ({
       id: profile.id, label: profile.label, status: profile.status,
+      ...(profile.id === saved.activeProfileId ? { active: true } : {}),
       sharing: profile.status === "connected" && Boolean(profile.credentials) && profile.scopes.includes(SHARING_SCOPE),
       ...(profile.identity ? { identity: { ...profile.identity } } : {}),
       ...(profile.requiresNewRegistration ? { requiresNewRegistration: true } : {}),
@@ -170,6 +171,7 @@ export function createChatGPT(config: ChatGPTConfig): ChatGPTClient {
     async signIn(options = {}) {
       assertIdle();
       if (options.newProfile && options.profileId) throw new ChatGPTError("invalid_config", "Choose either a new profile or a saved profile.");
+      if (options.selectAccount && !options.newProfile) throw new ChatGPTError("invalid_config", "Start a new registration to connect a different ChatGPT account.");
       const controller = new AbortController();
       pendingSignIn = controller;
       cancelRequests();
@@ -203,7 +205,8 @@ export function createChatGPT(config: ChatGPTConfig): ChatGPTClient {
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
             record = await authorize(config, previous, prepared.hostId, signal, {
-              reconsent: options.reconsent,
+              // Dynamic registration presents the new account's consent screen itself.
+              reconsent: !options.selectAccount && options.reconsent,
               onRegistration: async (clientId) => {
                 issuedClientId = clientId;
                 await store.withLock(async () => {
@@ -247,6 +250,17 @@ export function createChatGPT(config: ChatGPTConfig): ChatGPTClient {
           }
           const pending = latest.pendingRegistrations.find((entry) => entry.id === prepared.id);
           if (pending && pending.clientId !== result.clientId) throw new ChatGPTError("connection_changed", "The pending ChatGPT registration changed. Try again.");
+          if (options.selectAccount) {
+            const sameAccount = selectedProfile(latest)?.subject === result.subject;
+            if (sameAccount || !result.scopes.includes(SHARING_SCOPE)) {
+              // This completed registration belongs to the declined account; it must
+              // not be reused as a pending registration for a different account.
+              latest.pendingRegistrations = latest.pendingRegistrations.filter((entry) => entry.id !== prepared.id);
+              await store.write(latest);
+              if (sameAccount) throw new ChatGPTError("same_account_selected", "The current ChatGPT account was selected again. Choose a different account.");
+              throw new ChatGPTError("sharing_not_enabled", "The selected ChatGPT account did not enable plan usage.");
+            }
+          }
           const profile: StoredProfile = { ...result, id: prepared.id, label: current?.label ?? pending?.label ?? prepared.label };
           latest.profiles = [...latest.profiles.filter((entry) => entry.id !== profile.id), profile];
           latest.pendingRegistrations = latest.pendingRegistrations.filter((entry) => entry.id !== profile.id);
@@ -281,14 +295,19 @@ export function createChatGPT(config: ChatGPTConfig): ChatGPTClient {
 
     async listProfiles() { return safeProfiles(await read()); },
 
-    async selectProfile(id) {
+    async selectProfile(id, options = {}) {
       assertIdle();
       changingProfile = true;
       cancelRequests();
       try {
         const saved = await store.withLock(async () => {
           const latest = (await store.read()) ?? emptyState();
-          if (!latest.profiles.some((entry) => entry.id === id)) throw new ChatGPTError("profile_not_found", "The saved ChatGPT profile could not be found.");
+          const profile = latest.profiles.find((entry) => entry.id === id);
+          if (!profile) throw new ChatGPTError("profile_not_found", "The saved ChatGPT profile could not be found.");
+          if (options.requireSharing) {
+            if (profile.status !== "connected" || !profile.credentials) throw new ChatGPTError("model_authorization_required", "Sign in to this ChatGPT account again.");
+            if (!profile.scopes.includes(SHARING_SCOPE)) throw new ChatGPTError("sharing_not_enabled", "The selected ChatGPT account did not enable plan usage.");
+          }
           latest.activeProfileId = id;
           await store.write(latest);
           return latest;

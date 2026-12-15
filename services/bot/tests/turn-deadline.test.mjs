@@ -68,6 +68,39 @@ for(const enabled of [true,false])test(`answer growth renews a film request in $
   if(!enabled)assert.equal(stream.snapshot(),null);
 });
 
+for(const enabled of [true,false])test(`tool argument and reasoning growth renew film work in ${enabled?'streaming':'settled'} mode`,t=>{
+  const f=fixture(t),published=[];
+  const stream=createReplyStream({enabled,events:{publish:event=>published.push(event)}});
+  t.after(()=>stream.close());
+  stream.begin(f.active.id);
+  const observe=(type,attemptId,extra={})=>stream.observe({sessionId:'session',type,attemptId,at:Date.now(),...extra},f.active);
+  observe('start','first');
+  f.tick(TURN_TIMEOUT_MS-1000);
+  observe('model-progress','first',{progressChars:200});
+  f.tick(2000);
+  assert.deepEqual(f.failures,[]);
+
+  observe('abandoned','first');
+  observe('start','second');
+  observe('model-progress','second',{progressChars:4});
+  f.tick(TURN_TIMEOUT_MS-1000);
+  assert.deepEqual(f.failures,[]);
+  for(const extra of [{progressChars:4},{progressChars:0},{progressChars:NaN},
+    {sessionId:'background',progressChars:10},{purpose:'compaction',progressChars:10}]){
+    observe('model-progress','second',extra);
+  }
+  observe('model-progress','first',{progressChars:201});
+  observe('model-completed','second');
+  observe('model-progress','second',{progressChars:8});
+  f.tick(1000);
+  assert.deepEqual(f.failures,['idle']);
+  assert.equal(stream.snapshot(),null);
+  const result=stream.finish(f.active.id);
+  assert.equal(result.replyTimings.firstModelTextAt,undefined);
+  assert.ok(!Object.hasOwn(result.replyTimings,'progressChars'));
+  assert.deepEqual(published,[]);
+});
+
 test('continuous film work still reaches the absolute limit',t=>{
   const f=fixture(t);
   const interval=TURN_TIMEOUT_MS/2;
@@ -97,4 +130,15 @@ test('an already cancelled request cannot turn into a timeout during cleanup',t=
   const f=fixture(t);
   f.tick(TURN_TIMEOUT_MS-1);f.active.cancelled=true;f.controller.abort();
   f.tick(FILM_TURN_MAX_MS);assert.deepEqual(f.failures,[]);
+});
+
+test('a recovered film turn gets the remaining active budget regardless of how long its offline wait lasted',t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout']});
+  const active={signal:new AbortController().signal,started:true,binding:{focus:'work',projectContext:{project:{sceneId:'film'}}},
+    checkpoint:{activeElapsedMs:FILM_TURN_MAX_MS-2000}};
+  const failures=[];
+  const deadline=watchTurnDeadline(active,reason=>failures.push(reason),Date.now);
+  t.mock.timers.tick(1000);deadline.progress();
+  t.mock.timers.tick(999);assert.deepEqual(failures,[]);
+  t.mock.timers.tick(1);assert.deepEqual(failures,['total']);
 });

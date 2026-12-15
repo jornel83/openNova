@@ -59,3 +59,27 @@ test('bounded worker rejects external source relationships, DTDs and oversized c
   await assert.rejects(pending,/cancelled/);
   assert.deepEqual(await check(kind,bytes,[item],{timeoutMs:1}),[no('office_evidence_timeout')]);
 });
+
+test('delivery excerpts reuse bounded parsers to show literal Word paragraphs and the first table rows without evaluating formulas',async()=>{
+  const {officeExcerpt}=await import('../desktop/office-evidence.mjs');
+  const doc=pack('docx',{'word/document.xml':document(para('标题')+para('正文'))});
+  assert.equal(await officeExcerpt(doc,'docx'),'标题\n\n正文');
+  const sheet=await officeExcerpt(pack('xlsx',xparts()),'xlsx');
+  assert.match(sheet,/^汇总\n现有样本\t42\t〔公式〕/);
+  await assert.rejects(officeExcerpt(Buffer.from('bad zip'),'xlsx'),/delivery_preview_unavailable/);
+});
+
+test('document model input preserves Word table cells and worksheet addresses across sheets',async()=>{
+  const {prepareModelDocument}=await import('../desktop/model-document.mjs');
+  const read=(bytes,ext)=>prepareModelDocument({bytes,mime:nativeFileMime('source.'+ext),vision:false});
+  const doc=pack('docx',{'word/document.xml':document(para('正文')+'<w:tbl><w:tr><w:tc>'+para('表格内容')+'</w:tc></w:tr></w:tbl>')});
+  const word=await read(doc,'docx');
+  assert.equal(word.parts[0].text,'正文段落 1 正文\n表 1 行 1 单元格 1 表格内容');
+  const workbook=await read(pack('xlsx',xparts()),'xlsx');
+  assert.match(workbook.parts[0].text,/汇总!A2 现有样本/);
+  assert.match(workbook.parts[0].text,/历史!B2 24/);
+  assert.match(workbook.parts[0].text,/汇总!C2 公式 =A2/);
+  assert.match(workbook.limitation,/未重新计算/);
+  const corrupt=await read(Buffer.from('corrupt'),'xlsx');
+  assert.deepEqual(corrupt.parts,[]);assert.match(corrupt.limitation,/提取失败/);
+});

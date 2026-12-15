@@ -33,10 +33,43 @@ function apiFor(read,mutate,calls=[]){return {call:async(name,body)=>{
 }};}
 function panel(api,extra={}){return React.createElement(TaskPanel,{api,summary:{tasks:[]},team,selectedId:'task',onSelect:()=>{},online:true,...extra});}
 
+test('opening a film master displays shot progress above its failed delivery and polls the scoped compact status',async()=>{
+  const detail=makeDetail('failed'),calls=[];
+  detail.task.projectId='film-project';
+  detail.filmProduction={taskId:'task',projectId:'film-project',version:'v1',runId:'run',taskStatus:'failed',scope:{generateShots:[],allowEdit:false},shots:[
+    {id:'S02',kind:'generate',status:'succeeded',fileStatus:'available',recordId:'rec',artifact:{sha256:'f'.repeat(64)}}
+  ]};
+  const api=apiFor(()=>detail,async(name,body)=>{
+    assert.equal(name,'background-film-production-status');
+    assert.deepEqual(body,{id:'task',expectedProject:{projectId:'film-project',revision:2}});
+    return {...detail.filmProduction,shots:[{...detail.filmProduction.shots[0],fileStatus:'missing'}]};
+  },calls);
+  const view=render(panel(api,{projects:{state:{focus:'work',projectId:'film-project',revision:2}}}));
+  await waitFor(()=>view.getByRole('region',{name:'影片制作进度'}));
+  assert.ok(view.getByText('预览 S02'));assert.ok(view.getByText('成片尚未导出'));
+  await waitFor(()=>assert.ok(view.getByText('文件缺失')),{timeout:5000});
+  assert.equal(view.queryByText('预览 S02'),null);
+  assert.equal(calls.filter(c=>c.name==='background-task').length,1);
+});
+
+test('linked sample reports keep the original delivery and open the selected film version for shot feedback',async()=>{
+  const detail=makeDetail('completed'),selected=[];
+  detail.filmMasters=[{taskId:'master-1',version:'h3-sample-v1',shotIds:['S05','S06']},{taskId:'master-2',version:'h3-sample-v2',shotIds:['S06']}];
+  const api=apiFor(()=>detail,async()=>assert.fail('opening the master should only navigate'));
+  const view=render(panel(api,{onSelect:id=>selected.push(id)}));
+  await view.findByText('S05、S06 的样片已关联至 h3-sample-v1。');
+  assert.ok(view.getByRole('region',{name:'本轮执行报告与验收'}));assert.ok(view.getByText('已保存的成果摘要'));
+  assert.ok(view.getByRole('button',{name:'打开成果'}));assert.ok(view.getByLabelText('本轮执行报告的问题或返工要求'));
+  assert.equal(view.queryByText(/在上方对应镜头反馈/),null);
+  fireEvent.click(view.getByRole('button',{name:'查看镜头并提修改意见 · h3-sample-v2'}));
+  assert.deepEqual(selected,['master-2']);
+});
+
 for(const status of ['failed','waiting_input','completed'])test(`${status} tasks can be closed without replacing their original execution result`,async()=>{
   let detail=makeDetail(status);const calls=[];
   const api=apiFor(()=>detail,async(name)=>{assert.equal(name,'background-task-close');detail={...detail,task:{...detail.task,closure:{status:'closed'}}};return detail;},calls);
   const view=render(panel(api));await waitFor(()=>view.getByRole('button',{name:'关闭任务'}));
+  assert.equal(view.queryByRole('button',{name:/查看镜头并提修改意见/}),null);
   await act(async()=>fireEvent.click(view.getByRole('button',{name:'关闭任务'})));
   const sent=calls.find(call=>call.name==='background-task-close').body;
   assert.deepEqual({...sent,actionId:undefined},{id:'task',runId:'run',assignmentVersion:3,actionId:undefined});assert.ok(sent.actionId);

@@ -1,7 +1,11 @@
+import {sparkErrors} from '../spark-messages.mjs';
 import {readEvents} from './events.mjs';
+import {notifyModelSettingsChanged} from './model-settings-events.mjs';
+import {filmEditErrorText} from '../film-edit-messages.mjs';
 import {diagnosticHint,diagnosticText,errorEvent} from '../../agent/errors.mjs';
 const voiceDeviceLabels={voice_device_settings_changed:'设备设置已在其他窗口更新，请刷新并核对后保存。',voice_device_not_available:'所选设备已断开或不支持这个方向，请刷新设备列表。',voice_control_unavailable:'音频正在准备，请稍后再操作。',voice_devices_unsupported:'设备选择目前支持 macOS，请使用系统声音设置。',voice_devices_build_failed:'音频设备组件准备失败，请检查终端中的提示后重试。',voice_devices_unavailable:'暂时无法读取设备列表，请确认设备连接后刷新。',voice_device_settings_save_failed:'设备选择保存失败，请检查本地数据目录后重试。',voice_device_settings_invalid:'已保存的设备设置无法读取，请检查本地配置。',invalid_voice_devices:'设备选择无效，请刷新后重新选择。'};
 export const labels={
+  ...sparkErrors,
   invalid_project_edition:'这份成果引用无效，请重新打开原对话中的版本记录。',
   candidate_review_not_configured:'当前实例尚未登记候选版验收程序，请检查 Bot HOME 下的 candidate-review.json。',
   candidate_review_project_mismatch:'验收程序登记在另一个项目，请核对当前项目。',
@@ -33,15 +37,24 @@ export const labels={
   cancelled:'回复已停止。',interrupted:'服务曾重启，这条回复未完成。',agent_timeout:'本轮回复超时，请重试。'};
 Object.assign(labels,{timeout:'本次检索超时，已保留取得的资料。',budget_exhausted:'本轮检索预算已用尽，正在整理已有资料。',empty:'未取得可用的搜索结果或正文。',blocked:'网站暂时无法读取。',rate_limited:'搜索服务暂时限流。',auth:'搜索账号权限或额度不可用。',read_failures:'连续读取失败，已停止继续读取。',duplicate_research_call:'本轮已查询过该内容。'});
 Object.assign(labels,voiceDeviceLabels);
+Object.assign(labels,{
+  delivery_version_changed:'这版交付已变化。请查看最新版本，再决定是否转用修改意见。',
+  delivery_action_unavailable:'这版交付当前不能执行此操作，请刷新后查看。',
+  delivery_preview_unavailable:'暂时无法预览这版文件，可以打开完整文件查看。',
+  delivery_action_conflict:'这次操作与已提交的版本不一致，请刷新后重新选择。',
+  invalid_delivery_action:'交付信息不完整，请刷新后重试。',
+});
 Object.assign(labels,{image_artifact_changed:'这版文件已被移动或修改。请重新选择项目文件。',image_preview_unavailable:'找不到这版生成文件。',project_state_changed:'当前项目已切换，请刷新后再试。'});
 Object.assign(labels,{
   edit_reference_required:'请先选择要修改的图片。',image_reference_changed:'参考图已更新，请重新选择版本。',
-  image_credential_missing:'尚未配置图片生成所需的方舟凭据。',media_target_exists:'同名文件已经存在，请使用新版本文件名。',
+  image_credential_missing:'尚未配置图片生成所需的方舟凭据。',image_credential_invalid:'本机方舟生图凭证无法读取或格式有误。',media_target_exists:'同名文件已经存在，请使用新版本文件名。',
   ark_request_rejected:'方舟拒绝了这次生成请求。',generation_completion_unknown:'图片生成请求的结果待核对，请先查看生成记录。',
   image_completion_unknown:'图片生成请求的结果待核对，请先查看生成记录。',
   spark_image_submit_unconfirmed:'Spark 的提交结果待确认，OpenNova 会查询原任务。',
   spark_image_status_unavailable:'暂时无法连接 Spark，恢复连接后将继续跟进原任务。',
   spark_image_download_pending:'正在从 Spark 取回同一任务的图片。',
+  spark_image_output_publish_failed:'Spark 已生成图片，保存到任务目录时失败。',
+  spark_image_generation_failed:'Spark 图片任务执行失败。可按 Spark 任务编号核对运行日志。',
   unsupported_spark_image_size:'Spark 文生图和方图编辑原生输出 2048×2048，竖图编辑原生输出 864×1536。可用 width 和 height 指定交付尺寸。',
   unsupported_spark_reference_aspect_ratio:'Minimax H3 Image 编辑需要一张方图或 9:16 竖图。',
   spark_reference_size_mismatch:'size 和参考图比例不匹配。可省略 size，让 Spark 按参考图选择原生尺寸。',
@@ -75,6 +88,7 @@ Object.assign(labels,{network_error:'无法连接 ChatGPT，请检查当前网�
 Object.assign(labels,{title_only:'页面只有标题，没有可用正文。',encoding_error:'来源编码异常，未作为有效证据。',invalid_json:'接口响应不是有效 JSON。',http_failed:'脚本中的取数未完成，请查看 HTTP 记录。',script_failed:'研究脚本未成功完成。',input_artifact_changed:'输入文件已变化，请重新核对。'});
 Object.assign(labels,{
   project_state_changed:'当前项目或话题已变化，请刷新并核对项目后重新提交。',
+  project_continuation_unavailable:'这条任务的接续状态已变化，请查看最新项目对话。',
   project_task_mismatch:'该任务属于其他项目，请切换到任务所属项目后再操作。',
   project_object_changed_read_again:'当前引用文件已变化，请重新读取最新内容后再修改。',
   task_inputs_changed:'输入资料在排队期间已变化，请核对最新内容后重新提交任务。',
@@ -90,12 +104,65 @@ Object.assign(labels,{
   unsupported_project_asset_type:'仅支持 PNG/JPG/WebP/GIF 图片与 MP4/MOV/WebM 视频格式。',
   project_asset_too_large:'素材文件超出上限（图片最大 30 MB，视频最大 200 MB）。',
   invalid_project_asset_content:'素材文件内容无法识别或已损坏，请检查原文件格式。',
+  recast_input_unavailable:'请核对项目内上传的模板和前后状态原图是否齐全。',
+  recast_inputs_changed:'上传素材已改变，请重新准备分镜。',
+  recast_film_already_started:'这版已有制作任务，请从原任务查看进度。',
+  recast_preparation_failed:'分镜准备未完成，请核对素材后重试。',
+  recast_frame_unreadable:'当前视觉模型未能读清模板帧，请核对模型的读图能力和模板画面。',
+  recast_frame_description_invalid:'首帧描述不完整或有冲突，尚未提交这张图片。请核对画面要求后重试。',
+  recast_image_download_failed:'Spark 已生成图片，但取回或校验失败。重试只会核对原任务并重新取回图片。',
+  recast_image_status_unknown:'暂未查到 Spark 原任务。重试会核对原任务，不会重复生成。',
+  recast_image_delivery_failed:'图片已生成，保存未完成。请检查项目空间和同名文件后重试，仅补办保存。',
+  recast_image_blank:'生成的首帧疑似全黑、全白或纯色，已暂停使用。请重试该镜。',
+  recast_image_disconnected:'暂时无法获取 Spark 状态，已暂停等待。重试只会跟进原任务。',
+  recast_disk_space:'项目所在磁盘空间不足，请清理空间后继续。',
+  recast_image_pending:'Spark 仍在处理首帧，继续准备会跟进原任务。',
+  recast_image_failed:'Spark 首帧制作失败，请检查本地服务后重试。',
+  recast_production_busy:'当前项目正在制作，暂时无法发送消息。草稿会保留，等待制作暂停或结束后再发送。',
+  recast_control_stale:'本轮制作进度已变化，请核对最新状态后重试。',
+  recast_control_unavailable:'当前阶段暂时无法执行此操作，请查看最新制作进度。',
+  recast_revision_busy:'正在修改分镜，请等待新预览。',
+  invalid_recast_revision:'请核对镜号并填写 1 至 1000 字的修改意见。',
+  recast_revision_unavailable:'当前分镜无法单独重绘，请核对最新预览。',
+  recast_revision_failed:'未能更新首帧，请重试。',
+  recast_revision_vision_failed:'视觉模型未能处理这次修改，尚未提交 Spark。请稍后重试，或检查当前模型连接。',
+  recast_retry_unavailable:'当前镜头暂时无法重试，请查看制作进度。',
+  recast_retry_stale:'本版制作进度已更新，请核对最新状态。',
+  recast_retry_output_missing:'已完成的镜头文件缺失或有变化，请核对后再重试。',
+  recast_retake_unavailable:'当前镜头暂时无法重新生成，请查看制作进度。',
+  recast_retake_stale:'样片或制作进度已更新，请核对最新版本。',
+  invalid_recast_retake:'请核对当前镜头并填写 1 至 1000 字的修改意见。',
+  recast_retake_feedback_changed:'修改意见已更新，请关闭后重新打开，核对最新意见。',
+  recast_reference_image_unavailable:'本条反馈的附图缺失或无法解码。请重新附图提交意见。尚未提交视频。',
+  recast_reference_template_changed:'模板文件与已确认的版本不一致。请核对模板后再试。尚未提交视频。',
+  recast_reference_template_unavailable:'无法从已绑定的模板提取本镜画面。请检查原视频是否可用。尚未提交视频。',
+  recast_motion_unreadable:'当前主模型无法可靠识别首帧。请核对首帧或更换支持读图的模型。尚未提交视频。',
+  recast_motion_references_unreadable:'主模型无法可靠读取本镜的组合图片。请核对首帧、反馈附图和模板画面，或切换支持多图的模型。尚未提交视频。',
+  recast_motion_partial:'主模型只能确认部分画面信息，复核后仍缺少关键依据。请补充要修改的位置、动作或出现时间。尚未提交视频。',
+  recast_motion_auth:'当前主模型的授权不可用，请在模型设置中检查登录状态。尚未提交视频。',
+  recast_motion_timeout:'整理镜头动作超时。尚未提交视频，请核对模型连接后重试。',
+  recast_prompt_unavailable:'主模型暂时无法整理镜头动作。尚未提交视频，请检查模型连接后重试。',
+  recast_prompt_unsupported:'当前主模型无法根据首帧拟写视频提示词。尚未提交视频，请切换到支持读图的模型后重试。',
+  recast_prompt_invalid:'画面描述有冲突或格式异常。尚未提交视频，请核对镜头要求后重试。',
+  recast_reference_unreadable:'未能读取样式参考图，请更换图片或仅用文字描述。',
   project_asset_write_failed:'素材写入项目目录失败，请检查磁盘空间与目录权限。',
   invalid_project_media_request:'项目媒体路径无效。',
   unsupported_project_media:'暂不支持在线预览该媒体格式。',
   project_media_not_found:'项目目录中未找到该媒体文件，可能已被移动或尚未生成。',
+  film_artifact_changed:'文件或制作回执已有变化，请刷新并核对当前版本。',
+  film_model_switch_user_confirmation_required:'换模确认已失效，请重新选择镜头和模型。',
+  film_retry_model_unsupported:'这个制作任务所用的视频工具不支持该模型。',
+  film_shot_already_attempted:'镜头已有生成记录，请刷新后查看当前尝试。',
+  film_model_switch_single_shot_required:'请一次确认一个镜头的换模。',
+  invalid_film_retry:'当前镜头状态或输出目录已变化，请重新查看换模选项。',
+  film_revision_changed:'制作范围已有更新，请刷新后核对本轮要求。',
+  film_production_not_found:'未找到这条任务的制作记录。',
 });
 export function errorText(error){
+  const media=/^recast_(media_short|media_invalid|overlay_invalid):([A-Za-z0-9_-]{1,64})$/.exec(error?.code||error?.message);
+  if(media)return (media[2]==='audio'?'音轨':media[2])+' '+({media_short:'素材时长不足',media_invalid:'素材无法解码',overlay_invalid:'字幕图层尺寸或透明通道不正确'})[media[1]]+'。请核对素材后重试。';
+  const filmError=filmEditErrorText(error?.code||error?.message);
+  if(filmError)return filmError;
   if(error?.diagnostic)return diagnosticText(error.diagnostic);
   const diagnostic=errorEvent(error,error?.stage);
   if(diagnostic.stage!=='agent')return diagnosticText(diagnostic);
@@ -112,6 +179,15 @@ Object.assign(labels,{unknown_skill:'未找到这项技能，请刷新技能库�
 // different tab may already have refreshed the shared cookie after a restart,
 // leaving this tab's CSRF stale; other 403 errors must never replay an operation.
 const sessionExpired=(response,value)=>response.status===401||(response.status===403&&value?.error==='unauthorized');
+Object.assign(labels,{
+  chat_image_model_unsupported:'当前模型不支持图片，请切换到支持识图的模型后发送。',
+  chat_image_request_rejected:'模型服务未接受这条带图消息，请确认所选模型支持图片输入后重试。',
+  chat_image_unreadable:'未能读取参考图，请检查图片后重新发送。',
+  invalid_chat_image:'请选择有效的 PNG、JPEG 或 WebP 图片。',invalid_chat_image_name:'图片文件名无效，请重命名后重试。',
+  chat_image_too_large:'单张参考图最多 8 MB。',chat_images_too_large:'本次发送的图片合计最多 12 MB。',
+  invalid_chat_image_selection:'每条消息可附 1 至 4 张不同的参考图。',chat_image_not_found:'找不到这张参考图，请重新选择。',
+  chat_image_changed:'参考图校验失败，请重新选择图片。'
+});
 Object.assign(labels,{unsupported_file_type:'当前文件类型暂不支持直接打开，请按结果路径查看。',open_failed:'本机应用未能打开文件，请检查文件类型与默认应用。',open_timeout:'打开请求暂未确认，请检查本机应用。'});
 Object.assign(labels,{
   invalid_document_revision_source:'请指定当前项目中由 Nova 生成的 Word 或 PDF。',
@@ -163,19 +239,30 @@ export class WebApi {
   async call(name,body={},retry=true){
     if(!this.csrf)await this.session();
     let response;
-    try{response=await fetch(this.base+'/web/api/'+name,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-OpenNova-Web':'1','X-OpenNova-CSRF':this.csrf},body:JSON.stringify(body),signal:AbortSignal.timeout(30000)});}
+    const timeout=['recast-storyboard-prepare','recast-storyboard-confirm'].includes(name)?330000:
+      name==='recast-storyboard-regenerate'?120000:30000;
+    try{response=await fetch(this.base+'/web/api/'+name,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-OpenNova-Web':'1','X-OpenNova-CSRF':this.csrf},body:JSON.stringify(body),signal:AbortSignal.timeout(timeout)});}
     catch{throw Object.assign(Error('连接中断，请检查 Bot 服务；重新连接后可以继续查看结果。'),{code:'network'});}
-    if(response.ok&&['background-video-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview'].includes(name))return response.blob();
+    if(response.ok&&['delivery-preview','background-video-preview','background-film-production-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview','project-chat-image-preview'].includes(name))return response.blob();
     const value=await response.json();
     if(retry&&sessionExpired(response,value)){await this.session();return this.call(name,body,false);}
     if(!response.ok)throw Object.assign(Error(value.error||'请求失败'),{code:value.error||'request_failed'});
+    if(name.startsWith('model-') && name!=='model-settings' && Array.isArray(value?.providers)) notifyModelSettingsChanged();
     return value;
   }
-  async uploadProjectAsset({projectId,slot='asset',file,purpose='',actionId=crypto.randomUUID()},retry=true){
+  uploadProjectAsset({projectId,slot='asset',file,purpose='',actionId=crypto.randomUUID()},retry=true){
+    return this.uploadProjectFile('project-asset',projectId,file,{
+      'X-OpenNova-Action-Id':String(actionId||''),'X-OpenNova-Slot':String(slot||'asset'),'X-OpenNova-Purpose':encodeURIComponent(purpose||''),
+    },retry);
+  }
+  uploadProjectChatImage({projectId,file}){
+    return this.uploadProjectFile('project-chat-image',projectId,file,{},true);
+  }
+  async uploadProjectFile(route,projectId,file,headers,retry){
     if(!this.csrf)await this.session();
     let response;
     try{
-      response=await fetch(this.base+'/web/upload/project-asset',{
+      response=await fetch(this.base+'/web/upload/'+route,{
         method:'POST',
         credentials:'same-origin',
         headers:{
@@ -183,10 +270,8 @@ export class WebApi {
           'X-OpenNova-Web':'1',
           'X-OpenNova-CSRF':this.csrf,
           'X-OpenNova-Project-Id':String(projectId||''),
-          'X-OpenNova-Action-Id':String(actionId||''),
-          'X-OpenNova-Slot':String(slot||'asset'),
           'X-OpenNova-Filename':encodeURIComponent(file?.name||'asset'),
-          'X-OpenNova-Purpose':encodeURIComponent(purpose||''),
+          ...headers,
         },
         body:file,
         signal:AbortSignal.timeout(180000),
@@ -195,7 +280,7 @@ export class WebApi {
       throw Object.assign(Error('素材上传中断，请检查本机 Bot 服务后重试。'),{code:'network'});
     }
     const value=await response.json();
-    if(retry&&sessionExpired(response,value)){await this.session();return this.uploadProjectAsset({projectId,slot,file,purpose,actionId},false);}
+    if(retry&&sessionExpired(response,value)){await this.session();return this.uploadProjectFile(route,projectId,file,headers,false);}
     if(!response.ok)throw Object.assign(Error(value.error||'上传失败'),{code:value.error||'upload_failed'});
     return value;
   }

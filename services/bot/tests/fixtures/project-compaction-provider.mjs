@@ -14,7 +14,7 @@ export async function apply(ctx,config){
   const {LlmAdapter}=await import(pathToFileURL(join(config.harnessRoot,'packages/llm/llm/lib/index.js')));
   const trace=record=>appendFileSync(config.tracePath,JSON.stringify(record)+'\n');
   class Mock extends LlmAdapter{
-    info(){return {provider:'opennova-chatgpt',id:'gpt-6.1-sol',name:'Project compaction fixture',inputModalities:['text'],context:{contextWindow:32000},defaultMaxTokens:4096};}
+    info(){return {provider:'opennova-chatgpt',id:'gpt-6.2-sol',name:'Project compaction fixture',inputModalities:['text'],context:{contextWindow:32000},defaultMaxTokens:4096};}
     async listModels(){return [this.info()];}async resolveModel(){return this.info();}
     async *stream(options){
       const history=JSON.stringify(options.messages),seen={a:history.includes('A_COMPACTION_ONLY'),b:history.includes('B_COMPACTION_ONLY'),daily:history.includes('DAILY_COMPACTION_ONLY')};

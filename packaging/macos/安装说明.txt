@@ -29,7 +29,7 @@ OpenNova 0.1.0 · macOS 内部测试版
 删除应用本身不会删除用户数据。卸载数据前请自行备份需要保留的内容。
 
 可选能力
-图片/视频云端生成：将自己的方舟 API Key 保存为用户数据目录下 config/ark.key，限制为本人可读；未配置不影响文字与文档工具。
+使用工作台时，在「设置 → 媒体生成 → 火山方舟 Ark」保存个人 API Key，再回到原项目重试。桌面版的 Seedream 生图和 Seedance 视频共用这份凭证。手工配置时，将单行密钥保存到当前用户数据目录下的 config/ark.key，并设为仅本人可读写。
 联网搜索：在 config/secrets.local.json 的 web.deepseek_api_key 中填写本人密钥，并在 config/voice.local.json 启用 web.enabled、将 web.provider 设为 deepseek，重启服务后生效。
 Studio TTS、Spark 视频服务和其他远端工作节点需要另外配置。此内部版控制面板默认使用豆包云端语音。
 安装包不含旧机器的项目素材、聊天记录、Chrome 登录资料和云服务凭据；需要的项目文件请另外复制并在新机重新选择路径。

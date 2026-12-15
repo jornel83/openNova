@@ -24,6 +24,10 @@ class ConfigurationError(ValueError):
     """A safe, fixed diagnostic that never includes credential material."""
 
 
+class CredentialFileMissing(ConfigurationError):
+    """The configured credential file has not been created."""
+
+
 @dataclass(frozen=True)
 class Credential:
     secret: str = field(repr=False)
@@ -52,12 +56,12 @@ def resolve_credential(
         source = "explicit_key_file" if key_file else "OPENNOVA_OPENAI_KEY_FILE"
         path = Path(configured_file).expanduser()
         try:
-            resolved = path.resolve(strict=True)
+            if path.is_symlink():
+                raise ConfigurationError("credential_file_must_not_be_symlink")
+            resolved = path.resolve()
             roots = (Path(root).resolve() for root in (repo_root, *additional_roots))
             if any(resolved == root or root in resolved.parents for root in roots):
                 raise ConfigurationError("credential_file_must_be_outside_repository")
-            if path.is_symlink():
-                raise ConfigurationError("credential_file_must_not_be_symlink")
             if not stat.S_ISREG(path.stat().st_mode):
                 raise ConfigurationError("credential_file_must_be_regular")
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
@@ -73,6 +77,8 @@ def resolve_credential(
             secret = raw.decode("utf-8").strip()
         except ConfigurationError:
             raise
+        except FileNotFoundError:
+            raise CredentialFileMissing("credential_file_missing") from None
         except (OSError, UnicodeError, ValueError):
             raise ConfigurationError("credential_file_unreadable") from None
     else:

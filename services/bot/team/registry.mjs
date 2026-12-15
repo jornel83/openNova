@@ -1,4 +1,5 @@
 /** Bot owns identity; SQLite owns work settings and recoverable roster operations. */
+import {NOVA_MODEL_REF} from '../../agent/model.mjs';
 import {createHash} from 'node:crypto';
 import {readFileSync,lstatSync} from 'node:fs';
 import {join} from 'node:path';
@@ -24,7 +25,7 @@ export class TeamRegistry {
     const work=tasks.filter(t=>(t.assignedBotId??this.chiefId)===b.id&&!t.managementReview&&t.closure?.status!=='closed'&&!hasClosedAncestor(this.tasks,t)&&active.has(t.status));
     return {id:b.id,name:b.name,role:b.role,instructions:b.instructions,chief:b.id===this.chiefId,...this.profile(b.id),
       status:work.some(t=>['running','pausing','cancelling'].includes(t.status))?'working':work.some(t=>t.status==='waiting_input')?'waiting_input':work.some(t=>t.status==='blocked')?'blocked':work.some(t=>t.status==='queued')?'queued':work.length?'paused':'idle',
-      tasks:work.map(t=>({id:t.id,title:t.title,status:t.status})),model:b.model??'opennova-chatgpt/gpt-6.1-sol'};
+      tasks:work.map(t=>({id:t.id,title:t.title,status:t.status})),model:NOVA_MODEL_REF};
   })};}
   changed(){this.events?.publish('team.updated',{});}
   mutate(body){const run=()=>this.change(body);const next=this.tail.then(run,run);this.tail=next.catch(()=>{});return next;}
@@ -60,7 +61,7 @@ export class TeamRegistry {
         bot=Object.values(this.rt.state.bots).find(b=>b.name===name.trim()&&!op.beforeIds.includes(b.id));
         bot??=await this.rt.createBot({name,role,instructions,pickModel:true,createdBy:this.chiefId});
         this.rt.dropKickoff(bot.id);
-        await this.rt.updateBot(bot.id,{model:'opennova-chatgpt/gpt-6.1-sol'});
+        await this.rt.updateBot(bot.id,{model:NOVA_MODEL_REF});
       }else bot=await this.rt.updateBot(input.id,{name,role,instructions});
       this.put('bot:'+bot.id,{enabled:input.enabled!==false,revision:action==='create'?1:input.revision+1,taskTypes:[...new Set(taskTypes)]});
     }
@@ -78,7 +79,7 @@ export class TeamRegistry {
     const id=task.assignedBotId??this.chiefId;this.assignment({...task,assignedBotId:id});const bot=this.bot(id);
     const read=path=>{try{if(!lstatSync(path).isFile()||lstatSync(path).isSymbolicLink())return '';return readFileSync(path,'utf8').slice(0,6000);}catch(e){if(e.code==='ENOENT')return '';throw e;}};
     return {botId:id,name:bot.name,role:bot.role,instructions:id===this.chiefId?'负责完成用户交代的后台工作。':bot.instructions,
-      profileRevision:this.profile(id).revision,policyVersion:1,model:'opennova-chatgpt/gpt-6.1-sol',
+      profileRevision:this.profile(id).revision,policyVersion:1,model:NOVA_MODEL_REF,
       projectId:task.projectId,
       // Pre-A1 employee/team memory contains mixed, unclassified project facts.
       // Share identity and skills, but do not project that history into new work.

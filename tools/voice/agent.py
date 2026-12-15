@@ -21,6 +21,7 @@ def failure_message(event):
         'chatgpt_authorization_required':'需要重新完成 OpenNova 的 ChatGPT 授权。',
         'secure_storage_unavailable':'无法访问本机 Keychain 凭据存储。',
         'gpt_6_1_sol_unavailable':'当前账号模型列表未提供 GPT-6.1 Sol。',
+        'gpt_6_2_sol_unavailable':'当前账号模型列表未提供 GPT-6.2 Sol。',
         'harness_connection_closed':'Harness 子进程在初始化时提前退出，请检查运行环境。',
         'harness_dependency_missing':'缺少 Harness 依赖或构建，请运行环境检查。',
         'incomplete_agent_turn':'本轮模型回复未完整完成。',

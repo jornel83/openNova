@@ -1,3 +1,5 @@
+// Modified by OpenNova: exercise account switches against a simulated issuer.
+// Modifications use the SIWC Noncommercial License v1.0; see ../../../LICENSE.
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -6,6 +8,8 @@ import { get } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { createChatGPT } from '../dist/index.js';
+import { ConnectionStore } from '../dist/storage.js';
 import { authorize } from '../dist/oauth.js';
 
 const issuer = 'https://auth.openai.com';
@@ -20,9 +24,9 @@ function identity(claims = {}) {
     .setProtectedHeader({ alg: 'RS256', kid: 'authorization-test-key' }).sign(privateKey);
 }
 
-function visitCallback(authorization) {
+function visitCallback(authorization, parameters = { code: 'synthetic-authorization-code' }) {
   const callback = new URL(authorization.searchParams.get('redirect_uri'));
-  callback.searchParams.set('code', 'synthetic-authorization-code');
+  for (const [name, value] of Object.entries(parameters)) callback.searchParams.set(name, value);
   callback.searchParams.set('state', authorization.searchParams.get('state'));
   return new Promise((resolve, reject) => {
     const request = get(callback, (response) => {
@@ -118,3 +122,61 @@ test('reauthorization without an ID-token hint still rejects a different verifie
 test('reauthorization without an ID-token hint still rejects an invalid nonce', async (t) => {
   await assert.rejects(reauthorize(t, { claims: { nonce: 'unrelated-authorization-nonce' } }), { code: 'invalid_id_token' });
 });
+
+for (const [selectedSubject, sharing, expectedError] of [
+  ['other', true, null],
+  [subject, true, 'same_account_selected'],
+  ['other', false, 'sharing_not_enabled'],
+  ['other', true, 'access_denied'],
+]) {
+  test(`switching accounts: ${expectedError ?? 'activate a verified different account'}`, async (t) => {
+    const original = { version: 1, id: 'old', label: 'Original', clientId: 'original-client', subject,
+      identity: { email: 'old@example.invalid' }, status: 'connected', savedAt: new Date().toISOString(),
+      scopes: ['chatgpt.tokens.use.direct'], credentials: { accessToken: 'old-token', expiresAt: Date.now() + 3600000 } };
+    let state = { version: 2, activeProfileId: original.id, profiles: [original], pendingRegistrations: [] };
+    t.mock.method(ConnectionStore.prototype, 'withLock', operation => operation());
+    t.mock.method(ConnectionStore.prototype, 'read', () => structuredClone(state));
+    t.mock.method(ConnectionStore.prototype, 'write', value => { state = structuredClone(value); });
+    t.mock.method(ConnectionStore.prototype, 'getHostId', () => 'synthetic-host');
+    let authorization;
+    let tokenCount = 0;
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      if (url === `${issuer}/.well-known/openid-configuration`) return Response.json({
+        issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/oauth/token`, jwks_uri: `${issuer}/jwks` });
+      if (url === `${issuer}/jwks`) return Response.json(jwks);
+      assert.equal(url, `${issuer}/oauth/token`);
+      assert.equal(options.body.get('client_id'), clientId);
+      assert.equal(state.activeProfileId, original.id);
+      ++tokenCount;
+      return Response.json({ access_token: 'synthetic-new', expires_in: 3600, token_type: 'Bearer',
+        scope: sharing ? 'openid chatgpt.tokens.use.direct' : 'openid',
+        id_token: await identity({ sub: selectedSubject, nonce: authorization.searchParams.get('nonce') }) });
+    });
+    const client = createChatGPT({ appName: 'Switch Test', appId: 'switch-test', redirectPort: 0, sendHostId: true,
+      credentialEncryption: { id: 'test', isAvailable: () => false, encrypt: assert.fail, decrypt: assert.fail },
+      openBrowser: async url => {
+        authorization = new URL(url);
+        assert.equal(authorization.searchParams.get('client_id'), 'dynamic_agent_client');
+        assert.equal(authorization.searchParams.get('agent_name_hint'), 'Switch Test');
+        assert.equal(authorization.searchParams.get('ext_agent_host_id'), 'synthetic-host');
+        for (const hint of ['login_hint', 'id_token_hint', 'prompt']) assert.equal(authorization.searchParams.has(hint), false);
+        await visitCallback(authorization, expectedError === 'access_denied' ? { error: expectedError } :
+          { code: 'synthetic-code', client_id: clientId });
+      } });
+    const switched = client.signIn({ newProfile: true, selectAccount: true, reconsent: true });
+    if (expectedError) {
+      await assert.rejects(switched, { code: expectedError });
+      assert.equal(state.activeProfileId, original.id);
+      assert.deepEqual(state.profiles, [original]);
+    } else {
+      const session = await switched;
+      assert.equal(session.sharing, true);
+      assert.notEqual(session.profileId, original.id);
+      assert.equal(state.activeProfileId, session.profileId);
+      assert.deepEqual(state.profiles[0], original);
+      assert.equal(state.profiles[1].subject, selectedSubject);
+    }
+    assert.equal(tokenCount, expectedError === 'access_denied' ? 0 : 1);
+    assert.deepEqual(state.pendingRegistrations, []);
+  });
+}

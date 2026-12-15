@@ -11,12 +11,12 @@ const types=new Map(['docx','xlsx'].map(ext=>[nativeFileMime('source.'+ext),ext]
 const known=new Set(['office_invalid_locator','office_quote_not_found','office_location_not_found','office_unsupported_content',
   'office_package_unreadable','office_resource_limit','office_formula_not_supported']);
 const failed=reason=>({verified:false,reason});
-function run(dir,type,signal,timeoutMs){
+function run(dir,type,signal,timeoutMs,mode){
   return new Promise((resolve,reject)=>{
     const candidates=process.env.OPENNOVA_PACKAGED==='1'?[process.env.OPENNOVA_PYTHON]:['/opt/homebrew/bin/python3','/usr/local/bin/python3','/usr/bin/python3'];
     const python=candidates.filter(Boolean).find(p=>{try{accessSync(p,constants.X_OK);return true;}catch{return false;}});
     if(!python)return reject(Error('office_evidence_unavailable'));
-    const proc=spawn(python,['-I','-B',script,type],{cwd:dir,env:{PATH:'/usr/bin:/bin',LANG:'en_US.UTF-8',TMPDIR:dir},stdio:['ignore','pipe','ignore']});
+    const proc=spawn(python,['-I','-B',script,type,...mode?[mode]:[]],{cwd:dir,env:{PATH:'/usr/bin:/bin',LANG:'en_US.UTF-8',TMPDIR:dir},stdio:['ignore','pipe','ignore']});
     let size=0,reason;const chunks=[];
     const stop=why=>{reason??=why;proc.kill('SIGKILL');};
     const abort=()=>stop('cancelled');const timer=setTimeout(()=>stop('office_evidence_timeout'),timeoutMs);
@@ -56,4 +56,28 @@ export async function verifyOfficeQuotes({bytes,mime,items,signal,timeoutMs=1200
       {verified:true,quote:r.quote}:failed(known.has(r?.reason)?r.reason:'office_evidence_unavailable'));
   }catch(e){if(signal?.aborted||e.message==='cancelled')throw Error('cancelled');return all(e.message==='office_evidence_timeout'?e.message:'office_evidence_unavailable');}
   finally{if(dir)rmSync(dir,{recursive:true,force:true});}
+}
+
+
+export async function officeExcerpt(bytes,type){
+  if(!['docx','xlsx'].includes(type)||bytes.length>20*1024*1024)throw Error('delivery_preview_unavailable');
+  const dir=mkdtempSync(join(tmpdir(),'opennova-office-preview-'));
+  try{
+    writeFileSync(join(dir,'source.zip'),bytes,{mode:0o600,flag:'wx'});
+    const result=await run(dir,type,undefined,12000,'preview');
+    if(typeof result!=='string'||!result.trim()||result.length>4000)throw Error('delivery_preview_unavailable');
+    return result;
+  }catch{throw Error('delivery_preview_unavailable');}
+  finally{rmSync(dir,{recursive:true,force:true});}
+}
+
+export async function officeModelText(bytes,type,signal){
+  signal?.throwIfAborted();
+  const dir=mkdtempSync(join(tmpdir(),'opennova-office-reading-'));
+  try{
+    writeFileSync(join(dir,'source.zip'),bytes,{mode:0o600,flag:'wx'});
+    const result=await run(dir,type,signal,12000,'model');
+    if(typeof result?.text!=='string'||result.text.length>66000||typeof result.limitation!=='string')throw Error('office_evidence_unavailable');
+    return result;
+  }finally{rmSync(dir,{recursive:true,force:true});}
 }

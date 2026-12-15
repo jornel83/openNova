@@ -9,6 +9,18 @@ function fixture(t,{enabled=true}={}){
  stream.begin('r');const frame=(type,extra={})=>stream.observe({type,attemptId:'a',sessionId:'s',at:Date.now(),...extra},active);
  t.after(()=>{stream.close();events.close();});return {stream,active,frame,seen,events};
 }
+test('a failed attempt records header, first useful output and stall times without carrying a prior step into the next',t=>{
+ const {stream,frame}=fixture(t,{enabled:false});
+ frame('start');frame('request-dispatched',{at:10});frame('response-headers',{at:14});
+ frame('model-progress',{progressChars:2,at:30});frame('model-text',{outputChars:5,at:40});
+ frame('request-ended',{at:90});
+ assert.deepEqual(stream.finish('r').replyTimings.lastModelAttempt,{startedAt:10,headersAt:14,firstProgressAt:30,lastProgressAt:40,endedAt:90,phase:'stream'});
+ stream.begin('r');
+ frame('start');frame('request-dispatched',{at:110});frame('model-text',{outputChars:1,at:120});
+ frame('start',{attemptId:'b'});frame('request-dispatched',{attemptId:'b',at:130});
+ frame('model-text',{attemptId:'a',outputChars:9,at:133});frame('request-ended',{attemptId:'b',at:140});
+ assert.deepEqual(stream.finish('r').replyTimings.lastModelAttempt,{startedAt:130,endedAt:140,phase:'first_response'});
+});
 test('drafts are bounded full snapshots, throttled, and settled only against final result',async t=>{
  const {stream,frame,seen}=fixture(t);frame('start');frame('model-text');frame('answer-start');
  for(const text of ['第','第一','第一句。'])frame('text',{text});
@@ -39,4 +51,13 @@ test('final answer disagreement invalidates early speech while preserving author
 test('settled fallback publishes no drafts',t=>{
  const {stream,frame,seen}=fixture(t,{enabled:false});frame('start');frame('answer-start');frame('text',{text:'答案。'});
  stream.finish('r',{text:'答案。',speechText:'答案。'});assert.equal(stream.snapshot(),null);assert.equal(seen.length,0);
+});
+
+test('a new stream for a resumed request advances beyond the abandoned preview revision',t=>{
+  const {stream,frame}=fixture(t);
+  stream.begin('r',23);frame('start');frame('answer-start');frame('text',{text:'部分结果。'});
+  const saved=stream.finish('r',undefined,{error:Error('offline')});
+  stream.begin('r');frame('start',{attemptId:'b'});frame('answer-start',{attemptId:'b'});
+  assert.ok(saved.replyStream.revision>23);
+  assert.ok(stream.snapshot('r').revision>saved.replyStream.revision);
 });

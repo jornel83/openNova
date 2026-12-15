@@ -1,7 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {ResearchSources} from './research-sources.jsx';
 import {AssigneeSelect} from './team.jsx';
-import {taskLabels,taskActivityText,taskUnavailable,taskMediaLabels,taskMediaStatus} from './task-view.mjs';
+import {taskLabels,taskActivityText,taskUnavailable,taskMediaLabels,taskMediaStatus,filmReportText} from './task-view.mjs';
 import {errorText} from './api.mjs';
 import {reviewView,reviewLabels,priorityLabels,localDateValue,canEditDependencies,artifactLabel,employeeTask,dependencyReason} from './team-view.mjs';
 import {budgetInput,budgetMinutesInput,managementExecutionBudget,managementUsageLabel} from './task-budget.mjs';
@@ -42,22 +42,27 @@ export function TeamResults({api,detail,currentRun,action,disabled=false,busy=fa
   const evidence=report.evidence??{},execution=evidence.execution??{},commands=evidence.commands??[],checks=evidence.checks??[],media=evidence.media??[];
   const reviewed=media.some(operation=>operation.visualReview?.checkedFrameIndices?.length);
   const candidate=evidence.candidateReview;
+  const film=Boolean(detail.filmProduction||detail.filmMasters?.length),heading=film?'本轮执行报告与验收':'成果与验收';
+  const notice=detail.teamReview?.filmNotice;
+  const shotNotice=view.latest&&!view.evidenceChanged&&notice?.reportId===report.id&&notice.reviewId===review?.id?notice:null;
+  const ReviewControls=shotNotice?'details':'div';
   const commandFailed=[...commands,...checks].some(c=>c.status!=='completed'||c.exitCode!=null&&c.exitCode!==0);
   async function decide(kind){const result=await send('tasks/review',{...binding,action:kind,text:text.trim()||(kind==='accept'?'用户手动验收通过。':'')});if(result)setText('');}
-  return <section className="team-results" aria-label="成果与验收">
-    <div className="task-heading"><h3>成果与验收</h3><span>第 {report.version} 版</span></div>
-    <div className="team-result-states"><span>执行：{taskLabels[report.status]||report.status}</span><span>验收：{reviewLabels[review?.status]||(view.management?.enabled?(view.management.paused?'跟进已暂停':'待自动检查'):'待你验收')}</span></div>
+  return <section className="team-results" aria-label={heading}>
+    <div className="task-heading"><h3>{heading}</h3><span>第 {report.version} 版</span></div>
+    <div className="team-result-states"><span>执行：{taskLabels[report.status]||report.status}</span><span>{shotNotice?'自动验收未完成':'验收：'+(reviewLabels[review?.status]||(view.management?.enabled?(view.management.paused?'跟进已暂停':'待自动检查'):'待你验收'))}</span></div>
+    {shotNotice&&<p>{shotNotice.text}</p>}
     {!readOnly&&view.latest&&review?.activity&&taskActivityText(review)&&<p className="subtle" aria-label="总管活动">总管：{taskActivityText(review)}</p>}
-    <p className="subtle">{employeeTask(detail.task)?'员工交付。':'总管交付。'}{view.management?.enabled?(view.management.paused?'自动检查已暂停，可恢复跟进或手动验收。':'由独立检查核对成果与执行证据，需要你判断时再交给你处理。'):'自动检查已关闭，可启用跟进或手动验收。'}{report.delivery==='delivered'?' 汇报已送达管理记录。':''}</p>
+    {!shotNotice&&<p className="subtle">{employeeTask(detail.task)?'员工交付。':'总管交付。'}{view.management?.enabled?(view.management.paused?'自动检查已暂停，可恢复跟进或手动验收。':'由独立检查核对成果与执行证据，需要你判断时再交给你处理。'):'自动检查已关闭，可启用跟进或手动验收。'}{report.delivery==='delivered'?' 汇报已送达管理记录。':''}</p>}
     {!view.latest&&<p className="team-callout">这是历史成果，仅供查看。{!readOnly&&'请切换到最新执行记录后处理。'}</p>}
     {media.length>0?<p className="subtle">{reviewed?'视觉结论仅覆盖已检查的帧；请打开 GIF 核对真实循环。':'已保存的回执包含生成与文件检查；画面需要另行查看。'}</p>:
-      (report.artifacts??[]).some(item=>/\.(?:mp4|mov|webm|m4v|avi|mkv|png|jpe?g|gif|webp|avif|heic|heif|svg|bmp|tiff?)$/i.test(item.name??''))&&<p className="subtle">图片与视频默认检查是否已生成并交付，无需人工确认画面。</p>}
+      (report.artifacts??[]).some(item=>/\.(?:mp4|mov|webm|m4v|avi|mkv|png|jpe?g|gif|webp|avif|heic|heif|svg|bmp|tiff?)$/i.test(item.name??''))&&<p className="subtle">{film?'本轮报告核对文件交付情况。样片的画面审阅记录见对应镜头。':'图片与视频默认检查是否已生成并交付，无需人工确认画面。'}</p>}
     {view.latest&&view.evidenceChanged&&<p className="team-callout">当前文件或成果快照已有变化，或快照未完整保存。{!readOnly&&'请核对后接续任务，形成新的成果再验收。'}</p>}
     {view.verificationFailed&&<p className="team-callout">{candidate?'候选版仍有未通过的检查或缺少证据，请查看回执和执行记录。':commandFailed?'命令或检查没有全部成功，本版暂不能验收。':'工作会话未成功结束，本版暂不能验收；已执行的命令结果以下方证据为准。'}{!candidate&&!readOnly&&commandFailed&&'请查看退出码和日志后决定是否返工。'}</p>}
     {report.status==='failed'&&commands.length>0&&commands.every(c=>c.status==='completed'&&c.exitCode===0)&&<p className="team-callout">已记录的命令均成功，工作会话后续未完成；这不代表整个任务或验收通过。</p>}
     {execution.diagnostic&&<p className="team-callout">{diagnosticText(execution.diagnostic)}</p>}
     {report.recovery?.kind==='summary_only'&&<p className="subtle">本版仅补充汇总；下方命令证据来自原执行记录，没有重新运行。原失败记录仍保留。</p>}
-    <p className="team-result-summary">{report.summary||'尚无文字摘要，请查看执行证据。'}</p>
+    <p className="team-result-summary">{filmReportText(report.summary)||'尚无文字摘要，请查看执行证据。'}</p>
     {report.question&&<p className="task-question">{readOnly?'本轮问题：':'需要补充：'}{report.question}</p>}
     {detail.task.acceptanceCriteria&&<details className="task-command"><summary>验收标准</summary><p>{detail.task.acceptanceCriteria}</p></details>}
     {candidate&&<section aria-label="候选版技术验收"><h4>候选版技术验收</h4>
@@ -89,12 +94,15 @@ export function TeamResults({api,detail,currentRun,action,disabled=false,busy=fa
     </details>
     {review?.decision?.summary&&<p className="team-callout">处理意见：{review.decision.summary}</p>}
     {review?.status==='needs_user'&&review.diagnostic&&<p className="team-callout">自动验收未完成：{diagnosticText(review.diagnostic)}</p>}
-    {!readOnly&&view.latest&&review?.canRetry&&<div className="task-actions"><button disabled={disabled||busy} onClick={()=>void send('tasks/management',{...binding,reviewId:review.id,retryReview:true})}>仅重试验收</button><p className="subtle">复用本版成果与证据，继续只读检查；不重新执行原任务。</p></div>}
     {api&&!readOnly&&<ResultSkills api={api} detail={detail} report={report} review={review} latest={view.latest&&!view.evidenceChanged&&!view.verificationFailed} disabled={disabled||busy}/>}
-    {!readOnly&&view.latest&&<div className="team-review-actions"><label>回答问题或说明返工要求<textarea rows={3} maxLength={4000} value={text} onChange={e=>setText(e.target.value)} placeholder="说明缺少什么、需要调整什么，或回答总管的问题"/></label>
-      <div className="task-actions"><button type="button" disabled={disabled||!view.canAccept} onClick={()=>void decide('accept')}>验收通过</button><button type="button" disabled={disabled||!view.actionable||!text.trim()} onClick={()=>void decide('request_changes')}>要求返工</button>{report.status==='waiting_input'&&<button type="button" disabled={disabled||!view.actionable||!text.trim()} onClick={()=>void decide('answer')}>提交回答</button>}<button type="button" disabled={disabled||!view.actionable||!text.trim()} onClick={()=>void decide('needs_user')}>留待我处理</button></div>
-      <p className="subtle">打开文件、验收成果和应用代码是独立操作。验收通过不会自动合入原工程。</p>
-    </div>}
+    {!readOnly&&view.latest&&<ReviewControls className="team-review-actions">
+      {shotNotice&&<summary>处理本轮执行报告</summary>}
+      {review?.canRetry&&<div className="task-actions"><button disabled={disabled||busy} onClick={()=>void send('tasks/management',{...binding,reviewId:review.id,retryReview:true})}>仅重试验收</button><p className="subtle">复用本版成果与证据，继续只读检查；不重新执行原任务。</p></div>}
+      {detail.filmProduction&&<p className="subtle">单个镜头的修改意见可在上方对应镜头反馈，也可在{detail.task.projectId?<a href={'/workbench#/work/project/'+encodeURIComponent(detail.task.projectId)}>项目对话</a>:'项目对话'}中指明镜号。</p>}
+      <label>{film?'本轮执行报告的问题或返工要求':'回答问题或说明返工要求'}<textarea rows={3} maxLength={4000} value={text} onChange={e=>setText(e.target.value)} placeholder={film?'说明本轮交付需要补充什么，或回答报告中的问题':'说明缺少什么、需要调整什么，或回答总管的问题'}/></label>
+      <div className="task-actions"><button type="button" disabled={disabled||!view.canAccept} onClick={()=>void decide('accept')}>{film?'通过本轮验收':'验收通过'}</button><button type="button" disabled={disabled||!view.actionable||!text.trim()} onClick={()=>void decide('request_changes')}>{film?'要求本轮返工':'要求返工'}</button>{report.status==='waiting_input'&&<button type="button" disabled={disabled||!view.actionable||!text.trim()} onClick={()=>void decide('answer')}>提交回答</button>}<button type="button" disabled={disabled||!view.actionable||!text.trim()} onClick={()=>void decide('needs_user')}>留待我处理</button></div>
+      <p className="subtle">{film?'要求本轮返工会按填写的说明接续这条任务。':'打开文件、验收成果和应用代码是独立操作。验收通过不会自动合入原工程。'}</p>
+    </ReviewControls>}
     {!!detail.teamReview?.reviews?.length&&<details className="team-review-history"><summary>验收与处理记录 · {detail.teamReview.reviews.length}</summary><ol>{[...detail.teamReview.reviews].sort((a,b)=>(b.createdAt??0)-(a.createdAt??0)).map(item=><li key={item.id}><strong>{reviewLabels[item.status]||item.status}</strong><small>{item.createdAt?new Date(item.createdAt).toLocaleString('zh-CN'):''}</small><p>{item.decision?.summary||(item.error?errorText({message:item.error}):'等待处理')}</p>{item.decision?.instruction&&<p>接续要求：{item.decision.instruction}</p>}</li>)}</ol></details>}
   </section>;
 }

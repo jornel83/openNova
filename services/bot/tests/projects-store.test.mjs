@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync,statSync,realpathSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {ProjectStore,DEFAULT_PROJECT_ID} from '../projects/store.mjs';
+import {initFilmEvidence,recordFilmReview,verifyFilmExport} from '../tasks/film-production-evidence.mjs';
 
 test('workbench scenes persist with a project and legacy projects stay unclassified until assigned',t=>{
   const f=fixture(t),legacy=f.project(),initial=f.store.state();
@@ -39,6 +41,89 @@ function fixture(t,seed){
     record(input={}){const projectId=input.projectId??DEFAULT_PROJECT_ID;return store.mutateRecord({action:'add',actionId:'record-'+Math.random().toString(36).slice(2),projectId,revision:store.get(projectId).revision,type:'decision',text:'采用新方案',...this.source('request-'+Math.random().toString(36).slice(2),projectId),...input}).result;}
   };
 }
+
+test('project context follows foreground image receipts across turns and limits them to their project',t=>{
+  const f=fixture(t),projectId=DEFAULT_PROJECT_ID;
+  const put=f.db.prepare('INSERT INTO records VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET body=excluded.body');
+  const image={id:'image-1',requestId:'turn-1',projectId,kind:'tool',operation:'image_generate',status:'pending',
+    targetPath:join(f.workspace,'s02.png'),generation:{provider:'spark',taskId:'h3-image-1'}};
+  const save=record=>put.run(record.id,record.kind,JSON.stringify(record));
+  save(image);
+  save({...image,id:'image-2',projectId:f.project().id});
+  const receipts=()=>f.store.context(projectId).summary.imageGenerations;
+  assert.deepEqual(receipts().map(row=>[row.id,row.status,row.providerTaskId]),[['image-1','pending','h3-image-1']]);
+  save({...image,status:'failed',error:'spark_image_generation_failed'});
+  const [failed]=f.reopen().detail(projectId).summary.imageGenerations;
+  assert.equal(failed.status,'failed');
+  assert.equal(failed.error,'spark_image_generation_failed');
+  assert.equal(failed.targetPath,image.targetPath);
+  assert.equal(failed.artifactPath,undefined);
+});
+
+test('project detail keeps film editions discoverable after recent tasks have paged out',t=>{
+  const f=fixture(t),projectId=DEFAULT_PROJECT_ID;
+  f.db.exec('CREATE TABLE background_task(id TEXT PRIMARY KEY,body TEXT NOT NULL)');
+  const insert=f.db.prepare('INSERT INTO background_task VALUES (?,?)');
+  const put=(id,extra={})=>insert.run(id,JSON.stringify({id,projectId,status:'failed',title:id,...extra}));
+  const filmProduction={version:'v1',scope:{generateShots:[],allowEdit:false},shots:[{id:'S01',kind:'generate',outputDir:'s01'}]};
+  put('master',{filmProduction});
+  assert.deepEqual(f.store.summary(projectId).tasks[0].filmProduction,{version:'v1'});
+  put('closed',{filmProduction,closure:{status:'closed'}});
+  put('other',{filmProduction,projectId:'elsewhere'});
+  for(let i=0;i<24;i++)put('task-'+i);
+  const detail=f.store.detail(projectId);
+  assert.ok(!detail.tasks.some(task=>task.id==='master'));
+  assert.deepEqual(detail.filmTasks.map(t=>[t.id,t.projectId,t.title,t.status,t.filmProduction.version,t.filmProduction.progress.phase]),
+    [['master',projectId,'master','failed','v1','generation_planned']]);
+});
+
+test('project detail retains a reviewed export in edition history and rechecks replaced files',async t=>{
+  const f=fixture(t),projectId=DEFAULT_PROJECT_ID;
+  f.db.exec('CREATE TABLE background_task (id TEXT PRIMARY KEY,body TEXT NOT NULL); CREATE TABLE task_video_action(id TEXT PRIMARY KEY,body TEXT NOT NULL)');
+  initFilmEvidence(f.db);
+  const target={duration:1,width:64,height:64,fps:24};
+  const plan={version:'v1',shots:[{id:'A',kind:'local'}],scope:{generateShots:[],allowEdit:true},target,timelinePath:'timeline.json',exportPath:'final.mp4'};
+  const task={id:'exported',sourceWorkspace:f.workspace,projectId,status:'completed',filmProduction:plan};
+  const path=join(f.workspace,plan.exportPath);writeFileSync(path,'clip');writeFileSync(join(f.workspace,plan.timelinePath),'{}');
+  const result={status:'completed',path,size_bytes:4,metadata:target};
+  result.filmExport=await verifyFilmExport(task,plan,result);
+  const put=f.db.prepare('INSERT INTO background_task VALUES(?,?)');
+  for(let i=0;i<55;i++)put.run('old-'+i,JSON.stringify({...task,id:'old-'+i,filmProduction:{...plan,version:'old-'+i}}));
+  put.run(task.id,JSON.stringify(task));
+  f.db.prepare('INSERT INTO task_video_action VALUES(?,?)').run('edit',JSON.stringify({taskId:task.id,name:'video_edit',finishedAt:450,status:'settled',result}));
+  recordFilmReview(f.db,{taskId:task.id,sha256:result.filmExport.sha256,sourceId:'review',quote:'认可成片'});
+  const editions=()=>f.store.detail(projectId).filmTasks;
+  const rows=editions();assert.equal(rows.length,50);assert.equal(rows[0].id,task.id);
+  assert.equal(rows[0].filmProduction.progress.phase,'accepted');assert.equal(rows[0].filmProduction.progress.hideFromDock,true);
+  assert.deepEqual(rows[0].filmProduction.reviewItems,[{projectId,taskId:task.id,version:'v1',sha256:result.filmExport.sha256,createdAt:450,accepted:true}]);
+  writeFileSync(path,'replaced');
+  const current=editions()[0].filmProduction;assert.equal(current.progress.phase,'file_attention');assert.equal(current.progress.hideFromDock,false);
+  assert.deepEqual(current.reviewItems,[]);
+});
+
+test('verified shot receipts replay in their project with their original delivery time and current acceptance',t=>{
+  const f=fixture(t),projectId=DEFAULT_PROJECT_ID,other=f.project().id;
+  f.db.exec('CREATE TABLE background_task (id TEXT PRIMARY KEY,body TEXT NOT NULL); CREATE TABLE task_video_remote(id TEXT PRIMARY KEY,body TEXT NOT NULL)');
+  initFilmEvidence(f.db);
+  const task={id:'master',projectId,sourceWorkspace:f.workspace,filmProduction:{version:'v2',scope:{generateShots:['S05'],allowEdit:false},
+    shots:[{id:'S05',kind:'generate',outputDir:'take'}]}};
+  const hash=s=>createHash('sha256').update(s).digest('hex');
+  const outputDir=join(f.workspace,'take'),path=join(outputDir,'video.mp4'),sha256=hash('video');
+  mkdirSync(outputDir);writeFileSync(path,'video');
+  const video={id:'video-'+hash(outputDir),taskId:task.id,outputDir,remoteStatus:'succeeded',updatedAt:400,deliveredAt:350,
+    artifact:{path,size:5,sha256}};
+  f.db.prepare('INSERT INTO background_task VALUES(?,?)').run(task.id,JSON.stringify(task));
+  f.db.prepare('INSERT INTO task_video_remote VALUES(?,?)').run(video.id,JSON.stringify(video));
+  const items=()=>f.store.detail(projectId).filmTasks[0].filmProduction.reviewItems;
+  const item={projectId,taskId:task.id,version:'v2',shotId:'S05',createdAt:350,sha256,accepted:false};
+  assert.deepEqual(items(),[item]);
+  recordFilmReview(f.db,{taskId:task.id,shotId:'S05',sha256,sourceId:'user-action',quote:'认可',at:500});
+  f.reopen();
+  assert.deepEqual(items(),[{...item,accepted:true}]);
+  assert.deepEqual(f.store.detail(other).filmTasks,[]);
+  writeFileSync(path,'other');
+  assert.deepEqual(items(),[]);
+});
 
 test('stable projects support ordinary folders and managed workspaces without Git or tasks',t=>{
   const f=fixture(t),initial=f.store.get(DEFAULT_PROJECT_ID),ordinary=f.project({directory:f.other}),managed=f.project();

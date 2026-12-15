@@ -4,7 +4,7 @@ import { projectRequest, responseChunks } from '../provider-core.mjs';
 import { completedReply } from '../result.mjs';
 
 test('preserves complete conversation, maps system messages without dropping history', () => {
-  const request = projectRequest({ model: 'gpt-6.1-sol', messages: [
+  const request = projectRequest({ model: 'gpt-6.2-sol', messages: [
     { role: 'system', content: [{type: 'text', text: 'Speak Chinese.'}] },
     { role: 'user', content: [{type: 'text', text: 'My name is Nova.'}] },
     { role: 'assistant', content: [{type: 'text', text: 'Hello Nova.'}] },
@@ -12,17 +12,18 @@ test('preserves complete conversation, maps system messages without dropping his
   ] });
   assert.deepEqual(request.input.map(x => x.role), ['developer', 'user', 'assistant', 'user']);
   assert.equal(request.input[1].content, 'My name is Nova.');
+  assert.deepEqual(request.reasoning, {effort:'high'});
 });
 
 test('rejects unsupported tools, images and model substitution', () => {
   assert.throws(() => projectRequest({model: 'other', messages: []}), /model/);
-  assert.throws(() => projectRequest({model: 'gpt-6.1-sol', messages: [], tools: [{name: 'bash'}]}), /tools/);
-  assert.throws(() => projectRequest({model: 'gpt-6.1-sol', messages: [{role:'user', content:[{type:'image'}]}]}), /content/);
+  assert.throws(() => projectRequest({model: 'gpt-6.2-sol', messages: [], tools: [{name: 'bash'}]}), /tools/);
+  assert.throws(() => projectRequest({model: 'gpt-6.2-sol', messages: [{role:'user', content:[{type:'image'}]}]}), /content/);
 });
 
 test('emits streamed text then a successful settlement only after completion', async () => {
   const client = { async streamResponse({onDelta}) { onDelta('你好'); onDelta('。'); return {text:'你好。'}; } };
-  const chunks = await Array.fromAsync(responseChunks(client, {model:'gpt-6.1-sol', messages:[]}));
+  const chunks = await Array.fromAsync(responseChunks(client, {model:'gpt-6.2-sol', messages:[]}));
   assert.equal(chunks.filter(x => x.type === 'text-delta').map(x=>x.text).join(''), '你好。');
   assert.deepEqual(chunks.at(-1), {type:'finish', reason:{kind:'stop'}});
 });
@@ -30,7 +31,7 @@ test('emits streamed text then a successful settlement only after completion', a
 test('a failed stream cannot commit its partial response', async () => {
   const client = { async streamResponse({onDelta}) { onDelta('partial'); throw Object.assign(new Error('private detail'), {code:'stream_interrupted'}); } };
   const chunks = [];
-  await assert.rejects(async () => { for await (const c of responseChunks(client, {model:'gpt-6.1-sol', messages:[]})) chunks.push(c); }, /stream_interrupted/);
+  await assert.rejects(async () => { for await (const c of responseChunks(client, {model:'gpt-6.2-sol', messages:[]})) chunks.push(c); }, /stream_interrupted/);
   assert.equal(chunks.some(x=>x.type === 'finish'), false);
   assert.equal(chunks.some(x=>x.type === 'block-end'), false);
 });

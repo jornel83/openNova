@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 let protocol={};try{protocol=await import('../responses-protocol.mjs');}catch(e){if(e.code!=='ERR_MODULE_NOT_FOUND')throw e;}
 const tool={name:'web_search',description:'Search',parameters:{type:'object',properties:{queries:{type:'array',items:{type:'string'}}},required:['queries']}};
-const opts={model:'gpt-6.1-sol',messages:[{role:'user',content:[{type:'text',text:'查一下'}]}],tools:[tool]};
+const opts={model:'gpt-6.2-sol',messages:[{role:'user',content:[{type:'text',text:'查一下'}]}],tools:[tool]};
 const fc=(id='call_1')=>({type:'function_call',id:'fc_'+id,call_id:id,name:'web_search',namespace:'opennova',arguments:'{"queries":["测试"]}',status:'completed'});
 const text={type:'message',id:'msg_1',role:'assistant',status:'completed',content:[{type:'output_text',text:'查到了。',annotations:[]}]};
 test('protocol module exposes projection and stream bridge',()=>assert.equal(typeof protocol.projectToolRequest,'function'));
@@ -54,11 +54,12 @@ test('tool stream preserves safe connection errors through Harness turn settleme
 });
 test('tool stream does not leak unknown SDK error text into stored turn errors',async()=>{
  const client={async streamItems(){throw Object.assign(new Error('private-prompt private-token'),{code:'private_code'});}};
- await assert.rejects(()=>Array.fromAsync(protocol.responseToolChunks(client,opts)),error=>error.message==='agent_runtime_failed'&&!JSON.stringify(error).includes('private'));
+ await assert.rejects(()=>Array.fromAsync(protocol.responseToolChunks(client,opts)),error=>error.message==='model_provider_failed'&&!JSON.stringify(error).includes('private'));
 });
 test('compaction keeps tool history but advertises no executable tools',()=>{
  const r=protocol.projectToolRequest({...opts,purpose:'compaction',messages:[...opts.messages,{role:'assistant',content:[{type:'tool-call',id:'old',name:'web_search',arguments:'{}'}]},{role:'tool',toolCallId:'old',content:[{type:'text',text:'source evidence'}]}]});
  assert.equal(r.tools,undefined);assert.equal(r.input.at(-1).output,'source evidence');
+ assert.deepEqual(r.reasoning,{effort:'high'});
 });
 test('compaction cannot emit a tool call even if the provider returns one',async()=>{
  const seen=[];await assert.rejects(async()=>{for await(const c of protocol.responseToolChunks({streamItems:async()=>({output:[fc()]})},{...opts,purpose:'compaction'}))seen.push(c);},/invalid_tool_call/);

@@ -1,4 +1,5 @@
 /** Run-scoped media dispatch. A restarted host can read receipts but cannot re-submit a chargeable action. */
+import {isFixedRecast,generatesCandidateImage} from '../fixed-recast-policy.mjs';
 import {createHash} from 'node:crypto';
 import {lstatSync,mkdirSync,readFileSync,realpathSync,statSync,writeFileSync} from 'node:fs';
 import {basename,dirname,extname,isAbsolute,join,relative,resolve} from 'node:path';
@@ -378,6 +379,7 @@ export class BackgroundMedia {
     if(!idOk(actionId)||!plain(args)||JSON.stringify(args).length>128000)throw Error('invalid_task_media_arguments');
     signal?.throwIfAborted();
     const binding=this.valid(task,run);
+    if(generatesCandidateImage(name)&&isFixedRecast(this.tasks.projects,binding.task))throw Error('recast_local_first_frames_required');
     if(name==='project_media_characters'){
       if(Object.keys(args).length)throw Error('invalid_task_media_arguments');
       return {status:'completed',projectId:task.projectId,characters:binding.media.characters.map(({id,name,version})=>({id,name,version}))};
@@ -413,7 +415,7 @@ export class BackgroundMedia {
       let record=this.put({...preliminary,reviewSource:prepared.source,scope:'evidence'});
       const value=await this.enter(record,signal,async inner=>{
         try{
-          const result=await this.reviewer({path:prepared.source.path,expected:prepared.expected,question:args.question,
+          const result=await this.reviewer({providerRef:run.modelProviderRef,path:prepared.source.path,expected:prepared.expected,question:args.question,
             snapshot:binding.snapshot,signal:inner,evidenceDir:prepared.evidenceDir,check:()=>{inner.throwIfAborted();this.valid(task,run);}});
           inner.throwIfAborted();
           const artifacts=result.artifacts?.length?{contactSheet:this.verified(join(prepared.evidenceDir,'gif-contact-sheet.png'),

@@ -7,6 +7,22 @@ import {
   validateEmbeddedSpec,
 } from '../web/workbench-conversation-spec.mjs';
 
+test('the project continuation button belongs to the latest work request and ignores task notifications',()=>{
+  const project={id:'p'}, failed={id:'old',kind:'request',status:'failed',projectId:project.id,input:'检查模板',
+    entryProject:{projectId:project.id,focus:'work'},binding:{projectId:project.id,focus:'work'},source:'web',
+    error:'model_endpoint_timeout',diagnostic:{code:'model_endpoint_timeout',stage:'conversation',modelStep:2}};
+  const button=(messages,options)=>buildConversationSpec({project,messages,...options}).elements['turn-0-continue'];
+  assert.equal(button([failed,{id:'n',kind:'task_notification'}]).on.press.params.requestId,failed.id);
+  assert.equal(button([failed],{busy:true}).props.disabled,true);
+  assert.equal(button([failed],{online:false}).props.disabled,true);
+  assert.equal(button([failed,{kind:'request',input:'新任务',status:'running'}]),undefined);
+  assert.equal(button([failed],{project:{id:'other'}}),undefined);
+  assert.equal(button([{...failed,status:'cancelled'}]),undefined);
+  const deadline={...failed,sessionId:'previous',diagnostic:{code:'agent_timeout',stage:'conversation'},timeoutReason:'total'};
+  assert.equal(button([deadline]).on.press.params.requestId,failed.id);
+  assert.equal(button([{...deadline,sessionId:undefined}]),undefined);
+});
+
 test('buildConversationSpec renders empty project intro card with linked tasks', () => {
   const spec = buildConversationSpec({
     project: { id: 'p1', name: '眼周演示片', goal: '整理分镜与音轨' },
@@ -21,6 +37,79 @@ test('buildConversationSpec renders empty project intro card with linked tasks',
   assert.equal(spec.elements['project-intro'].props.sceneLabel, '医美影像');
   assert.deepEqual(spec.elements['project-intro'].children, ['intro-task-0']);
   assert.equal(spec.elements['intro-task-0'].on.open.action, 'openTask');
+});
+
+test('a verified shot and export appear once at their completion times in the owning project',()=>{
+  const project={id:'film'};
+  const shot={projectId:project.id,taskId:'master',version:'v2',shotId:'S05',sha256:'b'.repeat(64),createdAt:150,accepted:false};
+  const output={projectId:project.id,taskId:'master',version:'v2',sha256:'f'.repeat(64),createdAt:250,accepted:true};
+  const task={id:'master',projectId:project.id,requestId:'archived',filmProduction:{version:'v2',progress:{phase:'review_shots',reviewShotIds:['S05']},
+    reviewItems:[output,shot,{...shot},{...shot,projectId:'other',sha256:'d'.repeat(64)}]}};
+  const messages=[100,200].map(createdAt=>({id:String(createdAt),createdAt,input:'查询进度',status:'completed',text:'已查询'}));
+  const {elements}=buildConversationSpec({project,tasks:[task],messages});
+  const sequence=elements.stream.children.map(id=>{
+    const node=elements[id];
+    const review=node.children?.map(child=>elements[child]).find(child=>child.type==='FilmArtifactReview');
+    return review ? review.props.shotId || 'export' : node.type;
+  });
+  assert.deepEqual(sequence,['UserTurn','NovaTurn','S05','UserTurn','NovaTurn','export']);
+});
+
+test('project conversation keeps the film master reachable after its dispatch leaves the visible window',()=>{
+  const task={id:'master',title:'分镜到成片',projectId:'p1',requestId:'earlier',status:'failed',filmProduction:{version:'v3',generated:3,totalGenerated:3,outputStatus:'available'}};
+  const project={id:'p1',name:'制作项目'};
+  const tasks=[task,{...task,id:'closed',closure:{status:'closed'}},{...task,id:'elsewhere',projectId:'other'}];
+  const spec=buildConversationSpec({project,tasks,messages:[{id:'latest',input:'进度如何',status:'completed',text:'回复'}]});
+  const card=spec.elements['film-task-master'];
+  assert.deepEqual(card.on.open,{action:'openTask',params:{taskId:'master'}});
+  assert.equal(card.props.statusLabel,'查看制作进度');assert.match(card.props.summary,/生成回执 3 \/ 3.*已导出成片/);
+  assert.equal(spec.elements['film-task-closed'],undefined);assert.equal(spec.elements['film-task-elsewhere'],undefined);
+  const original=buildConversationSpec({project,tasks:[task],messages:[{id:'earlier',input:'制作',status:'completed',text:'已派工'}]});
+  assert.equal(Object.values(original.elements).filter(n=>n.props?.taskId==='master').length,1);
+});
+
+test('Ark receipts show a single settings entry for the affected turn and distinguish local and remote failures',()=>{
+  const receipt=(id,requestId,error,generation)=>({id,requestId,operation:'image_generate',kind:'tool',status:'failed',error,generation});
+  const local={provider:'ark',remoteCalls:0,status:'not_submitted'};
+  const records=[
+    ...['S02','S04','S05'].map(id=>receipt(id,'first','image_credential_missing',local)),
+    receipt('old','legacy','image_credential_invalid',local),
+    receipt('auth','remote','ark_request_rejected',{provider:'ark',remoteCalls:1,httpStatus:401}),
+    receipt('quota','quota','ark_request_rejected',{provider:'ark',remoteCalls:1,httpStatus:403,errorCode:'InsufficientBalance'}),
+    receipt('spark','spark','image_credential_missing',{provider:'spark',remoteCalls:0}),
+  ];
+  const messages=['first','legacy','remote','quota','spark'].map(id=>({id,status:'completed',input:'生成',text:'本轮结果'}));
+  const spec=buildConversationSpec({project:{id:'p'},messages,approvals:records});
+  const notices=Object.values(spec.elements).filter(node=>node.type==='ArkCredentialNotice');
+  assert.equal(notices.length,3);
+  assert.match(notices[0].props.title,/尚未配置/);
+  assert.match(notices[0].props.summary,/3 张图片未提交/);
+  assert.match(notices[1].props.title,/本机/);
+  assert.match(notices[2].props.title,/鉴权/);
+  assert.doesNotMatch(notices[2].props.summary,/未提交/);
+});
+
+test('each active film version shows its next step while accepted versions remain reachable from history',()=>{
+  const project={id:'p',name:'制作'};
+  const make=(id,phase,label,summary)=>({id,projectId:project.id,title:'制作样片',requestId:'start-'+id,status:'failed',
+    filmProduction:{version:id,progress:{phase,label,summary,hideFromDock:phase==='accepted'}}});
+  const review=make('v2','review_shots','S06 新版待审阅','可播放 S06。');
+  const edit=make('v3','awaiting_edit','样片已认可，待合成','3 个动态镜头均已认可，7 镜成片待合成。');
+  const done=make('v1','accepted','成片已认可','已保存对此版的认可。');
+  const messages=[{id:'start-v1',input:'开始',status:'completed',text:'已派工'},{id:'later',input:'继续',status:'completed'}];
+  const spec=buildConversationSpec({project,tasks:[done,review,edit],messages});
+  assert.equal(spec.elements['turn-0-task-0'].props.statusLabel,'成片已认可');
+  assert.equal(spec.elements['film-task-v1'],undefined);
+  for(const task of [review,edit]){
+    const card=spec.elements['film-task-'+task.id];
+    assert.equal(card.props.statusLabel,task.filmProduction.progress.label);
+    assert.equal(card.props.summary,task.id+' · '+task.filmProduction.progress.summary);
+    assert.equal(card.on.open.params.taskId,task.id);
+  }
+  const lastNotice=buildConversationSpec({project,tasks:[review,edit],messages:[...messages,{id:'notice',kind:'task_notification',taskId:review.id,text:'进度更新'}]});
+  assert.equal(lastNotice.elements['film-task-v2'],undefined);
+  assert.equal(Object.values(lastNotice.elements).filter(n=>n.props?.taskId===review.id).length,1);
+  assert.ok(lastNotice.elements['film-task-v3']);
 });
 
 test('buildConversationSpec handles daily-routed project turns, streaming drafts, and failures', () => {
@@ -216,4 +305,86 @@ test('an interrupted reply preserves ordinary Markdown and completed replies kee
   }
   const unfinished = '```json-render\n{"root":"f"';
   assert.deepEqual(extractEmbeddedJsonRender(unfinished), [{ kind: 'text', text: unfinished }]);
+});
+
+test('a handled film notice shows the current production step and retains the link to the task',()=>{
+  const task={id:'main',projectId:'film',title:'制作主任务',filmProduction:{version:'v1',progress:{label:'待授权合成'}}};
+  const notification={kind:'task_notification',id:'old',taskId:'main',notificationObsolete:true,notificationResolution:'handled',
+    text:'旧提醒：需要你处理。',displayText:'你已认可 S06。',createdAt:100};
+  const spec=buildConversationSpec({project:{id:'film'},tasks:[task],messages:[notification]});
+  assert.equal(spec.elements['turn-0-nova'].props.badge,'已处理');
+  assert.equal(spec.elements['turn-0-prose-0'].props.text,notification.displayText);
+  assert.equal(spec.elements['turn-0-task'].props.statusLabel,'待授权合成');
+  assert.deepEqual(spec.elements['turn-0-task'].on.open.params,{taskId:'main'});
+});
+
+test('native recast ordering does not move a retake before feedback or replay progress inside a stale notice',()=>{
+  const project={id:'recast',sceneId:'film',goal:'模板和状态图',recastMode:'fixed-template'};
+  const projectId=project.id, taskId='master', version='v8';
+  const recast={projectId,taskId,version,previews:[{id:'A'},{id:'B'}],production:{runId:'again'}};
+  const take=(id,shotId,createdAt,extra={})=>({id,projectId,taskId,version:id,createdAt,groupId:taskId,
+    source:{type:'film',taskId,shotId,edition:version,...extra}});
+  const deliveries=[take('first','A',10,{type:'video',historical:true}),take('kept','B',20),
+    take('retake','A',50),take('another','A',1,{edition:'unrelated'})];
+  const messages=[{kind:'task_notification',taskId,runId:'old',projectId,createdAt:25,notificationObsolete:true,text:'旧汇报'},
+    {id:'note',projectId,input:'重做 A',createdAt:30,status:'completed'}];
+  const tasks=[{id:taskId,projectId,filmProduction:{version,progress:{label:'重做 A 中'}}}];
+  const {elements}=buildConversationSpec({project,recast,deliveries,tasks,messages});
+  assert.deepEqual(elements.stream.children,['project-intro','delivery-turn-another','recast-workflow',
+    'delivery-turn-first','delivery-turn-kept','turn-0-nova','turn-1-user','turn-1-nova','delivery-turn-retake']);
+  assert.equal(elements['turn-0-task'].props.statusLabel,'历史状态');
+  assert.equal(elements['film-task-master'],undefined);
+  assert.equal(validateEmbeddedSpec({root:'x',elements:{x:elements['recast-workflow']}}),null);
+  const other=buildConversationSpec({project,recast:{...recast,projectId:'elsewhere'},messages,tasks,deliveries});
+  assert.equal(other.elements['recast-workflow'],undefined);
+});
+
+test('task-only reviews and film receipts follow template order even if the export is fetched first',()=>{
+  const project={id:'legacy',sceneId:'film'},projectId=project.id,taskId='master',version='v1';
+  const recast={projectId,taskId,version,previews:[{id:'S02b'},{id:'S02a'}]};
+  const reviewItems=[{taskId,version,projectId,createdAt:1,sha256:'c'.repeat(64)},
+    {taskId,version,projectId,createdAt:8,shotId:'S02b',sha256:'a'.repeat(64)}];
+  const tasks=[{id:taskId,projectId,filmProduction:{version,reviewItems}}];
+  const deliveries=[{id:'a',projectId,taskId,version:'b'.repeat(64),createdAt:4,
+    source:{type:'film',taskId,edition:version,shotId:'S02a'}}];
+  const {elements}=buildConversationSpec({project,recast,tasks,deliveries});
+  assert.deepEqual(elements.stream.children.map(id=>{
+    const child=elements[elements[id].children?.[0]];
+    return child?.type==='FilmArtifactReview' ? child.props.shotId ?? 'export' : id;
+  }),['project-intro','recast-workflow','S02b','delivery-turn-a','export']);
+});
+
+test('only an exact, current host offer can add a retake to a completed reply',()=>{
+  const project={id:'studio',sceneId:'film',recastMode:'fixed-template'};
+  const projectId=project.id, taskId='recast', version='adaptive', shotId='S02a', sha256='a'.repeat(64);
+  const filmShot={taskId,version,shotId,sha256};
+  const note={id:'saved',kind:'request',status:'completed',projectId,createdAt:2,input:'请调整动作',filmShot};
+  const offer={feedbackId:note.id,feedback:note.input,recordId:'take',shotId,sha256};
+  const production={taskId,projectId,version,taskStatus:'completed',retakes:[offer]};
+  const recast={projectId,taskId,version,production};
+  const build=overrides=>buildConversationSpec({project,recast,messages:[note],...overrides}).elements;
+  const shortcut='turn-0-retake';
+  const nodes=build();
+  assert.equal(nodes['turn-0-nova'].children.at(-1),shortcut);
+  assert.deepEqual(nodes.stream.children,['recast-workflow','turn-0-user','turn-0-nova']);
+  assert.deepEqual(nodes[shortcut].props,{shotId,sha256,feedbackId:note.id,blocked:false});
+  assert.equal(validateEmbeddedSpec({root:'act',elements:{act:nodes[shortcut]}}),null);
+  for(const lock of [{busy:true},{messageLocked:true},{online:false}])assert.equal(build(lock)[shortcut].props.blocked,true);
+  for(const changes of [{id:'prior'},{status:'running'},{status:'failed'},{projectId:'another'}, {filmShot:undefined},
+    ...[{version:'v2'},{taskId:'other'},{shotId:'S02'},{sha256:sha256.slice(0,12)}].map(change=>({filmShot:{...filmShot,...change}}))]){
+    assert.equal(build({messages:[{...note,...changes}]})[shortcut],undefined);
+  }
+  for(const changes of [{taskStatus:'waiting_event'},{retakes:[{...offer,failed:true}]},{retakes:[]}]){
+    assert.equal(build({recast:{...recast,production:{...production,...changes}}})[shortcut],undefined);
+  }
+  const pending=build({messages:[note,{...note,id:'newer',status:'running',createdAt:3}]});
+  assert.equal(pending[shortcut],undefined);
+});
+
+test('a planning chip carrying a different generation instruction opens an editable draft', () => {
+  const element = {type:'ActionChip',props:{label:'先看 S05 提示词'},on:{press:{action:'sendPrompt',params:{text:'授权立即生成 S05'}}}};
+  const chip = validateEmbeddedSpec({root:'a',elements:{a:element}}).elements.a;
+  assert.equal(chip.on.press.action,'fillDraft');
+  assert.equal(chip.on.press.params.text,'授权立即生成 S05');
+  assert.equal(chip.props._draftAction,true);
 });

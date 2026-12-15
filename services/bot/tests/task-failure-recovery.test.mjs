@@ -19,6 +19,7 @@ test('task failure retains safe model diagnostics and summary mode exposes no to
   assert.deepEqual(allowedTaskTools({permission:'full',summaryRecovery:{},skills:[{name:'video-production'}],hostTools:['browser_click']}),[]);
   const task={kind:'agent',status:'failed',runId:'run'},job={cleanupConfirmed:true,agentResult:{error:'network_error'}},report={runId:'run',artifacts:[],evidence:{steps:[{status:'completed'}],commands:[{status:'completed',exitCode:0}]}};
   assert.equal(canSummarizeFailure(task,job,report),true);
+  assert.equal(canSummarizeFailure(task,{...job,agentResult:{diagnostic:{code:'model_empty_response'}}},report),true);
   assert.equal(canSummarizeFailure(task,{...job,cleanupConfirmed:false},report),false);
   assert.equal(canSummarizeFailure(task,job,{...report,evidence:{...report.evidence,commands:[{status:'failed',exitCode:1}]}}),false);
   const home=mkdtempSync(join(tmpdir(),'nova-summary-drift-')),path=join(home,'deleted.txt');t.after(()=>rmSync(home,{recursive:true,force:true}));

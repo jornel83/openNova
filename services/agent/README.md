@@ -1,6 +1,6 @@
 # OpenNova 语音 Demo Agent
 
-使用 **DeepSeek Harness + GPT-6.1 Sol + OpenNova 独立 Sign in with ChatGPT 授权**。模型由官方 DevKit 调用，历史、会话和轮次由 Harness 管理。`worker.mjs` 通过 JSON 行协议提供 `ask → reply`，供 [语音客户端](../../tools/voice/README.md) 使用。
+使用 **DeepSeek Harness + GPT-6.2 Sol High + OpenNova 独立 Sign in with ChatGPT 授权**。模型由官方 DevKit 调用，历史、会话和轮次由 Harness 管理。`worker.mjs` 通过 JSON 行协议提供 `ask → reply`，供 [语音客户端](../../tools/voice/README.md) 使用。
 
 当前在 **MacBook Air** 执行，因为本机授权与 Keychain 存储已验证。Studio 仍负责 Vivian 推理；迁移 Studio 常驻 Agent 需要完成该机的独立授权和安全存储验证。
 
@@ -27,7 +27,7 @@ node services/agent/worker.mjs --check
 
 - `chatgpt.mjs`：官方客户端和 Keychain 加密读写，凭据不进入 stdout。
 - `provider-core.mjs`：把 Harness 完整文字历史投影为官方 DevKit 的消息；仅完整成功的模型响应可提交，失败时不提交部分文字。
-- `provider.mjs`：外部 Cordis 模型插件，只注册 `opennova-chatgpt / gpt-6.1-sol`。
+- `provider.mjs`：工作台使用固定的 Harness 模型标识以复用会话，在调用时读取工作台选择的提供商及模型。独立语音演示默认使用 ChatGPT。
 - `voice.patch.yml`：中文语音交互提示词，关闭 Bash、PowerShell、工作目录工具和自动重试；保留运行时所需的工作目录服务。
 - `worker.mjs`：校验授权和模型权限，维持单个 Harness 会话，退出时清理子进程。
 - `result.mjs`：只接受当前轮次完整结束且未被中断的已提交回复。
@@ -46,7 +46,7 @@ OPENNOVA_PROXY=http://127.0.0.1:7897 /opt/homebrew/opt/node@24/bin/node tools/ag
 
 在 `config/voice.local.json` 的 `web.provider` 选择 `exa`（缺省）或 `deepseek`。真实密钥放在 Git 忽略的 `config/secrets.local.json`：分别使用 `web.exa_api_key` 或 `web.deepseek_api_key`；对应环境变量 `EXA_API_KEY` / `DEEPSEEK_API_KEY` 优先。只把所选后端的密钥交给 Harness，不自动切换或回退计费账号。默认不启用工具，只有显式 `--web` 加载 Web patch。CLI 支持 `/stop`、`/quit`；`--check` 只检查依赖、授权与运行时启动，不调用搜索。
 
-DeepSeek 通过原生 `web-search-deepseek` 插件调用官方 Anthropic 兼容接口，搜索模型为 `deepseek-flash`，每次辅助模型请求最多一次服务端搜索、输出上限 2,048 Token。主对话模型继续使用 GPT-6.1 Sol。每轮仍最多两次辅助搜索请求；这些限制不构成货币费用硬上限。仅取得链接和标题时，应按需 `web_fetch` 阅读正文后再做详细总结。
+DeepSeek 通过原生 `web-search-deepseek` 插件调用官方 Anthropic 兼容接口，搜索模型为 `deepseek-flash`，每次辅助模型请求最多一次服务端搜索、输出上限 2,048 Token。主对话模型继续使用 GPT-6.2 Sol High。每轮仍最多两次辅助搜索请求；这些限制不构成货币费用硬上限。仅取得链接和标题时，应按需 `web_fetch` 阅读正文后再做详细总结。
 
 - `patches/siwc/0001-stream-items.patch`：在官方 DevKit 的 authenticated 路径增加 `streamItems`，沿用刷新和 Keychain。补丁已应用到 `engine/siwc/` 跟踪源码；根目录锁定安装并构建 `packages/local/dist/`，文本与工具路径共用该 SDK。没有向业务层暴露 token。
 - `responses-protocol.mjs`：把允许的工具放进 `opennova` namespace，往返保留 call ID、结果、reasoning replay。只接收完成的输出；兼容订阅流的空 completed.output + output_item.done，截断、失败和取消不会提交可执行调用。

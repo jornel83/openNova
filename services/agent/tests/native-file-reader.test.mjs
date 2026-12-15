@@ -19,8 +19,9 @@ test('PDF bytes reach native input_file without tools, browser authorization or 
   const f=fixture(),args=input();assert.equal(f.factories.length,0);
   assert.deepEqual(await f.read(args),reading);
   const request=f.calls[0],attachment=request.input[0].content[0];
-  assert.deepEqual(f.factories,[{capabilities:'tools'}]);assert.equal(request.model,'gpt-6.1-sol');
-  assert.deepEqual(Object.keys(request).sort(),['input','instructions','model','signal']);
+  assert.deepEqual(f.factories,[{capabilities:'tools'}]);assert.equal(request.model,'gpt-6.2-sol');
+  assert.deepEqual(request.reasoning,{effort:'high'});
+  assert.deepEqual(Object.keys(request).sort(),['input','instructions','model','reasoning','signal']);
   assert.equal(request.input.length,1);assert.equal(request.input[0].role,'user');
   assert.equal(attachment.type,'input_file');assert.equal(attachment.filename,args.filename);
   assert.deepEqual(Buffer.from(attachment.file_data.split(',')[1],'base64'),args.bytes);
@@ -35,6 +36,43 @@ for(const mime of ['image/png','image/jpeg','image/webp'])test(`${mime} sends ac
   await f.read({...input(),bytes,filename:'picture.'+mime.split('/')[1],mime});
   const attachment=f.calls[0].input[0].content[0];
   assert.deepEqual(attachment,{type:'input_image',image_url:`data:${mime};base64,${Buffer.from(bytes).toString('base64')}`,detail:'auto'});
+});
+
+test('native vision snapshots the first frame and ordered references in one tool-free request',async()=>{
+  const f=fixture(),args={...input(),filename:'frame.png',mime:'image/png',requireVision:true,
+    referenceImages:[
+      {mime:'image/jpeg',bytes:Uint8Array.of(5,4,3),role:'feedback',filename:'private-upload.jpg'},
+      {mime:'image/webp',bytes:Buffer.from('template'),role:'template',url:'https://unused.invalid/'},
+    ]};
+  const expected=[args,...args.referenceImages].map(({mime,bytes})=>({
+    type:'input_image',image_url:'data:'+mime+';base64,'+Buffer.from(bytes).toString('base64'),detail:'auto',
+  }));
+  const pending=f.read(args);
+  args.bytes.fill(0);
+  args.referenceImages[0].bytes.fill(0);
+  args.referenceImages[1].mime='image/png';
+  args.referenceImages.reverse();
+  assert.deepEqual(await pending,reading);
+  assert.equal(f.calls.length,1);
+  assert.equal(f.calls[0].tools,undefined);
+  assert.deepEqual(f.calls[0].input,[{role:'user',content:[...expected,{type:'input_text',text:args.question}]}]);
+});
+
+test('native vision rejects malformed or oversized reference sets before opening a client',async()=>{
+  const f=fixture(),image={mime:'image/png',bytes:Buffer.of(1)};
+  const args={...input(),...image,filename:'frame.png',requireVision:true,referenceImages:[image]};
+  for(const change of [
+    {requireVision:false},{requireVision:undefined},{mime:'application/pdf'},
+    {referenceImages:null},{referenceImages:Array(6).fill(image)},
+    {referenceImages:[{...image,mime:'image/svg+xml'}]},
+    {referenceImages:[{...image,bytes:Buffer.alloc(0)}]},
+    {referenceImages:[{mime:'image/jpeg',url:'https://unused.invalid/'}]},
+    {referenceImages:[image,{...image,bytes:Buffer.alloc(8*1024*1024)}]},
+  ])await assert.rejects(f.read({...args,...change}),{code:'invalid_request'});
+  assert.equal(f.factories.length,0);
+  assert.equal(f.calls.length,0);
+  await f.read({...args,referenceImages:Array(5).fill(image)});
+  assert.equal(f.calls[0].input[0].content.filter(p=>p.type==='input_image').length,6);
 });
 for(const [filename,mime] of [
   ['table.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],

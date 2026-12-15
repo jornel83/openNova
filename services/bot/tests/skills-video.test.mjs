@@ -7,6 +7,7 @@ import {join,basename} from 'node:path';
 import {spawn,spawnSync} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
 import {Operations} from '../operations.mjs';
+import {filmStatus,filmWaitingReceipt,updateFilmScope} from '../tasks/film-production.mjs';
 import {VideoService,VIDEO_TOOL_NAMES,videoToolDefinitions,createVideoTransport} from '../skills/video.mjs';
 import {ROOT} from '../../runtime/sources.mjs';
 import {archiveBundle,captureBundle,skillDocument} from '../skills/bundle.mjs';
@@ -135,6 +136,74 @@ test('ambiguous submission is durable and errors never expose credentials or sig
   await f.service.close();const reopened=new VideoService(f.config);f.instances.push(reopened);
   assert.deepEqual(await reopened.execute({taskId:f.task.id,runId:f.run.id,stepId:'step-1',name:'video_submit',args}),result);
   assert.equal(calls,1);await assert.rejects(reopened.execute({taskId:f.task.id,runId:f.run.id,stepId:'query',name:'video_status',args:{}}),/video_submission_not_confirmed/);
+});
+
+test('bundled CLI and host distinguish Ark submission refusal from uncertainty for generate and submit',async t=>{
+  const code='InputImageSensitiveContentDetected.PrivacyInformation',detail={code,message:'Mock Ark explicitly refused the first frame.'};
+  const cases=[
+    ['refused',[400,{error:detail}],'failed'],
+    ['generic',[400,{error:{code:'BadRequest',message:code}}],'unknown'],
+    ['incomplete',[400,{error:{code}}],'unknown'],
+    ['no-id',[200,{status:'submitted'}],'unknown'],
+    ['malformed',[200,'not-json'],'unknown'],
+    ['timeout','timeout','unknown'],['offline','offline','unknown'],
+    ['id-with-error',[400,{id:'remote-confirmed',error:detail}],'known'],
+  ];
+  // Only urlopen is replaced; actual bundled Python, CLI JSON, host reservation,
+  // SQLite receipts and film projection all execute. The mock never opens a socket.
+  const wrapper=`import importlib, io, json, pathlib, sys
+from urllib.error import HTTPError, URLError
+script, scenario = sys.argv[1:3]
+sys.path.insert(0, str(pathlib.Path(script).parent))
+video = importlib.import_module('tool')
+case = json.loads(scenario)
+def mock(request, **kwargs):
+    if request.get_method() == 'GET':
+        assert request.full_url.endswith(video.TASKS + '/remote-confirmed')
+        return io.BytesIO(b'{"id":"remote-confirmed","status":"running"}')
+    assert request.get_method() == 'POST' and request.full_url.endswith(video.TASKS)
+    if case == 'timeout': raise TimeoutError('mock timeout')
+    if case == 'offline': raise URLError('mock disconnected')
+    status, body = case
+    raw = (json.dumps(body) if isinstance(body, dict) else body).encode()
+    if status != 200: raise HTTPError(request.full_url, status, 'mock', {}, io.BytesIO(raw))
+    return io.BytesIO(raw)
+video.urlopen = mock
+sys.argv = [script, '--request', '-']
+sys.exit(video.main())`;
+  for(const name of ['video_generate','video_submit'])for(const [label,response,outcome] of cases){
+    await t.test(`${name}: ${label}`,async t=>{
+      const f=fixture(t,{transport:createVideoTransport({python:'python3.11',spawn:(python,[script],options)=>spawn(python, ['-B','-c',wrapper,script,JSON.stringify(response)],options)})});
+      const config=portraitConfig(),outputDir='exports/S02';
+      if(name==='video_generate')Object.assign(f.task,{cwd:f.workspace,filmProduction:{version:'fixture',shots:[{id:'S02',kind:'generate',model:config.model,outputDir}],scope:{generateShots:['S02'],allowEdit:false}}});
+      const result=await f.execute(name,{config,output_dir:outputDir});
+      const record=f.service.get('remote',result.videoRecordId),disk=JSON.parse(readFileSync(join(f.workspace,outputDir,'task.json'),'utf8'));
+      assert.equal(result.status,outcome==='known'?(name==='video_generate'?'running':'submitted'):outcome);
+      assert.equal(record.remoteStatus,outcome==='unknown'?'submission_not_confirmed':result.status);
+      assert.equal(record.remoteTaskId,outcome==='known'?'remote-confirmed':undefined);
+      if(outcome==='failed'){
+        assert.equal(disk.status,'failed');assert.equal(disk.id,undefined);
+        assert.equal(result.submission_rejection.code,code);assert.deepEqual(record.submissionRejection,disk.submission_rejection);
+        assert.match(record.lastError,/explicitly refused/);assert.equal(record.following,false);
+      }else assert.equal(record.submissionRejection,undefined);
+      if(f.task.filmProduction)assert.equal(filmStatus(f.ops.db,f.task).shots[0].status,outcome==='known'?'running':outcome);
+      if(outcome==='unknown')assert.equal(disk.status,'submission_not_confirmed');
+      assert.deepEqual(f.service.evidence(f.task.id,f.run.id)[0].result,result);
+    });
+  }
+});
+
+test('missing CLI receipts and replies with an ID but no usable status never become refusal',async t=>{
+  for(const name of ['video_generate','video_submit'])for(const reply of ['','null','{"ok":true,"result":{"task_id":"known-id"}}']){
+    await t.test(`${name}: ${reply||'missing'}`,async t=>{
+      const f=fixture(t,{transport:createVideoTransport({python:'python3.11',spawn:(python,_args,options)=>spawn(python,['-c','import sys; sys.stdin.read(); print(sys.argv[1])',reply],options)})});
+      const result=await f.execute(name,{config:portraitConfig(),output_dir:'shot',...(name==='video_generate'?{timeout_seconds:0}:{})});
+      const remote=f.service.get('remote',result.videoRecordId),hasId=reply.includes('known-id');
+      assert.equal(remote.remoteStatus,hasId?(name==='video_generate'?'running':'submitted'):'submission_not_confirmed');
+      assert.equal(remote.remoteTaskId,hasId?'known-id':undefined);
+      assert.equal(remote.submissionRejection,undefined);
+    });
+  }
 });
 
 test('a default output symlink cannot replay an ambiguous paid submission by its real path',async t=>{
@@ -390,7 +459,7 @@ test('Veda validation works in the bundled executor and requires a Veda-capable 
 });
 
 
-test('aesthetic runs default inline and file configs to Seedance and preserve an explicit Veda selection',async t=>{
+test('legacy aesthetic runs retain Seedance defaults and explicit Veda selections',async t=>{
   let keyReads=0;
   const f=fixture(t,{credential:()=>{keyReads++;return 'ark-test';}});
   const config={prompt:'Face the camera.',first_frame:'asset://asset-test',duration:4};
@@ -410,6 +479,25 @@ test('aesthetic runs default inline and file configs to Seedance and preserve an
   const veda=await f.execute('video_submit',{config:{model:'minimax-h3-veda',prompt:config.prompt,first_frame_path:'portrait.png'}},'local-shot');
   assert.notEqual(veda.output_dir,shot.output_dir);assert.equal(f.calls.at(-1).args.config.model,'minimax-h3-veda');
   assert.equal(f.service.view(f.task.id).records[0].provider,'minimax-h3-veda');assert.equal(keyReads,beforeVeda);
+});
+
+test('new aesthetic tasks use Veda for inline and file configs and reject other providers before dispatch',async t=>{
+  const f=fixture(t,{credential:()=>assert.fail('Veda must not request Ark credentials')});
+  f.task.aestheticVideoModel='minimax-h3-veda';
+  f.run.skills.push({name:'aesthetic-video-workflow'});
+  const config={prompt:'A subtle blink.',first_frame_path:'portrait.png'};
+  writeFileSync(join(f.workspace,'portrait.png'),Buffer.from('89504e470d0a1a0a','hex'));
+  writeFileSync(join(f.workspace,'shot.json'),JSON.stringify(config));
+  await f.execute('video_validate',{config},'validate');
+  const shot=await f.execute('video_submit',{config_path:'shot.json'},'submit');
+  assert.equal(f.calls[0].args.config.model,'minimax-h3-veda');
+  assert.equal(f.calls.at(-1).args.config.model,'minimax-h3-veda');
+  const replay=await f.execute('video_submit',{config:{...config,model:'minimax-h3-veda'}},'replay');
+  assert.equal(replay.task_id,shot.task_id);
+  for(const model of ['doubao-seedance-2-0-fast-260128','minimax-h3-spark','custom-model']){
+    await assert.rejects(f.execute('video_generate',{config:{...config,model}},'reject-'+model),/aesthetic_video_requires_minimax_h3_veda/);
+  }
+  assert.equal(f.calls.length,2);
 });
 
 test('aesthetic edit resolves each source beside the config and enforces a single timeline',async t=>{
@@ -556,4 +644,287 @@ test('a new step can replay a completed Seedance file after its credentials are 
   key=null;
   const replay=await f.execute('video_generate',{task_id:result.task_id},'resume-asset');
   assert.equal(replay.sha256,result.sha256);assert.equal(replay.status,'succeeded');assert.equal(queries,2);
+});
+
+test('restart retains the acknowledged provider job ID when the output directory has a conflicting receipt',async t=>{
+  const f=fixture(t);
+  await f.execute('video_submit',{config:{prompt:'original'}});
+  const remote=f.service.view(f.task.id).records[0];
+  assert.equal(remote.remoteTaskId,'remote-1');
+  mkdirSync(remote.outputDir,{recursive:true});
+  writeFileSync(join(remote.outputDir,'task.json'),JSON.stringify({id:'other-job',status:'submitted'}));
+  f.service.put('remote',{...remote,remoteStatus:'submitting'});
+  await f.service.close();
+  const restored=new VideoService(f.config);f.instances.push(restored);
+  const persisted=restored.view(f.task.id).records[0];
+  assert.equal(persisted.remoteTaskId,'remote-1');
+  await restored.execute({taskId:f.task.id,runId:f.run.id,stepId:'check-after-restart',name:'video_status',args:{output_dir:remote.outputDir}});
+  assert.deepEqual(f.calls.map(call=>call.name),['video_submit','video_status']);
+  assert.equal(f.calls[1].args.task_id,'remote-1');
+});
+
+function filmAttemptFixture(t, options) {
+  const f = fixture(t, options);
+  f.task.cwd = f.workspace;
+  const seed = (directory, overrides = {}) => {
+    const outputDir = join(f.workspace, directory);
+    const id = 'video-' + createHash('sha256').update(outputDir).digest('hex');
+    return f.service.put('remote', {
+      id, outputDir, taskId: f.task.id, runId: f.run.id, assignmentVersion: 1,
+      model: 'doubao-seedance-2-0-fast-260128', provider: 'ark',
+      filename: 'video.mp4', remoteTaskId: 'fixture-' + directory, remoteStatus: 'failed',
+      generationActionId: 'action-' + directory, autoGenerate: true, following: false,
+      resumeIntent: true, createdAt: 1, ...overrides,
+    });
+  };
+  const select = (record, history = []) => {
+    const shot = {id: 'S02', kind: 'generate', outputDir: basename(record.outputDir), model: record.model};
+    f.task.filmProduction = {version: 'fixture', shots: [shot], scope: {generateShots: ['S02'], allowEdit: false}};
+    f.task.filmAttempts = history.map(old => ({
+      shotId: shot.id, outputDir: basename(old.outputDir), model: old.model, recordId: old.id, taskId: old.taskId,
+    }));
+  };
+  return {...f, seed, select};
+}
+
+test('saved film attempts remain inspectable and only the selected attempt accepts follow-up tools', async t => {
+  const f = filmAttemptFixture(t);
+  const first = f.seed('first'), current = f.seed('current');
+  f.select(current, [first]);
+  for (const [name, args] of [
+    ['video_generate', {task_id: first.remoteTaskId}],
+    ['video_generate', {output_dir: first.outputDir}],
+    ['video_wait', {task_id: first.remoteTaskId}],
+    ['video_status', {output_dir: first.outputDir}],
+    ['video_download', {task_id: first.remoteTaskId}],
+  ]) {
+    await assert.rejects(f.execute(name, args, name + '-' + Object.keys(args)[0]), /film_shot_attempt_replaced/);
+  }
+  assert.deepEqual(f.service.get('remote', first.id), first);
+  assert.equal(f.service.view(f.task.id).records.find(record => record.id === first.id).remoteTaskId, first.remoteTaskId);
+  const otherShot = f.seed('other-shot');
+  f.task.filmProduction.shots.push({id: 'S05', kind: 'generate', model: otherShot.model, outputDir: 'other-shot'});
+  await assert.rejects(f.execute('video_wait', {task_id: otherShot.remoteTaskId}, 'other-shot-wait'), /film_shot_not_authorized/);
+  assert.deepEqual(f.service.get('remote', otherShot.id), otherShot);
+  assert.deepEqual(f.service.evidence(f.task.id, f.run.id), []);
+  assert.equal(f.calls.length, 0);
+
+  // A continuation follows the already-issued job on the selected attempt only.
+  f.service.transport = async call => {
+    f.calls.push(call);
+    return {status: 'running', task_id: call.args.task_id};
+  };
+  const resumed = await f.execute('video_generate', {task_id: current.remoteTaskId}, 'current-followup');
+  assert.equal(resumed.videoRecordId, current.id);
+  assert.equal(resumed.waitingForVideo, true);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].args.config, undefined);
+  assert.equal(f.calls[0].args.output_dir, current.outputDir);
+  assert.deepEqual(f.service.get('remote', first.id), first);
+});
+
+test('recovery leaves historical submissions and actions unchanged and reconciles the current submission', async t => {
+  const f = filmAttemptFixture(t);
+  const first = f.seed('first', {remoteStatus: 'submitting'});
+  const current = f.seed('current', {remoteStatus: 'submitting'});
+  f.select(current, [first]);
+  const actions = [first, current].map(record => f.service.put('action', {
+    id: record.generationActionId, taskId: f.task.id, runId: f.run.id,
+    name: 'video_generate', stepId: basename(record.outputDir), status: 'running',
+  }));
+  await f.service.close();
+  const restarted = new VideoService(f.config);
+  f.instances.push(restarted);
+  assert.deepEqual(restarted.get('remote', first.id), first);
+  assert.deepEqual(restarted.get('action', actions[0].id), actions[0]);
+  assert.equal(restarted.get('remote', current.id).remoteStatus, 'submitted');
+  assert.equal(restarted.get('remote', current.id).following, true);
+  assert.equal(restarted.get('action', actions[1].id).status, 'settled');
+  assert.equal(f.calls.length, 0);
+});
+
+test('archived due followers do not delay recovery, delivery, or a local stop for the current film shot', async t => {
+  const deliveries = [], polls = [];
+  const f = filmAttemptFixture(t, {
+    transport: async ({args}) => {
+      polls.push(args.task_id);
+      return {status: 'failed', task_id: args.task_id, error: 'fixture terminal result'};
+    },
+    onReady: record => { deliveries.push(record.id); return true; },
+  });
+  // Legacy records may still carry old follower flags. More than a poll batch
+  // deliberately exercises scheduling while preserving the historical receipts.
+  const old = Array.from({length: 5}, (_, i) => f.seed('old-' + i, {following: true, nextPollAt: i}));
+  const current = f.seed('current', {remoteStatus: 'running', following: true, nextPollAt: 10});
+  f.select(current, old);
+  assert.equal(filmWaitingReceipt(f.ops.db, f.task, f.run)?.videoRecordId, current.id);
+  f.waiting();
+  await f.service.tick();
+  assert.deepEqual(polls, [current.remoteTaskId]);
+  assert.deepEqual(deliveries, [current.id]);
+  assert.ok(f.service.get('remote', current.id).deliveredAt);
+  f.service.stop(f.task.id);
+  for (const record of old) assert.deepEqual(f.service.get('remote', record.id), record);
+});
+
+for (const outcome of ['succeeded', 'error']) {
+  test('late ' + outcome + ' poll cannot change the archived receipt, generation action, or next shot', async t => {
+    const entered = deferred(), release = deferred(), deliveries = [];
+    const f = filmAttemptFixture(t, {
+      transport: async ({args}) => {
+        entered.resolve();
+        await release.promise;
+        if (outcome === 'error') throw Error('fixture poll ended');
+        return {status: 'succeeded', task_id: args.task_id, path: join(args.output_dir, args.filename),
+          size_bytes: 1, sha256: 'a'.repeat(64)};
+      },
+      onReady: record => { deliveries.push(record.id); return true; },
+    });
+    const first = f.seed('first', {following: true, remoteStatus: 'running', nextPollAt: 1});
+    const current = f.seed('current');
+    const originalAction = f.service.put('action', {id: first.generationActionId, taskId: f.task.id, runId: f.run.id,
+      status: 'settled', result: {status: 'running', videoRecordId: first.id}});
+    f.select(first);
+    f.waiting();
+    const pending = f.service.tick();
+    await entered.promise;
+    f.select(current, [first]);
+    release.resolve();
+    await pending;
+    assert.deepEqual(f.service.get('remote', first.id), first);
+    assert.deepEqual(f.service.get('remote', current.id), current);
+    assert.deepEqual(f.service.get('action', originalAction.id), originalAction);
+    assert.deepEqual(deliveries, []);
+  });
+}
+
+test('a late delivery acknowledgement does not mark an archived shot delivered', async t => {
+  const entered = deferred(), release = deferred();
+  const f = filmAttemptFixture(t, {
+    onReady: async () => { entered.resolve(); await release.promise; return true; },
+  });
+  const first = f.seed('first', {following: true, nextPollAt: 1});
+  const current = f.seed('current');
+  f.select(first);
+  f.waiting();
+  const pending = f.service.tick();
+  await entered.promise;
+  const atReplacement = f.service.get('remote', first.id);
+  f.select(current, [first]);
+  release.resolve();
+  await pending;
+  assert.deepEqual(f.service.get('remote', first.id), atReplacement);
+  assert.deepEqual(f.service.get('remote', current.id), current);
+});
+
+test('continuation evidence follows the current film shot and preserves the saved history', t => {
+  const f = filmAttemptFixture(t);
+  const first = f.seed('first'), current = f.seed('current');
+  const evidence = [first, current].map(record => {
+    const path = join(record.outputDir, record.filename);
+    const artifact = {path, size: 12, sha256: 'c'.repeat(64), name: record.filename};
+    f.service.put('remote', {...record, remoteStatus: 'succeeded', artifact});
+    return f.service.put('action', {id: record.generationActionId, taskId: f.task.id, runId: f.run.id,
+      status: 'settled', result: {status: 'succeeded', path, artifacts: [artifact], videoRecordId: record.id}});
+  });
+  f.select(current, [first]);
+  assert.deepEqual(f.service.artifacts(f.task.id, f.run.id), evidence[1].result.artifacts);
+  assert.deepEqual(f.service.evidence(f.task.id, f.run.id).map(action => action.id), [evidence[1].id]);
+  assert.equal(f.service.view(f.task.id).artifacts.length, 2);
+  f.run.instructionSource = {previousRunId: f.run.id};
+  f.run.id = f.task.runId = 'run-after-ready';
+  f.run.eventContext = {kind: 'video', recordId: first.id};
+  assert.deepEqual(f.service.evidence(f.task.id, f.run.id), []);
+  assert.deepEqual(f.service.artifacts(f.task.id, f.run.id), []);
+  f.run.eventContext.recordId = current.id;
+  assert.deepEqual(f.service.artifacts(f.task.id, f.run.id), evidence[1].result.artifacts);
+  assert.equal(f.service.evidence(f.task.id, f.run.id)[0].id, evidence[1].id);
+  assert.deepEqual(f.service.get('action', evidence[0].id), evidence[0]);
+});
+
+test('original owner of an imported and replaced film attempt can inspect it and still follow its other jobs', async t => {
+  const f = filmAttemptFixture(t);
+  const imported = f.seed('imported'), sibling = f.seed('unrelated');
+  f.task.projectId = 'film-project';
+  f.ops.db.exec('CREATE TABLE background_task (id TEXT PRIMARY KEY, body TEXT NOT NULL)');
+  const master = {
+    id: 'master-task', projectId: f.task.projectId,
+    filmProduction: {version: 'v2', shots: [{id: 'S02', kind: 'generate', model: 'minimax-h3-veda', outputDir: 'new-shot'}]},
+    filmAttempts: [{shotId: 'S02', taskId: f.task.id, recordId: imported.id, outputDir: 'imported', model: imported.model}],
+  };
+  f.ops.db.prepare('INSERT INTO background_task VALUES (?,?)').run(master.id, JSON.stringify(master));
+  await assert.rejects(f.execute('video_wait', {task_id: imported.remoteTaskId}), /film_shot_attempt_replaced/);
+  assert.deepEqual(f.service.get('remote', imported.id), imported);
+  assert.equal(f.service.view(f.task.id).records.find(record => record.id === imported.id).remoteTaskId, imported.remoteTaskId);
+  assert.equal(f.calls.length, 0);
+  f.service.transport = async call => { f.calls.push(call); return {status: 'running', task_id: call.args.task_id}; };
+  assert.equal((await f.execute('video_wait', {task_id: sibling.remoteTaskId}, 'own-job')).waitingForVideo, true);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].args.task_id, sibling.remoteTaskId);
+});
+
+for (const name of ['video_wait', 'video_generate']) {
+  test(name + ' ignores a transport receipt when the film attempt changes before completion', async t => {
+    const entered = deferred(), release = deferred();
+    const f = filmAttemptFixture(t, {
+      transport: async ({args}) => {
+        entered.resolve(); await release.promise;
+        return {status: 'running', task_id: args.task_id};
+      },
+    });
+    const first = f.seed('first'), current = f.seed('current');
+    f.select(first);
+    const reply = f.execute(name, {task_id: first.remoteTaskId});
+    await entered.promise;
+    const saved = f.service.get('remote', first.id);
+    f.select(current, [first]);
+    release.resolve();
+    await assert.rejects(reply, /film_shot_attempt_replaced/);
+    assert.deepEqual(f.service.get('remote', first.id), saved);
+    assert.deepEqual(f.service.get('remote', current.id), current);
+  });
+}
+
+test('stopping a follower permits a retry once its outstanding local retrieval has finished', async t => {
+  const entered = deferred(), release = deferred();
+  const f = filmAttemptFixture(t, {
+    transport: async ({args}) => {
+      entered.resolve();
+      await release.promise;
+      return {status: 'failed', task_id: args.task_id, error: 'fixture retrieval ended'};
+    },
+  });
+  const first = f.seed('first', {remoteStatus: 'succeeded', following: true, nextPollAt: 1});
+  f.select(first);
+  f.task.filmRevision = 1;
+  f.waiting();
+  const polling = f.service.tick();
+  await entered.promise;
+  f.service.stop(f.task.id);
+  const retry = () => updateFilmScope(f.ops.db, f.task, {
+    generateShots: ['S02'], allowEdit: false, retries: [{shotId: 'S02', outputDir: 'next'}],
+  }, 1, f.run);
+  try {
+    assert.throws(retry, /film_shot_in_progress/);
+    assert.equal(f.task.filmRevision, 1);
+  } finally {
+    release.resolve();
+    await polling;
+  }
+  retry();
+  assert.equal(f.task.filmRevision, 2);
+  assert.equal(f.task.filmProduction.shots[0].outputDir, 'next');
+  assert.equal(f.task.filmAttempts[0].recordId, first.id);
+});
+
+test('direct Veda submit keeps an explicit terminal connection failure even with a reserved ID',async t=>{
+  const job='veda_'+'a'.repeat(32);
+  const f=fixture(t,{transport:async()=>({status:'failed',error_code:'spark_connection_timeout',task_id:job,error:'spark_connection_timeout'})});
+  const result=await f.execute('video_submit',{config:{model:'minimax-h3-veda',prompt:'原创陶瓷杯'}});
+  assert.equal(result.status,'failed');
+  assert.equal(result.task_id,job);
+  const saved=f.service.get('remote',result.videoRecordId);
+  assert.equal(saved.remoteStatus,'failed');
+  assert.equal(saved.following,false);
+  assert.equal(saved.lastError,'spark_connection_timeout');
 });

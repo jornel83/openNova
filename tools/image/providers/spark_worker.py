@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import traceback
 
 
@@ -53,6 +55,20 @@ def status(job):
         return state
 
 
+def publish_image(image, target):
+    # Docker can own the verified PNG. Stage a worker-owned copy alongside the target.
+    with image.open("rb") as source, tempfile.NamedTemporaryFile(dir=target.parent) as staging:
+        shutil.copyfileobj(source, staging)
+        size = staging.tell()
+        staging.flush()
+        os.fsync(staging.fileno())
+        staging.seek(0)
+        digest = hashlib.file_digest(staging, "sha256").hexdigest()
+        # Linking our own staging file publishes it atomically without replacing a prior result.
+        os.link(staging.name, target)
+    return {"bytes": size, "sha256": digest}
+
+
 def run(job):
     try:
         sys.path.insert(0, str(Path("profile").resolve()))
@@ -63,13 +79,12 @@ def run(job):
                 (ref and hashlib.sha256(ref.read_bytes()).hexdigest() != job["referenceSha256"])):
             raise ValueError("Spark input digest mismatch")
         image = profile.run(job["id"], prompt.decode("utf-8"), ref, lambda: write_state(job, "running"))
-        # The profile releases its GPU locks after validating the PNG and FA4 execution.
-        target = Path("output.png")
-        os.link(image, target)
-        with target.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            os.fsync(stream.fileno())
-        return write_state(job, "succeeded", bytes=target.stat().st_size, sha256=digest)
+        try:
+            receipt = publish_image(image, Path("output.png"))
+        except OSError:
+            traceback.print_exc()
+            return write_state(job, "failed", reason="spark_image_output_publish_failed")
+        return write_state(job, "succeeded", **receipt)
     except Exception as error:
         traceback.print_exc()
         if isinstance(error, BlockingIOError):
