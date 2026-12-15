@@ -11,7 +11,7 @@ import {pathToFileURL,fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {saveJson,readJson} from './agent-files.mjs';
 import {candidatePatchDigest} from '../team/candidate-patch.mjs';
-import {resolveTaskPath} from './filesystem.mjs';
+import {homePrefixed,resolveTaskPath} from './filesystem.mjs';
 import {LOCAL_TASK_TOOLS,TASK_MEDIA_TOOLS,allowedTaskTools} from './execution.mjs';
 import {hostToolDefinitions} from './host-tools.mjs';
 import {createTaskActivity} from './activity.mjs';
@@ -130,7 +130,7 @@ export async function apply(ctx,config){
     try{
     let createOnlyPath,frozenText;
     if(config.documentResearch&&!config.managementReview&&['write','read'].includes(exec.name)){
-      const raw=exec.arguments.file_path;if(typeof raw!=='string'||raw.includes('\\')||raw.split('/').includes('..'))throw Error('invalid_task_document_path');
+      const raw=exec.arguments.file_path;if(typeof raw!=='string'||homePrefixed(raw)||raw.includes('\\')||raw.split('/').includes('..'))throw Error('invalid_task_document_path');
       const root=realpathSync(config.workspace),absolute=resolve(root,raw),name=relative(root,absolute);
       if(!name||name==='..'||name.startsWith('../')||isAbsolute(name))throw Error('invalid_task_document_path');
       const f=config.inputSnapshot.files.find(f=>f.path===name);
