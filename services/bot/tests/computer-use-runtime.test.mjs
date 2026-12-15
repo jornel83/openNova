@@ -25,7 +25,14 @@ test('the native screenshot adapter checks window, format and dimensions before 
   }
 });
 
+function receipt(body, id) {
+  const message = body.messages.find(m => m.tool_call_id === id);
+  try { return JSON.parse(message?.content); } catch { return null; }
+}
+
 async function localModel(t) {
+  // The input is proposed by the model and never appears in the user's prompt.
+  const phrase = '春日小雨' + randomBytes(4).toString('hex');
   const requests = [];
   let turn;
   const tool = (id, args) => ({finish_reason:'tool_calls', delta:{tool_calls:[{
@@ -46,7 +53,17 @@ async function localModel(t) {
       const capture = body.messages.find(m => m.tool_call_id === 'capture-' + turn);
       if (turn === 'disabled' || turn === 'bearer') choice = text('无电脑工具');
       else if (!read) choice = tool('read-' + turn, {action:'read', app:'Example'});
-      else if (turn === 'allow' && !capture) {
+      else if (turn.startsWith('ordinary-')) {
+        const filled = body.messages.some(m => m.tool_call_id === 'fill-' + turn);
+        const clicked = body.messages.some(m => m.tool_call_id === 'click-' + turn);
+        const action = filled ? 'click' : 'fill';
+        const view = receipt(body, (filled ? 'fill-' : 'read-') + turn);
+        const target = view?.targets?.find(entry => entry.action === action);
+        if (!clicked && target && view.observation) {
+          choice = tool(action + '-' + turn, {action, observation:view.observation, targetId:target.targetId,
+            ...(filled ? {} : {text:phrase})});
+        } else choice = text('本轮结束');
+      } else if (turn === 'allow' && !capture) {
         const observation = /"observation"\s*:\s*"([^"]+)"/.exec(read.content)?.[1];
         choice = observation ? tool('capture-' + turn, {action:'screenshot', observation}) : text('读取失败');
       } else choice = text(capture ? '已查看示例图像' : '本轮结束');
@@ -57,7 +74,7 @@ async function localModel(t) {
   provider.listen(0, '127.0.0.1');
   await once(provider, 'listening');
   t.after(() => new Promise(resolve => provider.close(resolve)));
-  return {baseUrl:'http://127.0.0.1:' + provider.address().port + '/v1', requests, begin:id => {turn = id;}};
+  return {baseUrl:'http://127.0.0.1:' + provider.address().port + '/v1', requests, phrase, begin:id => {turn = id;}};
 }
 
 async function webSession(webUrl) {
@@ -81,52 +98,59 @@ async function webSession(webUrl) {
   };
 }
 
+async function computerRuntime(t) {
+  const model = await localModel(t);
+  const hostEnv = {};
+  const host = await lifecycleHost(t, {foregroundProvider:null, canonicalHome:true, hostEnv});
+  const patchPath = join(host.home, 'fixture.patch.json');
+  const patch = JSON.parse(readFileSync(patchPath));
+  const bot = patch.flatMap(row => row.insert ?? []).find(p => p.id === 'opennova-bot');
+  bot.name = join(import.meta.dirname, 'fixtures/computer-offline-bot.mjs');
+  writeFileSync(patchPath, JSON.stringify(patch));
+  const sharp = createRequire(join(requireBuiltHarness().harnessRoot, 'packages/attachment/attachment-local/package.json'))('sharp');
+  const jpeg = await sharp(randomBytes(16 * 16 * 3), {raw:{width:16, height:16, channels:3}}).jpeg().toBuffer();
+  const tree = 'example-tree-' + randomUUID();
+  const trace = join(host.home, 'fake-computer.trace');
+  Object.assign(hostEnv, {OPENNOVA_TEST_COMPUTER_TRACE:trace, OPENNOVA_TEST_COMPUTER_TREE:tree,
+    OPENNOVA_TEST_COMPUTER_JPEG:jpeg.toString('base64')});
+  writeFileSync(trace, '');
+  const calls = () => readFileSync(trace, 'utf8').trim().split('\n');
+  const {webUrl} = await host.start();
+  assert.ok(calls().includes('created'), 'the child process installed the in-memory desktop fixture');
+  await host.api('/model-provider-save', {id:'compatible', active:true, model:'offline-vision',
+    baseUrl:model.baseUrl, apiKey:'fixture'});
+  const {result:project} = await host.api('/project-action', {action:'create', actionId:'create-example', name:'示例项目'});
+  await host.api('/project-action', {action:'select', actionId:'select-example', projectId:project.id});
+  const web = await webSession(webUrl);
+  const command = (action, fields) => web('computer-use', {action, ...fields});
+  const answer = ({runId, question}, decision) => command('answer', {runId, questionId:question.questionId, decision});
+  const ask = async id => {
+    model.begin(id);
+    const {state:{projectId, revision}} = await host.api('/projects');
+    assert.equal(projectId, project.id);
+    const text = id.startsWith('ordinary-') ? '请读取 Example 的短句窗口，拟一句简短的话填入练习短句，再点击本地预览。'
+      : '请读取 Example 窗口，并查看这个窗口的图像。';
+    await web('ask', {id, text, expectedProject:{projectId, revision}});
+  };
+  const settled = async id => {
+    const value = await host.api('/result', {id});
+    return ['completed', 'failed', 'cancelled'].includes(value.status) && value;
+  };
+  const question = id => host.until(async () => {
+    const status = await command('status');
+    if (status.question) return status;
+    const done = await settled(id);
+    assert.ok(!done, 'request finished before approval: ' + JSON.stringify(done));
+  });
+  const done = id => host.until(() => settled(id));
+  const available = () => model.requests.at(-1).tools?.some(t => t.function.name === 'computer_use') ?? false;
+  return {model, host, web, command, answer, ask, question, done, available, tree, jpeg, calls, project};
+}
+
 test('web Computer Use gates native reads, stops a pending run and transmits one approved image only for its turn',
   {timeout:90000}, async t => {
-    const model = await localModel(t);
-    const hostEnv = {};
-    const host = await lifecycleHost(t, {foregroundProvider:null, canonicalHome:true, hostEnv});
-    const patchPath = join(host.home, 'fixture.patch.json');
-    const patch = JSON.parse(readFileSync(patchPath));
-    const bot = patch.flatMap(row => row.insert ?? []).find(p => p.id === 'opennova-bot');
-    bot.name = join(import.meta.dirname, 'fixtures/computer-offline-bot.mjs');
-    writeFileSync(patchPath, JSON.stringify(patch));
-    const sharp = createRequire(join(requireBuiltHarness().harnessRoot, 'packages/attachment/attachment-local/package.json'))('sharp');
-    const jpeg = await sharp(randomBytes(16 * 16 * 3), {raw:{width:16, height:16, channels:3}}).jpeg().toBuffer();
-    const tree = 'example-tree-' + randomUUID();
-    const trace = join(host.home, 'fake-computer.trace');
-    Object.assign(hostEnv, {OPENNOVA_TEST_COMPUTER_TRACE:trace, OPENNOVA_TEST_COMPUTER_TREE:tree,
-      OPENNOVA_TEST_COMPUTER_JPEG:jpeg.toString('base64')});
-    writeFileSync(trace, '');
-    const calls = () => readFileSync(trace, 'utf8').trim().split('\n');
-    const {webUrl} = await host.start();
-    assert.ok(calls().includes('created'), 'the child process installed the in-memory desktop fixture');
-    await host.api('/model-provider-save', {id:'compatible', active:true, model:'offline-vision',
-      baseUrl:model.baseUrl, apiKey:'fixture'});
-    const {result:project} = await host.api('/project-action', {action:'create', actionId:'create-example', name:'示例项目'});
-    await host.api('/project-action', {action:'select', actionId:'select-example', projectId:project.id});
-    const web = await webSession(webUrl);
-    const command = (action, fields) => web('computer-use', {action, ...fields});
-    const answer = ({runId, question}, decision) => command('answer', {runId, questionId:question.questionId, decision});
-    const ask = async id => {
-      model.begin(id);
-      const {state:{projectId, revision}} = await host.api('/projects');
-      assert.equal(projectId, project.id);
-      await web('ask', {id, text:'请读取 Example 窗口，并查看这个窗口的图像。', expectedProject:{projectId, revision}});
-    };
-    const settled = async id => {
-      const value = await host.api('/result', {id});
-      return ['completed', 'failed', 'cancelled'].includes(value.status) && value;
-    };
-    const question = id => host.until(async () => {
-      const status = await command('status');
-      if (status.question) return status;
-      const done = await settled(id);
-      assert.ok(!done, 'request finished before approval: ' + JSON.stringify(done));
-    });
-    const done = id => host.until(() => settled(id));
-    const available = () => model.requests.at(-1).tools?.some(t => t.function.name === 'computer_use') ?? false;
-
+    const {model, host, web, command, answer, ask, question, done, available, tree, jpeg, calls, project} =
+      await computerRuntime(t);
     assert.equal((await command('status')).enabled, false);
     assert.equal((await command('enable')).enabled, true);
     model.begin('bearer');
@@ -204,4 +228,86 @@ test('web Computer Use gates native reads, stops a pending run and transmits one
       assert.ok(!bytes.includes(jpeg) && !bytes.includes(jpeg.toString('base64')), entry.name);
     }
     assert.ok(savedReceipt, 'the session retained the opaque reference');
+  });
+
+test('ordinary app targets require separate approvals, refresh after input and disappear from later model turns',
+  {timeout:90000}, async t => {
+    const {model, web, command, answer, ask, question, done, tree, calls} = await computerRuntime(t);
+    const mutations = () => calls().filter(name => ['setValue', 'invoke'].includes(name));
+    const protectedValues = new Set([tree, model.phrase]);
+    const checkTarget = (prompt, action) => {
+      assert.equal(prompt.question.kind, 'input');
+      assert.equal(prompt.question.app, 'Example');
+      const {target} = prompt.question;
+      assert.equal(target.action, action);
+      assert.equal(target.windowId, '1');
+      assert.equal(target.title, '短句练习');
+      assert.equal(target.role, action === 'fill' ? 'AXTextField' : 'AXButton');
+      assert.equal(target.label, action === 'fill' ? '练习短句' : '本地预览');
+      if (action === 'fill') {
+        assert.equal(target.text, model.phrase);
+        assert.equal(target.previousLength, 0);
+      } else assert.equal(target.text, undefined);
+    };
+    for (const decision of ['deny-fill', 'deny-click', 'allow']) {
+      const id = 'ordinary-' + decision;
+      if (!(await command('status')).enabled) await command('enable');
+      const before = mutations().length;
+      await ask(id);
+      const read = await question(id);
+      assert.equal(read.question.kind, 'read');
+      await answer(read, 'allow');
+      const fill = await question(id);
+      assert.equal(fill.runId, read.runId);
+      assert.notEqual(fill.question.questionId, read.question.questionId);
+      checkTarget(fill, 'fill');
+      const first = receipt(model.requests.at(-1), 'read-' + id);
+      assert.ok(first.tree.includes(tree));
+      assert.doesNotMatch(JSON.stringify(first), /guard-test-/);
+      assert.deepEqual(first.targets.map(t => t.action).sort(), ['click', 'fill']);
+      assert.equal(new Set(first.targets.map(t => t.targetId)).size, 2);
+      for (const target of first.targets) {
+        assert.ok(target.targetId);
+        assert.notEqual(target.targetId, target.action === 'fill' ? '3' : '5');
+        protectedValues.add(target.targetId);
+      }
+      protectedValues.add(first.observation);
+      assert.deepEqual(mutations().slice(before), []);
+      await answer(fill, decision === 'deny-fill' ? 'deny' : 'allow');
+      if (decision !== 'deny-fill') {
+        const click = await question(id);
+        checkTarget(click, 'click');
+        assert.equal(click.runId, read.runId);
+        assert.notEqual(click.question.questionId, fill.question.questionId);
+        const afterFill = receipt(model.requests.at(-1), 'fill-' + id);
+        assert.equal(afterFill.dispatched, true);
+        assert.ok(afterFill.tree.includes(model.phrase));
+        assert.notEqual(afterFill.observation, first.observation);
+        const freshButton = afterFill.targets.find(t => t.action === 'click');
+        assert.ok(freshButton?.targetId);
+        assert.ok(!first.targets.some(t => t.targetId === freshButton.targetId));
+        protectedValues.add(freshButton.targetId);
+        protectedValues.add(afterFill.observation);
+        assert.deepEqual(mutations().slice(before), ['setValue']);
+        const replay = {action:'answer', runId:fill.runId, questionId:fill.question.questionId, decision:'allow'};
+        assert.equal((await web('computer-use', replay, 400)).error, 'computer_expired');
+        assert.equal((await command('status')).question.questionId, click.question.questionId);
+        await answer(click, decision === 'deny-click' ? 'deny' : 'allow');
+      }
+      assert.equal((await done(id)).status, 'completed');
+      assert.equal((await command('status')).active, false);
+      assert.deepEqual(mutations().slice(before), decision === 'deny-fill' ? [] :
+        decision === 'deny-click' ? ['setValue'] : ['setValue', 'invoke']);
+      if (decision === 'allow') {
+        const preview = receipt(model.requests.at(-1), 'click-' + id);
+        assert.equal(preview.dispatched, true);
+        assert.ok(preview.tree.includes('预览结果 ' + model.phrase));
+      }
+    }
+    assert.ok(!calls().includes('screenshot'));
+    await command('disable');
+    await ask('disabled');
+    assert.equal((await done('disabled')).status, 'completed');
+    const later = JSON.stringify(model.requests.at(-1).messages);
+    for (const value of protectedValues) assert.ok(!later.includes(value), 'previous UI state or input reached a later turn');
   });

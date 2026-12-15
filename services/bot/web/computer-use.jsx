@@ -4,7 +4,20 @@ import {Icon} from './icons.jsx';
 import {useComputerUse} from './use-computer-use.mjs';
 import './computer-use.css';
 
-const operations = {read:'读取窗口', screenshot:'截取窗口', input:'练习输入'};
+const prompts = {
+  read: {title:'读取窗口', allow:'允许本次请求',
+    impact:'读取到的窗口内容会发送给下方模型。授权仅限此应用和本次请求。'},
+  screenshot: {title:'截取窗口', allow:'允许这次截图',
+    impact:'请先隐藏窗口里的敏感信息。截图将发送给下方模型。'},
+  practice: {title:'练习输入', allow:'允许这一步',
+    impact:'只允许在练习应用内执行这一步。下一步输入或点击需要重新确认。'},
+  fill: {title:'填入文本', allow:'允许填入',
+    impact:'应用可能自动保存或同步新内容。请勿填入密码、验证码或其他敏感信息。'},
+  click: {title:'点击控件', allow:'允许点击',
+    impact:'点击可能立即更改数据或设置，且无法撤销。无法确认后果时请拒绝。'},
+  blocked: {title:'无法确认操作', allow:'允许这一步',
+    impact:'无法核实应用、窗口或目标控件。请拒绝本次操作。'},
+};
 const practice = 'OpenNova Practice';
 
 function Preview({api, runId, previewId}) {
@@ -37,9 +50,43 @@ function Preview({api, runId, previewId}) {
 function Model({status}) {
   return <div className="cu-model">
     <Icon name="models"/>
-    <div><strong>{status.model || '尚未选择模型'}</strong>
-      {status.provider && <small>{status.provider}</small>}</div>
+    <div><strong>{singleLine(status.model) ? status.model : '尚未选择模型'}</strong>
+      {singleLine(status.provider) && <small>{status.provider}</small>}</div>
     <span>{status.vision ? '支持图像' : '仅文字'}</span>
+  </div>;
+}
+
+const roleNames = {
+  AXTextField:'单行文本框', AXTextArea:'多行文本框', AXButton:'按钮', AXCheckBox:'复选框', AXRadioButton:'单选按钮',
+};
+const singleLine = value => typeof value === 'string' && value.trim().length > 0 &&
+  !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(value);
+
+const targetKeys = new Set(['action', 'windowId', 'title', 'label', 'role', 'text', 'previousLength']);
+function validTarget(target) {
+  if (!target || typeof target !== 'object' || Object.keys(target).some(key => !targetKeys.has(key)) ||
+      !singleLine(target.windowId) || !singleLine(target.label) || target.label.length > 160 ||
+      (target.title !== '' && (!singleLine(target.title) || target.title.length > 512))) return false;
+  const {action, role, text, previousLength} = target;
+  if (action === 'fill') return ['AXTextField', 'AXTextArea'].includes(role) &&
+    singleLine(text) && [...text].length <= 256 && Number.isSafeInteger(previousLength) && previousLength >= 0;
+  return action === 'click' && ['AXButton', 'AXCheckBox', 'AXRadioButton'].includes(role) &&
+    text === undefined && previousLength === undefined;
+}
+
+function Target({target}) {
+  const {title, windowId, role, label, text, previousLength} = target;
+  return <div className="cu-target" id="cu-target">
+    <dl>
+      <dt>目标窗口</dt><dd><bdi>{title || '无标题窗口'}</bdi></dd>
+      <dt>窗口编号</dt><dd><bdi>{windowId}</bdi></dd>
+      <dt>{roleNames[role]}</dt><dd><bdi>{label}</bdi></dd>
+    </dl>
+    {target.action === 'fill' && <>
+      <div className="cu-row"><strong>将填入的完整文本</strong><span>{[...text].length} 个字符，含空格</span></div>
+      <pre aria-label="将填入的完整文本">{text}</pre>
+      <p>{previousLength > 0 ? '将覆盖原有的 ' + previousLength + ' 个字符，包括未选中的内容。' : '当前文本框为空。'}</p>
+    </>}
   </div>;
 }
 
@@ -50,35 +97,49 @@ function Approval({status, pending, send, ready}) {
     const timer = setInterval(() => setNow(Date.now()), 500);
     return () => clearInterval(timer);
   }, []);
-  const pathStart = q.summary?.lastIndexOf('\n/') ?? -1;
+  const summary = typeof q.summary === 'string' ? q.summary : '';
+  const pathStart = summary.lastIndexOf('\n/');
+  const path = pathStart < 0 ? '' : summary.slice(pathStart + 1);
+  const description = pathStart < 0 ? summary : summary.slice(0, pathStart);
+  const target = q.kind === 'input' && q.app !== practice && validTarget(q.target) ? q.target : null;
+  let step = 'blocked';
+  if (q.target === undefined) {
+    if (q.kind === 'read' || q.kind === 'screenshot') step = q.kind;
+    if (q.kind === 'input' && q.app === practice) step = 'practice';
+  } else if (target && singleLine(path) && /\.app\/Contents\/MacOS\/[^/]+$/.test(path) &&
+      !path.split('/').some(part => part === '..' || part === '.') &&
+      singleLine(status.provider)) {
+    step = target.action;
+  }
+  const prompt = prompts[step];
   const remaining = Math.ceil((q.expiresAt - now) / 1000);
-  const valid = ready && !!runId && !!q.questionId && !pending && Number.isFinite(q.expiresAt) && remaining > 0;
-  const eligible = status.enabled && status.eligible && status.available && q.app && q.summary && status.model &&
-    (q.kind === 'read' || (q.kind === 'input' && q.app === practice) ||
-      (q.kind === 'screenshot' && status.vision && status.provider));
+  const valid = ready && singleLine(runId) && singleLine(q.questionId) && !pending &&
+    Number.isFinite(q.expiresAt) && remaining > 0;
+  const eligible = status.enabled === true && status.eligible === true && status.available === true &&
+    status.active && singleLine(q.app) && (!status.app || status.app === q.app) &&
+    !!description.trim() && singleLine(status.model) &&
+    step !== 'blocked' && (step !== 'screenshot' || (status.vision === true && singleLine(status.provider)));
   function answer(decision) {
     if (valid && Date.now() < q.expiresAt && (decision === 'deny' || eligible))
       void send('answer', {runId, questionId:q.questionId, decision});
   }
   return <>
     <section className="cu-request" aria-labelledby="cu-operation">
-      <div className="cu-row"><strong id="cu-operation">{operations[q.kind] || '未知操作'}</strong>
+      <div className="cu-row"><strong id="cu-operation">{prompt.title}</strong>
         <span role="timer">{remaining > 0 ? '剩余 '+remaining+' 秒' : '已超时'}</span></div>
-      <h3>{q.app || '未知应用'}</h3>
-      <p>{pathStart < 0 ? q.summary : q.summary.slice(0, pathStart)}</p>
-      {pathStart >= 0 && <code>{q.summary.slice(pathStart + 1)}</code>}
+      <h3>{singleLine(q.app) ? q.app : '未知应用'}</h3>
+      <p>{description}</p>
+      {path && <code>{path}</code>}
+      {target && <Target target={target}/>}
     </section>
-    <p className="cu-explain">
-      {q.kind === 'screenshot' ? '请先隐藏窗口里的敏感信息。截图将发送给下方模型。' :
-        q.kind === 'input' ? '只允许在练习应用内执行这一步。下一步输入或点击需要重新确认。' :
-        '读取到的窗口内容会发送给下方模型。授权仅限此应用和本次请求。'}
-    </p>
+    <p className="cu-explain" id="cu-impact">{prompt.impact}</p>
     <Model status={status}/>
-    {ready && !eligible && <p className="cu-warning">当前条件不允许这项操作。</p>}
+    {ready && !eligible && step !== 'blocked' && <p className="cu-warning">当前条件不允许这项操作。</p>}
     <div className="cu-decisions">
       <button type="button" disabled={!valid} onClick={() => answer('deny')}>拒绝</button>
-      <button type="button" className="cu-primary" disabled={!valid || !eligible} onClick={event => { if (event.detail < 2) answer('allow'); }}>
-        {q.kind === 'input' ? '允许这一步' : q.kind === 'screenshot' ? '允许这次截图' : '允许本次请求'}
+      <button type="button" className="cu-primary" aria-describedby={target ? 'cu-target cu-impact' : 'cu-impact'}
+        disabled={!valid || !eligible} onClick={event => { if (event.detail < 2) answer('allow'); }}>
+        {step === 'fill' && target.previousLength > 0 ? '允许覆盖' : prompt.allow}
       </button>
     </div>
     <div className="cu-interrupt">
@@ -105,7 +166,8 @@ function Controls({status:s, ready, pending, send}) {
     <div className="cu-explain">
       <p>开启后，工作项目的新对话仅提供电脑操作工具。关闭后，下一轮恢复常规工具。</p>
       <p>每次请求都需按应用授权。窗口内容会发送给上方模型，控件文字可能进入对话记录。{s.vision && '截图另行确认，OpenNova 仅在本次请求中临时保留。'}</p>
-      <p>仅允许在 {practice} 内逐步确认输入和点击。你可以从任一窗口停止操作。</p>
+      <p>在支持的应用中，可以填入最多 256 个字符的单行文本，也可以点击按钮、复选框或单选按钮。填入会替换文本框的全部内容。</p>
+      <p>每次输入和点击都需要单独确认。你可以从任一窗口停止操作。</p>
     </div>
     {s.enabled && <>
       <div className="cu-access cu-row">

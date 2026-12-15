@@ -20,6 +20,14 @@ function fixture(t,opts={}){
   const window={windowId:'42',isOnScreen:true,onCurrentSpace:true,bounds:{x:10,y:10,width:400,height:220},title:'OpenNova Practice'};
   const input={role:'AXTextField',identifier:'practice.input',elementId:'3',enabled:true,value:'',valueWritable:true};
   const button={role:'AXButton',identifier:'practice.preview',elementId:'5',enabled:true,actions:['AXPress']};
+  const state={truncated:false},extra=[];
+  if(opts.ordinary){
+    Object.assign(app,{name:'Example',bundleId:'org.example'});
+    app.authorization.executablePath='/Applications/Example.app/Contents/MacOS/Example';
+    Object.assign(window,{appName:'Example',title:'Untitled'});
+    Object.assign(input,{title:'名称',guardId:'native-field',subrole:null,bounds:[30,50,180,22],identifier:'name'});
+    Object.assign(button,{title:'预览',guardId:'native-button',subrole:null,bounds:[240,50,48,22],identifier:'preview'});
+  }
   const caps={sessionLocked:false,permissions:{accessibility:true,screenRecording:true}};
   const data=Buffer.from('synthetic-image');
   const models={active:()=>({...selected}),activeRef:()=>({...selected,...endpoint})};
@@ -36,19 +44,23 @@ function fixture(t,opts={}){
       assert.equal(params.appHandle,app.appHandle);
       if(name==='listWindows')return [structuredClone(window)];
       assert.equal(params.windowId,'42');
-      if(name==='getState')return {appHandle:'handle',windowId:'42',snapshotId:'snapshot'+(++snapshot),
-        elements:structuredClone([input,button]),windows:[structuredClone(window)],tree:'Preview '+preview};
+      if(name==='getState'){
+        assert.equal(params.opennova,true);
+        return {appHandle:'handle',windowId:'42',snapshotId:'snapshot'+(++snapshot),...state,
+          elements:structuredClone([input,button,...extra]),windows:[structuredClone(window)],tree:'Preview '+preview};
+      }
       if(name==='screenshot')return {mediaType:'image/png',data};
       assert.ok(['setValue','invoke'].includes(name));
       assert.equal(params.snapshotId,'snapshot'+snapshot);
       assert.equal(params.elementId,name==='setValue'?'3':'5');
+      if(opts.ordinary)assert.equal(params.guardId,name==='setValue'?input.guardId:button.guardId);
       mutations.push(name);
       if(name==='setValue')input.value=params.value;
       else preview=input.value;
       return {dispatched:true};
     },
   };
-  const native={available:true,isPractice:()=>opts.practice!==false,async connect(){calls.push('connect');return client;}};
+  const native={available:true,isPractice:()=>!opts.ordinary&&opts.practice!==false,async connect(){calls.push('connect');return client;}};
   const service=createComputerUse({native,requests,project:()=>project,models,session:()=>'main',now:()=>time});
   t.after(()=>service.close());
   const exec={agent:{session:{id:'main'}},signal:owner.signal};
@@ -69,7 +81,7 @@ function fixture(t,opts={}){
   };
   const read=()=>approved('read','read',{app:app.name});
   return {service,control,arm,setup,execute,question,approved,read,calls,mutations,app,owner,controller,requests,
-    project,selected,endpoint,window,caps,exec,input,button,data,advance:ms=>{time+=ms;}};
+    project,selected,endpoint,window,caps,exec,input,button,data,extra,state,advance:ms=>{time+=ms;}};
 }
 
 test('a native accessibility denial overrides reported capabilities and ends the grant',async t=>{
@@ -206,7 +218,7 @@ test('a late native read after a stop cannot reach the following action',async t
   assert.equal(reads,2);await f.control('stop');gate.resolve();await result;assert.deepEqual(f.mutations,[]);
 });
 
-test('ordinary apps cannot receive any input or caller-selected AX coordinates',async t=>{
+test('a different build with the practice name cannot receive input or caller-selected coordinates',async t=>{
   const f=fixture(t,{practice:false});await f.setup();const {observation}=await f.read();
   await assert.rejects(f.execute('fill',{text:'no',observation}),/仅支持读取/);
   assert.deepEqual(f.mutations,[]);
@@ -293,4 +305,141 @@ test('a stale controller heartbeat disables dispatch and keeps the desktop turn 
   assert.equal(f.service.permits(f.exec.agent),false);
   await assert.rejects(f.execute('read',{app:'Example'}),/unavailable/);
   assert.deepEqual(f.calls,[]);
+});
+
+function regularStep(receipt,action='click'){
+  const target=receipt.targets.find(t=>t.action===action);
+  assert.ok(target);
+  return {observation:receipt.observation,targetId:target.targetId,...(action==='fill'?{text:'新内容'}:{})};
+}
+
+test('ordinary actions bind the exact replacement and require a new control reference after every action',async t=>{
+  const f=fixture(t,{ordinary:true});
+  f.input.value='旧文🍀';
+  f.input.role='AXTextArea';
+  await f.setup();
+  const first=await f.read();
+  assert.equal(first.canInput,true);
+  assert.doesNotMatch(JSON.stringify(first),/native-field|native-button/);
+  const update={...regularStep(first,'fill'),text:'  临时修改  '};
+  const waiting=f.execute('fill',update);
+  const approval=await f.question('input');
+  const {question}=await f.control('status');
+  assert.deepEqual(question.target,{action:'fill',windowId:'42',title:'Untitled',role:'AXTextArea',label:'名称',
+    previousLength:3,text:update.text});
+  await f.control('answer',{...approval,text:'must not be used',targetId:'native-button'});
+  const result=JSON.parse(await waiting);
+  assert.equal(f.input.value,update.text);
+  assert.notEqual(result.observation,first.observation);
+  await assert.rejects(f.execute('click',{...regularStep(first),observation:result.observation}),/控件/);
+  assert.deepEqual(f.mutations,['setValue']);
+});
+
+for(const role of ['AXButton','AXCheckBox','AXRadioButton'])test(role+' can be pressed only with an observed target',async t=>{
+  const f=fixture(t,{ordinary:true});
+  f.button.role=role;
+  await f.setup();
+  const first=await f.read();
+  const result=await f.approved('input','click',regularStep(first));
+  assert.equal(result.dispatched,true);
+  assert.deepEqual(f.mutations,['invoke']);
+  assert.notEqual(regularStep(first).targetId,regularStep(result).targetId);
+});
+
+for(const [name,mutate,action='click'] of [
+  ['incomplete tree',f=>f.state.truncated=true],
+  ['unreadable child',f=>f.state.hasUnreadableElements=true],
+  ['an app with a different PID',f=>f.app.pid++],
+  ['a renamed app',f=>f.app.name='Unexpected'],
+  ['window changed',f=>f.window.title='Different'],
+  ['window moved',f=>f.window.bounds.x++],
+  ['inactive desktop',f=>f.window.onCurrentSpace=false],
+  ['identity replaced at same index',f=>f.button.guardId='second-object'],
+  ['different title',f=>f.button.title='New label'],
+  ['changed bounds',f=>f.button.bounds[0]++],
+  ['no AXPress',f=>f.button.actions=['AXPick']],
+  ['button became disabled',f=>f.button.enabled=false],
+  ['sensitive window',f=>f.state.hasSecureElements=true],
+  ['ambiguity',f=>f.extra.push({...f.button,elementId:'9',guardId:'another'})],
+  ['stale value',f=>f.input.value='concurrent edit','fill'],
+  ['writability changed',f=>f.input.valueWritable=false,'fill'],
+  ['protected field',f=>f.input.subrole='AXSecureTextField','fill'],
+  ['changed owner',f=>f.app.authorization.executablePath='/Applications/Other.app/Contents/MacOS/Other','fill'],
+  ['stale desktop connection',f=>f.advance(8000)],
+])test('ordinary authorization cannot survive '+name,async t=>{
+  const f=fixture(t,{ordinary:true});
+  await f.setup();
+  const first=await f.read();
+  const denied=assert.rejects(f.execute(action,regularStep(first,action)));
+  const answer=await f.question('input');
+  mutate(f);
+  if(name==='stale desktop connection')await assert.rejects(f.control('answer',answer));
+  else await f.control('answer',answer);
+  await denied;
+  assert.deepEqual(f.mutations,[]);
+  assert.equal(f.service.permits(f.exec.agent),false);
+});
+
+test('protected, ambiguous, missing and unsupported controls do not receive target IDs',async t=>{
+  const f=fixture(t,{ordinary:true});
+  await f.setup();
+  f.input.subrole='AXSecureTextField';
+  f.button.title='发送';
+  for(const [i,attrs] of [
+    {title:'Pay Now'},{title:'删除记录'},{title:'Drop',identifier:'deleteButton'},{title:'Approve'},
+    {title:'普通操作',description:'授权应用访问'},{title:'确认'},{title:'普通操作',enabled:null},
+    {title:'Change',actions:['AXPick']},{title:'Close',subrole:'AXCloseButton'},{title:null},
+    {title:'Look',bounds:[-1,0,2,2]},{title:'Check',bounds:null},{title:'Read',guardId:undefined},
+    {title:'Use',subrole:undefined},{title:'Go',role:'AXLink'},
+    {...f.input,title:'Password',subrole:null},{...f.input,title:'手机号验证码',subrole:null},
+    {...f.input,title:'新文本',subrole:null,value:null},
+    {title:'重复'},{title:'重复'},
+  ].entries())f.extra.push({...f.button,guardId:'native-'+i,...attrs,elementId:String(10+i)});
+  const r=await f.read();
+  assert.deepEqual(r.targets,[]);
+  assert.equal(r.canInput,false);
+  await assert.rejects(f.execute('click',{targetId:'5',observation:r.observation}));
+  assert.deepEqual(f.mutations,[]);
+});
+
+for(const bundleId of ['com.apple.Terminal','com.apple.systempreferences','com.apple.Passwords','local.opennova.workbench-candidate'])
+  test('no ordinary controls in '+bundleId,async t=>{
+    const f=fixture(t,{ordinary:true});f.app.bundleId=bundleId;await f.setup();
+    assert.deepEqual((await f.read()).targets,[]);
+  });
+
+for(const [name,action,change] of [
+  ['missing target','fill',a=>delete a.targetId],
+  ['native index','fill',a=>a.targetId='3'],
+  ['native guard','fill',a=>a.targetId='native-field'],
+  ['arbitrary coordinate','click',a=>a.x=100],
+  ['other action','click',(a,r)=>a.targetId=regularStep(r,'fill').targetId],
+  ['practice action','click_preview',a=>delete a.targetId],
+  ['line break','fill',a=>a.text='a\nb'],
+  ['bidi override','fill',a=>a.text='a\u202Eb'],
+  ['too long','fill',a=>a.text='🍀'.repeat(257)],
+])test('ordinary request rejects '+name+' before showing an input prompt',async t=>{
+  const f=fixture(t,{ordinary:true});
+  await f.setup();const first=await f.read();
+  const args=regularStep(first,action==='fill'?'fill':'click');
+  change(args,first);
+  await assert.rejects(f.execute(action,args));
+  assert.deepEqual(f.mutations,[]);
+  assert.equal((await f.control('status')).question,null);
+});
+
+test('a screenshot invalidates ordinary target grants even when its observation is current',async t=>{
+  const f=fixture(t,{ordinary:true});await f.setup();const first=await f.read();
+  const shot=await f.approved('screenshot','screenshot',{observation:first.observation});
+  await assert.rejects(f.execute('click',{...regularStep(first),observation:shot.observation}),/仅支持读取/);
+  assert.deepEqual(f.mutations,[]);
+});
+
+test('lost post-action AX state never results in an automatic retry or a success report',async t=>{
+  let count=0;
+  const f=fixture(t,{ordinary:true,before:name=>{if(name==='getState'&&++count===3)throw Error('private');}});
+  await f.setup();const first=await f.read();
+  await assert.rejects(f.approved('input','click',regularStep(first)),/请手动核对/);
+  assert.deepEqual(f.mutations,['invoke']);
+  assert.equal(f.service.permits(f.exec.agent),false);
 });

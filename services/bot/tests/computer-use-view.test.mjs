@@ -78,6 +78,8 @@ test('computer controls stay off until enabled, gate practice and permissions, a
   const toggle = () => view.getByRole('switch',{name:'电脑操作'});
   assert.equal(toggle().getAttribute('aria-checked'),'false');
   assert.equal(view.queryByText('打开练习应用'),null);
+  assert.ok(view.getByText(/256 个字符的单行文本/));
+  assert.ok(view.getByText(/每次输入和点击都需要单独确认/));
   f.state = {...base, eligible:false, reason:'当前模型不可用'};
   await f.poll();
   assert.ok(toggle().disabled);
@@ -126,7 +128,7 @@ test('an answer binds the exact request and question and dismisses both windows 
   assert.equal(first.queryByRole('dialog'),null);
 });
 
-test('expired requests, input outside Practice and screenshots without vision cannot be approved', async t => {
+test('expired requests, missing input targets and screenshots without vision cannot be approved', async t => {
   const f = fixture(t,{...pending, question:{...request,expiresAt:Date.now()-1}});
   const view = await f.mount();
   assert.ok(button(view,'允许这一步').disabled);
@@ -231,4 +233,101 @@ test('read approval shows the source path and current route, and does not grant 
   assert.deepEqual(f.calls,[{action:'status'}]);
   await click(allow);
   assert.deepEqual(f.calls.at(-1),{action:'answer',runId:'run-1',questionId:'q-1',decision:'allow'});
+});
+
+const appPath = '/Applications/Example.app/Contents/MacOS/Example';
+const fillTarget = {action:'fill', windowId:'42', title:'计划草稿', role:'AXTextField', label:'备注',
+  text:'  计划  <b>🍏</b>  ', previousLength:8};
+const clickTarget = {action:'click', windowId:'43', title:'', role:'AXButton', label:'预览草稿'};
+function ordinary(target, overrides={}) {
+  return {...pending, app:'Example', permission:'本轮可读',
+    question:{...request, app:'Example', summary:'只操作指定控件\n' + appPath, target, ...overrides}};
+}
+
+test('ordinary fill shows the exact replacement and app identity, then submits only the decision IDs', async t => {
+  const f = fixture(t, ordinary(fillTarget));
+  const view = await f.mount();
+  const dialog = within(view.getByRole('dialog'));
+  for (const value of ['Example', appPath, '计划草稿', '42', '单行文本框', '备注']) assert.ok(dialog.getByText(value));
+  assert.ok(dialog.getByText(/覆盖原有的 8 个字符/));
+  assert.ok(dialog.getByText(/自动保存或同步/));
+  const preview = dialog.getByLabelText('将填入的完整文本');
+  assert.equal(preview.textContent, fillTarget.text);
+  assert.equal(preview.children.length, 0);
+  assert.equal(dialog.queryByRole('textbox'), null);
+  assert.equal(dialog.queryByRole('switch'), null);
+  const allow = button(dialog, '允许覆盖');
+  assert.equal(allow.disabled, false);
+  await act(async () => {fireEvent.click(allow, {detail:2});});
+  assert.deepEqual(f.calls, [{action:'status'}]);
+  f.state = {...base, revision:2};
+  await click(allow);
+  assert.deepEqual(f.calls.at(-1), {action:'answer', runId:'run-1', questionId:'q-1', decision:'allow'});
+  assert.equal(view.queryByRole('dialog'), null);
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test('fill accepts 256 Unicode characters in an empty area, but a hidden page cannot approve it', async t => {
+  const text = '🌻'.repeat(256);
+  const f = fixture(t, ordinary({...fillTarget, role:'AXTextArea', previousLength:0, text}));
+  const view = await f.mount();
+  assert.ok(view.getByText('多行文本框'));
+  assert.equal(view.getByLabelText('将填入的完整文本').textContent, text);
+  assert.ok(view.getByText('当前文本框为空。'));
+  assert.equal(button(view, '允许填入').disabled, false);
+  await f.hidden(true);
+  assert.equal(button(view, '允许填入').disabled, true);
+  await f.hidden(false);
+  assert.equal(button(view, '允许填入').disabled, false);
+  await click(button(within(view.getByRole('dialog')), '停止电脑操作'));
+  assert.deepEqual(f.calls.at(-1), {action:'stop'});
+  assert.equal(f.calls.some(c => c.action === 'answer'), false);
+});
+
+test('click approval identifies the exact control and untitled window and warns about real changes', async t => {
+  const f = fixture(t, ordinary(clickTarget));
+  const view = await f.mount();
+  for (const [role, title] of [['AXButton', '按钮'], ['AXCheckBox', '复选框'], ['AXRadioButton', '单选按钮']]) {
+    f.state = ordinary({...clickTarget, role}, {questionId:role});
+    await f.poll();
+    assert.ok(view.getByText(title));
+    assert.ok(view.getByText('无标题窗口'));
+    assert.ok(view.getByText('43'));
+    assert.ok(view.getByText('预览草稿'));
+    assert.ok(view.getByText(/可能立即更改数据或设置/));
+    assert.equal(view.queryByLabelText('将填入的完整文本'), null);
+    assert.equal(button(view, '允许点击').disabled, false);
+  }
+  await click(button(view, '允许点击'));
+  assert.deepEqual(f.calls.at(-1), {action:'answer', runId:'run-1', questionId:'AXRadioButton', decision:'allow'});
+});
+
+test('incomplete or inconsistent app actions can be declined or stopped but never approved', async t => {
+  const f = fixture(t, ordinary(null));
+  const view = await f.mount();
+  const invalid = [
+    ...[null, {}, {...clickTarget, text:'hidden'}, {...clickTarget, previousLength:1},
+      {...clickTarget, role:'AXTextField'}, {...clickTarget, action:'click_preview'},
+      ...[{label:''}, {label:'a'.repeat(161)}, {title:'b'.repeat(513)}, {title:undefined}, {windowId:' '}, {label:'abc\u202edef'}, {title:'two\nlines'},
+        {role:'AXSecureTextField'}, {role:'AXButton'}, {action:'send'}, {secure:true},
+        {text:''}, {text:'  '}, {text:'abc\rdef'}, {text:'a\u2028b'}, {text:'🌻'.repeat(257)},
+        {previousLength:undefined}, {previousLength:-1}, {previousLength:1.5}].map(patch => ({...fillTarget, ...patch})),
+    ].map(target => ordinary(target)),
+    ordinary(fillTarget, {summary:'没有路径'}), ordinary(fillTarget, {summary:'来源\n/../example'}),
+    ordinary(fillTarget, {summary:'来源\n/Applications/Example.app'}),
+    ordinary(fillTarget, {app:'OpenNova Practice'}), ordinary(fillTarget, {app:'别的应用'}),
+    {...ordinary(fillTarget), active:false}, {...ordinary(fillTarget), provider:''},
+  ];
+  for (const [index, state] of invalid.entries()) {
+    f.state = {...state, question:{...state.question, questionId:'bad-' + index}};
+    await f.poll();
+    const dialog = within(view.getByRole('dialog'));
+    assert.ok(button(dialog, /^允许/).disabled, 'case ' + index);
+    assert.equal(button(dialog, '拒绝').disabled, false);
+    assert.equal(button(dialog, '停止电脑操作').disabled, false);
+  }
+  await click(button(view, '拒绝'));
+  assert.deepEqual(f.calls.filter(call => call.action === 'answer'), [{
+    action:'answer', runId:'run-1', questionId:'bad-' + (invalid.length - 1), decision:'deny',
+  }]);
 });

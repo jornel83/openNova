@@ -17,13 +17,17 @@ const messages={
   computer_window_unavailable:'未找到当前桌面可见的应用窗口，请恢复窗口后重新发起请求。',
   computer_app_changed:'应用身份发生变化，原授权已失效。',
   computer_window_changed:'窗口发生变化，请重新读取窗口后再操作。',
-  computer_read_only:'此应用仅支持读取。输入仅限随附的 OpenNova Practice。',
+  computer_read_only:'本次观察仅支持读取。请确认窗口已完整显示，且控件可用。截图后操作普通应用需先重新读取控件。',
+  computer_invalid_target:'目标控件无效。请重新读取窗口，选择该次观察列出的目标和动作。',
+  computer_target_changed:'控件或内容发生变化，原确认已失效。请重新检查目标。',
+  computer_sensitive:'当前窗口包含受保护的控件，本次操作已停止。请勿提供密码或验证码。',
+  computer_observation_required:'观察已失效，请重新读取目标窗口。',
   computer_titles_only:'本轮仅授权查看窗口标题和单独确认的截图。如需读取控件或练习输入，请重新发起请求。',
   computer_vision_unavailable:'当前模型不支持窗口截图。可以使用可读控件，不会自动切换模型。',
   computer_input_uncertain:'未能确认操作结果，已停止。请手动核对，勿重复操作。',
   computer_practice_missing:'练习应用尚未构建，请使用带电脑操作组件的候选包。',
   computer_image_too_large:'截图超出大小限制，请缩小窗口后重新发起请求。',
-  computer_invalid_text:'练习输入只允许 1 至 64 个单行字符。',
+  computer_invalid_text:'只允许非空单行文本。普通应用最多 256 个字符，练习应用最多 64 个字符。',
   APP_UNAVAILABLE:'请先打开目标应用，并确认名称或应用标识。',
   PERMISSION_DENIED:'macOS 拒绝了本次操作。请核对 DSH Computer Use 的辅助功能权限，截图还需屏幕录制权限。若开关已打开，请结束本次请求并重新启动应用后再试。',
   SESSION_LOCKED:'桌面已锁定。请解锁 Mac 后重新发起请求。',
@@ -107,11 +111,11 @@ export function createComputerUse({native,requests,project,session,models,now=Da
       permission:run?.readAllowed?(run.titlesOnly?'本轮仅读取窗口标题，截图另行确认':'本轮可读取窗口，截图与输入另行确认'):'',
       question:run?.pending?.question??null,previewId:run?.image?.id??null,notice,revision};
   }
-  function approve(r,kind,summary){
+  function approve(r,kind,summary,target){
     current(r);
     if(r.pending)throw Error('computer_busy');
     const {promise,resolve,reject}=Promise.withResolvers();
-    const question={questionId:randomUUID(),kind,app:r.app.name,
+    const question={questionId:randomUUID(),kind,app:r.app.name,...(target?{target}:{}),
       summary:summary+'\n'+r.app.authorization.executablePath,expiresAt:now()+questionMs};
     r.pending={question,resolve,reject};
     ++revision;
@@ -146,7 +150,7 @@ export function createComputerUse({native,requests,project,session,models,now=Da
         return result;
       };
       const value=await performComputerAction({args,run:r,call,isPractice:native.isPractice,
-        approve:(kind,summary)=>approve(r,kind,summary),
+        approve:(kind,summary,target)=>approve(r,kind,summary,target),
         saveImage:({data,mediaType})=>{
           current(r);
           if(!Buffer.isBuffer(data)||!data.length||data.length>2*1024*1024||!['image/png','image/jpeg'].includes(mediaType))
@@ -155,7 +159,7 @@ export function createComputerUse({native,requests,project,session,models,now=Da
           return r.image.id;
         }});
       current(r);
-      notice=value.dispatched?'已在练习应用中操作并重读窗口。':r.image?'已获取本次窗口截图。':
+      notice=value.dispatched?(value.message||'已在练习应用中操作并重读窗口。'):r.image?'已获取本次窗口截图。':
         args.action==='windows'?'已读取可见窗口标题。':'已读取窗口控件。';
       const text=JSON.stringify(value);
       r.receipts.set(exec.callId,digest(text));
