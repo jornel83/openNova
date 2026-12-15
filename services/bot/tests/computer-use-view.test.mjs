@@ -88,11 +88,12 @@ test('computer controls stay off until enabled, gate practice and permissions, a
   await click(toggle());
   assert.equal(toggle().getAttribute('aria-checked'),'true');
   await click(button(view,'检查系统权限'));
+  await click(button(view,'在访达中显示辅助程序'));
   await click(button(view,'打开练习应用'));
   await click(button(view,'撤销授权'));
   f.state = {...base,revision:3};
   await click(toggle());
-  assert.deepEqual(f.calls.slice(-5),['enable','permissions','practice','revoke','disable'].map(action => ({action})));
+  assert.deepEqual(f.calls.slice(-6),['enable','permissions','reveal','practice','revoke','disable'].map(action => ({action})));
   assert.equal(toggle().getAttribute('aria-checked'),'false');
   assert.equal(window.localStorage.length+window.sessionStorage.length,0);
 });

@@ -18,12 +18,16 @@ const messages={
   computer_app_changed:'应用身份发生变化，原授权已失效。',
   computer_window_changed:'窗口发生变化，请重新读取窗口后再操作。',
   computer_read_only:'此应用仅支持读取。输入仅限随附的 OpenNova Practice。',
+  computer_titles_only:'本轮仅授权查看窗口标题和单独确认的截图。如需读取控件或练习输入，请重新发起请求。',
   computer_vision_unavailable:'当前模型不支持窗口截图。可以使用可读控件，不会自动切换模型。',
   computer_input_uncertain:'未能确认操作结果，已停止。请手动核对，勿重复操作。',
   computer_practice_missing:'练习应用尚未构建，请使用带电脑操作组件的候选包。',
   computer_image_too_large:'截图超出大小限制，请缩小窗口后重新发起请求。',
   computer_invalid_text:'练习输入只允许 1 至 64 个单行字符。',
   APP_UNAVAILABLE:'请先打开目标应用，并确认名称或应用标识。',
+  PERMISSION_DENIED:'macOS 拒绝了本次操作。请核对 DSH Computer Use 的辅助功能权限，截图还需屏幕录制权限。若开关已打开，请结束本次请求并重新启动应用后再试。',
+  SESSION_LOCKED:'桌面已锁定。请解锁 Mac 后重新发起请求。',
+  SESSION_UNAVAILABLE:'当前无法确认桌面状态。请检查 Mac 登录状态后重新发起请求。',
 };
 const contextKey=({projectId,focus,revision})=>JSON.stringify([projectId,focus,revision]);
 const routeKey=({id,model,baseUrl})=>JSON.stringify([id,model,baseUrl||'']);
@@ -100,7 +104,7 @@ export function createComputerUse({native,requests,project,session,models,now=Da
     if(selected.baseUrl){try{host=new URL(selected.baseUrl).host;}catch{}}
     return {enabled,available,eligible:!why,reason:why,model:selected.model,provider:host?provider+' · '+host:provider,
       vision:supportsComputerVision(selected),active:!!run,runId:run?.id??null,app:run?.app?.name??'',
-      permission:run?.readAllowed?'本轮可读取窗口，截图与输入另行确认':'',
+      permission:run?.readAllowed?(run.titlesOnly?'本轮仅读取窗口标题，截图另行确认':'本轮可读取窗口，截图与输入另行确认'):'',
       question:run?.pending?.question??null,previewId:run?.image?.id??null,notice,revision};
   }
   function approve(r,kind,summary){
@@ -151,7 +155,8 @@ export function createComputerUse({native,requests,project,session,models,now=Da
           return r.image.id;
         }});
       current(r);
-      notice=value.dispatched?'已在练习应用中操作并重读窗口。':r.image?'已获取本次窗口截图。':'已读取窗口控件。';
+      notice=value.dispatched?'已在练习应用中操作并重读窗口。':r.image?'已获取本次窗口截图。':
+        args.action==='windows'?'已读取可见窗口标题。':'已读取窗口控件。';
       const text=JSON.stringify(value);
       r.receipts.set(exec.callId,digest(text));
       return text;
@@ -188,11 +193,12 @@ export function createComputerUse({native,requests,project,session,models,now=Da
         const {permissions}=await client.request('getCapabilities',{},signal);
         if(guide!==op)return;
         if(permissions[permission]){
-          notice=permission==='accessibility'?'辅助功能授权已生效。需要截图时请再次检查系统权限。':'屏幕录制授权已生效。';
+          notice=permission==='accessibility'?'系统显示辅助功能已开启。需要截图时请再次检查系统权限。':'系统显示屏幕录制已开启。';
           ++revision;
           return;
         }
       }
+      if(guide===op){notice='系统授权等待超时，请在设置完成后重新检查权限。';++revision;}
     }catch{if(guide===op){notice='请再次检查系统权限。';++revision;}}
     finally{if(guide===op)dismissGuide();}
   }
@@ -234,14 +240,14 @@ export function createComputerUse({native,requests,project,session,models,now=Da
       else{prompt.reject(Error('computer_denied'));finish(r,messages.computer_denied);}
       return status();
     }
-    if(action!=='permissions'&&action!=='practice')throw Error('computer_invalid_request');
+    if(!['permissions','practice','reveal'].includes(action))throw Error('computer_invalid_request');
     if(requests.active||run||setup)throw Error('computer_busy');
-    dismissGuide();
+    if(action!=='reveal')dismissGuide();
     const op={controller:new AbortController()};
     setup=op;
     try{
       const signal=op.controller.signal;
-      if(action==='practice'){const message=await native.practice(signal);signal.throwIfAborted();notice=message;}
+      if(action==='practice'||action==='reveal'){const message=await native[action](signal);signal.throwIfAborted();notice=message;}
       else{
         op.client=native.connect(signal);
         const client=await op.client;

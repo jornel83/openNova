@@ -117,6 +117,9 @@ function Controls({status:s, ready, pending, send}) {
         <button type="button" disabled={locked || s.active} onClick={() => send('permissions')}>
           <Icon name="settings"/>检查系统权限<Icon name="chevron"/></button>
         <p>按系统提示完成授权。每次引导一项权限，还有缺项时请再次检查。</p>
+        <button type="button" disabled={locked || s.active} onClick={() => send('reveal')}>
+          <Icon name="open"/>在访达中显示辅助程序<Icon name="chevron"/></button>
+        <p>找不到 DSH Computer Use 或无法拖入时，可从这里定位，再用权限列表的「＋」添加。</p>
         <button type="button" disabled={locked || s.active} onClick={() => send('practice')}>
           <Icon name="open"/>打开练习应用<Icon name="chevron"/></button>
         <p>最多输入 64 个字。打开后可以在对话中这样说</p>

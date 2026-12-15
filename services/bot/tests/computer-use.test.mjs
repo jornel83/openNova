@@ -68,6 +68,43 @@ function fixture(t,opts={}){
     project,selected,endpoint,window,caps,exec,input,button,data,advance:ms=>{time+=ms;}};
 }
 
+test('a native accessibility denial overrides reported capabilities and ends the grant',async t=>{
+  const f=fixture(t,{before:name=>{
+    if(name==='getState')throw Object.assign(Error('PERMISSION_DENIED: private-window -25211'),{code:'PERMISSION_DENIED'});
+  }});
+  await f.setup();
+  await assert.rejects(f.read(),/macOS.*辅助功能/);
+  const status=await f.control('status');
+  assert.equal(status.active,false);
+  assert.doesNotMatch(status.notice,/private-window/);
+  assert.equal(f.service.permits(f.exec.agent),false);
+  assert.deepEqual(f.mutations,[]);
+  assert.equal(f.calls.includes('screenshot'),false);
+});
+
+for(const action of ['read','fill','click_preview'])test('a window-title grant cannot be upgraded to '+action+' after capture',async t=>{
+  const f=fixture(t);
+  await f.setup();
+  const list=await f.approved('read','windows',{app:f.app.name});
+  assert.equal(list.canInput,false);
+  assert.equal(list.tree,'');
+  assert.equal(list.windows[0].windowId,f.window.windowId);
+  const shot=await f.approved('screenshot','screenshot',{observation:list.observation});
+  const args=action==='read'?{app:f.app.name}:{observation:shot.observation,...(action==='fill'?{text:'春天'}:{})};
+  await assert.rejects(f.execute(action,args),/仅授权查看窗口标题/);
+  assert.equal(f.calls.includes('getState'),false);
+  assert.deepEqual(f.mutations,[]);
+  assert.ok(f.data.every(n=>n===0));
+});
+
+test('title-only screenshot requests require screen permission before app lookup',async t=>{
+  const f=fixture(t);
+  await f.setup();
+  f.caps.permissions.screenRecording=false;
+  await assert.rejects(f.execute('windows',{app:f.app.name}),/系统授权/);
+  assert.equal(f.calls.includes('getApp'),false);
+});
+
 test('off by default; only a live user-initiated web request for the selected work session can arm tools',async t=>{
   const f=fixture(t);
   const permitted=()=>f.service.permits(f.exec.agent);

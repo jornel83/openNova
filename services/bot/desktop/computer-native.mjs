@@ -33,7 +33,7 @@ export async function resolveNativeTransport(harnessRoot,packaged){
   return {layout,mac,NativeClient,config,helperPath};
 }
 
-async function imageFromWindow(harnessRoot,response,windowId){
+export async function imageFromWindow(harnessRoot,response,windowId){
   if(response.windowId!==windowId||response.mimeType!=='image/png'||typeof response.data!=='string'||response.data.length>48*1024*1024)
     throw Error('computer_invalid_window_image');
   const sharp=createRequire(join(harnessRoot,'packages/attachment/attachment-local/package.json'))('sharp');
@@ -71,7 +71,7 @@ export function createComputerNative(ctx,harnessRoot){
       async permissions(){
         const {permissions}=await client.request('getCapabilities',{},signal);
         const permission=!permissions.accessibility?'accessibility':!permissions.screenRecording?'screenRecording':null;
-        if(!permission)return {message:'辅助功能和屏幕录制权限均已就绪。'};
+        if(!permission)return {message:'系统显示辅助功能和屏幕录制均已开启。请用练习窗口验证实际访问。'};
         const params=mac.createPermissionParameters(config.permissionPollIntervalMs)('requestPermission',permission,'zh');
         await client.request('requestPermission',params,signal);
         return {permission,message:permission==='accessibility'?'请在系统设置中为 DSH Computer Use 授予辅助功能权限。':'如需截图，请在系统设置中为 DSH Computer Use 授予屏幕录制权限。'};
@@ -89,5 +89,13 @@ export function createComputerNative(ctx,harnessRoot){
     await execute('/usr/bin/open',[layout.practice],{timeout:8000,signal});
     return '练习窗口已打开。你可以请我读取窗口，填写一句短文本，再点击本地预览。';
   }
-  return {available,connect,isPractice,practice};
+  async function reveal(signal){
+    // Reveal the exact bundle we will run, even when a different build is installed.
+    const {helperPath}=await resolveNativeTransport(harnessRoot);
+    const bundle=resolve(helperPath,'../../..');
+    if(!bundle.endsWith('/DSH Computer Use.app')||realpathSync(bundle)!==bundle)throw Error('invalid_computer_helper');
+    await execute('/usr/bin/open',['-R',bundle],{timeout:8000,signal});
+    return '已在访达中选中 DSH Computer Use。可按 ⌥⌘C 复制路径，再在权限列表点「＋」，按 ⇧⌘G 粘贴路径。';
+  }
+  return {available,connect,isPractice,practice,reveal};
 }

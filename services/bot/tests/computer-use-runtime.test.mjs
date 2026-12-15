@@ -9,6 +9,21 @@ import {join} from 'node:path';
 import {zstdDecompressSync} from 'node:zlib';
 import {requireBuiltHarness} from '../../runtime/sources.mjs';
 import {lifecycleHost} from './fixtures/lifecycle-host.mjs';
+import {imageFromWindow} from '../desktop/computer-native.mjs';
+
+test('the native screenshot adapter checks window, format and dimensions before sending bounded JPEGs',async()=>{
+  const {harnessRoot}=requireBuiltHarness();
+  const sharp=createRequire(join(harnessRoot,'packages/attachment/attachment-local/package.json'))('sharp');
+  const png=await sharp({create:{width:1800,height:900,channels:3,background:'#336699'}}).png().toBuffer();
+  const response={mimeType:'image/png',windowId:'42',pixelWidth:1800,pixelHeight:900,data:png.toString('base64')};
+  const result=await imageFromWindow(harnessRoot,response,'42');
+  assert.equal(result.mediaType,'image/jpeg');
+  const {width,height,format}=await sharp(result.data).metadata();
+  assert.deepEqual([width,height,format],[1440,720,'jpeg']);
+  for(const change of [{windowId:'41'},{mimeType:'image/jpeg'},{pixelWidth:900},{data:result.data.toString('base64')}]){
+    await assert.rejects(imageFromWindow(harnessRoot,{...response,...change},'42'),/computer_invalid_window_image/);
+  }
+});
 
 async function localModel(t) {
   const requests = [];
