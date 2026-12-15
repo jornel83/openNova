@@ -111,7 +111,10 @@ export function installResearch(ctx,{ops,requests,config={},transport}) {
    sources.use(r.id,rows);const id=args.requestId??rows.at(-1)?.requestId??ops.list('request').find(x=>x.status==='completed'&&derivations.forRequest(x.id).length)?.id;
    return {sources:rows,derivations:id?derivations.forRequest(id):[]};
   }];
- return {allows,refresh:record=>record?.derivations?.length?{...record,derivations:derivations.forRequest(record.id)}:record,sourceTool,tools:[httpTool,executionTool,derivationTool],sources,derivations,
+ // The Host registers every returned tool. Match the adapter's offline
+ // allowlist while keeping local source lookup available without HTTP.
+ const tools=(config.httpAvailable??config.available)?[httpTool,executionTool,derivationTool]:[];
+ return {allows,refresh:record=>record?.derivations?.length?{...record,derivations:derivations.forRequest(record.id)}:record,sourceTool,tools,sources,derivations,
   async httpFromScript(body){return executions.http(body,async(args,context)=>{
    const r=requests.active;if(!r||r.id!==context.requestId||!valid(r))throw Error('execution_not_active');
    const result=await executeResearch({name:'web_request',arguments:args,...context},()=>{});
