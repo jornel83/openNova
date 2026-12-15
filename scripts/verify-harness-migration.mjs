@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
-import {mkdirSync,mkdtempSync,realpathSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
@@ -28,6 +28,8 @@ async function freePort(){
 const port=await freePort();let webPort=await freePort();while(webPort===port)webPort=await freePort();
 const env={HOME:dir,PATH:dirname(process.execPath)+':'+process.env.PATH,TMPDIR:dir,
   LANG:'en_US.UTF-8',DSH_HOME:join(home,'harness'),OPENNOVA_BOT_HOME:home,OPENNOVA_WORKSPACE:workspace,
+  OPENNOVA_CONFIG:join(dir,'voice.json'),OPENNOVA_SECRETS_FILE:join(dir,'secrets.json'),OPENNOVA_SIWC_STORAGE:join(dir,'auth'),
+  OPENNOVA_ARK_KEY_FILE:join(dir,'ark.key'),OPENNOVA_GITHUB_TOKEN_FILE:join(dir,'github.token'),
   OPENNOVA_BOT_PORT:String(port),OPENNOVA_BOT_WEB_PORT:String(webPort),OPENNOVA_NODE:process.execPath};
 async function api(path,body={}){
   const response=await fetch('http://127.0.0.1:'+port+path,{method:'POST',headers:{
@@ -85,38 +87,76 @@ try{
   await git(workspace,['-c','user.name=Fixture','-c','user.email=test@localhost','commit','-qm','fixture']);
   const first=await start(previous);
   assert.equal((await ask('old-request')).text,'offline:hello');
-  await ask('old-task','agent:'+JSON.stringify({title:'迁移测试',goal:'FIXTURE_COMMAND REMEMBER_ALPHA',mode:'edit',timeoutMs:60000}));
-  const task=await waitFor(async()=>(await api('/background-tasks')).tasks.find(t=>t.requestId==='old-task'&&t.status==='running'));
+  // The goal is repeated on every run. Put the history marker only in an old
+  // continuation so a fresh session cannot answer the resume probe correctly.
+  const request=await ask('old-task','agent:'+JSON.stringify({title:'迁移测试',goal:'FIXTURE_QUESTION',mode:'edit',timeoutMs:60000}));
+  const task=await waitFor(async()=>(await api('/background-tasks')).tasks.find(t=>t.requestId==='old-task'&&t.status==='waiting_input'));
+  assert.ok(task.sessionId&&task.projectId);
+  assert.equal(task.projectId,request.projectId);
   const detail=()=>api('/background-task',{id:task.id});
-  await waitFor(async()=>(await detail()).runs[0].jobs?.some(j=>j.tool==='task_command'));
-  await api('/background-task-pause',{id:task.id,runId:task.runId});
+  const old=await api('/background-task-continue',{id:task.id,runId:task.runId,actionId:'old-answer',text:'FIXTURE_COMMAND REMEMBER_ALPHA'});
+  const started=join(old.workspace.path,'started');
+  await waitFor(()=>existsSync(started));
+  const commandPid=readFileSync(started,'utf8');
+  assert.match(commandPid,/^\d+$/);
+  await api('/background-task-pause',{id:task.id,runId:old.task.runId});
   await waitFor(async()=>(await detail()).task.status==='paused');
+  const paused=await api('/background-task-message',{id:task.id,messageId:'migration-message',text:'RESUME_ONLY'});
+  const receipts=d=>d.runs.map(run=>({id:run.id,jobId:run.jobId,status:run.status,
+    steps:run.jobs.map(({id,tool,status})=>({id,tool,status}))}));
+  const before=receipts(paused);
+  assert.deepEqual(before.flatMap(r=>r.steps.map(s=>s.tool)),['task_question','task_command']);
+  assert.equal(before[1].steps[0].status,'interrupted');
+  assert.equal(paused.messages[0].delivery.status,'pending');
   await stop();
-  console.log('Previous version created history and a paused agent task.');
+  console.log('Previous version created project history, a paused command and a pending supplement.');
   await backupState({home,destination:backup,port,repository:previous});
   await verifyBackup({directory:backup});
+  const checkTask=(d,status)=>{
+    const completed=status==='completed';
+    assert.equal(d.task.status,status);
+    assert.equal(d.task.sessionId,task.sessionId);
+    assert.equal(d.task.projectId,task.projectId);
+    assert.equal(d.workspace.path,old.workspace.path);
+    assert.deepEqual(receipts(d).slice(0,before.length),before);
+    assert.equal(d.runs.length,before.length+Number(completed));
+    assert.equal(readFileSync(started,'utf8'),commandPid);
+    assert.equal(d.messages.length,1);
+    assert.equal(d.messages[0].id,'migration-message');
+    assert.equal(d.messages[0].delivery.status,completed?'delivered':'pending');
+    if(completed){
+      const last=d.runs.at(-1);
+      assert.equal(d.messages[0].delivery.runId,last.id);
+      assert.equal(last.result.text,'resumed; remembered=true');
+      assert.deepEqual(last.jobs,[]);
+    }else assert.equal(d.task.runId,old.task.runId);
+  };
   const check=async(root,status)=>{
     const health=await start(root);
     assert.equal(health.botId,first.botId);assert.equal(health.sessionId,first.sessionId);
     assert.equal((await api('/result',{id:'old-request'})).text,'offline:hello');
-    assert.equal((await detail()).task.status,status);
+    assert.equal((await api('/result',{id:'old-task'})).projectId,task.projectId);
+    checkTask(await detail(),status);
   };
   await check(ROOT,'paused');
   assert.equal((await ask('new-request')).text,'offline:hello');
-  await api('/background-task-continue',{id:task.id,runId:task.runId,actionId:'migration-resume',text:'RESUME_ONLY'});
+  const continuation={id:task.id,runId:old.task.runId,actionId:'migration-resume'};
+  await api('/background-task-continue',continuation);
   const resumed=await waitFor(async()=>{
     const d=await detail();if(d.task.status==='failed')throw Error(JSON.stringify(d.runs.at(-1).error));
     return d.task.status==='completed'&&d;
   });
-  assert.equal(resumed.runs.length,2);assert.match(resumed.runs[1].result.text,/remembered=true/);
+  checkTask(resumed,'completed');
   await stop();await check(ROOT,'completed');
   assert.equal((await api('/result',{id:'new-request'})).text,'offline:hello');
-  assert.equal((await detail()).runs.length,2);
-  await stop();console.log('Upgraded history, resume and second start verified.');
+  const replay=await api('/background-task-continue',continuation);
+  checkTask(replay,'completed');
+  assert.deepEqual(receipts(replay),receipts(resumed));
+  await stop();console.log('Upgraded history, project, receipts, supplement delivery and idempotent resume after restart verified.');
   renameSync(home,join(dir,'upgraded'));
   const staging=join(dir,'staging');await restoreState({directory:backup,destination:staging});
   assert.throws(()=>assertRestoreLocation(staging));renameSync(staging,home);assertRestoreLocation(home);
-  await check(previous,'paused');assert.equal((await detail()).runs.length,1);
+  await check(previous,'paused');
   assert.ok(!(await api('/snapshot')).messages.some(m=>m.id==='new-request'));
   assert.equal((await ask('rollback-request')).text,'offline:hello');
   console.log('Rollback at original path restored pre-upgrade history and task state.');
