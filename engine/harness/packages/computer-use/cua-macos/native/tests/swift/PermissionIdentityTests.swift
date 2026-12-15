@@ -149,7 +149,8 @@ func failedProcessInspectionDoesNotReportAnExit(error: Int32) {
     let missing = "/nonexistent/Fixture.app/Contents/MacOS/Fixture"
     let finder = "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
     #expect(ApplicationCatalog.icon(candidates: [nil, missing, finder]) == ApplicationCatalog.icon(at: finder))
-    #expect(ApplicationCatalog.icon(candidates: [missing, nil]) == (try #require(ApplicationCatalog.genericIcon)))
+    let generic = try #require(ApplicationCatalog.genericIcon)
+    #expect(ApplicationCatalog.icon(candidates: [missing, nil]) == generic)
 }
 
 @MainActor @Test func genericApplicationArtworkCoversIconlessBundles() throws {

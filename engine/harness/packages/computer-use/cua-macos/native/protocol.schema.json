@@ -314,6 +314,9 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 512
+            },
+            "opennova": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -537,6 +540,10 @@
               "type": "string",
               "minLength": 1,
               "description": "Opaque string defined by the platform provider, valid for at least the lifetime of one snapshot."
+            },
+            "guardId": {
+              "type": "string",
+              "minLength": 1
             }
           },
           "required": [
@@ -919,6 +926,10 @@
             },
             "value": {
               "$ref": "#/$defs/__schema0"
+            },
+            "guardId": {
+              "type": "string",
+              "minLength": 1
             }
           },
           "required": [

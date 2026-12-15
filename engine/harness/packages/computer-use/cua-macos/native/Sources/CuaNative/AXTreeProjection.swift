@@ -9,7 +9,7 @@ struct AXReadNode {
 
 enum AXTreeProjection {
     static func project(roots: AXObservedChildren, focusedWindowID: UInt32?, windowScoped: Bool,
-                        maxElements: Int, maxDepth: Int, includeMenus: Bool, details: Bool, numbered: Bool = false,
+                        maxElements: Int, maxDepth: Int, includeMenus: Bool, details: Bool, numbered: Bool = false, opennova: Bool = false,
                         checkCancellation: () throws -> Void, read: (AXUIElement) throws -> AXReadNode) throws -> AXProjection {
         var visited: [CFHashCode: [AXUIElement]] = [:]
         var count = 0
@@ -24,6 +24,8 @@ enum AXTreeProjection {
         var treeLines: [AXTreeLine] = []
         var elements: [JSONValue] = []
         var indexed: [Int: AXUIElement] = [:]
+        var nodes: [AXUIElement: AXTextNode] = [:]
+        var secure = false
         var pending = roots.entries.reversed().map { (element: $0, level: 0, depth: 0, parent: Optional<AXUIElement>.none) }
         while let (entry, level, depth, parent) = pending.popLast() {
             try checkCancellation()
@@ -46,6 +48,12 @@ enum AXTreeProjection {
                 continue
             }
             var node = observation.text
+            // Do not render, index or descend into a protected field. Its editor
+            // children can expose the same value without a secure subrole.
+            if opennova && node.isOpenNovaSecure {
+                secure = true
+                continue
+            }
             let transparent = node.omitted
             if !transparent {
                 node.index = node.addressable ? (numbered ? treeLines.count : indexed.count) : nil
@@ -61,6 +69,7 @@ enum AXTreeProjection {
                 }
                 if let index = node.index {
                     indexed[index] = element
+                    if opennova { nodes[element] = node }
                     let frame: JSONValue = node.bounds.map { .array([.number($0.x), .number($0.y), .number($0.width), .number($0.height)]) } ?? .null
                     elements.append(.object([
                         "elementId": .string(String(index)), "role": .string(node.role), "title": node.title.map(JSONValue.string) ?? .null,
@@ -87,6 +96,7 @@ enum AXTreeProjection {
         if menusCollapsed { lines.append("Menu contents omitted; request includeMenus=true to expand.") }
         if elementLimitReached || depthLimitReached { lines.append(AXTextFormatter.truncation(maxElements: elementLimitReached ? maxElements : nil, maxDepth: depthLimitReached ? maxDepth : nil)) }
         return AXProjection(frame: menusCollapsed ? .menusCollapsed : .tree, tree: lines.joined(separator: "\n"), lines: treeLines, elements: elements, indexed: indexed,
-                            focusedWindowID: focusedWindowID, truncated: elementLimitReached || depthLimitReached, hasUnreadableElements: hasUnreadableElements)
+                            focusedWindowID: focusedWindowID, truncated: elementLimitReached || depthLimitReached, hasUnreadableElements: hasUnreadableElements,
+                            openNovaNodes: nodes, hasSecureElements: secure)
     }
 }

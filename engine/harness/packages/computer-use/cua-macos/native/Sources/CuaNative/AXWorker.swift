@@ -19,6 +19,9 @@ struct NativeSnapshot {
     let scope: SnapshotScope
     let elements: [Int: AXUIElement]
     let tree: AXTreeBaseline?
+    var targets: [Int: OpenNovaTarget] = [:]
+    var window: WindowInfo?
+    var consumed = false
 }
 struct CaptureTarget: Sendable {
     let appHandle: String
@@ -412,11 +415,11 @@ actor AXWorker {
                 return .result(.array(windows.map(\.json)))
             }
         }
-        var previousTree: AXTreeBaseline?
+        var previousSnapshot: NativeSnapshot?
         if method == "getState" {
             let windowID = try params.optionalWindowID()
             let scope = SnapshotScope(appHandle: handle, windowID: windowID)
-            previousTree = snapshots[scope]?.tree
+            previousSnapshot = snapshots[scope]
             discardSnapshot(scope)
         }
         if method != "screenshot" { try NativePlatform.requireAccessibility() }
@@ -441,9 +444,10 @@ actor AXWorker {
             if let window { _ = try NativePlatform.ownedWindow(identity.pid, window) }
             let options = try AXTreeReadOptions(params)
             let showDiff = try params.optionalBoolean("showDiff") ?? false
-            let previous = previousTree
+            let opennova = try params.optionalBoolean("opennova") ?? false
+            let previous = previousSnapshot
             return ResolvedOperation {
-                try self.readState(handle: handle, identity: identity, window: window, options: options, showDiff: showDiff, previousTree: previous)
+                try self.readState(handle: handle, identity: identity, window: window, options: options, showDiff: showDiff, opennova: opennova, previous: previous)
             }
         case "screenshot":
             trace?.mark("screen-permission.begin")
@@ -571,13 +575,14 @@ actor AXWorker {
 
     /// Reads the accessibility tree of an application or one of its windows and publishes it as a snapshot.
     private func readState(handle: String, identity: ProcessIdentity, window: UInt32?, options: AXTreeReadOptions, showDiff: Bool,
-                           previousTree: AXTreeBaseline?) throws -> DriverOutcome {
+                           opennova: Bool, previous: NativeSnapshot?) throws -> DriverOutcome {
+        let previousTree = previous?.tree
         let numbered = showDiff || previousTree != nil
         var projection: AXProjection
         do {
             projection = try ax().project(identity: identity, windowID: window,
                 maxElements: options.maxElements, maxDepth: options.maxDepth,
-                includeMenus: options.includeMenus, details: options.details, numbered: numbered)
+                includeMenus: options.includeMenus, details: options.details, numbered: numbered, opennova: opennova)
         } catch let failure as NativeFailure {
             throw Self.observationFailure(failure)
         }
@@ -596,7 +601,9 @@ actor AXWorker {
         let tree = numbered ? try AXTreeBaseline.observe(&projection, options: options, previous: showDiff ? previousTree : nil,
             windowTitle: window.flatMap { id in observedWindows.first { $0.windowID == id }?.title }, checkCancellation: { try self.cancellation.check() }) : nil
         try cancellation.check()
-        snapshots[scope] = NativeSnapshot(id: id, scope: scope, elements: projection.indexed, tree: tree)
+        let guards = opennova ? try projection.openNovaTargets(previous: previous) : [:]
+        snapshots[scope] = NativeSnapshot(id: id, scope: scope, elements: projection.indexed, tree: tree, targets: guards,
+                                          window: opennova ? observedWindows.first { $0.windowID == window } : nil)
         for observed in observedWindows where window == nil || observed.windowID == window {
             observedWindowBounds[handle, default: [:]][observed.windowID] = observed.bounds
         }
@@ -605,8 +612,43 @@ actor AXWorker {
             "focusedWindowId": projection.focusedWindowID.map { .string(String($0)) } ?? .null,
             "snapshotId": .string(id), "tree": .string(projection.tree), "elements": .array(projection.elements),
             "windows": .array(observedWindows.map(\.json)), "truncated": .bool(projection.truncated)]
+        if opennova { state["hasSecureElements"] = .bool(projection.hasSecureElements) }
         if projection.hasUnreadableElements { state["hasUnreadableElements"] = .bool(true) }
         return .result(.object(state))
+    }
+
+    // Guarded writes recheck the exact snapshot, process and actual enclosing window
+    // inside the final operation, independently of optional pointer preparation.
+    private func guardedInput(_ method: String, handle: String, identity: ProcessIdentity,
+                              params: RequestParameters, guardID: String) throws -> DriverOutcome {
+        let window = try params.windowID()
+        let scope = SnapshotScope(appHandle: handle, windowID: window)
+        let snapshot = try snapshot(handle, params.string("snapshotId"))
+        let index = try params.elementIdIndex()
+        guard snapshot.scope == scope, !snapshot.consumed, let selected = snapshot.elements[index],
+              let target = snapshot.targets[index], target.guardID == guardID,
+              let observed = snapshot.window, try validateIdentity(handle) == identity else { throw OpenNovaTarget.changed }
+        try NativePlatform.requireUnlocked(observeSession())
+        try NativePlatform.requireAccessibility()
+        let access = ax()
+        let live = try access.openNovaNode(selected, pid: identity.pid, window: window)
+        try target.validate(live, method: method)
+        let change: AXAccess.ElementChange
+        switch method {
+        case "setValue":
+            let value = try params.string("value")
+            change = try access.resolveSetAttribute(selected, "AXValue", .string(value), expectedRole: live.role)
+        case "invoke": change = .perform(selected, action: "AXPress")
+        default: throw OpenNovaTarget.changed
+        }
+        let current = try NativePlatform.ownedWindow(identity.pid, window)
+        guard current.isOnScreen, current.title == observed.title, current.bounds == observed.bounds,
+              try validateIdentity(handle) == identity else { throw OpenNovaTarget.changed }
+        try NativePlatform.requireUnlocked(observeSession())
+        try cancellation.check()
+        snapshots[scope]?.consumed = true
+        try access.apply(change)
+        return .result(Self.actionResult)
     }
 
     // Each case makes every check that can fail before input is posted, and returns the step that posts it.
@@ -616,6 +658,11 @@ actor AXWorker {
         var recovery = AXChildRecoveryBudget(maxElements: NativeProtocol.elementRange.upperBound, timeout: axTimeout)
         func changing(_ change: AXAccess.ElementChange) -> () async throws -> DriverOutcome {
             { try self.ax().apply(change); return .result(Self.actionResult) }
+        }
+        if let guardID = try params.optionalString("guardId") {
+            return ResolvedOperation {
+                try self.guardedInput(method, handle: handle, identity: identity, params: params, guardID: guardID)
+            }
         }
         switch method {
         case "setValue":

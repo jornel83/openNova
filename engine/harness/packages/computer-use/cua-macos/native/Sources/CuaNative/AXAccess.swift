@@ -17,6 +17,8 @@ struct AXProjection {
     let focusedWindowID: UInt32?
     let truncated: Bool
     let hasUnreadableElements: Bool
+    var openNovaNodes: [AXUIElement: AXTextNode] = [:]
+    var hasSecureElements = false
 }
 
 struct AXNodeObservation {
@@ -728,7 +730,7 @@ final class AXAccess {
         if error == .success { enabledProcesses.insert(key) }
     }
 
-    func project(identity: ProcessIdentity, windowID requested: UInt32?, maxElements: Int, maxDepth: Int, includeMenus: Bool = false, details: Bool = false, numbered: Bool = false) throws -> AXProjection {
+    func project(identity: ProcessIdentity, windowID requested: UInt32?, maxElements: Int, maxDepth: Int, includeMenus: Bool = false, details: Bool = false, numbered: Bool = false, opennova: Bool = false) throws -> AXProjection {
         let app = AXUIElementCreateApplication(identity.pid)
         try enableAX(app, identity: identity)
         var budget = AXChildRecoveryBudget(maxElements: maxElements, timeout: timeout)
@@ -810,7 +812,7 @@ final class AXAccess {
             parentIncomplete: requested == nil ? appChildren.parentIncomplete : appChildren.hasUnreadableElements,
             elementLimitReached: appChildren.elementLimitReached)
         return try AXTreeProjection.project(roots: rootObservation, focusedWindowID: focusedID, windowScoped: requested != nil,
-            maxElements: maxElements, maxDepth: maxDepth, includeMenus: includeMenus, details: details, numbered: numbered,
+            maxElements: maxElements, maxDepth: maxDepth, includeMenus: includeMenus, details: details, numbered: numbered, opennova: opennova,
             checkCancellation: { try self.cancellation.check() }, read: { element in
                 if let failure = rootDiscovery.invalidRoots[element] { throw failure }
                 return try self.readNode(element, includeMenus: includeMenus, readChildren: { observation in
@@ -855,6 +857,14 @@ final class AXAccess {
         if !omitted, let position = try observed("AXPosition") { node.bounds = try bounds(position: position, size: observed("AXSize")) }
         let children = role == "AXMenuBarItem" && !includeMenus && !omitted ? AXObservedChildren() : try readChildren(observation)
         return AXReadNode(text: node, children: children)
+    }
+
+    // Re-read at dispatch. A scoped observation may include app menus and sheets.
+    func openNovaNode(_ element: AXUIElement, pid: Int32, window: UInt32) throws -> AXTextNode {
+        guard try processID(element) == pid, try enclosingWindow(element).id == window else {
+            throw OpenNovaTarget.changed
+        }
+        return try readNode(element, includeMenus: false) { _ in AXObservedChildren() }.text
     }
 
     func enclosingWindow(_ element: AXUIElement) throws -> (element: AXUIElement, id: UInt32) {

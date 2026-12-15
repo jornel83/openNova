@@ -15,7 +15,9 @@ export function renderNativeProtocol(): { json: string; swift: string } {
     maxDepth: z.number().int().min(1).max(AX_TRAVERSAL_MAX.maxDepth),
   })
   const { fields, enums, json } = nativeProtocol({
-    getState: traversal,
+    getState: traversal.extend({ opennova: z.boolean().optional() }),
+    setValue: z.object({ guardId: z.string().min(1).optional() }),
+    invoke: z.object({ guardId: z.string().min(1).optional() }),
     paste: traversal,
     requestPermission: PermissionGuideParameters, openPermissionSettings: PermissionSettingsParameters,
   }, [

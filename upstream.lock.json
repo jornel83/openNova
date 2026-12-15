@@ -22,6 +22,11 @@
           "path": "patches/harness/0002-native-computer-transport.patch",
           "sha256": "82937454ee169be050463739c9de6d12d407c99b553d98aa8b461965d46abd57",
           "description": "Expose the built macOS channel, helper resolver and permission guide to the scoped OpenNova host"
+        },
+        {
+          "path": "patches/harness/0003-guarded-macos-controls.patch",
+          "sha256": "52cc5eab9dc606760dc1cbe4573c472c86834399a1f4bf705b74bc5b973b401a",
+          "description": "Bind opt-in macOS UI actions to fresh native window controls and omit protected AX fields"
         }
       ]
     },

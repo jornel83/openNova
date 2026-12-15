@@ -1,0 +1,466 @@
+diff --git a/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXAccess.swift b/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXAccess.swift
+index 3d0a921406..7a4419996a 100644
+--- a/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXAccess.swift
++++ b/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXAccess.swift
+@@ -17,6 +17,8 @@ struct AXProjection {
+     let focusedWindowID: UInt32?
+     let truncated: Bool
+     let hasUnreadableElements: Bool
++    var openNovaNodes: [AXUIElement: AXTextNode] = [:]
++    var hasSecureElements = false
+ }
+ 
+ struct AXNodeObservation {
+@@ -728,7 +730,7 @@ final class AXAccess {
+         if error == .success { enabledProcesses.insert(key) }
+     }
+ 
+-    func project(identity: ProcessIdentity, windowID requested: UInt32?, maxElements: Int, maxDepth: Int, includeMenus: Bool = false, details: Bool = false, numbered: Bool = false) throws -> AXProjection {
++    func project(identity: ProcessIdentity, windowID requested: UInt32?, maxElements: Int, maxDepth: Int, includeMenus: Bool = false, details: Bool = false, numbered: Bool = false, opennova: Bool = false) throws -> AXProjection {
+         let app = AXUIElementCreateApplication(identity.pid)
+         try enableAX(app, identity: identity)
+         var budget = AXChildRecoveryBudget(maxElements: maxElements, timeout: timeout)
+@@ -810,7 +812,7 @@ final class AXAccess {
+             parentIncomplete: requested == nil ? appChildren.parentIncomplete : appChildren.hasUnreadableElements,
+             elementLimitReached: appChildren.elementLimitReached)
+         return try AXTreeProjection.project(roots: rootObservation, focusedWindowID: focusedID, windowScoped: requested != nil,
+-            maxElements: maxElements, maxDepth: maxDepth, includeMenus: includeMenus, details: details, numbered: numbered,
++            maxElements: maxElements, maxDepth: maxDepth, includeMenus: includeMenus, details: details, numbered: numbered, opennova: opennova,
+             checkCancellation: { try self.cancellation.check() }, read: { element in
+                 if let failure = rootDiscovery.invalidRoots[element] { throw failure }
+                 return try self.readNode(element, includeMenus: includeMenus, readChildren: { observation in
+@@ -857,6 +859,14 @@ final class AXAccess {
+         return AXReadNode(text: node, children: children)
+     }
+ 
++    // Re-read at dispatch. A scoped observation may include app menus and sheets.
++    func openNovaNode(_ element: AXUIElement, pid: Int32, window: UInt32) throws -> AXTextNode {
++        guard try processID(element) == pid, try enclosingWindow(element).id == window else {
++            throw OpenNovaTarget.changed
++        }
++        return try readNode(element, includeMenus: false) { _ in AXObservedChildren() }.text
++    }
++
+     func enclosingWindow(_ element: AXUIElement) throws -> (element: AXUIElement, id: UInt32) {
+         var current: AXUIElement? = element
+         var visited: [AXUIElement] = []
+diff --git a/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXTreeProjection.swift b/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXTreeProjection.swift
+index d354947c6d..eb7c6053ab 100644
+--- a/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXTreeProjection.swift
++++ b/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXTreeProjection.swift
+@@ -9,7 +9,7 @@ struct AXReadNode {
+ 
+ enum AXTreeProjection {
+     static func project(roots: AXObservedChildren, focusedWindowID: UInt32?, windowScoped: Bool,
+-                        maxElements: Int, maxDepth: Int, includeMenus: Bool, details: Bool, numbered: Bool = false,
++                        maxElements: Int, maxDepth: Int, includeMenus: Bool, details: Bool, numbered: Bool = false, opennova: Bool = false,
+                         checkCancellation: () throws -> Void, read: (AXUIElement) throws -> AXReadNode) throws -> AXProjection {
+         var visited: [CFHashCode: [AXUIElement]] = [:]
+         var count = 0
+@@ -24,6 +24,8 @@ enum AXTreeProjection {
+         var treeLines: [AXTreeLine] = []
+         var elements: [JSONValue] = []
+         var indexed: [Int: AXUIElement] = [:]
++        var nodes: [AXUIElement: AXTextNode] = [:]
++        var secure = false
+         var pending = roots.entries.reversed().map { (element: $0, level: 0, depth: 0, parent: Optional<AXUIElement>.none) }
+         while let (entry, level, depth, parent) = pending.popLast() {
+             try checkCancellation()
+@@ -46,6 +48,12 @@ enum AXTreeProjection {
+                 continue
+             }
+             var node = observation.text
++            // Do not render, index or descend into a protected field. Its editor
++            // children can expose the same value without a secure subrole.
++            if opennova && node.isOpenNovaSecure {
++                secure = true
++                continue
++            }
+             let transparent = node.omitted
+             if !transparent {
+                 node.index = node.addressable ? (numbered ? treeLines.count : indexed.count) : nil
+@@ -61,6 +69,7 @@ enum AXTreeProjection {
+                 }
+                 if let index = node.index {
+                     indexed[index] = element
++                    if opennova { nodes[element] = node }
+                     let frame: JSONValue = node.bounds.map { .array([.number($0.x), .number($0.y), .number($0.width), .number($0.height)]) } ?? .null
+                     elements.append(.object([
+                         "elementId": .string(String(index)), "role": .string(node.role), "title": node.title.map(JSONValue.string) ?? .null,
+@@ -87,6 +96,7 @@ enum AXTreeProjection {
+         if menusCollapsed { lines.append("Menu contents omitted; request includeMenus=true to expand.") }
+         if elementLimitReached || depthLimitReached { lines.append(AXTextFormatter.truncation(maxElements: elementLimitReached ? maxElements : nil, maxDepth: depthLimitReached ? maxDepth : nil)) }
+         return AXProjection(frame: menusCollapsed ? .menusCollapsed : .tree, tree: lines.joined(separator: "\n"), lines: treeLines, elements: elements, indexed: indexed,
+-                            focusedWindowID: focusedWindowID, truncated: elementLimitReached || depthLimitReached, hasUnreadableElements: hasUnreadableElements)
++                            focusedWindowID: focusedWindowID, truncated: elementLimitReached || depthLimitReached, hasUnreadableElements: hasUnreadableElements,
++                            openNovaNodes: nodes, hasSecureElements: secure)
+     }
+ }
+diff --git a/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXWorker.swift b/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXWorker.swift
+index 369139f75c..f1a5580de5 100644
+--- a/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXWorker.swift
++++ b/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/AXWorker.swift
+@@ -19,6 +19,9 @@ struct NativeSnapshot {
+     let scope: SnapshotScope
+     let elements: [Int: AXUIElement]
+     let tree: AXTreeBaseline?
++    var targets: [Int: OpenNovaTarget] = [:]
++    var window: WindowInfo?
++    var consumed = false
+ }
+ struct CaptureTarget: Sendable {
+     let appHandle: String
+@@ -412,11 +415,11 @@ actor AXWorker {
+                 return .result(.array(windows.map(\.json)))
+             }
+         }
+-        var previousTree: AXTreeBaseline?
++        var previousSnapshot: NativeSnapshot?
+         if method == "getState" {
+             let windowID = try params.optionalWindowID()
+             let scope = SnapshotScope(appHandle: handle, windowID: windowID)
+-            previousTree = snapshots[scope]?.tree
++            previousSnapshot = snapshots[scope]
+             discardSnapshot(scope)
+         }
+         if method != "screenshot" { try NativePlatform.requireAccessibility() }
+@@ -441,9 +444,10 @@ actor AXWorker {
+             if let window { _ = try NativePlatform.ownedWindow(identity.pid, window) }
+             let options = try AXTreeReadOptions(params)
+             let showDiff = try params.optionalBoolean("showDiff") ?? false
+-            let previous = previousTree
++            let opennova = try params.optionalBoolean("opennova") ?? false
++            let previous = previousSnapshot
+             return ResolvedOperation {
+-                try self.readState(handle: handle, identity: identity, window: window, options: options, showDiff: showDiff, previousTree: previous)
++                try self.readState(handle: handle, identity: identity, window: window, options: options, showDiff: showDiff, opennova: opennova, previous: previous)
+             }
+         case "screenshot":
+             trace?.mark("screen-permission.begin")
+@@ -571,13 +575,14 @@ actor AXWorker {
+ 
+     /// Reads the accessibility tree of an application or one of its windows and publishes it as a snapshot.
+     private func readState(handle: String, identity: ProcessIdentity, window: UInt32?, options: AXTreeReadOptions, showDiff: Bool,
+-                           previousTree: AXTreeBaseline?) throws -> DriverOutcome {
++                           opennova: Bool, previous: NativeSnapshot?) throws -> DriverOutcome {
++        let previousTree = previous?.tree
+         let numbered = showDiff || previousTree != nil
+         var projection: AXProjection
+         do {
+             projection = try ax().project(identity: identity, windowID: window,
+                 maxElements: options.maxElements, maxDepth: options.maxDepth,
+-                includeMenus: options.includeMenus, details: options.details, numbered: numbered)
++                includeMenus: options.includeMenus, details: options.details, numbered: numbered, opennova: opennova)
+         } catch let failure as NativeFailure {
+             throw Self.observationFailure(failure)
+         }
+@@ -596,7 +601,9 @@ actor AXWorker {
+         let tree = numbered ? try AXTreeBaseline.observe(&projection, options: options, previous: showDiff ? previousTree : nil,
+             windowTitle: window.flatMap { id in observedWindows.first { $0.windowID == id }?.title }, checkCancellation: { try self.cancellation.check() }) : nil
+         try cancellation.check()
+-        snapshots[scope] = NativeSnapshot(id: id, scope: scope, elements: projection.indexed, tree: tree)
++        let guards = opennova ? try projection.openNovaTargets(previous: previous) : [:]
++        snapshots[scope] = NativeSnapshot(id: id, scope: scope, elements: projection.indexed, tree: tree, targets: guards,
++                                          window: opennova ? observedWindows.first { $0.windowID == window } : nil)
+         for observed in observedWindows where window == nil || observed.windowID == window {
+             observedWindowBounds[handle, default: [:]][observed.windowID] = observed.bounds
+         }
+@@ -605,10 +612,45 @@ actor AXWorker {
+             "focusedWindowId": projection.focusedWindowID.map { .string(String($0)) } ?? .null,
+             "snapshotId": .string(id), "tree": .string(projection.tree), "elements": .array(projection.elements),
+             "windows": .array(observedWindows.map(\.json)), "truncated": .bool(projection.truncated)]
++        if opennova { state["hasSecureElements"] = .bool(projection.hasSecureElements) }
+         if projection.hasUnreadableElements { state["hasUnreadableElements"] = .bool(true) }
+         return .result(.object(state))
+     }
+ 
++    // Guarded writes recheck the exact snapshot, process and actual enclosing window
++    // inside the final operation, independently of optional pointer preparation.
++    private func guardedInput(_ method: String, handle: String, identity: ProcessIdentity,
++                              params: RequestParameters, guardID: String) throws -> DriverOutcome {
++        let window = try params.windowID()
++        let scope = SnapshotScope(appHandle: handle, windowID: window)
++        let snapshot = try snapshot(handle, params.string("snapshotId"))
++        let index = try params.elementIdIndex()
++        guard snapshot.scope == scope, !snapshot.consumed, let selected = snapshot.elements[index],
++              let target = snapshot.targets[index], target.guardID == guardID,
++              let observed = snapshot.window, try validateIdentity(handle) == identity else { throw OpenNovaTarget.changed }
++        try NativePlatform.requireUnlocked(observeSession())
++        try NativePlatform.requireAccessibility()
++        let access = ax()
++        let live = try access.openNovaNode(selected, pid: identity.pid, window: window)
++        try target.validate(live, method: method)
++        let change: AXAccess.ElementChange
++        switch method {
++        case "setValue":
++            let value = try params.string("value")
++            change = try access.resolveSetAttribute(selected, "AXValue", .string(value), expectedRole: live.role)
++        case "invoke": change = .perform(selected, action: "AXPress")
++        default: throw OpenNovaTarget.changed
++        }
++        let current = try NativePlatform.ownedWindow(identity.pid, window)
++        guard current.isOnScreen, current.title == observed.title, current.bounds == observed.bounds,
++              try validateIdentity(handle) == identity else { throw OpenNovaTarget.changed }
++        try NativePlatform.requireUnlocked(observeSession())
++        try cancellation.check()
++        snapshots[scope]?.consumed = true
++        try access.apply(change)
++        return .result(Self.actionResult)
++    }
++
+     // Each case makes every check that can fail before input is posted, and returns the step that posts it.
+     private func resolveInput(_ method: String, handle: String, identity: ProcessIdentity, deadline: ContinuousClock.Instant,
+                               params: RequestParameters, catalog: ApplicationCatalogSnapshot,
+@@ -617,6 +659,11 @@ actor AXWorker {
+         func changing(_ change: AXAccess.ElementChange) -> () async throws -> DriverOutcome {
+             { try self.ax().apply(change); return .result(Self.actionResult) }
+         }
++        if let guardID = try params.optionalString("guardId") {
++            return ResolvedOperation {
++                try self.guardedInput(method, handle: handle, identity: identity, params: params, guardID: guardID)
++            }
++        }
+         switch method {
+         case "setValue":
+             let selected = try element(handle, params)
+diff --git a/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/NativeProtocol.generated.swift b/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/NativeProtocol.generated.swift
+index c2f0d15157..6a0302513e 100644
+--- a/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/NativeProtocol.generated.swift
++++ b/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/NativeProtocol.generated.swift
+@@ -12,8 +12,8 @@ enum NativeProtocol {
+         "getApp": ["selector"],
+         "getCapabilities": [],
+         "getHeldInputs": [],
+-        "getState": ["appHandle", "details", "includeMenus", "maxDepth", "maxElements", "showDiff", "windowId"],
+-        "invoke": ["appHandle", "elementId", "snapshotId", "windowId"],
++        "getState": ["appHandle", "details", "includeMenus", "maxDepth", "maxElements", "opennova", "showDiff", "windowId"],
++        "invoke": ["appHandle", "elementId", "guardId", "snapshotId", "windowId"],
+         "launchApp": ["appHandle"],
+         "listActions": ["appHandle", "elementId", "snapshotId", "windowId"],
+         "listApps": [],
+@@ -30,7 +30,7 @@ enum NativeProtocol {
+         "scroll": ["appHandle", "deltaLinesX", "deltaLinesY", "snapshotId", "windowId", "x", "y"],
+         "selectText": ["appHandle", "elementId", "prefix", "selectionType", "snapshotId", "suffix", "text", "windowId"],
+         "sendKeyEvent": ["appHandle", "direction", "key", "useSystemInput", "windowId"],
+-        "setValue": ["appHandle", "elementId", "snapshotId", "value", "windowId"],
++        "setValue": ["appHandle", "elementId", "guardId", "snapshotId", "value", "windowId"],
+         "show": ["appHandle", "windowId"],
+         "startCompanion": ["kind", "socket"],
+         "takeWindowActivity": ["readKey"],
+diff --git a/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/OpenNovaTarget.swift b/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/OpenNovaTarget.swift
+new file mode 100644
+index 0000000000..f6cb24f195
+--- /dev/null
++++ b/engine/harness/packages/computer-use/cua-macos/native/Sources/CuaNative/OpenNovaTarget.swift
+@@ -0,0 +1,63 @@
++// Private, opt-in host metadata. No native references or process identifiers cross the wire.
++import Foundation
++import ApplicationServices
++
++extension AXTextNode {
++    var isOpenNovaSecure: Bool {
++        let names = [role, subrole, identifier, placeholder, title, description, help].compactMap { $0?.lowercased() }
++        return names.contains { name in
++            ["securetext", "securefield", "password", "passphrase", "passwd", "passcode",
++             "protectedtext", "密码", "密碼", "口令", "パスワード"].contains { name.contains($0) }
++        }
++    }
++}
++
++struct OpenNovaTarget {
++    let guardID: String
++    let node: AXTextNode
++    static let changed = NativeFailure(code: "STALE_SNAPSHOT", message: "Guarded accessibility target changed. Observe the window again before requesting approval.")
++
++    func validate(_ live: AXTextNode, method: String) throws {
++        guard !live.isOpenNovaSecure, !node.isOpenNovaSecure,
++              live.enabled == true, node.enabled == true, live.role == node.role, live.subrole == node.subrole,
++              live.identifier == node.identifier, live.title == node.title, live.description == node.description,
++              live.placeholder == node.placeholder, live.help == node.help, live.url == node.url,
++              live.selected == node.selected, live.value == node.value, live.expanded == node.expanded,
++              let bounds = live.bounds, bounds == node.bounds, bounds.width > 0, bounds.height > 0 else {
++            throw Self.changed
++        }
++        switch method {
++        case "setValue" where ["AXTextField", "AXTextArea"].contains(live.role):
++            guard node.value != nil, live.valueWritable == true, node.valueWritable == true else { throw Self.changed }
++        case "invoke" where ["AXButton", "AXCheckBox", "AXRadioButton"].contains(live.role):
++            guard node.actions.contains("AXPress"), live.actions.contains("AXPress") else { throw Self.changed }
++        default: throw Self.changed
++        }
++    }
++}
++
++extension AXProjection {
++    // Called after optional diff numbering. Identity survives only an adjacent snapshot
++    // of the same scope with the same effective number and the same native AX object.
++    mutating func openNovaTargets(previous: NativeSnapshot?) throws -> [Int: OpenNovaTarget] {
++        var targets: [Int: OpenNovaTarget] = [:]
++        for i in elements.indices {
++            guard var record = elements[i].object, let raw = record["elementId"]?.string,
++                  let index = Int(raw), let element = indexed[index], let node = openNovaNodes[element] else {
++                throw NativeFailure(code: "NATIVE_ERROR", message: "Cannot bind the projected accessibility element")
++            }
++            let retained = previous?.elements[index].flatMap { CFEqual($0, element) ? previous?.targets[index]?.guardID : nil }
++            let id = retained ?? UUID().uuidString
++            record["guardId"] = .string(id)
++            record["subrole"] = node.subrole.map(JSONValue.string) ?? .null
++            record["placeholder"] = node.placeholder.map(JSONValue.string) ?? .null
++            record["help"] = node.help.map(JSONValue.string) ?? .null
++            record["url"] = node.url.map(JSONValue.string) ?? .null
++            elements[i] = .object(record)
++            if !hasSecureElements && !truncated && !hasUnreadableElements {
++                targets[index] = OpenNovaTarget(guardID: id, node: node)
++            }
++        }
++        return targets
++    }
++}
+diff --git a/engine/harness/packages/computer-use/cua-macos/native/generate-protocol.ts b/engine/harness/packages/computer-use/cua-macos/native/generate-protocol.ts
+index 5a7ab117e0..33e9941cfb 100644
+--- a/engine/harness/packages/computer-use/cua-macos/native/generate-protocol.ts
++++ b/engine/harness/packages/computer-use/cua-macos/native/generate-protocol.ts
+@@ -15,7 +15,9 @@ export function renderNativeProtocol(): { json: string; swift: string } {
+     maxDepth: z.number().int().min(1).max(AX_TRAVERSAL_MAX.maxDepth),
+   })
+   const { fields, enums, json } = nativeProtocol({
+-    getState: traversal,
++    getState: traversal.extend({ opennova: z.boolean().optional() }),
++    setValue: z.object({ guardId: z.string().min(1).optional() }),
++    invoke: z.object({ guardId: z.string().min(1).optional() }),
+     paste: traversal,
+     requestPermission: PermissionGuideParameters, openPermissionSettings: PermissionSettingsParameters,
+   }, [
+diff --git a/engine/harness/packages/computer-use/cua-macos/native/protocol.schema.json b/engine/harness/packages/computer-use/cua-macos/native/protocol.schema.json
+index 2a712c7e0c..b5a26958cf 100644
+--- a/engine/harness/packages/computer-use/cua-macos/native/protocol.schema.json
++++ b/engine/harness/packages/computer-use/cua-macos/native/protocol.schema.json
+@@ -314,6 +314,9 @@
+               "type": "integer",
+               "minimum": 1,
+               "maximum": 512
++            },
++            "opennova": {
++              "type": "boolean"
+             }
+           },
+           "required": [
+@@ -537,6 +540,10 @@
+               "type": "string",
+               "minLength": 1,
+               "description": "Opaque string defined by the platform provider, valid for at least the lifetime of one snapshot."
++            },
++            "guardId": {
++              "type": "string",
++              "minLength": 1
+             }
+           },
+           "required": [
+@@ -919,6 +926,10 @@
+             },
+             "value": {
+               "$ref": "#/$defs/__schema0"
++            },
++            "guardId": {
++              "type": "string",
++              "minLength": 1
+             }
+           },
+           "required": [
+diff --git a/engine/harness/packages/computer-use/cua-macos/native/tests/swift/OpenNovaTargetTests.swift b/engine/harness/packages/computer-use/cua-macos/native/tests/swift/OpenNovaTargetTests.swift
+new file mode 100644
+index 0000000000..85c97e4f09
+--- /dev/null
++++ b/engine/harness/packages/computer-use/cua-macos/native/tests/swift/OpenNovaTargetTests.swift
+@@ -0,0 +1,77 @@
++// Synthetic references only. No AX queries or application interaction.
++import ApplicationServices
++import Foundation
++import Testing
++@testable import CuaNative
++
++private func field() -> AXTextNode {
++    AXTextNode(index: nil, role: "AXTextField", title: "Example", value: "before", description: nil,
++               actions: [], enabled: true, valueWritable: true, selectionWritable: true,
++               selected: nil, selectedRange: nil, selectedText: nil, placeholder: "placeholder", help: "help",
++               identifier: "field", bounds: WindowBounds(x: 10, y: 20, width: 200, height: 22))
++}
++
++private func synthetic(_ element: AXUIElement, _ node: AXTextNode, enabled: Bool = true) throws -> AXProjection {
++    try AXTreeProjection.project(roots: AXObservedChildren(entries: [element]), focusedWindowID: nil,
++                                 windowScoped: true, maxElements: 20, maxDepth: 10, includeMenus: false,
++                                 details: true, opennova: enabled, checkCancellation: {}) { _ in
++        AXReadNode(text: node, children: AXObservedChildren())
++    }
++}
++
++@Test func OpenNovaGuardRequiresSameIndexAndReference() throws {
++    let element = AXUIElementCreateApplication(2000000000)
++    var a = try synthetic(element, field())
++    let targets = try a.openNovaTargets(previous: nil)
++    let first = try #require(targets[0]?.guardID)
++    #expect(a.elements[0]["guardId"] == .string(first))
++    #expect(a.elements[0]["placeholder"] == .string("placeholder"))
++    #expect(a.elements[0]["help"] == .string("help"))
++    #expect(a.elements[0].object?["subrole"] == .null)
++    #expect(a.elements[0].object?["url"] == .null)
++    let old = NativeSnapshot(id: "one", scope: SnapshotScope(appHandle: "a", windowID: 1),
++                             elements: a.indexed, tree: nil, targets: targets)
++    var b = try synthetic(element, field())
++    #expect(try b.openNovaTargets(previous: old)[0]?.guardID == first)
++    var c = try synthetic(AXUIElementCreateApplication(2000000001), field())
++    #expect(try c.openNovaTargets(previous: old)[0]?.guardID != first)
++    let otherIndex = NativeSnapshot(id: "two", scope: old.scope, elements: [1: element], tree: nil, targets: [1: targets[0]!])
++    #expect(try b.openNovaTargets(previous: otherIndex)[0]?.guardID != first)
++}
++
++@Test func OpenNovaSecureFieldsNeverEnterProjection() throws {
++    var node = field()
++    node.subrole = "AXSecureTextField"
++    node.selectedText = "synthetic-secret"
++    let ax = AXUIElementCreateApplication(2000000000)
++    let secure = try synthetic(ax, node)
++    #expect(secure.hasSecureElements)
++    #expect(secure.elements.isEmpty && secure.indexed.isEmpty && secure.openNovaNodes.isEmpty)
++    #expect(!secure.tree.contains("before") && !secure.tree.contains("synthetic-secret"))
++    let plain = try synthetic(ax, node, enabled: false)
++    #expect(!plain.hasSecureElements && plain.tree.contains("before") && plain.openNovaNodes.isEmpty)
++    #expect(plain.elements.first?.object?["guardId"] == nil)
++}
++
++@Test func OpenNovaGuardsRejectChangedOrAmbiguousTargets() throws {
++    let target = OpenNovaTarget(guardID: "test", node: field())
++    try target.validate(field(), method: "setValue")
++    let alterations: [(inout AXTextNode) -> Void] = [
++        { $0.role = "AXTextArea" }, { $0.subrole = "AXSecureTextField" }, { $0.value = "changed" },
++        { $0.valueWritable = false }, { $0.enabled = nil }, { $0.identifier = "other" }, { $0.bounds = nil },
++        { $0.title = "Password" }, { $0.placeholder = "other" }, { $0.help = "other" },
++    ]
++    for alter in alterations {
++        var live = field()
++        alter(&live)
++        #expect(throws: NativeFailure.self) { try target.validate(live, method: "setValue") }
++    }
++    var button = field()
++    button.role = "AXButton"
++    button.actions = ["AXPress"]
++    let press = OpenNovaTarget(guardID: "press", node: button)
++    try press.validate(button, method: "invoke")
++    button.actions = ["AXPick"]
++    #expect(throws: NativeFailure.self) { try press.validate(button, method: "invoke") }
++    #expect(throws: NativeFailure.self) { try press.validate(button, method: "setValue") }
++}
+diff --git a/engine/harness/packages/computer-use/cua-macos/native/tests/swift/PermissionIdentityTests.swift b/engine/harness/packages/computer-use/cua-macos/native/tests/swift/PermissionIdentityTests.swift
+index adf54b5304..fbfb3fbbf1 100644
+--- a/engine/harness/packages/computer-use/cua-macos/native/tests/swift/PermissionIdentityTests.swift
++++ b/engine/harness/packages/computer-use/cua-macos/native/tests/swift/PermissionIdentityTests.swift
+@@ -149,7 +149,8 @@ func failedProcessInspectionDoesNotReportAnExit(error: Int32) {
+     let missing = "/nonexistent/Fixture.app/Contents/MacOS/Fixture"
+     let finder = "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
+     #expect(ApplicationCatalog.icon(candidates: [nil, missing, finder]) == ApplicationCatalog.icon(at: finder))
+-    #expect(ApplicationCatalog.icon(candidates: [missing, nil]) == (try #require(ApplicationCatalog.genericIcon)))
++    let generic = try #require(ApplicationCatalog.genericIcon)
++    #expect(ApplicationCatalog.icon(candidates: [missing, nil]) == generic)
+ }
+ 
+ @MainActor @Test func genericApplicationArtworkCoversIconlessBundles() throws {
