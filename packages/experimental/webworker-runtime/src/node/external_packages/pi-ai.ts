@@ -31,17 +31,16 @@ export const isContextOverflow = notImplementedFail(MODULE, 'isContextOverflow')
 export const builtinModels = notImplementedFail(MODULE, 'builtinModels')
 
 /**
- * Builtin provider ids as pi-ai 0.84.2 listed them, in catalog order. The list
- * is a fixed copy that pi-ai upgrades do not regenerate, so it omits providers
- * added since.
+ * Preview provider ids, in catalog order. This fixed subset must use valid
+ * installed pi-ai identifiers so the adapter can attach authentication metadata.
  */
 const BUILTIN_PROVIDER_IDS: readonly string[] = [
-  'amazon-bedrock', 'ant-ling', 'anthropic', 'azure-openai-responses', 'baseten', 'cerebras',
+  'amazon-bedrock', 'ant-ling', 'anthropic', 'azure', 'baseten', 'cerebras',
   'cloudflare-ai-gateway', 'cloudflare-workers-ai', 'deepseek', 'fireworks', 'github-copilot',
   'google', 'google-vertex', 'groq', 'huggingface', 'kimi-coding', 'minimax', 'minimax-cn',
   'mistral', 'moonshotai', 'moonshotai-cn', 'nvidia', 'openai', 'openai-codex', 'opencode',
   'opencode-go', 'openrouter', 'qwen-token-plan', 'qwen-token-plan-cn',
-  'qwen-token-plan-individual', 'together',
+  'qwen-token-plan-individual', 'qwen-token-plan-individual-cn', 'together',
   'vercel-ai-gateway', 'xai', 'xiaomi', 'xiaomi-token-plan-ams', 'xiaomi-token-plan-cn',
   'xiaomi-token-plan-sgp', 'zai', 'zai-coding-cn',
 ]
@@ -82,11 +81,17 @@ export function getAllBuiltinModels(): unknown[] {
 /** Anthropic messages API binding (unavailable). */
 export const anthropicMessagesApi = notImplementedFail(MODULE, 'anthropicMessagesApi')
 
+/** Google generative AI binding (unavailable). */
+export const googleGenerativeAIApi = notImplementedFail(MODULE, 'googleGenerativeAIApi')
+
 /** OpenAI completions API binding (unavailable). */
 export const openAICompletionsApi = notImplementedFail(MODULE, 'openAICompletionsApi')
 
 /** OpenAI responses API binding (unavailable). */
 export const openAIResponsesApi = notImplementedFail(MODULE, 'openAIResponsesApi')
+
+/** Request image token estimator (unavailable). */
+export const estimateTextAndImageContentTokens = notImplementedFail(MODULE, 'estimateTextAndImageContentTokens')
 
 /** CommonJS interop marker: the worker loader hands `default` to default imports. */
 export const __esModule = true
@@ -94,5 +99,6 @@ export const __esModule = true
 /** CommonJS default export: the members `require()` hands a caller of this module. */
 export default {
   createProvider, createModels, getSupportedThinkingLevels, isContextOverflow, builtinModels, builtinProviders,
-  getBuiltinModels, getAllBuiltinModels, anthropicMessagesApi, openAICompletionsApi, openAIResponsesApi,
+  getBuiltinModels, getAllBuiltinModels, anthropicMessagesApi, googleGenerativeAIApi, openAICompletionsApi, openAIResponsesApi,
+  estimateTextAndImageContentTokens,
 }
