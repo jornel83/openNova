@@ -59,11 +59,34 @@ function latestReceipt(messages, user) {
 const hidden = '[电脑操作结果已隐藏。请勿推断窗口内容或自动重试。]';
 const marked = /\{\s*"source"\s*:\s*"opennova\.computer-use"/;
 
+// Chat Completions uses the canonical blocks. Responses may replay the original
+// function_call items instead. Keep both representations paired with the result.
+function projectArguments(message, allowed) {
+  const redact = (block, id) => block.name === 'computer_use' && !allowed?.has(id);
+  let {content, source} = message;
+  if (content.some(b => b.type === 'tool-call' && redact(b, b.id))) {
+    content = content.map(b => b.type === 'tool-call' && redact(b, b.id) ? {...b, arguments:'{}'} : b);
+  }
+  const replay = source?.replayState;
+  if (replay?.response?.format === 'opennova-responses-v1' && Array.isArray(replay.blocks)) {
+    const hiddenCall = item => item?.type === 'function_call' && redact(item, item.call_id);
+    if (replay.blocks.some(b => Array.isArray(b?.items) && b.items.some(hiddenCall))) {
+      const blocks = replay.blocks.map(b => !Array.isArray(b?.items) || !b.items.some(hiddenCall) ? b : {
+        ...b, items:b.items.map(item => hiddenCall(item) ? {...item, arguments:'{}'} : item),
+      });
+      source = {...source, replayState:{...replay, blocks}};
+    }
+  }
+  return source === message.source && content === message.content ? message : {...message, source, content};
+}
+
 // A clipped transcript may omit the original tool call or the end of its
 // JSON result. The source prefix can only hide data, never authorize a read.
 function projectReceipts(original, messages, user, entry, scope) {
   let outgoing = messages;
   const calls = new Map();
+  // Call IDs may repeat in another turn. An approval covers only its issuer.
+  const approved = new Map();
   for (const [i, message] of original.entries()) {
     if (message.role === 'assistant') {
       for (const block of message.content) {
@@ -82,9 +105,20 @@ function projectReceipts(original, messages, user, entry, scope) {
     if (computer && entry && call.index > user && origin?.kind === 'model' && origin.provider === NOVA_PROVIDER &&
         message.source?.kind === 'tool' &&
         message.source.callId === callId && message.content.every(b => b.type === 'text') &&
-        entry.allowsReceipt?.({...scope, callId, receipt}) === true) continue;
+        entry.allowsReceipt?.({...scope, callId, receipt}) === true) {
+      if (!approved.has(call.index)) approved.set(call.index, new Set());
+      approved.get(call.index).add(callId);
+      continue;
+    }
     if (outgoing === messages) outgoing = messages.slice();
     outgoing[i] = {...message, content:[{type:'text', text:hidden}]};
+  }
+  for (const [i, message] of messages.entries()) {
+    if (message.role !== 'assistant') continue;
+    const projected = projectArguments(message, approved.get(i));
+    if (projected === message) continue;
+    if (outgoing === messages) outgoing = messages.slice();
+    outgoing[i] = projected;
   }
   return outgoing;
 }

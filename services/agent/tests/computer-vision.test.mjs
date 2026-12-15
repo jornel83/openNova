@@ -263,3 +263,56 @@ test('clipped tool history cannot release screen text and a forged marker cannot
   assert.doesNotMatch(JSON.stringify(messages), /private-clipped-tree/);
   assert.deepEqual(messages.slice(-3), request.messages.slice(-3));
 });
+
+test('old desktop arguments are removed from both transports while unrelated calls and authorized reused IDs survive', async t => {
+  const desktop = {...call('same'), arguments:JSON.stringify({action:'fill', text:'private-fill', observation:'private-ref'})};
+  const ordinary = {...call('neighbor', 'other'), arguments:JSON.stringify({app:'keep-app', text:'keep-text'})};
+  const replay = block => ({type:'function_call', namespace:'opennova', call_id:block.id,
+    name:block.name, arguments:block.arguments, status:'completed'});
+  const reasoning = {type:'reasoning', id:'keep-reasoning'};
+  const old = llm.createAssistantMessage({content:[desktop, ordinary], source:{...source, replayState:{
+    response:{format:'opennova-responses-v1', model:NOVA_MODEL},
+    blocks:[{items:[reasoning, replay(desktop)]}, {items:[replay(ordinary)]}],
+  }}});
+  const current = {...call('same'), arguments:JSON.stringify({action:'read', app:'active-app'})};
+  const active = llm.createAssistantMessage({content:[current], source:{...source, replayState:{
+    response:{format:'opennova-responses-v1', model:NOVA_MODEL}, blocks:[{items:[replay(current)]}],
+  }}});
+  const request = options([user('past'), old, result('same', 'private-tree'), result('neighbor', 'keep-result'),
+    user(), active, result('same', 'active-tree')]);
+  const before = JSON.stringify(request);
+  t.after(registerComputerVision(() => null, grants));
+  const prepared = await ready(request);
+  assert.doesNotMatch(JSON.stringify(prepared), /private-fill|private-ref|private-tree/);
+  assert.equal(prepared.messages[5], active);
+  assert.equal(prepared.messages[1].content[1], old.content[1]);
+  assert.equal(prepared.messages[1].source.replayState.blocks[1], old.source.replayState.blocks[1]);
+  const {input} = projectToolRequest(prepared, config.allowedTools);
+  assert.deepEqual(input.slice(1, 4), [reasoning, {...replay(desktop), arguments:'{}'}, replay(ordinary)]);
+  assert.equal(input[4].call_id, 'same');
+  assert.match(input[4].output, /已隐藏/);
+  assert.equal(input[5].output, 'keep-result');
+  assert.deepEqual(input.at(-2), replay(current));
+  assert.equal(input.at(-1).output, 'active-tree');
+  let sent;
+  await Array.fromAsync(chatCompletionChunks({id:'compatible', model:'fixture', baseUrl:'https://fixture.invalid/v1'},
+    prepared, config, undefined, {fetchImpl:async (_, init) => {sent = JSON.parse(init.body); return stream();}}));
+  const [first, second] = sent.messages.filter(m => m.role === 'assistant');
+  assert.deepEqual(first.tool_calls.map(c => [c.id, c.function.arguments]), [['same','{}'],['neighbor',ordinary.arguments]]);
+  assert.equal(second.tool_calls[0].function.arguments, current.arguments);
+  assert.equal(JSON.stringify(request), before);
+});
+
+test('missing, clipped, unapproved or compacted desktop receipts cannot retain app names or typed text', async t => {
+  const block = {...call('read'), arguments:'{"action":"read","app":"private-target"}'};
+  const request = options([user(), assistant(block), result('read', 'authorized')]);
+  t.after(registerComputerVision(() => null, details => grants(details) && details.receipt === 'authorized'));
+  for (const current of [{...request, purpose:'compaction'}, {...request, tools:[]},
+    options(request.messages.slice(0, 2)), options([user(), assistant(block), result('read', 'clipped')])]) {
+    const prepared = await ready(current);
+    assert.equal(prepared.messages[1].content[0].arguments, '{}');
+    assert.doesNotMatch(JSON.stringify(projectToolRequest(prepared, config.allowedTools)), /private-target/);
+  }
+  const unrelated = options([user(), assistant({...call('read', 'other'), arguments:block.arguments}), result('read')]);
+  assert.equal(await ready(unrelated), unrelated);
+});
