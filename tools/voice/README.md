@@ -139,7 +139,7 @@ OPENNOVA_NODE=/opt/homebrew/opt/node@24/bin/node \
 uv run tools/voice/conversation.py --continuous
 ```
 
-默认 Node 22 曾在本机初始化 Harness 时提前退出，因此此开发环境使用已验证的 Node 24.14.1。`NODE_USE_ENV_PROXY=1` 配合 `HTTPS_PROXY` / `HTTP_PROXY` 也是有效的启动方式。错误会区分授权、模型列表、Harness 启动和对话阶段，不输出凭据或服务端任意错误正文。
+默认 Node 22 曾在本机初始化 Harness 时提前退出，因此此开发环境使用已验证的 Node 24.24.0。`NODE_USE_ENV_PROXY=1` 配合 `HTTPS_PROXY` / `HTTP_PROXY` 也是有效的启动方式。错误会区分授权、模型列表、Harness 启动和对话阶段，不输出凭据或服务端任意错误正文。
 
 第一次运行或源码更新后会编译 `tools/voice/native/` 的 Swift 源码到 Git 忽略的 `output/voice/bin/`。需要 macOS 15+ 和 Xcode Command Line Tools；macOS 可能请求终端麦克风权限。看到“正在聆听”后再开口。持续模式要求所选输入、输出组合能启用 Voice Processing；失败会报告设备问题，不会静默降级。已验证内置组合、SRS-XB100 组合和内置麦克风配 SRS-XB100 输出的启动、PCM 采集与静音播放排空；实际蓝牙外放回声和插话听感仍需现场验证。
 

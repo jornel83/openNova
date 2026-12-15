@@ -64,8 +64,9 @@ def main():
         for executable in ('node', 'swiftc'):
             if not shutil.which(executable):
                 raise RuntimeError(f'Missing {executable}; see README installation prerequisites')
-        if int(run(['node', '--version'], capture=True).strip().lstrip('v').split('.')[0]) != 24:
-            raise RuntimeError('OpenNova requires Node 24')
+        version = tuple(map(int, run(['node', '--version'], capture=True).strip().lstrip('v').split('.')))
+        if not (24, 22, 3) <= version < (25,):
+            raise RuntimeError('OpenNova requires Node >=24.22.3 <25')
         settings = json.loads(run(['node', '--input-type=module', '-e',
             "import {loadSettings} from './services/agent/settings.mjs'; console.log(JSON.stringify(loadSettings()));"], cwd=ROOT, capture=True))
         run(['node', '--input-type=module', '-e',

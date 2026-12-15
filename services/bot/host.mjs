@@ -77,6 +77,7 @@ import {installModelGate} from './model-gate.mjs';
 import {installModelRetryObserver} from './model-retry.mjs';
 import {MODEL_RETRY_POLICY} from '../agent/model-retry.mjs';
 import {MemoryApprovals} from './memory.mjs';
+import {installToolScope,executeTool} from './tool-scope.mjs';
 import {admitText,withoutNativeChannel,ownResources} from './lifecycle.mjs';
 import {createBridge} from './http.mjs';
 import {createControls} from './controls.mjs';
@@ -146,7 +147,7 @@ export async function apply(ctx,config) {
   tasks.video=new VideoService({db:ops.db,home:config.home,root:ROOT,tasks,events,credential:readVideoCredential,...videoAdapter,onReady:record=>tasks.resumeVideo(record)});
   const syncRetired=()=>writeFileSync(join(config.home,'retired.json'),JSON.stringify(ops.retired()));
   syncRetired();
-  const allowed=new Set(researchTools(ALLOWED_TOOLS,config.research)),approved=new WeakSet();
+  const allowed=new Set(researchTools(ALLOWED_TOOLS,config.research)),approved=new WeakMap();
   const workContext=createWorkContext({inspectFile:inspectFileReference,initial:ops.list('context')[0]?.value,
     onChange:value=>{ops.put({id:'work-context',kind:'context',value});events.publish('work.context',value);}});
   // Tool calls can run in a recovered session while the user views a different project.
@@ -181,7 +182,7 @@ export async function apply(ctx,config) {
   // The Harness's model variable names the stable adapter route. Give the
   // persona the upstream model ID that the adapter will send for this turn.
   ctx.systemPrompt.variable('opennova_model',()=>modelProviders.active().model);
-  const modelOAuth=createModelOAuth({home:config.home});
+  const modelOAuth=createModelOAuth({home:config.home,clientFactory:config.chatGPTClientFactory});
   resources.add(()=>modelOAuth.close());
   const modelSettings=createModelSettingsControls({store:modelProviders,oauth:modelOAuth,
     googleSettings:()=>googleOAuthSettings(config.home),exclusive:fn=>requests.exclusive(fn)});
@@ -249,12 +250,15 @@ export async function apply(ctx,config) {
       const timeout=AbortSignal.timeout(15000),signal=callerSignal?AbortSignal.any([callerSignal,timeout]):timeout;
       const agent=await rt.resolveAgent(rt.chatOf(bot.id));
       signal.throwIfAborted();
-      approved.add(signal);
+      if(!['remember','forget'].includes(tool))throw Error('invalid_memory_tool');
+      const callId='approval-'+randomUUID();
+      approved.set(agent,{tool,callId,signal});
       try {
-        const result=await ctx.tools.execute({name:tool,arguments:args,callId:'approval-'+Date.now(),agent,signal});
-        if(result.isError)throw Error('memory_apply_failed: '+(result.error?.code||'unknown_tool_error'));
+        selectTools(agent);
+        const result=await executeTool(ctx.tools,{name:tool,args,callId,agent,signal});
+        if(result.isError)throw Error('memory_apply_failed: '+(result.error?.info?.code||'unknown_tool_error'));
         return result.content?.filter(b=>b.type==='text').map(b=>b.text).join('')||'';
-      }finally{approved.delete(signal);}
+      }finally{approved.delete(agent);}
     },
     invalidate:async()=>{
       syncRetired();
@@ -314,17 +318,23 @@ export async function apply(ctx,config) {
       return JSON.stringify(await toolScope.run(requests.active.execution,run));
     }finally{actors.revoke(actor);}
   }})));
-  ctx.tools.guard(exec=>allowed.has(exec.name)?undefined:'Tool is outside the OpenNova experiment scope.');
+  const selectTools=await installToolScope(ctx,config.harnessRoot,(agent,name)=>{
+    if(!allowed.has(name))return false;
+    if(approved.get(agent)?.tool===name)return true;
+    const active=requests.active,binding=active?.binding;
+    if(!binding||active.cancelled||active.projectChanged||(agent.session?.id??agent.id)!==rt.chatOf(bot.id))return false;
+    const fixed=isFixedRecast(projects,binding);
+    if(fixed&&generatesCandidateImage(name))return false;
+    if(['recast_first_frame','recast_plan'].includes(name)&&
+       (!fixed||projects.store.get(binding.projectId).recastPreparation?.stage!=='unsupported_template'||active.execution?.detached))return false;
+    if(active.execution?.detached&&foregroundTools.has(name))return false;
+    if(name==='document_proposal_decide'&&!binding.documentDecision&&!active.documentChoices)return false;
+    return (binding.focus!=='daily'||dailyTools.has(name))&&(binding.focus!=='manage'||managementTools.has(name));
+  },{visible:name=>research.allows?.(name)!==false});
   ctx.on('agent/pre-step',(payload,next)=>staleRequest(payload.messages,requests.active)?{kind:'reject'}:next(),{prepend:true});
   ctx.on('system-prompt/assemble',async(assembly,context,next)=>{
-    const result=await next(),binding=requests.active?.binding,focus=binding?.focus;
-    const fixed=isFixedRecast(projects,binding);
-    const customTemplate=fixed&&projects.store.get(binding.projectId).recastPreparation?.stage==='unsupported_template';
-    return {...result,sections:result.sections.filter(s=>s.name!=='bot-memory'),tools:result.tools.filter(t=>
-      allowed.has(t.name)&&(!fixed||!generatesCandidateImage(t.name))&&(!['recast_first_frame','recast_plan'].includes(t.name)||customTemplate&&!requests.active?.execution?.detached)&&
-      (!requests.active?.execution?.detached||!foregroundTools.has(t.name))&&
-      (t.name!=='document_proposal_decide'||!!binding?.documentDecision||!!requests.active?.documentChoices)&&
-      (focus!=='daily'||dailyTools.has(t.name))&&(focus!=='manage'||managementTools.has(t.name)))};
+    const result=await next();
+    return {...result,sections:result.sections.filter(s=>s.name!=='bot-memory')};
   });
   ctx.systemPrompt.context({name:'opennova-experiment',order:9900,required:true,interpolate:false,text:()=>{
     const binding=requests.active?.binding;
@@ -357,7 +367,8 @@ export async function apply(ctx,config) {
     return next();
   });
   ctx.on('tools/execute',async(exec,next)=>{
-    if(!approved.has(exec.signal)){
+    const approval=approved.get(exec.agent);
+    if(!approval||approval.signal!==exec.signal||approval.callId!==exec.callId||approval.tool!==exec.name){
       const active=requests.active,sessionId=exec.agent?.session?.id??exec.agent?.id;
       if(!active?.binding||active.cancelled||sessionId!==rt.chatOf(bot.id)||active.projectChanged)throw Error('project_request_mismatch');
       if(active.execution?.detached&&foregroundTools.has(exec.name))throw Error('original_project_foreground_required');

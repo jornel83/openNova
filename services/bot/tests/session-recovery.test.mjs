@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {JsonlSessionPersistence} from '../../../engine/harness/packages/session/session-persistence-jsonl/lib/index.js';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,readFile,readdir,rm,symlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -16,7 +17,7 @@ async function fixture(t) {
   // All fixture cwd/id characters are ASCII and use the released layout.
   const directory=(id,cwd)=>join(root,'--'+cwd.replaceAll('/','-').replace(/^-+/,'')+'--',id);
   const agents=new Map(),stored=new Map(),created=[],warnings=[];
-  const persistence={name:'session-persistence-jsonl',config:{root},stat:async id=>stored.get(id)};
+  const persistence=Object.assign(Object.create(JsonlSessionPersistence.prototype),{name:'sessionPersistence',config:{root},stat:async id=>stored.get(id)});
   const missing=id=>({error:Object.assign(Error('session not found'),{code:'session/not-found',sessionId:id})});
   const ctx={get:name=>name==='sessionPersistence'?persistence:undefined,sessionController:{
     resolveAgent:async id=>agents.has(id)?{agent:agents.get(id)}:missing(id),
@@ -40,6 +41,8 @@ test('recovers native identity plus every saved project/daily scope with the sam
 test('development, another store, and a live newly-created session never enter recovery',async t=>{
   const f=await fixture(t);await f.remnant(f.native);
   assert.deepEqual(await f.run({}),{recovered:0});
+  const get=f.ctx.get;f.ctx.get=()=>({...f.persistence,name:'session-persistence-jsonl'});
+  assert.deepEqual(await f.run(),{recovered:0});f.ctx.get=get;
   f.persistence.config.root=join(f.home,'other');assert.deepEqual(await f.run(),{recovered:0});f.persistence.config.root=f.root;
   f.agents.set(f.native,{session:{header:{id:f.native,cwd:f.workspace}}});assert.deepEqual(await f.run(),{recovered:0});
   assert.equal(f.created.length,0);

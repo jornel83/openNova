@@ -3,6 +3,11 @@
 const requestBudget = 16 * 1024 * 1024;
 const imageBudget = 2 * 1024 * 1024;
 
+// Keep Harness image accounting and the outgoing request on the same limits.
+export const chatImageTarget = ({width,height}) => ({
+  width, height, maxImageBytes:imageBudget, imageTargetBytes:imageBudget,
+});
+
 export function supportsChatImages(provider) {
   return ['chatgpt', 'google', 'openai', 'compatible'].includes(provider?.id);
 }
@@ -40,7 +45,7 @@ export async function prepareVisionRequest(options, selected, attachments) {
       if (!version) {
         options.signal?.throwIfAborted();
         try {
-          version = await attachments.readImageRequest(ref, {width:ref.width, height:ref.height, maxBytes:imageBudget}, options.signal);
+          version = await attachments.readImageRequest(ref, chatImageTarget(ref), options.signal);
         } catch {
           options.signal?.throwIfAborted();
           throw Error('chat_image_unreadable');

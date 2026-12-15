@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createClient } from './chatgpt.mjs';
 import { responseChunks } from './provider-core.mjs';
 import { responseToolChunks } from './responses-protocol.mjs';
-import {prepareVisionRequest,supportsChatImages} from './chat-vision.mjs';
+import {chatImageTarget,prepareVisionRequest,supportsChatImages} from './chat-vision.mjs';
 import {chatCompletionChunks} from './chat-completions.mjs';
 import {createModelProviderStore} from '../bot/model-providers.mjs';
 import {errorEvent} from './errors.mjs';
@@ -37,6 +37,9 @@ export function createSubscriptionAdapter({LlmAdapter,LlmError},client,config,fi
   const pinned = config.pinModelProvider && (config.modelProviderRef ? store.resolveRef(config.modelProviderRef) : store?.active());
   const selection = () => pinned || store?.active() || {id:'chatgpt',model:NOVA_MODEL};
   return new class SubscriptionAdapter extends LlmAdapter {
+    imageRequestTarget(_provider,_model,image) {
+      return chatImageTarget(image);
+    }
     providerRetryPolicy(provider){
       return provider===NOVA_PROVIDER?MODEL_RETRY_POLICY:undefined;
     }
@@ -77,7 +80,7 @@ export function createSubscriptionAdapter({LlmAdapter,LlmError},client,config,fi
         const {code,status,requestId,providerRetryAfterMs}=errorEvent(error,'conversation');
         const unavailable = status===503 && (selected.id!=='chatgpt' || ['api_error','server_error','model_service_unavailable','subscription_sharing_usage_unavailable'].includes(code));
         const failureCode=unavailable?'model_service_unavailable':code==='model_service_unavailable'?'agent_runtime_failed':code;
-        throw new LlmError(failureCode,failureCode,{status,requestId,providerRetryAfterMs});
+        throw LlmError.fromFailure({message:failureCode,code:failureCode,status,requestId,providerRetryAfterMs});
       }
     }
   }();

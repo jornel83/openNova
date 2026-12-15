@@ -14,7 +14,7 @@ globalThis.window=dom.window;globalThis.document=dom.window.document;globalThis.
 const React=require('react'),{render,cleanup,act,fireEvent}=require('@testing-library/react');
 const directory=mkdtempSync(join(tmpdir(),'nova-request-failure-view-'));
 const bundle=await build({stdin:{contents:"export {ConversationMessage} from './services/bot/web/conversation-message.jsx';",resolveDir:root},bundle:true,write:false,platform:'node',format:'cjs',jsx:'automatic',
-  alias:{'@opennova/ds-bot':join(root,'engine/bot/ds-bot/src/client'),'@deepseek-ai/dsh-client-ui-primitives':require.resolve('@deepseek-ai/dsh-client-ui-primitives')},
+  alias:{'@opennova/ds-bot':join(root,'engine/bot/ds-bot/src/client'),'@deepseek-ai/dsh-client-ui-primitives':join(root,'services/bot/web/harness-ui.jsx')},
   loader:{'.css':'empty','.module.css':'empty','.wasm':'binary'},
   plugins:[{name:'shared-react',setup(builder){builder.onResolve({filter:/^react(?:-dom)?(?:\/.*)?$/},args=>({path:require.resolve(args.path),external:true}));}}]});
 writeFileSync(join(directory,'views.cjs'),bundle.outputFiles[0].text);
@@ -139,4 +139,14 @@ test('an ordinary input-validation code keeps its business explanation while con
     const text=errorText(error);assert.match(text,/ChatGPT.*请求格式/);assert.match(text,/HTTP 400.*req_invalid_model/);
     assert.doesNotMatch(text,/消息不能为空/);
   }
+});
+
+test('a sent message keeps file and session labels readable without offering unverified actions',()=>{
+  const view=viewOf({...request,input:'see @"folder/two words.txt" and @[review](dsh-session:one) /not-a-skill'});
+  const file=view.container.querySelector('[data-ref-chip="file"]');
+  assert.equal(file?.textContent,'two words.txt');
+  assert.equal(file.closest('a,button'),null);
+  assert.equal(view.container.querySelector('[data-ref-chip="session"]')?.textContent,'review');
+  assert.equal(view.container.querySelector('[data-ref-chip="skill"]'),null);
+  assert.ok(view.container.textContent.includes('/not-a-skill'));
 });

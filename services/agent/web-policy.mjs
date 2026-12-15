@@ -4,9 +4,23 @@ export const inject=['tools'];
 export function apply(ctx,{budget,current,active=()=>current(),onStatus=()=>{},onResult=()=>{},onFailure=()=>{}}) {
   const calls=new Map();
   const finishing=r=>r&&(r.finalizing ||= (r.failedReads??0)>=2 || budget.shouldFinalize(r.id));
-  ctx.on('system-prompt/assemble',async(_assembly,_context,next)=>{
-    const assembly=await next(),r=active();
-    return r&&!r.cancelled&&finishing(r)?{...assembly,tools:[]}:assembly;
+  // Web tools are inherited by the sdk-minimal Agent. A 0.3 tool step
+  // captures declarations before prompt assembly, so apply any final-answer
+  // restriction as soon as a result settles and lift it on the next turn.
+  let restriction;
+  function release(){
+    restriction?.dispose();
+    restriction=undefined;
+  }
+  function update(agent){
+    const r=current(agent);
+    if(restriction?.agent===agent&&restriction.request!==r)release();
+    if(!r||r.cancelled||r.signal?.aborted||restriction||!finishing(r))return;
+    restriction={request:r,agent,dispose:agent.ctx.tools.restrict({deny:['web_search','web_fetch']})};
+  }
+  ctx.on('agent/status',({agent,status})=>{
+    if(status==='running')update(agent);
+    else if(restriction?.agent===agent)release();
   });
   ctx.systemPrompt?.context({name:'opennova:retrieval-state',order:9100,required:true,interpolate:false,text:()=>{
     const r=active();
@@ -25,13 +39,13 @@ export function apply(ctx,{budget,current,active=()=>current(),onStatus=()=>{},o
   ctx.on('tools/execute',async(exec,next)=>{
     const r=current(exec.agent);if(!r || r.cancelled)return {isError:true,content:[{type:'text',text:'Request cancelled.'}]};
     const blocked=()=>({isError:true,content:[{type:'text',text:'Retrieval finished. Use existing results or explain missing evidence; do not retry this request.'}]});
-    if(finishing(r))return blocked();
+    if(finishing(r)){update(exec.agent);return blocked();}
     let key;
     if(exec.name==='web_fetch'&&typeof exec.arguments?.url==='string'){
       try{const url=new URL(exec.arguments.url);url.hash='';key=`fetch:${url.href}`;}catch{/* native validation reports invalid URLs */}
     }else if(exec.name==='web_search'&&Array.isArray(exec.arguments?.queries))key=`search:${JSON.stringify(exec.arguments.queries.map(q=>String(q).trim().toLowerCase()))}`;
     r.seenTools??=new Set();
-    if(key&&r.seenTools.has(key)){r.finalizing=true;return blocked();}
+    if(key&&r.seenTools.has(key)){r.finalizing=true;update(exec.agent);return blocked();}
     if(key)r.seenTools.add(key);
     let lease;
     try {lease=budget.claimTool({requestId:r.id,name:exec.name});}
@@ -48,7 +62,10 @@ export function apply(ctx,{budget,current,active=()=>current(),onStatus=()=>{},o
   });
   ctx.on('tools/result',(exec,result)=>{
     const call=calls.get(exec.token);calls.delete(exec.token);
-    if(call && current(exec.agent)===call.request && !call.request.cancelled)onResult(call.request,call,result);
+    if(call && current(exec.agent)===call.request && !call.request.cancelled){
+      update(exec.agent);
+      onResult(call.request,call,result);
+    }
   });
-  ctx.on('dispose',()=>calls.clear());
+  ctx.on('dispose',()=>{release();calls.clear();});
 }

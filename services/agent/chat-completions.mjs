@@ -90,7 +90,7 @@ function messagesFor(options, provider) {
       if (!msg.toolCallId) throw Error('invalid_tool_result');
       messages.push({role:'tool', tool_call_id:msg.toolCallId, content:textOf(msg.content)});
     } else if (['user','system','developer'].includes(msg.role)) {
-      messages.push({role:msg.role === 'developer' ? 'system' : msg.role, content:(msg.role==='user'&&visionUserContent(msg.content,'chat'))||textOf(msg.content)});
+      messages.push({role:msg.role === 'developer' ? 'system' : msg.role, content:(msg.role==='user'&&visionUserContent(msg.content,'chat'))||textOf(msg.content,msg.role)});
     } else throw Error('unsupported_role');
   }
   return messages;

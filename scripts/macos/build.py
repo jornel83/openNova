@@ -34,8 +34,8 @@ def configure_output(candidate=False):
 
 
 configure_output()
-NODE_VERSION = '24.14.1'
-NODE_SHA256 = '25495ff85bd89e2d8a24d88566d7e2f827c6b0d3d872b2cebf75371f93fcb1fe'
+NODE_VERSION = '24.24.0'
+NODE_SHA256 = 'a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14'
 VAD_SHA256 = '1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3'
 VAD_REV = '1e261b036686cd0017d500ee96acd1c4ba572a9d'
 MACH_MAGIC = {b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'}
@@ -297,6 +297,7 @@ def assemble(candidate=False):
     for pattern in ['engine/harness/apps/*/{kind}/**/*',
                     'engine/harness/packages/*/*/{kind}/**/*',
                     'engine/harness/vendor/*/{kind}/**/*',
+                    'engine/harness/vendor/im/*/{kind}/**/*',
                     'engine/harness/native/system/packages/*/{kind}/**/*',
                     'engine/siwc/packages/local/{kind}/**/*']:
         for kind in ('lib', 'dist', 'prebuilds'):
@@ -359,7 +360,7 @@ def assemble(candidate=False):
          ROOT / 'packaging/macos/Launcher.swift', ROOT / 'packaging/macos/ProductWindows.swift', '-o', executable])
     info = plistlib.loads((ROOT / 'packaging/macos/Info.plist').read_bytes())
     if candidate:
-        info.update(CFBundleIdentifier='local.opennova.workbench-candidate', CFBundleVersion='31', OpenNovaNativeWindows=True,
+        info.update(CFBundleIdentifier='local.opennova.workbench-candidate', CFBundleVersion='32', OpenNovaNativeWindows=True,
                     NSAppTransportSecurity={'NSAllowsLocalNetworking': True})
     (APP / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
     run(['/usr/bin/swift', ROOT / 'packaging/macos/make-icon.swift', RESOURCES / 'OpenNova.icns'])

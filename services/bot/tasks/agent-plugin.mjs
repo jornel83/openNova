@@ -1,4 +1,5 @@
 /** Tools and accounting belong exclusively to one background Harness process. */
+import {installToolScope} from '../tool-scope.mjs';
 import {videoToolDefinitions} from '../skills/video.mjs';
 import {ROOT} from '../../runtime/sources.mjs';
 import {AsyncLocalStorage} from 'node:async_hooks';
@@ -117,9 +118,8 @@ export async function apply(ctx,config){
       const current=local.getStore();if(!current)throw Error('task_step_required');
       return JSON.stringify(await callHost('tool',{name,args,actionId:current.id},current.signal));
     }})));
-  ctx.tools.guard(exec=>(exec.agent?.session?.id??exec.agent?.id)===config.sessionId&&allowed.has(exec.name)?undefined:'Tool unavailable for this task.');
+  await installToolScope(ctx,config.harnessRoot,(agent,name)=>(agent.session?.id??agent.id)===config.sessionId&&allowed.has(name));
   if(config.documentResearch&&!config.managementReview)ctx.on('fs/write-intent',()=>({kind:'createIfAbsent'}),{prepend:true});
-  ctx.on('system-prompt/assemble',async(a,c,next)=>{const result=await next();return {...result,tools:result.tools.filter(t=>allowed.has(t.name))};});
   ctx.on('tools/execute',async(exec,next)=>{
     if(waiting||awaiting)throw Error(awaiting?'task_waiting_for_event':'task_waiting_for_user');
     toolCalls++;if(config.maxSteps>0&&toolCalls>config.maxSteps*8)stopForBudget('task_step_budget_exhausted');

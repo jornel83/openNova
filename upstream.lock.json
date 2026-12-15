@@ -2,25 +2,21 @@
   "schemaVersion": 1,
   "tools": {
     "nodeMajor": 24,
-    "pnpm": "11.28.5"
+    "pnpm": "11.28.5",
+    "nodeMinimum": "24.22.3"
   },
   "components": {
     "harness": {
       "path": "engine/harness",
-      "repository": "https://github.com/deepseek-ai/deepseek-harness.git",
-      "revision": "d743267388641bc76f17c45ce8b4c231aed1d32c",
-      "version": "0.2.1-alpha.2",
+      "repository": "https://github.com/jornel83/deepseek-harness.git",
+      "revision": "5cbf6b8d614020bb10f4c1343b0f26c61a40767f",
+      "version": "0.3.0-rc.2",
       "license": "MIT",
       "localPatches": [
         {
-          "sourceRepository": "https://github.com/jornel83/deepseek-harness.git",
-          "commit": "bf89008192b279f9928aa4578aed183a7547a9d2",
-          "description": "Explicit public HTTP options and charset detection"
-        },
-        {
-          "sourceRepository": "https://github.com/jornel83/deepseek-harness.git",
-          "commit": "cccbe9cb4763f597bfb83129ca03345c3fbead1b",
-          "description": "Retain HTTP errors with invalid HTML charsets"
+          "path": "patches/harness/0001-verified-file-links.patch",
+          "sha256": "fb6f04490f3c12f5e3034d8d0c117a9ac678b4272dd11971c579d1e5499a4477",
+          "description": "Let the Markdown owner restrict file links to verified delivery actions"
         }
       ]
     },
@@ -36,6 +32,11 @@
           "path": "patches/bot/0001-skill-bundles.patch",
           "sha256": "72fbf38623e1f66eb02a340dd12199007da99a7d07e65e83a1ceb782d0fed0f4",
           "description": "Preserve immutable skill resource directories, versions, invocation policy and disabled mounts; already applied to tracked source"
+        },
+        {
+          "path": "patches/bot/0002-harness-03-tool-restrictions.patch",
+          "sha256": "8cc1724cf900c8b34bb5c2705e4765e7afae34faebb7f65009c8359250a5162e",
+          "description": "Use Harness 0.3 per-agent tool restrictions, time projections and package exports"
         }
       ]
     },

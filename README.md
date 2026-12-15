@@ -6,7 +6,7 @@ DeepSeek Harness、DeepSeek-Bot 和 SIWC DevKit 的完整工程源码已通过 *
 
 ## 快速开始
 
-目前支持和验证的开发环境是 **macOS、Node 24、pnpm 11.28.5**。完整离线回归另需 Python 3.11、uv、FFmpeg；原生构建和语音需要 Xcode Command Line Tools。持续语音要求 macOS 15+，Studio 本地 TTS 要求 Apple Silicon。其他系统尚未完成产品验证。
+目前支持和验证的开发环境是 **macOS、Node 24.22.3 以上的 24.x（建议 24.24.0）、pnpm 11.28.5**。完整离线回归另需 Python 3.11、uv、FFmpeg；原生构建和语音需要 Xcode Command Line Tools。持续语音要求 macOS 15+，Studio 本地 TTS 要求 Apple Silicon。其他系统尚未完成产品验证。
 
 在仓库根目录执行：
 

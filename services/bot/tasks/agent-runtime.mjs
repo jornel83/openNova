@@ -1,5 +1,5 @@
 /** Private text-only SDK transport for one durable OpenNova task session.
- * Uses the public Agent create/resume factory; upstream SDK creates fresh sessions.
+ * Owns session admission and always queues task text literally, including slash commands.
  * Profile launch, persistence, tools, and the Agent loop remain Harness-owned.
  */
 import {NOVA_MODEL,NOVA_PROVIDER} from '../../agent/model.mjs';
@@ -25,8 +25,11 @@ export async function apply(ctx,config){
         if(params.provider!==NOVA_PROVIDER||params.model!==NOVA_MODEL||params.cwd!==config.workspace)throw Error('task_runtime_route_mismatch');
         const agentOptions={provider:params.provider,model:params.model};
         await ctx.llm.resolveCallConfig(agentOptions);
-        handle=await ctx.sessionPersistence.stat(config.sessionId)
-          ?await ctx.agents.resume({resumeSessionId:config.sessionId,agentOptions})
+        const saved=await ctx.sessionPersistence.stat(config.sessionId);
+        if(saved&&(saved.header.cwd!==config.workspace||saved.header.origin==='subagent'))throw Error('task_runtime_route_mismatch');
+        handle=saved
+          ?await ctx.agents.resume({resumeSessionId:config.sessionId,agentOptions,
+            setup:async(_ctx,agent)=>agent.model.select(agentOptions)})
           :await ctx.agents.create({sessionId:config.sessionId,meta:{cwd:config.workspace},agentOptions});
         return {serverInfo:{name:'opennova-task-runtime',version:'1'}};
       })();return initialization;
@@ -36,10 +39,12 @@ export async function apply(ctx,config){
     }
     if(closing||!handle)throw Error('task_runtime_not_ready');
     if(params?.sessionId!==config.sessionId)throw Error('task_session_mismatch');
-    if(method==='session/prompt'){
-      if(!Array.isArray(params.contentBlocks)||!params.contentBlocks.length||params.contentBlocks.some(b=>b.type!=='text'||typeof b.text!=='string'))throw Error('task_text_required');
-      const message=createUserMessage({content:params.contentBlocks,source:{kind:'user'}});
-      handle.agent.followup(message);return {messageId:message.id};
+    if(method==='session/query'||method==='session/prompt'){
+      const blocks=params.contentBlocks;
+      if(!Array.isArray(blocks)||blocks.some(b=>b?.type!=='text'||typeof b.text!=='string')||!blocks.some(b=>b.text.trim()))throw Error('task_text_required');
+      const message=createUserMessage({content:blocks.map(({text})=>({type:'text',text})),source:{kind:'user'}});
+      handle.agent.followup(message);
+      return method==='session/query'?{kind:'prompt',messageId:message.id}:{messageId:message.id};
     }
     throw Error('unsupported_task_runtime_method');
   });

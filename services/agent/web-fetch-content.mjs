@@ -28,7 +28,7 @@ function withoutNavigation(text) {
  }).join('\n\n').trim();
 }
 export async function createContentFetcher(root,resolveAddresses) {
- const {HttpFetchProvider}=await import(pathToFileURL(join(root,'packages/web/web-fetch-http/lib/index.js')));
+ const {HttpFetchProvider}=await import('./web-http.mjs');
  const {formatFetchOutput,fetchMetaFromValue}=await import(pathToFileURL(join(root,'packages/web/tool-web/lib/index.js')));
  const transport=new HttpFetchProvider({maxResponseBytes:2000000,maxBodyChars:2000000,timeoutMs:10000,maxRedirects:5,userAgent:'OpenNova/0.1'},resolveAddresses);
  return {id:'opennova-http',available:()=>true,transport,async fetch(request,signal){

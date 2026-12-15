@@ -42,11 +42,18 @@ export function installResearch(ctx,{ops,requests,config={},transport}) {
  const derivations=createDerivations({ops,sources});
  const valid=r=>requests.active===r&&!r.cancelled&&!r.signal.aborted;
  ctx.systemPrompt.context({name:'opennova-research',order:9910,required:true,interpolate:false,text:()=>researchInstructions({enabled:config.httpAvailable??config.available,searchAvailable:config.available,state:requests.active&&active.has(requests.active.id)?budget.snapshot(requests.active.id):undefined})});
- ctx.on('system-prompt/assemble',async(_assembly,_context,next)=>{
-  const result=await next(),r=requests.active;if(!r||!active.has(r.id))return result;
-  const state=budget.snapshot(r.id);return {...result,tools:result.tools.filter(t=>!(state.closed&&RESEARCH_TOOLS.includes(t.name)&&t.name!=='research_derive')&&
-   !(t.name==='web_search'&&(state.searchClosed||state.searchCalls>=limits.searchCalls))&&!(['web_fetch','web_request'].includes(t.name)&&(state.fetchClosed||state.fetchCalls>=limits.fetchCalls)))};
- });
+ // The host consults this before capturing each Agent's tool declarations.
+ // The execution-time budget below remains authoritative for parallel calls.
+ function allows(name){
+  const r=requests.active;
+  if(!RESEARCH_TOOLS.includes(name)||name==='research_derive')return true;
+  if(!r||!active.has(r.id)||!valid(r))return false;
+  const state=budget.snapshot(r.id);
+  if(state.closed)return false;
+  if(name==='web_search')return !state.searchClosed&&state.searchCalls<limits.searchCalls;
+  if(name==='web_fetch'||name==='web_request')return !state.fetchClosed&&state.fetchCalls<limits.fetchCalls;
+  return state.researchExecCalls<limits.execCalls;
+ }
  async function executeResearch(exec,next){
   if(!RESEARCH_TOOLS.includes(exec.name))return next();
   const r=requests.active;
@@ -104,7 +111,7 @@ export function installResearch(ctx,{ops,requests,config={},transport}) {
    sources.use(r.id,rows);const id=args.requestId??rows.at(-1)?.requestId??ops.list('request').find(x=>x.status==='completed'&&derivations.forRequest(x.id).length)?.id;
    return {sources:rows,derivations:id?derivations.forRequest(id):[]};
   }];
- return {refresh:record=>record?.derivations?.length?{...record,derivations:derivations.forRequest(record.id)}:record,sourceTool,tools:[httpTool,executionTool,derivationTool],sources,derivations,
+ return {allows,refresh:record=>record?.derivations?.length?{...record,derivations:derivations.forRequest(record.id)}:record,sourceTool,tools:[httpTool,executionTool,derivationTool],sources,derivations,
   async httpFromScript(body){return executions.http(body,async(args,context)=>{
    const r=requests.active;if(!r||r.id!==context.requestId||!valid(r))throw Error('execution_not_active');
    const result=await executeResearch({name:'web_request',arguments:args,...context},()=>{});

@@ -11,6 +11,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {ROOT} from '../../services/bot/settings.mjs';
 import {loadSettings} from '../../services/agent/settings.mjs';
 import {loadResearchConfig} from '../../services/bot/research/config.mjs';
+import {executeTool} from '../../services/bot/tool-scope.mjs';
 import {freePort} from './research-execution-probe.mjs';
 
 const scenarios={acceptance:[
@@ -31,14 +32,22 @@ async function baseline(report,persist){
  const env={...process.env,...(process.env.OPENNOVA_PROXY?{HTTPS_PROXY:process.env.OPENNOVA_PROXY,HTTP_PROXY:process.env.OPENNOVA_PROXY}:{})};
  const dispose=await installProxyFromEnvironment({get:name=>env[name]?{value:env[name]}:undefined},()=>{});
  const {Context}=await mod('@deepseek-ai/cordis'),ctx=new Context(),fibers=[];
- const mount=async(name,config)=>{const m=await mod(name),f=ctx.plugin(m.default??m,config);fibers.push(f);await f;};
+ const mount=async(plugin,config)=>{const m=typeof plugin==='string'?await mod(plugin):plugin,f=ctx.plugin(m.default??m,config);fibers.push(f);await f;};
  try{
-  await mount('@deepseek-ai/dsh-system-prompt');await mount('@deepseek-ai/dsh-tools');
+  if(!c.httpAvailable||!c.available)throw Error(c.reason??'research_unavailable');
+  const {agentEvents}=await mod('@deepseek-ai/dsh-agent');
+  const {createScope}=await import(pathToFileURL(join(root,'packages/core/scope/lib/index.js')));
+  const agent={id:'research-probe',session:{id:'research-probe',requestContext:()=>undefined},model:{current:()=>({provider:'opennova-chatgpt',model:'probe'})}};
+  for(const name of ['session-data-persisted','session-projection','system-prompt','tools','tool-registry-native','agent','deepseek-auth'])
+   await mount('@deepseek-ai/dsh-'+name);
   await mount('@deepseek-ai/dsh-web',{searchProvider:'deepseek-official',fetchProvider:'http'});
   await mount('@deepseek-ai/dsh-web-search-deepseek',{apiKey:c.childEnv.DEEPSEEK_API_KEY});
-  await mount('@deepseek-ai/dsh-web-fetch-http');await mount('@deepseek-ai/dsh-tool-web',{search:true,fetch:true,searchTimeoutMs:60000});
+  await mount(await import('../../services/agent/web-http.mjs'));
+  await mount('@deepseek-ai/dsh-tool-web',{search:true,fetch:true,searchTimeoutMs:60000});
+  await mount(Object.assign(inner=>{createScope(inner,agent);},{inject:['tools']}));
+  await agentEvents(ctx,agent).serial('agent/created',{source:'startup'});
   for(const [name,args] of [['web_search',{queries:['北京 2026年10月31日 天气 预报']}],['web_fetch',{url:'https://www.nmc.cn/publish/forecast/ABJ/beijing.html'}],['web_fetch',{url:'https://docs.python.org/3/library/asyncio-task.html'}]]){
-   const started=Date.now(),result=await ctx.tools.execute({name,arguments:args,callId:randomUUID(),signal:AbortSignal.timeout(name==='web_search'?60000:30000)});
+   const started=Date.now(),result=await executeTool(ctx.tools,{agent,name,args,callId:randomUUID(),signal:AbortSignal.timeout(name==='web_search'?60000:30000)});
    report.results.push({name,args,isError:result.isError,error:result.error,meta:result.meta,content:result.content,elapsedMs:Date.now()-started});persist();console.log(name+' '+(result.isError?'failed':'returned')+' '+(Date.now()-started)+'ms');
   }
  }finally{for(const f of fibers.reverse())await f.dispose();await dispose();}

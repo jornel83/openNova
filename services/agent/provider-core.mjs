@@ -1,14 +1,14 @@
 /** Text-only first-demo adapter. Unsupported capabilities fail rather than disappear. */
 import {NOVA_MODEL,NOVA_REASONING} from './model.mjs';
 import {modelResponseError} from './model-response-error.mjs';
+import {textOf} from './responses-protocol.mjs';
 export function projectRequest(options, selectedModel=NOVA_MODEL) {
   if (options.model !== NOVA_MODEL) throw new Error('unsupported_model');
   if (options.tools?.length) throw new Error('voice_demo_tools_disabled');
   const input = options.messages.map(message => {
     if (!['system', 'user', 'assistant'].includes(message.role)) throw new Error('unsupported_role');
-    if (message.content.some(block => block.type !== 'text')) throw new Error('unsupported_content');
     return {role: message.role === 'system' ? 'developer' : message.role,
-      content: message.content.map(block => block.text).join('')};
+      content: textOf(message.content,message.role)};
   });
   return {model:selectedModel, ...(selectedModel===NOVA_MODEL ? {reasoning:NOVA_REASONING} : {}), input, ...(options.system ? {instructions: options.system} : {})};
 }

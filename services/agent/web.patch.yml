@@ -30,12 +30,14 @@
         searchProvider: !!js process.env.OPENNOVA_WEB_PROVIDER || 'exa'
         fetchProvider: opennova-http
     - id: web-search-exa
-      name: '@deepseek-ai/dsh-web-search-exa'
+      name: './web-exa.mjs'
+      disabled: !!js process.env.OPENNOVA_WEB_PROVIDER === 'deepseek-official'
       config:
         numResults: 5
         highlightsPerResult: 1
     - id: web-search-deepseek
       name: '@deepseek-ai/dsh-web-search-deepseek'
+      disabled: !!js process.env.OPENNOVA_WEB_PROVIDER !== 'deepseek-official'
       config:
         model: deepseek-flash
         maxTokens: 2048

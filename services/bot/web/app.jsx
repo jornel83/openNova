@@ -1,6 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
-import {Button} from '@deepseek-ai/dsh-client-ui-primitives';
+import {Button,MarkdownDelegateProvider} from '@deepseek-ai/dsh-client-ui-primitives';
 import {USER_MESSAGE_CSS} from '@opennova/ds-bot/user-message.js';
 import {SHELL_CSS,CONVERSATION_CSS} from '@opennova/ds-bot/styles.js';
 import {installLocale} from '@opennova/ds-bot/i18n.js';
@@ -411,4 +411,9 @@ function App(){
   </main>;
 }
 
-createRoot(document.getElementById('root')).render(<App/>);
+// A verified delivery can supply a narrower per-file action in a nested provider.
+createRoot(document.getElementById('root')).render(
+  <MarkdownDelegateProvider resolveFileAction={() => undefined}>
+    <App />
+  </MarkdownDelegateProvider>
+);

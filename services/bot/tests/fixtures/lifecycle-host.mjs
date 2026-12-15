@@ -13,12 +13,13 @@ import {runtimePatch} from '../../configuration.mjs';
 
 export const alive=pid=>{try{process.kill(pid,0);return true;}catch(error){if(error.code==='ESRCH')return false;throw error;}};
 async function freePort(){const server=createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port;}
-export async function lifecycleHost(t,{provider='task-provider.mjs',foregroundProvider='lifecycle-provider.mjs',videoTransportModule,nativeFileReaderModule,hostEnv={},canonicalHome=false}={}){
+export async function lifecycleHost(t,{provider='task-provider.mjs',foregroundProvider='lifecycle-provider.mjs',videoTransportModule,nativeFileReaderModule,research,hostEnv={},canonicalHome=false}={}){
   const sources=requireBuiltHarness(),temporary=mkdtempSync(join(tmpdir(),'nova-team-lifecycle-')),home=canonicalHome?realpathSync(temporary):temporary,port=await freePort();let webPort=await freePort();while(webPort===port)webPort=await freePort();
   const b={...botSettings({OPENNOVA_BOT_HOME:home,OPENNOVA_BOT_PORT:String(port),OPENNOVA_BOT_WEB_PORT:String(webPort)}),workspace:join(home,'workspace')};
   mkdirSync(b.workspace);writeFileSync(join(b.workspace,'sample.txt'),'original\n');writeFileSync(b.tokenPath,'offline-fixture-token');
-  const patch=runtimePatch({bot:b,agent:{harnessRoot:sources.harnessRoot},webAssets:join(ROOT,'output/bot/web'),desktop:true}),insert=patch.find(row=>row.insert).insert;
+  const patch=runtimePatch({bot:b,agent:{harnessRoot:sources.harnessRoot},webAssets:join(ROOT,'output/bot/web'),desktop:true,research}),insert=patch.flatMap(row=>row.insert??[]);
   if(foregroundProvider)insert.find(plugin=>plugin.id==='opennova-chatgpt').name=join(ROOT,'services/bot/tests/fixtures',foregroundProvider);
+  insert.find(plugin=>plugin.id==='opennova-bot').name=join(import.meta.dirname,'offline-bot.mjs');
   insert.find(plugin=>plugin.id==='opennova-bot').config.agentProviderModule=join(ROOT,'services/bot/tests/fixtures',provider);
   if(videoTransportModule)insert.find(plugin=>plugin.id==='opennova-bot').config.videoTransportModule=join(ROOT,'services/bot/tests/fixtures',videoTransportModule);
   if(nativeFileReaderModule)insert.find(plugin=>plugin.id==='opennova-bot').config.nativeFileReaderModule=join(ROOT,'services/bot/tests/fixtures',nativeFileReaderModule);

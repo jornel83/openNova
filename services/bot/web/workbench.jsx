@@ -1,3 +1,4 @@
+import { MarkdownDelegateProvider } from '@deepseek-ai/dsh-client-ui-primitives';
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { projectScenes } from '../projects/scenes.mjs';
@@ -599,4 +600,9 @@ function Workbench() {
   );
 }
 
-createRoot(document.getElementById('root')).render(<Workbench />);
+// A verified delivery can supply a narrower per-file action in a nested provider.
+createRoot(document.getElementById('root')).render(
+  <MarkdownDelegateProvider resolveFileAction={() => undefined}>
+    <Workbench />
+  </MarkdownDelegateProvider>
+);

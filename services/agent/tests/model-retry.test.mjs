@@ -12,15 +12,17 @@ import {completedReply} from '../result.mjs';
 import {errorEvent} from '../errors.mjs';
 import {createModelProviderStore} from '../../bot/model-providers.mjs';
 const require=createRequire(join(loadSettings().harnessRoot,'packages/bundle/base/package.json'));
+const {defineContentToolFixture}=createRequire(join(loadSettings().harnessRoot,'packages/core/agent-loop/package.json'))('@deepseek-ai/dsh-tool-testkit');
 const {Context}=require('@deepseek-ai/cordis'),llm=require('@deepseek-ai/dsh-llm');
 const text=value=>({output:[{type:'message',role:'assistant',status:'completed',content:[{type:'output_text',text:value}]}]});
 const failure=(status=503)=>Object.assign(Error('private provider body'),{code:'api_error',status,requestId:'req_retry_last'});
 async function harness(t,entries,{onPreview=()=>{},modelProviderHome}={}){
  const ctx=new Context(),calls=[],previews=[];
  t.after(()=>ctx.fiber.dispose());
- for(const pkg of ['llm','session','session-projection','system-prompt','tools','agent'])await ctx.plugin(require('@deepseek-ai/dsh-'+pkg).default);
+ for(const pkg of ['llm','session-store','session-data-persisted','session-projection','system-prompt','tools','agent'])await ctx.plugin(require('@deepseek-ai/dsh-'+pkg).default);
+ await ctx.plugin(require('@deepseek-ai/dsh-tool-registry-native'));
  await ctx.plugin(require('@deepseek-ai/dsh-llm-retry'));
- await ctx.plugin(require('@deepseek-ai/dsh-agent-loop').default,{agents:[]});
+ await ctx.plugin(require('@deepseek-ai/dsh-agent-loop').default,{});
  const client={async streamItems(request){calls.push(request);const entry=entries.shift();if(entry instanceof Error)throw entry;if(!entry)throw Error('fixture exhausted');return typeof entry==='function'?entry(request):entry;}};
  ctx.llm.registerAdapter(['opennova-chatgpt'],createSubscriptionAdapter(llm,client,{enableTools:true,allowedTools:['lookup'],modelProviderHome},undefined,frame=>{previews.push(frame);onPreview(frame);}));
  const agent=await ctx.agentLoop.create('retry-'+crypto.randomUUID(),{provider:'opennova-chatgpt',model:'gpt-6.2-sol'});
@@ -60,7 +62,7 @@ test('a truncated SSE tool call and then an empty response retry the current ste
     baseUrl:'http://127.0.0.1:'+server.address().port,active:true});
   const h=await harness(t,[],{modelProviderHome:home});
   let executions=0;
-  h.ctx.tools.register(require('@deepseek-ai/dsh-tools').defineContentToolFixture({name:'lookup',description:'查询',parameters:{},
+  h.ctx.tools.register(defineContentToolFixture({name:'lookup',description:'查询',parameters:{},
     async execute(){executions++;return [{type:'text',text:'existing evidence'}];}}));
   const events=await h.run();
   assert.equal(completedReply({events,finalResponse:'资料已核对'}),'资料已核对');
@@ -102,7 +104,7 @@ for (const [code, fail] of [
     const tool={output:[{type:'function_call',call_id:'lookup-once',name:'lookup',namespace:'opennova',arguments:'{}'}]};
     const h=await harness(t,[tool,fail(),text('资料已核对')]);
     let executions=0;
-    h.ctx.tools.register(require('@deepseek-ai/dsh-tools').defineContentToolFixture({
+    h.ctx.tools.register(defineContentToolFixture({
       name:'lookup',description:'天气查询',parameters:{},
       async execute(){
         executions++;
@@ -149,7 +151,7 @@ for (const [code, fail] of [
 test('503 after provisional text abandons its attempt, retains prior tool evidence and never repeats the tool',async t=>{
  const tool={output:[{type:'function_call',call_id:'lookup-once',name:'lookup',namespace:'opennova',arguments:'{}'}]};
  const h=await harness(t,[tool,streamEntry('旧的部分回答。',{fail:true}),streamEntry('新的完整回答。')]);let executions=0;
- h.ctx.tools.register(require('@deepseek-ai/dsh-tools').defineContentToolFixture({name:'lookup',description:'查询',parameters:{},async execute(){executions++;return [{type:'text',text:'evidence retained'}];}}));
+ h.ctx.tools.register(defineContentToolFixture({name:'lookup',description:'查询',parameters:{},async execute(){executions++;return [{type:'text',text:'evidence retained'}];}}));
  const events=await h.run();assert.equal(executions,1);assert.equal(h.calls.length,3);
  assert.equal(completedReply({events,finalResponse:'新的完整回答。'}),'新的完整回答。');
  const textFrames=h.previews.filter(p=>p.type==='text');assert.deepEqual(textFrames.map(p=>p.text),['旧的部分回答。','新的完整回答。']);
@@ -164,7 +166,7 @@ test('client cancellation after abandoned speech prevents native retry and prese
  h=await harness(t,[tool,streamEntry('已经播出的部分。',{fail:true}),streamEntry('must not run')],{onPreview:frame=>{
   if(frame.type==='abandoned')h.agent.cancel({kind:'user'});
  }});
- h.ctx.tools.register(require('@deepseek-ai/dsh-tools').defineContentToolFixture({name:'lookup',description:'查询',parameters:{},async execute(){executions++;return [{type:'text',text:'evidence'}];}}));
+ h.ctx.tools.register(defineContentToolFixture({name:'lookup',description:'查询',parameters:{},async execute(){executions++;return [{type:'text',text:'evidence'}];}}));
  const events=await h.run();assert.equal(executions,1);assert.equal(h.calls.length,2);
  assert.throws(()=>completedReply({events}));
 });

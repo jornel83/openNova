@@ -127,7 +127,7 @@ export function stageNode({source,target}){
   if(!existsSync(join(harness,'apps/cli/package.json')))throw Error('harness_cli_manifest_missing');
   // Plugin discovery is dynamic. Keep every production workspace's declared graph;
   // developer-only workspace roots and Electron's alternate app are not seeds.
-  const seeds=[...globSync('{apps/cli,apps/web,packages/*/*,vendor/*,native/system/packages/*}/package.json',{cwd:harness})]
+  const seeds=[...globSync('{apps/cli,apps/web,packages/*/*,vendor/*,vendor/im/*,native/system/packages/*}/package.json',{cwd:harness})]
     .filter(path=>!path.startsWith('packages/test-support/')&&path!=='packages/typert/generator/package.json');
   for(const path of seeds)enqueue(join(harness,dirname(path)));
   for(let i=0;i<queue.length;i++){

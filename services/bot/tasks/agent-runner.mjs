@@ -38,12 +38,13 @@ try{
     networkTools:spec.policyVersion>=2?taskResearchTools(research):[],hostTools:spec.bridge?.scoped?spec.bridge.hostTools:[],research:publicResearchConfig({...research,mode:'native'})};
   const allowedTools=allowedTaskTools(config);
   const patch=[
-    ...['skill-filesystem','llm-deepseek','persistent-bash','persistent-pwsh','tool-working-directory','hmr','sdk-jsonrpc-server'].map(id=>({id,disabled:true})),
-    {id:'tool-skill',disabled:!spec.skills?.length},
+    ...['llm-deepseek','persistent-bash','persistent-pwsh','sdk-jsonrpc-server'].map(id=>({id,disabled:true})),
+    // sdk-minimal ships tool-fs; configure its existing instance from this Run's permissions.
+    {id:'tool-fs',config:{read:allowedTools.includes('read'),write:allowedTools.includes('write'),
+      edit:allowedTools.includes('edit'),readImage:false,applyPatch:false}},
     {id:'system-prompt',config:{includeHarnessIdentity:false,includeRuntimeContext:true,personaPrefix:(spec.managementReview?.kind==='skill-extraction'?DRAFT_INSTRUCTIONS:spec.managementReview?MANAGEMENT_INSTRUCTIONS:spec.documentResearch?taskDocumentInstructions:AGENT_INSTRUCTIONS)+'\n执行权限：'+(spec.managementReview?'只读验收证据':spec.documentResearch?(spec.mode==='analysis'?'只读固定输入':'读取固定输入，按任务授权交付成果'):hasFullFilesystemAccess(spec)?'Full Access（当前系统用户可访问的本机目录）':spec.mode==='analysis'?'只读（任务目录内）':'历史工作目录权限')}},
     {insert:[
       ...(spec.skills?.length?[{id:'opennova-skill-registry',name:'@deepseek-ai/dsh-skill'},{id:'opennova-skill-tool',name:'@deepseek-ai/dsh-tool-skill'},{id:'opennova-task-skills',name:join(ROOT,'services/bot/skills/runtime.mjs'),config:{skills:spec.skills}}]:[]),
-      {id:'opennova-task-fs',name:'@deepseek-ai/dsh-tool-fs'},
       {id:'opennova-task-search',name:'@deepseek-ai/dsh-tool-fs-search',config:{sampleOverCapGlobResults:false}},
       ...(!spec.managementReview&&spec.policyVersion>=2?[...taskResearchPlugins({harnessRoot:settings.harnessRoot,research}),{id:'opennova-task-research',name:join(ROOT,'services/bot/tasks/task-research.mjs'),config}]:[]),
       {id:'opennova-task-provider',name:spec.providerModule||join(ROOT,'services/agent/provider.mjs'),config:{harnessRoot:settings.harnessRoot,modelProviderHome:spec.modelProviderHome,pinModelProvider:true,modelProviderRef:spec.modelProviderRef,enableTools:true,replyMode:'settled',allowedTools,modelBudget:{contextWindow:64000,defaultMaxTokens:4096}}},
@@ -104,7 +105,13 @@ try{
       '\n宿主更新了本版制作授权。按下列最新范围、镜号和输出目录执行；此前的镜头意见只用于仍获授权的操作。\n'+JSON.stringify(latestScope):'';
     const runPrompt=prompt+'\n用户补充要求：\n'+messages.map(m=>'['+m.id+'] '+m.text).join('\n')+scopePrompt;
     phase='model';result=await harness.run(runPrompt,{sessionId:spec.sessionId,onNotification:n=>{
-      if(n.method==='session.event'&&n.params.event.type==='user/message'&&n.params.event.data.content?.some(b=>b.type==='text'&&b.text===runPrompt))for(const m of messages)acknowledge(m.id,{status:'delivered',runId:spec.runId,at:Date.now()});
+      if(n.method!=='session.event'||n.params.sessionId!==spec.sessionId)return;
+      const {type,data}=n.params.event;
+      // Runtime context reminders are also user/message events. Only receipt of
+      // this task's actual prompt acknowledges the pending supplements.
+      if(type==='user/message'&&data.source?.kind==='user'&&data.content?.some(b=>b.type==='text'&&b.text===runPrompt)){
+        for(const m of messages)acknowledge(m.id,{status:'delivered',runId:spec.runId,at:Date.now()});
+      }
     }});
     completedReply(result);
     if(spec.summaryRecovery)break;

@@ -33,8 +33,8 @@ test('cancelling before dispatch prevents any provider invocation',async t=>{
 });
 test('exhausted tools are removed while unrelated tools remain',async t=>{
  const f=fixture(t),r=f.begin('r');await f.run(r,'one',async()=>({meta:{sources:[{url:'https://example.com'}]}}));
- const assembled=await f.hooks['system-prompt/assemble']({}, {},async()=>({tools:['web_search','web_fetch','write','bash'].map(name=>({name}))}));
- assert.deepEqual(assembled.tools.map(t=>t.name),['web_fetch','write','bash']);
+ const available=['web_search','web_fetch','write','bash'].filter(f.runtime.allows);
+ assert.deepEqual(available,['web_fetch','write','bash']);
 });
 
 for(const statusCode of [401,402,429])test(`search ${statusCode} closes provider for this request without disabling fetch or engineering`,async t=>{
@@ -43,8 +43,8 @@ for(const statusCode of [401,402,429])test(`search ${statusCode} closes provider
  const first=await f.run(r,'one',fail);
  assert.equal(first.error.info.code,statusCode===429?'rate_limited':'auth');
  const second=await f.run(r,'different query',fail);assert.equal(second.isError,true);assert.equal(dispatched,1);
- const assembled=await f.hooks['system-prompt/assemble']({}, {},async()=>({tools:['web_search','web_fetch','research_sources','write','bash'].map(name=>({name}))}));
- assert.deepEqual(assembled.tools.map(t=>t.name),['web_fetch','research_sources','write','bash']);
+ const available=['web_search','web_fetch','research_sources','write','bash'].filter(f.runtime.allows);
+ assert.deepEqual(available,['web_fetch','research_sources','write','bash']);
  const fetch=await f.hooks['tools/execute']({name:'web_fetch',arguments:{url:'https://example.com'},callId:'fetch',signal:r.signal},async()=>({meta:{url:'https://example.com',statusCode:200},value:{body:{kind:'text',content:'public article'}}}));
  assert.notEqual(fetch.isError,true);assert.equal(r.signal.aborted,false);
  f.runtime.finish('r');const next=f.begin('next');

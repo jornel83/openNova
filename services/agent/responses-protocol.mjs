@@ -5,9 +5,10 @@ import {modelResponseError} from './model-response-error.mjs';
 import {createResponsePreview} from './response-preview.mjs';
 const FORMAT='opennova-responses-v1';
 const DEFAULT_TOOLS=['web_search','web_fetch'];
-export const textOf=content => {
+export const textOf=(content,role) => {
   if (!Array.isArray(content) || content.some(b=>b.type!=='text')) throw Error('unsupported_content');
-  return content.map(b=>b.text).join('');
+  // Harness logs separate system sections and replacement notices without separators.
+  return content.map(b=>b.text).join(role==='system'?'\n\n':'');
 };
 export function toolCallBlock(item, allowed) {
   if (!item.call_id || typeof item.call_id!=='string' || !allowed.has(item.name) ||
@@ -46,7 +47,7 @@ export function projectToolRequest(options, allowedTools=DEFAULT_TOOLS, selected
         }
       }
     } else if (['system','developer','user'].includes(m.role)) {
-      input.push({role:m.role==='system'?'developer':m.role,content:(m.role==='user'&&visionUserContent(m.content,'responses'))||textOf(m.content)});
+      input.push({role:m.role==='system'?'developer':m.role,content:(m.role==='user'&&visionUserContent(m.content,'responses'))||textOf(m.content,m.role)});
     } else throw Error('unsupported_role');
   }
   return {model:selectedModel,...(selectedModel===NOVA_MODEL?{reasoning:NOVA_REASONING}:{}),input,...(options.system?{instructions:options.system}:{}),

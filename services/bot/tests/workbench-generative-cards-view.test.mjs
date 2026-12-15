@@ -37,7 +37,7 @@ const bundle = await build({
   jsx: 'automatic',
   alias: {
     '@opennova/ds-bot': join(root, 'engine/bot/ds-bot/src/client'),
-    '@deepseek-ai/dsh-client-ui-primitives': require.resolve('@deepseek-ai/dsh-client-ui-primitives'),
+    '@deepseek-ai/dsh-client-ui-primitives': join(root,'services/bot/web/harness-ui.jsx'),
   },
   loader: { '.css': 'empty', '.module.css': 'empty', '.wasm': 'binary' },
   plugins: [

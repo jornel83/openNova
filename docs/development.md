@@ -59,12 +59,12 @@ SIWC 原始代码和 OpenNova 对其所做的修改采用其 **Noncommercial Lic
 
 ## 同步上游
 
-导入来源和精确 SHA 见 `upstream.lock.json`。Harness 基线为 `d743267388641bc76f17c45ce8b4c231aed1d32c`，Bot 基线为 `20ebc9213cbbde7249d71786765f86be00dc6663`，SIWC 基线为 `0a36fefeb913055c8c7a1a29b63d82b96b2e841a`。Harness 另外保留了两项既有 HTTP/字符集修复，其原始提交写在 lock 清单和对应的 `Preserved-Harness-Commit` 提交说明中。
+导入来源和精确 SHA 见 `upstream.lock.json`。Harness 基线为 `5cbf6b8d614020bb10f4c1343b0f26c61a40767f`，Bot 基线为 `20ebc9213cbbde7249d71786765f86be00dc6663`，SIWC 基线为 `0a36fefeb913055c8c7a1a29b63d82b96b2e841a`。当前 Harness 快照的版本字段为 `0.3.0-rc.2`。旧补丁 `bf89008192` 和 `cccbe9cb47` 的公网限制、编码和错误处理由 `services/agent/web-http*.mjs` 继续维护。已应用的 Markdown 和 Bot 补丁与校验值见清单。
 
 先保证工作区干净，在维护分支同步。以下 `<reviewed-upstream-ref>` 必须替换成已审阅的上游 tag 或提交；不要将这些命令作为日常启动步骤：
 
 ```sh
-git subtree pull --prefix=engine/harness https://github.com/deepseek-ai/deepseek-harness.git <reviewed-upstream-ref> --squash
+git subtree pull --prefix=engine/harness https://github.com/jornel83/deepseek-harness.git <reviewed-upstream-ref> --squash
 git subtree pull --prefix=engine/bot https://github.com/Fei2411/DeepSeek-Bot.git <reviewed-upstream-ref> --squash
 git subtree pull --prefix=engine/siwc https://github.com/openai/sign-in-with-chatgpt-devkit.git <reviewed-upstream-ref> --squash
 ```
@@ -75,9 +75,23 @@ git subtree pull --prefix=engine/siwc https://github.com/openai/sign-in-with-cha
 
 同步后运行安装、构建、产品回归、Bot 回归和受影响 Harness 包测试。涉及模型协议再运行上游 SIWC 测试；涉及音频再做真人测试。最后验证全新源码导出，更新许可与第三方声明后发布。仅升级 manifest 中的版本而未更新源文件会被检测为不匹配。
 
+## Harness 0.3 迁移验证
+
+开发环境使用 Node 24.22.3 以上的 24.x，CI 和内部 macOS 包固定为 24.24.0。启动器优先使用 `OPENNOVA_NODE`，随后检查 PATH 和 Homebrew。主机、SDK 任务、语音共用同一份引擎。工具可见范围按 Agent 和当前请求计算，执行时再次检查。Web 配置显式关闭 `ui-cua` 和 `cua-runtime`。本阶段不申请桌面操作权限。
+
+在已构建的新版工程中运行以下命令。参数是另一个已完成构建的升级前 OpenNova 工程根目录。工具使用独立的临时目录、本机临时端口和模拟模型，在退出时清理自己的测试数据。
+
+```sh
+node scripts/verify-harness-migration.mjs /absolute/path/to/previous/openNova
+```
+
+脚本用旧版创建聊天和暂停的 Agent 任务，停写并验证备份。新版在原路径续跑、重启并核对回执数量。最后保留新版测试状态，恢复原快照，并用旧版确认历史和任务未改变。日常数据的回退另按[团队恢复规程](research/opennova-team-recovery.md)操作，不让旧程序直接写入新版数据。
+
+用 `git archive` 导出的源码验证无 Git 构建。macOS 打包依赖 Git 文件清单，须在干净的 Git 工作区运行。候选包用 `scripts/macos/build.py --candidate`，完成后用 `scripts/macos/smoke.py` 在隔离目录验证冷启动。避免将已有候选目录当作空测试目录。
+
 ## 本次验证边界
 
-已在 macOS/Apple Silicon、Node 24.14.1 环境进行整合；仓库内 Harness/Bot 的完整构建和本地模拟模型测试覆盖加载、数据持久化与取消。CI 配置用于后续重复验证，其远端运行结果以实际 CI 为准。Linux/Windows 产品入口、真实云端调用和目标设备麦克风效果不在本次自动验证范围内。
+已在 macOS/Apple Silicon、Node 24.24.0 环境进行整合；仓库内 Harness/Bot 的完整构建和本地模拟模型测试覆盖加载、数据持久化与取消。CI 配置用于后续重复验证，其远端运行结果以实际 CI 为准。Linux/Windows 产品入口、真实云端调用和目标设备麦克风效果不在本次自动验证范围内。
 
 本次整合的具体命令范围、计数和源码导出结果见[整合验证记录](research/opennova-engine-subtree-verification.md)。
 
