@@ -1,5 +1,5 @@
 /** Lazy, disposable connection to Harness's signed macOS application. No global input. */
-import {existsSync,realpathSync} from 'node:fs';
+import {existsSync,readFileSync,realpathSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {createRequire} from 'node:module';
 import {pathToFileURL} from 'node:url';
@@ -45,6 +45,17 @@ export async function imageFromWindow(harnessRoot,response,windowId){
   return {data,mediaType:'image/jpeg'};
 }
 
+// The upstream launcher installs nested helpers in Application Support. The
+// system grant is for that running app, whose executable must match our build.
+export function permissionBundle({launchApplication,helper},helperPath){
+  const bundle=launchApplication?.path;
+  if(typeof bundle!=='string'||!bundle.endsWith('/DSH Computer Use.app')||
+      helper?.path!==join(bundle,'Contents/MacOS/dsh-cua-native')||
+      realpathSync(helper.path)!==helper.path||
+      !readFileSync(helper.path).equals(readFileSync(helperPath)))throw Error('invalid_computer_helper');
+  return bundle;
+}
+
 export function createComputerNative(ctx,harnessRoot){
   const layout=nativeLayout(harnessRoot);
   const available=process.platform==='darwin'&&existsSync(join(layout.directory,'current.json'));
@@ -68,6 +79,12 @@ export function createComputerNative(ctx,harnessRoot){
         if(method==='screenshot')return imageFromWindow(harnessRoot,result,params.windowId);
         return result;
       },
+      async reveal(){
+        const status=await client.request('permissionStatus',{},signal);
+        const bundle=permissionBundle(status,helperPath);
+        await execute('/usr/bin/open',['-R',bundle],{timeout:8000,signal});
+        return '已在访达中选中 DSH Computer Use。可按 ⌥⌘C 复制路径，再在权限列表点「＋」，按 ⇧⌘G 粘贴路径。';
+      },
       async permissions(){
         const {permissions}=await client.request('getCapabilities',{},signal);
         const permission=!permissions.accessibility?'accessibility':!permissions.screenRecording?'screenRecording':null;
@@ -89,13 +106,5 @@ export function createComputerNative(ctx,harnessRoot){
     await execute('/usr/bin/open',[layout.practice],{timeout:8000,signal});
     return '练习窗口已打开。你可以请我读取窗口，填写一句短文本，再点击本地预览。';
   }
-  async function reveal(signal){
-    // Reveal the exact bundle we will run, even when a different build is installed.
-    const {helperPath}=await resolveNativeTransport(harnessRoot);
-    const bundle=resolve(helperPath,'../../..');
-    if(!bundle.endsWith('/DSH Computer Use.app')||realpathSync(bundle)!==bundle)throw Error('invalid_computer_helper');
-    await execute('/usr/bin/open',['-R',bundle],{timeout:8000,signal});
-    return '已在访达中选中 DSH Computer Use。可按 ⌥⌘C 复制路径，再在权限列表点「＋」，按 ⇧⌘G 粘贴路径。';
-  }
-  return {available,connect,isPractice,practice,reveal};
+  return {available,connect,isPractice,practice};
 }

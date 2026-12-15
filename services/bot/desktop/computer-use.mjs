@@ -247,12 +247,12 @@ export function createComputerUse({native,requests,project,session,models,now=Da
     setup=op;
     try{
       const signal=op.controller.signal;
-      if(action==='practice'||action==='reveal'){const message=await native[action](signal);signal.throwIfAborted();notice=message;}
+      if(action==='practice'){const message=await native.practice(signal);signal.throwIfAborted();notice=message;}
       else{
         op.client=native.connect(signal);
         const client=await op.client;
         signal.throwIfAborted();
-        const {permission,message}=await client.permissions();
+        const {permission,message}=action==='reveal'?{message:await client.reveal()}:await client.permissions();
         signal.throwIfAborted();
         notice=message;
         if(permission){guide=op;setup=null;void followGuide(op,client,permission);}

@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {setImmediate as tick} from 'node:timers/promises';
 import {createComputerUse} from '../desktop/computer-use.mjs';
-import {nativeLayout} from '../desktop/computer-native.mjs';
+import {nativeLayout,permissionBundle} from '../desktop/computer-native.mjs';
 
 function fixture(t,opts={}){
   let time=1000,serial=0;
@@ -24,6 +27,7 @@ function fixture(t,opts={}){
   const client={
     close:async()=>{calls.push('closed');},
     permissions:async()=>({permission:'accessibility',message:'授权引导已打开'}),
+    reveal:async()=>{calls.push('reveal');return '已定位';},
     async request(name,params,signal){
       signal.throwIfAborted();calls.push(name);
       if(opts.before)await opts.before(name,signal);
@@ -245,6 +249,34 @@ test('bundled and developer lookup use separate, fixed application locations',()
   assert.equal(pkg.practice,'/Applications/OpenNova.app/Contents/Helpers/OpenNova Practice.app');
   assert.match(pkg.directory,/cua-macos\/native\/bin\/darwin-/);
   assert.match(nativeLayout('/nova/engine/harness',false).practice,/^\/nova\/output\/macos\/computer-use\//);
+});
+
+test('Finder targets the verified running helper, including a standalone copy outside the package',t=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'opennova-permission-')));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const source=join(root,'embedded');
+  const path=join(root,'Application Support/DeepSeek Harness/Computer Use/generation/DSH Computer Use.app');
+  const binary=join(path,'Contents/MacOS/dsh-cua-native');
+  mkdirSync(join(path,'Contents/MacOS'),{recursive:true});
+  writeFileSync(source,'fixture');
+  writeFileSync(binary,'fixture');
+  const status={launchApplication:{path},helper:{path:binary}};
+  assert.equal(permissionBundle(status,source),path);
+  assert.throws(()=>permissionBundle({...status,helper:{path:source}},source),/invalid_computer_helper/);
+  writeFileSync(binary,'other');
+  assert.throws(()=>permissionBundle(status,source),/invalid_computer_helper/);
+});
+
+test('locating a helper cannot close the guide, read the desktop or take a path from the caller',async t=>{
+  const f=fixture(t);
+  await assert.rejects(f.control('reveal'),/computer_disabled/);
+  await f.control('enable');
+  await f.control('permissions');
+  const result=await f.control('reveal',{path:'/arbitrary'});
+  assert.equal(result.notice,'已定位');
+  assert.deepEqual(f.calls,['connect','connect','reveal','closed']);
+  await f.control('disable');
+  assert.deepEqual(f.calls,['connect','connect','reveal','closed','closed']);
 });
 
 test('OS permission guide outlives its HTTP call and closes on disable without reading any window',async t=>{
