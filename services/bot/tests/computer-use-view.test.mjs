@@ -47,10 +47,10 @@ function fixture(t, initial = base) {
   t.mock.method(globalThis, 'clearInterval', item => timers.delete(item));
   const f = {
     calls, state:initial,
-    api:{async call(name, body) {
+    api:{async call(name, body, retry) {
       assert.equal(name,'computer-use');
       calls.push(body);
-      return f.reply ? f.reply(body) : f.state;
+      return f.reply ? f.reply(body, retry) : f.state;
     }},
     async mount() {
       let view;
@@ -100,13 +100,18 @@ test('computer controls stay off until enabled, gate practice and permissions, a
   assert.equal(window.localStorage.length+window.sessionStorage.length,0);
 });
 
-test('an answer binds the exact request and question and dismisses both windows without sharing the decision', async t => {
+function mockChannels() {
   const channels = new Set(), notices = [];
   window.BroadcastChannel = class {
     constructor(){ channels.add(this); }
     postMessage(value) { notices.push(value); for (const other of channels) if (other !== this) other.onmessage({data:value}); }
     close(){ channels.delete(this); }
   };
+  return notices;
+}
+
+test('an answer binds the exact request and question and dismisses both windows without sharing the decision', async t => {
+  const notices = mockChannels();
   const f = fixture(t,pending);
   const first = await f.mount(), second = await f.mount();
   const panels = first.getAllByRole('dialog');
@@ -330,4 +335,177 @@ test('incomplete or inconsistent app actions can be declined or stopped but neve
   assert.deepEqual(f.calls.filter(call => call.action === 'answer'), [{
     action:'answer', runId:'run-1', questionId:'bad-' + (invalid.length - 1), decision:'deny',
   }]);
+});
+
+const reviewing = {...base, instanceId:'host-1', review:{action:'fill', id:'check-1'}, revision:5};
+const clearReview = '已人工核对，清除提醒';
+const panels = view => view.getAllByRole('dialog').map(node => within(node));
+
+test('both windows keep an unresolved result visible until an explicit acknowledgement, without enabling or retrying', async t => {
+  const notices = mockChannels();
+  const f = fixture(t, reviewing), view = await f.mount();
+  await f.mount();
+  for (const dialog of panels(view)) {
+    assert.ok(dialog.getByText('上次填入的内容待核对'));
+    assert.ok(dialog.getByText(/文本框的实际内容/));
+    assert.ok(dialog.getByRole('switch').disabled);
+  }
+  await click(button(panels(view)[0], '收起电脑操作'));
+  await f.poll();
+  assert.equal(view.getAllByRole('button', {name:'电脑操作 · 待核对'}).length, 2);
+  assert.equal(panels(view).length, 1);
+  assert.ok(f.calls.every(call => call.action === 'status'));
+  const allow = button(panels(view)[0], clearReview);
+  await act(async () => {fireEvent.click(allow, {detail:2});});
+  assert.ok(f.calls.every(call => call.action === 'status'));
+  f.state = {...reviewing, review:null, revision:6};
+  await click(allow);
+  assert.deepEqual(f.calls.filter(c => c.action !== 'status'), [{action:'acknowledge', id:'check-1'}]);
+  assert.deepEqual(notices, ['refresh']);
+  assert.equal(view.queryByRole('dialog'), null);
+  assert.equal(view.getAllByRole('button', {name:'电脑操作'}).length, 2);
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test('a lost acknowledgement is never replayed, and reconnecting binds a fresh review ID', async t => {
+  const f = fixture(t, reviewing), view = await f.mount();
+  const attempts = [];
+  f.reply = (body, retry) => {
+    if (body.action !== 'status') attempts.push({body, retry});
+    throw Object.assign(Error('offline'), {code:'network'});
+  };
+  await click(button(view, clearReview));
+  assert.ok(button(view, clearReview).disabled);
+  assert.ok(button(view, '电脑操作 · 待核对'));
+  assert.ok(view.getByRole('switch').disabled);
+  f.state = {...reviewing, revision:6, review:{action:'click', id:'check-2'}};
+  f.reply = null;
+  await click(button(view, '重新连接'));
+  assert.ok(view.getByText('上次点击的结果待核对'));
+  assert.deepEqual(attempts, [{body:{action:'acknowledge', id:'check-1'}, retry:false}]);
+  await f.hidden(true);
+  assert.ok(button(view, clearReview).disabled);
+  await f.hidden(false);
+  assert.ok(!button(view, clearReview).disabled);
+  f.state = {...reviewing, revision:7, review:null};
+  await click(button(view, clearReview));
+  assert.deepEqual(f.calls.filter(c => c.action !== 'status'), [
+    {action:'acknowledge', id:'check-1'}, {action:'acknowledge', id:'check-2'},
+  ]);
+  assert.equal(view.getByRole('switch').getAttribute('aria-checked'), 'false');
+});
+
+test('a service restart supersedes a pending decision even when the old response has a higher revision', async t => {
+  const previous = {...ordinary(fillTarget), revision:42, instanceId:'old'};
+  const f = fixture(t, previous), view = await f.mount();
+  const first = Promise.withResolvers();
+  f.reply = body => body.action === 'answer' ? first.promise : f.state;
+  await click(button(view, '允许覆盖'));
+  f.state = {...reviewing, revision:1, instanceId:'new'};
+  await f.poll();
+  assert.ok(!button(view, clearReview).disabled);
+  await act(async () => {first.resolve({...previous, revision:43});});
+  assert.equal(view.queryByText('允许覆盖'), null);
+  assert.ok(view.getByText('上次填入的内容待核对'));
+  assert.deepEqual(f.calls.filter(c => c.action === 'answer'), [
+    {action:'answer', runId:'run-1', questionId:'q-1', decision:'allow'},
+  ]);
+});
+
+test('a cross-window revoke blocks the stale prompt immediately and ignores late results from either window', async t => {
+  const notices = mockChannels();
+  const f = fixture(t, {...ordinary(fillTarget), instanceId:'host', revision:5});
+  const view = await f.mount();
+  await f.mount();
+  const [one, two] = panels(view);
+  for (const panel of [one, two]) {
+    assert.equal(panel.getByLabelText('将填入的完整文本').textContent, fillTarget.text);
+    for (const value of [appPath, fillTarget.label, fillTarget.title, fillTarget.windowId, 'test-provider', 'test-vision'])
+      assert.ok(panel.getByText(value));
+  }
+  const next = Promise.withResolvers();
+  f.state = {...base, revision:7, instanceId:'host', enabled:true};
+  f.reply = body => body.action === 'status' ? next.promise : f.state;
+  await click(button(two, '撤销授权'));
+  assert.equal(panels(view).length, 1);
+  assert.ok(button(one, '允许覆盖').disabled);
+  assert.ok(!button(one, '停止电脑操作').disabled);
+  await act(async () => {next.resolve(f.state);});
+  assert.equal(view.queryByRole('dialog'), null);
+  f.reply = null;
+  f.state = {...ordinary(fillTarget), instanceId:'host', revision:6};
+  await f.poll();
+  assert.equal(view.queryByRole('dialog'), null);
+  assert.deepEqual(notices, ['refresh']);
+  assert.deepEqual(f.calls.filter(c => c.action !== 'status'), [{action:'revoke'}]);
+});
+
+test('stop from the second window wins over a late approval, and a new prompt must have a fresh decision', async t => {
+  mockChannels();
+  const f = fixture(t, {...ordinary(clickTarget), instanceId:'host', revision:5});
+  const view = await f.mount();
+  await f.mount();
+  const [one, two] = panels(view), deferred = Promise.withResolvers();
+  f.reply = body => body.action === 'answer' ? deferred.promise : f.state;
+  await click(button(one, '允许点击'));
+  f.state = {...base, enabled:true, revision:7, instanceId:'host'};
+  await click(button(two, '停止电脑操作'));
+  assert.equal(view.queryByRole('dialog'), null);
+  await act(async () => {deferred.resolve({...ordinary(clickTarget), instanceId:'host', revision:6});});
+  assert.equal(view.queryByRole('dialog'), null);
+  f.state = {...ordinary(clickTarget, {questionId:'q-2'}), instanceId:'host', revision:8};
+  f.reply = null;
+  await f.poll();
+  assert.equal(panels(view).length, 2);
+  assert.deepEqual(f.calls.filter(c => c.action !== 'status'), [
+    {action:'answer', runId:'run-1', questionId:'q-1', decision:'allow'}, {action:'stop'},
+  ]);
+});
+
+test('practice shows exact control details and blocks changed or missing details until a new question', async t => {
+  const path = '/Applications/OpenNova Practice.app/Contents/MacOS/OpenNova Practice';
+  const practice = (target, questionId='first') => ({...pending, instanceId:'host', app:request.app,
+    question:{...request, summary:'执行单步练习\n' + path, questionId, target}});
+  const f = fixture(t, practice(fillTarget)), view = await f.mount();
+  assert.equal(view.getByLabelText('将填入的完整文本').textContent, fillTarget.text);
+  assert.ok(!button(view, '允许这一步').disabled);
+  f.state = practice({...fillTarget, text:'意外变更'});
+  await f.poll();
+  assert.ok(button(view, '允许这一步').disabled);
+  assert.ok(view.getByText(/操作详情已变化/));
+  assert.ok(!button(view, '拒绝').disabled);
+  f.state = practice(undefined, 'second');
+  await f.poll();
+  assert.ok(button(view, '允许这一步').disabled);
+  f.state = practice({...fillTarget, text:'字'.repeat(65)}, 'over');
+  await f.poll();
+  assert.ok(button(view, '允许这一步').disabled);
+  f.state = practice(clickTarget, 'third');
+  await f.poll();
+  assert.ok(view.getByText('预览草稿'));
+  await click(button(view, '允许这一步'));
+  assert.deepEqual(f.calls.at(-1), {action:'answer',runId:'run-1',questionId:'third',decision:'allow'});
+});
+
+test('reconnection only fetches status after an uncertain approval and does not repeat the decision', async t => {
+  const f = fixture(t, {...ordinary(clickTarget), instanceId:'host', revision:8});
+  const view = await f.mount();
+  const attempts = [];
+  f.reply = (body, retry) => {
+    if (body.action !== 'status') attempts.push({body, retry});
+    throw Object.assign(Error('offline'), {code:'network'});
+  };
+  await click(button(view, '允许点击'));
+  assert.ok(button(view, '允许点击').disabled);
+  assert.ok(!button(within(view.getByRole('dialog')), '停止电脑操作').disabled);
+  f.state = {...reviewing, instanceId:'host', revision:9, review:{action:'click', id:'from-stop'}};
+  f.reply = null;
+  await f.poll();
+  assert.equal(view.queryByText('允许点击'), null);
+  assert.ok(view.getByText('上次点击的结果待核对'));
+  assert.ok(view.getByRole('switch').disabled);
+  assert.deepEqual(attempts, [{
+    body:{action:'answer', runId:'run-1', questionId:'q-1', decision:'allow'}, retry:false,
+  }]);
+  assert.ok(f.calls.slice(2).every(c => c.action === 'status'));
 });

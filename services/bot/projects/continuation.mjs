@@ -1,7 +1,7 @@
 export const PROJECT_CONTINUATION_TEXT='请按上一轮的原始要求和授权范围继续。沿用已有工具结果，从尚未完成的步骤接着做。对于结果不确定的操作，先核对执行记录。';
 
 export function canContinueProjectRequest(record, projectId) {
-  if (!projectId || !record?.id || record.projectId !== projectId ||
+  if (!projectId || !record?.id || record.computerOnly === true || record.projectId !== projectId ||
       record.binding?.focus !== 'work' || record.status !== 'failed' ||
       (record.diagnostic?.stage && record.diagnostic.stage !== 'conversation')) return false;
   const code = record.diagnostic?.code ?? record.error;

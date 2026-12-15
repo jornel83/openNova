@@ -98,9 +98,8 @@ async function webSession(webUrl) {
   };
 }
 
-async function computerRuntime(t) {
+async function computerRuntime(t, hostEnv = {}) {
   const model = await localModel(t);
-  const hostEnv = {};
   const host = await lifecycleHost(t, {foregroundProvider:null, canonicalHome:true, hostEnv});
   const patchPath = join(host.home, 'fixture.patch.json');
   const patch = JSON.parse(readFileSync(patchPath));
@@ -130,7 +129,9 @@ async function computerRuntime(t) {
     assert.equal(projectId, project.id);
     const text = id.startsWith('ordinary-') ? '请读取 Example 的短句窗口，拟一句简短的话填入练习短句，再点击本地预览。'
       : '请读取 Example 窗口，并查看这个窗口的图像。';
-    await web('ask', {id, text, expectedProject:{projectId, revision}});
+    const body = {id, text, expectedProject:{projectId, revision}};
+    await web('ask', body);
+    return body;
   };
   const settled = async id => {
     const value = await host.api('/result', {id});
@@ -144,8 +145,73 @@ async function computerRuntime(t) {
   });
   const done = id => host.until(() => settled(id));
   const available = () => model.requests.at(-1).tools?.some(t => t.function.name === 'computer_use') ?? false;
-  return {model, host, web, command, answer, ask, question, done, available, tree, jpeg, calls, project};
+  return {model, host, web, webUrl, command, answer, ask, question, done, available, tree, jpeg, calls, project};
 }
+
+test('two authenticated windows share exactly one approval and a crash cannot replay the applied click',
+  {timeout:90000}, async t => {
+    const {host, webUrl, web, command, ask, question, calls, model} =
+      await computerRuntime(t, {OPENNOVA_TEST_PAUSE_AFTER_WRITE:'invoke'});
+    const second = await webSession(webUrl);
+    const initial = await command('enable');
+    const id = 'ordinary-crash';
+    const original = await ask(id);
+    let lastApproval;
+    for (const step of ['read','fill','click']) {
+      const prompt = await question(id);
+      const other = await second('computer-use', {action:'status'});
+      assert.deepEqual(other.question, prompt.question);
+      assert.equal(other.runId, prompt.runId);
+      assert.equal(prompt.question.target?.action ?? prompt.question.kind, step);
+      lastApproval = {action:'answer', runId:prompt.runId, questionId:prompt.question.questionId, decision:'allow'};
+      const [first, peer] = step === 'fill' ? [second, web] : [web, second];
+      await first('computer-use', lastApproval);
+      assert.equal((await peer('computer-use', lastApproval, 400)).error, 'computer_expired');
+    }
+    await host.until(() => calls().includes('applied-invoke'));
+    const writes = () => calls().filter(m => ['setValue','invoke','applied-invoke'].includes(m));
+    assert.deepEqual(writes(), ['setValue','invoke','applied-invoke']);
+    await host.stop('SIGKILL');
+    const before = model.requests.length;
+    const {webUrl:restarted} = await host.start();
+    const fresh = await webSession(restarted);
+    const status = await fresh('computer-use', {action:'status'});
+    assert.notEqual(status.instanceId, initial.instanceId);
+    assert.equal(status.enabled, false);
+    assert.equal(status.question, null);
+    assert.equal(status.review.action, 'click');
+    assert.deepEqual(Object.keys(status.review).sort(), ['action','id']);
+    assert.ok(!JSON.stringify(status).includes(model.phrase));
+    assert.equal((await fresh('computer-use', {action:'enable'}, 400)).error, 'computer_unavailable');
+    await fresh('computer-use', lastApproval, 400);
+    assert.equal((await host.api('/result', {id})).status, 'interrupted');
+    await fresh('ask', original);
+    const ack = {action:'acknowledge', id:status.review.id};
+    assert.equal((await fresh('computer-use', ack)).enabled, false);
+    assert.equal((await fresh('computer-use', ack, 400)).error, 'computer_expired');
+    await fresh('computer-use', {action:'enable'});
+    await fresh('ask', original);
+    assert.equal((await host.api('/result', {id})).status, 'interrupted');
+    await host.stop();
+    const again = await webSession((await host.start()).webUrl);
+    const clean = await again('computer-use', {action:'status'});
+    assert.equal(clean.enabled, false);
+    assert.equal(clean.review, null);
+    assert.deepEqual(writes(), ['setValue','invoke','applied-invoke']);
+    assert.equal(model.requests.length, before);
+    model.begin('disabled');
+    const {state:{projectId,revision}} = await host.api('/projects');
+    await again('ask', {id:'fresh-after-crash', text:'请用文字答复。', expectedProject:{projectId,revision}});
+    const outcome = await host.until(async () => {
+      const request = await host.api('/result', {id:'fresh-after-crash'});
+      return ['completed','failed'].includes(request.status) && request;
+    });
+    assert.equal(outcome.status, 'completed', outcome.error);
+    const subsequent = model.requests.at(-1);
+    assert.ok(!subsequent.tools?.some(t => t.function.name === 'computer_use'));
+    assert.ok(!JSON.stringify(subsequent.messages).includes(model.phrase));
+    assert.deepEqual(writes(), ['setValue','invoke','applied-invoke']);
+  });
 
 test('web Computer Use gates native reads, stops a pending run and transmits one approved image only for its turn',
   {timeout:90000}, async t => {

@@ -174,10 +174,12 @@ export async function apply(ctx,config) {
     openDocuments=createTracker({port:config.port});
     resources.add(()=>openDocuments.close());
   }
-  requests=new Requests(ops,run,{context,events,replyStream,admit:entry=>{
+  requests=new Requests(ops,run,{context,events,replyStream,admit:(entry,interactiveWeb)=>{
     const admitted=projects.admit(entry);
     assertRecastChatAllowed(tasks,projects,admitted.entryProject);
-    return {...admitted,foregroundProvider:modelProviders.active().id};
+    const computerOnly=interactiveWeb&&!isFixedRecast(projects,admitted.entryProject)&&
+      computerUse.admit(entry.source,admitted);
+    return {...admitted,foregroundProvider:modelProviders.active().id,...(computerOnly?{computerOnly:true}:{})};
   },openDocuments,
     networkRecovery:{target:()=>{
       const provider=modelProviders.active();
@@ -271,6 +273,7 @@ export async function apply(ctx,config) {
   });
   const scopedMemory=new ProjectMemory({ops,projects,getRequest:()=>requests.active});
   const computerUse=createComputerUse({
+    db:ops.db,
     native:config.desktop&&config.webAssets?createComputerNative(ctx,config.harnessRoot):{available:false},
     requests,project:()=>projectStore.state(),session:()=>rt.chatOf(bot.id),models:modelProviders,
   });
@@ -450,6 +453,7 @@ export async function apply(ctx,config) {
       if(active.cancelled)return;
       const sessionId=rt.chatOf(bot.id);
       active.sessionId=sessionId;
+      active.computerPreparing=false;
       if(!isFixedRecast(projects,active.binding))computerUse.arm(active,record);
       const recent=recentChatTurns(ops.db,record);
       if(antigravity){

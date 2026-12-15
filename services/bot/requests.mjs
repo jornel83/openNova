@@ -1,6 +1,6 @@
 /** Serial foreground admission; client lifetimes do not own the running work. */
 import {diagnosticHint,errorEvent} from '../agent/errors.mjs';
-import {NetworkWaitQueue} from './projects/network-wait.mjs';
+import {NetworkWaitQueue,interruptComputerRequest} from './projects/network-wait.mjs';
 export class Requests {
   constructor(ops,run,{context,events,replyStream,admit,openDocuments,networkRecovery}={}) {
     this.admit=admit;this.openDocuments=openDocuments;
@@ -9,6 +9,11 @@ export class Requests {
     if(networkRecovery)this.network=new NetworkWaitQueue({...networkRecovery,ops,available:()=>!this.closed&&!this.active&&!this.mutation,
       resume:(record,desktopPin)=>this.start(record,true,desktopPin)});
     for(let r of ops.list('request')){
+      // A saved restriction is never permission to replay a desktop action.
+      if(r.computerOnly===true){
+        if(['queued','running','waiting_network'].includes(r.status))interruptComputerRequest(ops,r.id);
+        continue;
+      }
       if(r.status==='running'&&r.networkResumePhase==='claiming'&&r.networkWait&&this.network)
         r=ops.finish(r.id,{status:'waiting_network',networkResumePhase:undefined});
       else if(['queued','running'].includes(r.status))ops.finish(r.id,{status:'interrupted',error:'host_restarted_check_state_before_retry'});
@@ -19,16 +24,22 @@ export class Requests {
     let prior;try{prior=this.ops.request(id);}catch(e){if(e.message!=='unknown_id')throw e;}
     if(this.closed)throw Error('host_stopping');
     if((this.active||this.mutation)&&!prior)throw Error('bot_busy');
-    const admitted=prior?{}:this.admit?.({id,text,source,...entry})??{};
+    const input={...entry,id,text,source};
+    delete input.computerOnly;delete input.computerPreparing;delete input.interactiveWeb;
+    const {computerOnly,...admitted}=prior?{}:this.admit?.(input,interactiveWeb===true)??{};
+    if(interactiveWeb===true&&source==='web'&&computerOnly===true)admitted.computerOnly=true;
     const r=this.ops.submit(id,text,source,prior?.context??admitted.context??this.context?.capture(),admitted);
     if(r.duplicate)return r;
     this.start(r,false,undefined,interactiveWeb);
     return r;
   }
   start(r,networkResume,desktopPin,interactiveWeb=false) {
+    if(r.computerOnly===true&&(networkResume||interactiveWeb!==true||r.source!=='web'||r.status!=='queued'))
+      throw Error('computer_interrupted');
     const {id,input,source}=r,controller=new AbortController();
     const current={id,inputText:input,events:[],cancelled:false,controller,signal:controller.signal,
-      interactiveWeb:interactiveWeb&&!networkResume,networkResume,sliceStartedAt:this.network?.now()??Date.now()};
+      interactiveWeb:interactiveWeb===true&&!networkResume,...(r.computerOnly===true?{computerOnly:true,computerPreparing:true}:{}),
+      networkResume,sliceStartedAt:this.network?.now()??Date.now()};
     if(this.network){try{current.networkTarget=this.network.target();}catch{}}
     if(networkResume){
       current.checkpoint=r.networkWait;

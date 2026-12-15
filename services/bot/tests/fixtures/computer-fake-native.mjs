@@ -50,6 +50,12 @@ export function createComputerNative() {
                   params.elementId !== (fill ? '3' : '5') || params.guardId !== 'guard-test-'+params.elementId) throw Error('unexpected_target');
               if (fill) value = params.value;
               else preview = value;
+              if (process.env.OPENNOVA_TEST_PAUSE_AFTER_WRITE === method) {
+                trace('applied-' + method);
+                // Simulate the process dying after a mutation but before the host has its receipt.
+                await new Promise((_, reject) => requestSignal.addEventListener('abort',
+                  () => reject(requestSignal.reason), {once:true}));
+              }
               return {dispatched:true};
             }
             case 'screenshot':

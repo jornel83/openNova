@@ -66,7 +66,7 @@ function practiceElement(state,fill){
   const id=fill?'practice.input':'practice.preview';
   const elements=state.elements?.filter(e=>e.identifier===id)??[];
   const node=elements[0];
-  if(elements.length!==1||!clean(node.elementId)||node.enabled!==true||
+  if(elements.length!==1||!clean(node.elementId)||!clean(node.guardId)||node.enabled!==true||
       (fill?node.role!=='AXTextField'||node.valueWritable!==true:node.role!=='AXButton'||!node.actions?.includes('AXPress')))
     blocked('computer_practice_invalid');
   return node;
@@ -75,8 +75,10 @@ function publish(run,state,window,{dispatched=false,candidates,wait}={}){
   const observation=randomUUID();
   const regular=!run.practice&&!run.titlesOnly&&!!state.snapshotId;
   const {grants,targets}=issueTargets(regular?(candidates??ordinaryTargets(run.app,window,state)):[]);
-  const canInput=run.practice?(!run.titlesOnly&&Boolean(state.snapshotId)):grants.size>0;
-  run.observation={observation,window,canInput,grants};
+  const practiceControls=run.practice&&!run.titlesOnly&&state.snapshotId&&state.truncated===false&&!state.hasUnreadableElements
+    ?{elements:state.elements?.filter(e=>['practice.input','practice.preview'].includes(e.identifier))}:null;
+  const canInput=run.practice?!!practiceControls:grants.size>0;
+  run.observation={observation,window,canInput,grants,practiceControls};
   return {source:'opennova.computer-use',app:run.app.name,windowId:window.windowId,observation,dispatched,canInput,targets,
     canCapture:run.vision,windows:state.windows.filter(visible).slice(0,12).map(w=>({windowId:w.windowId,title:String(w.title).slice(0,140)})),
     tree:state.tree.slice(0,12000),truncated:Boolean(state.truncated||state.tree.length>12000),...(wait?{wait}:{})};
@@ -161,7 +163,9 @@ function inputTarget(run,previous,args){
   if(run.practice){
     if(args.action==='click'||args.targetId!==undefined)blocked('computer_invalid_target');
     if(args.action==='fill'&&[...args.text].length>64)blocked('computer_invalid_text');
-    return null;
+    const fill=args.action==='fill',node=practiceElement(previous.practiceControls,fill);
+    return {action:fill?'fill':'click',role:node.role,label:fill?'练习短句':'本地预览',
+      previousLength:[...(node.value??'')].length,node};
   }
   const target=previous.grants.get(args.targetId);
   if(!target||target.action!==args.action)blocked('computer_invalid_target');
@@ -169,9 +173,6 @@ function inputTarget(run,previous,args){
 }
 async function approveInput(approve,selected,window,args){
   const fill=args.action==='fill';
-  if(!selected){
-    return approve('input',fill?'仅在练习文本框中填写「'+args.text+'」':'仅点击练习窗口的“本地预览”按钮。');
-  }
   const {label,role,action,previousLength}=selected;
   const target={action,windowId:window.windowId,title:window.title,label,role,...(fill?{text:args.text,previousLength}:{})};
   await approve('input',fill?'仅替换下方文本框的全部内容。':'仅按下一次下方控件。',target);
@@ -219,33 +220,38 @@ export async function performComputerAction({run,args,call,approve,isPractice,sa
     await approveInput(approve,selected,window,args);
   }
   await capabilities(call,capture);
-  if(selected)await resolveApp(call,selector,app);
+  await resolveApp(call,selector,app);
   const fresh=chooseWindow(await windows(),windowId);
   if(geometry(fresh)!==geometry(window))blocked('computer_window_changed');
   if(capture){
     const image=await call('screenshot',{appHandle,windowId});
     if(geometry(chooseWindow(await windows(),windowId))!==geometry(window))blocked('computer_window_changed');
     const observation=randomUUID();
-    run.observation={observation,window:fresh,canInput:run.practice&&previous.canInput};
+    run.observation={observation,window:fresh,canInput:run.practice&&previous.canInput,practiceControls:previous.practiceControls};
     return {source:'opennova.computer-use',app:app.name,windowId,observation,imageRef:saveImage(image),message:'本次窗口截图仅供观察。'};
   }
   const state=await observe(call,app,fresh);
-  const node=selected?ordinaryTargets(app,fresh,state).find(t=>t.key===selected.key):practiceElement(state,fill);
+  const node=run.practice?practiceElement(state,fill):ordinaryTargets(app,fresh,state).find(t=>t.key===selected.key);
   if(!node)blocked('computer_target_changed');
-  const target={appHandle,windowId,snapshotId:state.snapshotId,elementId:node.elementId,...(selected?{guardId:node.guardId}:{})};
+  if(run.practice&&(state.truncated!==false||state.hasUnreadableElements||node.guardId!==selected.node.guardId||
+      node.elementId!==selected.node.elementId||node.value!==selected.node.value))blocked('computer_target_changed');
+  const target={appHandle,windowId,snapshotId:state.snapshotId,elementId:node.elementId,guardId:node.guardId};
   // Use only the revalidated native reference. No fallback to a coordinate, paste, or keystroke.
   try{
     const result=await call(fill?'setValue':'invoke',fill?{...target,value:args.text}:target);
     if(result.dispatched!==true)blocked('computer_input_uncertain');
     const after=await observe(call,app,fresh);
+    if(after.truncated!==false||after.hasUnreadableElements||!Array.isArray(after.elements))
+      blocked('computer_input_uncertain');
     if(fill){
-      const changed=selected?after.elements?.find(e=>e.guardId===node.guardId&&e.elementId===node.elementId):practiceElement(after,true);
+      const changed=after.elements?.find(e=>e.guardId===node.guardId&&e.elementId===node.elementId);
       if(changed?.value!==args.text)blocked('computer_input_uncertain');
     }
     const next=publish(run,after,fresh,{dispatched:true});
-    if(selected)next.message=fill?'已重读控件，内容与确认文本一致。':'已向控件发出点击并重读窗口。请根据新状态判断结果，勿重复点击。';
+    next.message=fill?'已重读控件，内容与确认文本一致。':'已向控件发出点击并重读窗口。请根据新状态判断结果，勿重复点击。';
     return next;
   }catch(error){
+    if(error.message==='computer_review_unavailable')throw error;
     if(error.code==='STALE_SNAPSHOT')blocked('computer_target_changed');
     blocked('computer_input_uncertain');
   }

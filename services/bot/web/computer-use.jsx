@@ -9,7 +9,7 @@ const prompts = {
     impact:'读取到的窗口内容会发送给下方模型。授权仅限此应用和本次请求。'},
   screenshot: {title:'截取窗口', allow:'允许这次截图',
     impact:'请先隐藏窗口里的敏感信息。截图将发送给下方模型。'},
-  practice: {title:'练习输入', allow:'允许这一步',
+  practice: {title:'练习操作', allow:'允许这一步',
     impact:'只允许在练习应用内执行这一步。下一步输入或点击需要重新确认。'},
   fill: {title:'填入文本', allow:'允许填入',
     impact:'应用可能自动保存或同步新内容。请勿填入密码、验证码或其他敏感信息。'},
@@ -101,21 +101,23 @@ function Approval({status, pending, send, ready}) {
   const pathStart = summary.lastIndexOf('\n/');
   const path = pathStart < 0 ? '' : summary.slice(pathStart + 1);
   const description = pathStart < 0 ? summary : summary.slice(0, pathStart);
-  const target = q.kind === 'input' && q.app !== practice && validTarget(q.target) ? q.target : null;
+  const target = q.kind === 'input' && validTarget(q.target) ? q.target : null;
   let step = 'blocked';
   if (q.target === undefined) {
     if (q.kind === 'read' || q.kind === 'screenshot') step = q.kind;
-    if (q.kind === 'input' && q.app === practice) step = 'practice';
+    // Older hosts only describe the practice action in the summary.
+    if (!status.instanceId && q.kind === 'input' && q.app === practice) step = 'practice';
   } else if (target && singleLine(path) && /\.app\/Contents\/MacOS\/[^/]+$/.test(path) &&
       !path.split('/').some(part => part === '..' || part === '.') &&
       singleLine(status.provider)) {
-    step = target.action;
+    if (q.app !== practice) step = target.action;
+    else if (target.role === 'AXButton' || (target.role === 'AXTextField' && [...target.text].length <= 64)) step = 'practice';
   }
   const prompt = prompts[step];
   const remaining = Math.ceil((q.expiresAt - now) / 1000);
   const valid = ready && singleLine(runId) && singleLine(q.questionId) && !pending &&
     Number.isFinite(q.expiresAt) && remaining > 0;
-  const eligible = status.enabled === true && status.eligible === true && status.available === true &&
+  const eligible = !status.review && !status.questionChanged && status.enabled === true && status.eligible === true && status.available === true &&
     status.active && singleLine(q.app) && (!status.app || status.app === q.app) &&
     !!description.trim() && singleLine(status.model) &&
     step !== 'blocked' && (step !== 'screenshot' || (status.vision === true && singleLine(status.provider)));
@@ -134,7 +136,8 @@ function Approval({status, pending, send, ready}) {
     </section>
     <p className="cu-explain" id="cu-impact">{prompt.impact}</p>
     <Model status={status}/>
-    {ready && !eligible && step !== 'blocked' && <p className="cu-warning">当前条件不允许这项操作。</p>}
+    {status.questionChanged ? <p className="cu-warning" role="alert">本次确认的操作详情已变化。请拒绝后重新发起请求。</p> :
+      ready && !eligible && step !== 'blocked' && <p className="cu-warning">当前条件不允许这项操作。</p>}
     <div className="cu-decisions">
       <button type="button" disabled={!valid} onClick={() => answer('deny')}>拒绝</button>
       <button type="button" className="cu-primary" aria-describedby={target ? 'cu-target cu-impact' : 'cu-impact'}
@@ -151,17 +154,34 @@ function Approval({status, pending, send, ready}) {
   </>;
 }
 
+function Review({status, ready, pending, send}) {
+  const {id, action} = status.review;
+  const known = action === 'fill' || action === 'click';
+  const disabled = !ready || !!pending || !known || !singleLine(id) || status.active || status.enabled || !!status.question;
+  return <section className="cu-review" aria-label="待核对的电脑操作">
+    <div role="alert">
+      <strong>{action === 'fill' ? '上次填入的内容待核对' : action === 'click' ? '上次点击的结果待核对' : '上次操作的结果待核对'}</strong>
+      <p>操作可能已经生效。请先到原应用检查{action === 'fill' ? '文本框的实际内容' : '操作结果'}，避免重复操作。</p>
+      <p>清除提醒不会撤销或重做操作。电脑操作会保持关闭。</p>
+    </div>
+    <button type="button" disabled={disabled}
+      onClick={event => { if (event.detail < 2) void send('acknowledge', {id}); }}>
+      {pending === 'acknowledge' ? '正在清除提醒…' : '已人工核对，清除提醒'}
+    </button>
+  </section>;
+}
+
 function Controls({status:s, ready, pending, send}) {
-  const locked = !ready || !!pending;
+  const locked = !ready || !!pending || !!s.review;
   return <>
     <div className="cu-row cu-enable">
       <div><strong>{s.enabled ? '电脑操作已开启' : '开启电脑操作'}</strong>
         <p>仅本次启动有效，重启后自动关闭。</p></div>
       <button type="button" aria-label="电脑操作" role="switch" aria-checked={s.enabled}
-        disabled={!ready || (s.enabled ? pending === 'disable' : !!pending || !s.available || !s.eligible)}
+        disabled={!ready || (s.enabled ? pending === 'disable' : locked || !s.available || !s.eligible)}
         onClick={() => send(s.enabled ? 'disable' : 'enable')}><span/></button>
     </div>
-    {s.reason && <p className="cu-warning">{s.reason}</p>}
+    {!s.review && s.reason && <p className="cu-warning">{s.reason}</p>}
     <Model status={s}/>
     <div className="cu-explain">
       <p>开启后，工作项目的新对话仅提供电脑操作工具。关闭后，下一轮恢复常规工具。</p>
@@ -195,6 +215,7 @@ function Panel({api, state, stop, close}) {
   const dialog = useRef(null);
   const {status:s, connection, error, refresh} = state;
   const ready = connection === 'ready';
+  const title = s?.review ? '核对上次操作' : s?.question ? '确认电脑操作' : '电脑操作';
   useLayoutEffect(() => {
     const node = dialog.current;
     node.showModal();
@@ -209,8 +230,8 @@ function Panel({api, state, stop, close}) {
       onClick={e => { if (e.target === e.currentTarget && !s?.question) close(); }}>
       <div className="cu-sheet">
         <div className="cu-heading">
-          <span className="cu-emblem" data-ask={!!s?.question}><Icon name={s?.question ? 'shield' : 'computer'} width={19} height={19}/></span>
-          <h2 tabIndex={-1} id="cu-title">{s?.question ? '确认电脑操作' : '电脑操作'}</h2>
+          <span className="cu-emblem" data-ask={!!(s?.question || s?.review)}><Icon name={s?.question || s?.review ? 'shield' : 'computer'} width={19} height={19}/></span>
+          <h2 tabIndex={-1} id="cu-title">{title}</h2>
           {stop}
           <button className="cu-close" type="button" aria-label="收起电脑操作" onClick={close}><Icon name="close"/></button>
         </div>
@@ -220,10 +241,11 @@ function Panel({api, state, stop, close}) {
             <button type="button" onClick={refresh}>重新连接</button></div>}
           {connection === 'loading' && <p role="status">正在核对电脑操作状态…</p>}
           {error && <p className="cu-warning" role="alert">{error}</p>}
-          {ready && !s?.question && s?.notice && <p className="cu-notice" role="status">{s.notice}</p>}
+          {s?.review && <Review {...state} ready={ready}/>}
+          {ready && !s?.question && !s?.review && s?.notice && <p className="cu-notice" role="status">{s.notice}</p>}
           {s?.question ? <Approval {...state} ready={ready}/> : s && <Controls {...state} ready={ready}/>}
-          {ready && !state.pending && s?.enabled && s.runId && s.previewId &&
-            <Preview key={JSON.stringify([s.runId,s.previewId])} api={api} runId={s.runId} previewId={s.previewId}/>}
+          {ready && !s?.review && !state.pending && s?.enabled && s.runId && s.previewId &&
+            <Preview key={JSON.stringify([s.instanceId,s.runId,s.previewId])} api={api} runId={s.runId} previewId={s.previewId}/>}
         </div>
       </div>
     </dialog>, document.body);
@@ -237,19 +259,20 @@ export function ComputerUse({api}) {
   const lost = connection === 'lost';
   const running = !!(s?.active || s?.question);
   useEffect(() => { if (state.error) setSettings(true); }, [state.error]);
-  const questionKey = s?.question ? JSON.stringify([s.runId, s.question.questionId]) : '';
-  // A question opens both windows. An answer in either one closes both requests.
-  const open = settings || !!(questionKey && questionKey !== dismissed);
+  const noticeKey = s?.review ? JSON.stringify(['review', s.instanceId, s.review.id]) :
+    s?.question ? JSON.stringify(['question', s.instanceId, s.runId, s.question.questionId]) : '';
+  // Dismissal is local. Only a fresh server status can clear a review or approval.
+  const open = settings || !!(noticeKey && noticeKey !== dismissed);
   function show() {
     setDismissed('');
-    if (!questionKey) setSettings(true);
+    if (!noticeKey) setSettings(true);
   }
   function close() {
-    setDismissed(questionKey);
+    setDismissed(noticeKey);
     setSettings(false);
   }
-  const tone = lost ? 'lost' : s?.question ? 'ask' : s?.active ? 'active' : s?.enabled ? 'enabled' : 'off';
-  const label = {lost:'连接中断', ask:'待确认', active:'操作中', enabled:'电脑操作', off:'电脑操作'}[tone];
+  const tone = s?.review ? 'review' : lost ? 'lost' : s?.question ? 'ask' : s?.active ? 'active' : s?.enabled ? 'enabled' : 'off';
+  const label = {review:'待核对', lost:'连接中断', ask:'待确认', active:'操作中', enabled:'电脑操作', off:'电脑操作'}[tone];
   const title = tone === 'off' ? '电脑操作' : tone === 'enabled' ? '电脑操作 · 已开启' : '电脑操作 · '+label;
   const stop = (running || lost || (s?.enabled && !!pending)) && <button type="button" className="cu-stop" aria-label="停止电脑操作"
     disabled={pending === 'stop'} onClick={() => { if (lost) setSettings(true); void send('stop'); }}><Icon name="stop" width={13} height={13}/>停止</button>;
@@ -259,6 +282,6 @@ export function ComputerUse({api}) {
       <Icon name="computer" width={15} height={15}/><span>{label}</span>
     </button>
     {stop}
-    {open && <Panel key={questionKey} api={api} state={state} stop={stop} close={close}/>}
+    {open && <Panel key={noticeKey} api={api} state={state} stop={stop} close={close}/>}
   </div>;
 }

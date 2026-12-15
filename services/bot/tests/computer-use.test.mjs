@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import {setImmediate as tick} from 'node:timers/promises';
 import {createComputerUse} from '../desktop/computer-use.mjs';
 import {nativeLayout,permissionBundle} from '../desktop/computer-native.mjs';
 
 function fixture(t,opts={}){
+  const db=new DatabaseSync(opts.database??':memory:');
+  t.after(()=>db.close());
   let time=1000,serial=0;
   const calls=[],mutations=[];
   const selected={id:opts.model??'chatgpt',model:'fixture-model'}, endpoint={endpointKey:'fixture-endpoint'};
@@ -18,8 +21,8 @@ function fixture(t,opts={}){
   const app={name:'OpenNova Practice',pid:1001,bundleId:'local.opennova.computer-practice',appHandle:'handle',
     authorization:{id:'a'.repeat(64),executablePath:'/Apps/OpenNova Practice.app/Contents/MacOS/OpenNovaPractice'},running:true};
   const window={windowId:'42',isOnScreen:true,onCurrentSpace:true,bounds:{x:10,y:10,width:400,height:220},title:'OpenNova Practice'};
-  const input={role:'AXTextField',identifier:'practice.input',elementId:'3',enabled:true,value:'',valueWritable:true};
-  const button={role:'AXButton',identifier:'practice.preview',elementId:'5',enabled:true,actions:['AXPress']};
+  const input={role:'AXTextField',identifier:'practice.input',elementId:'3',guardId:'practice-field',enabled:true,value:'',valueWritable:true};
+  const button={role:'AXButton',identifier:'practice.preview',elementId:'5',guardId:'practice-button',enabled:true,actions:['AXPress']};
   const state={truncated:false},extra=[];
   if(opts.ordinary){
     Object.assign(app,{name:'Example',bundleId:'org.example'});
@@ -53,7 +56,7 @@ function fixture(t,opts={}){
       assert.ok(['setValue','invoke'].includes(name));
       assert.equal(params.snapshotId,'snapshot'+snapshot);
       assert.equal(params.elementId,name==='setValue'?'3':'5');
-      if(opts.ordinary)assert.equal(params.guardId,name==='setValue'?input.guardId:button.guardId);
+      assert.equal(params.guardId,name==='setValue'?input.guardId:button.guardId);
       mutations.push(name);
       if(name==='setValue')input.value=params.value;
       else preview=input.value;
@@ -61,12 +64,17 @@ function fixture(t,opts={}){
     },
   };
   const native={available:true,isPractice:()=>!opts.ordinary&&opts.practice!==false,async connect(){calls.push('connect');return client;}};
-  const service=createComputerUse({native,requests,project:()=>project,models,session:()=>'main',now:()=>time,
+  const service=createComputerUse({db,native,requests,project:()=>project,models,session:()=>'main',now:()=>time,
     waitForPoll:opts.waitForPoll??(async()=>{})});
   t.after(()=>service.close());
   const exec={agent:{session:{id:'main'}},signal:owner.signal};
   const control=(action,args)=>service.control({action,...args});
-  const arm=(record={})=>{requests.active=owner;service.arm(owner,{source:'web',...record});};
+  const arm=(record={})=>{
+    requests.active=owner;
+    const entry={source:'web',entryProject:{...project},...record};
+    owner.computerOnly=owner.interactiveWeb&&service.admit(entry.source,entry);
+    service.arm(owner,{...entry,computerOnly:owner.computerOnly});
+  };
   const setup=async()=>{await control('enable');arm();};
   const execute=(action,args={})=>service.execute({action,...args},{...exec,callId:'call'+(++serial)});
   const question=async kind=>{
@@ -81,7 +89,7 @@ function fixture(t,opts={}){
     return JSON.parse(await result);
   };
   const read=(args={})=>approved('read','read',{app:app.name,...args});
-  return {service,control,arm,setup,execute,question,approved,read,calls,mutations,app,owner,controller,requests,
+  return {db,service,control,arm,setup,execute,question,approved,read,calls,mutations,app,owner,controller,requests,
     project,selected,endpoint,window,caps,exec,input,button,data,extra,state,advance:ms=>{time+=ms;}};
 }
 
@@ -751,4 +759,134 @@ for(const action of ['fill','click'])test('a read wait cannot retry an uncertain
   assert.equal(f.calls.filter(name=>name===method).length,1);
   assert.equal(polls,before);
   assert.equal(f.service.permits(f.exec.agent),false);
+});
+
+for(const action of ['stop','revoke','disable','disconnect'])test(action+' during routing cancels the admitted computer-only turn',async t=>{
+  const f=fixture(t);
+  await f.control('enable');
+  const record={source:'web',entryProject:{...f.project}};
+  record.computerOnly=f.service.admit(record.source,record);
+  assert.equal(record.computerOnly,true);
+  f.requests.active=Object.assign(f.owner,{computerOnly:true,computerPreparing:true});
+  assert.equal((await f.control('status')).active,true);
+  if(action==='disconnect'){f.advance(7000);await f.control('status');}
+  else await f.control(action);
+  assert.equal(f.owner.cancelled,true);
+  assert.equal(f.owner.computerOnly,true);
+  await f.control('enable');
+  f.service.arm(f.owner,record);
+  assert.equal(f.service.permits(f.exec.agent),false);
+  assert.deepEqual(f.calls,[]);
+});
+
+test('a missed heartbeat permanently invalidates an armed request even before its first native call',async t=>{
+  const f=fixture(t);
+  await f.setup();
+  assert.equal(f.service.permits(f.exec.agent),true);
+  f.advance(7000);
+  assert.equal((await f.control('status')).active,false);
+  assert.equal(f.service.permits(f.exec.agent),false);
+  assert.deepEqual(f.calls,[]);
+});
+
+test('a practice approval shows the actual replacement and cannot overwrite an intervening edit',async t=>{
+  const f=fixture(t);
+  f.input.value='原文🍀';
+  await f.setup();
+  const {observation}=await f.read();
+  const pending=assert.rejects(f.execute('fill',{observation,text:'  完整字段  '}),/控件或内容/);
+  const reply=await f.question('input');
+  const {question}=await f.control('status');
+  assert.deepEqual(question.target,{action:'fill',label:'练习短句',role:'AXTextField',title:f.window.title,
+    windowId:'42',text:'  完整字段  ',previousLength:3});
+  f.input.value='刚刚改过';
+  await f.control('answer',reply);
+  await pending;
+  assert.deepEqual(f.mutations,[]);
+  assert.equal((await f.control('status')).review,null);
+});
+
+for(const ordinary of [true,false])test('replacing the approved native object prevents dispatch, ordinary='+ordinary,async t=>{
+  const f=fixture(t,{ordinary});
+  await f.setup();
+  const view=await f.read();
+  const task=assert.rejects(f.execute(ordinary?'click':'click_preview',ordinary?regularStep(view):{observation:view.observation}));
+  const answer=await f.question('input');
+  f.button.guardId='replaced';
+  await f.control('answer',answer);
+  await task;
+  assert.deepEqual(f.mutations,[]);
+  assert.equal((await f.control('status')).review,null);
+});
+
+for(const when of ['before','after'])test('native stale snapshot '+when+' dispatch has a distinct recovery path',async t=>{
+  const f=fixture(t,{ordinary:true,before:method=>{
+    if(when==='before'?method==='invoke':method==='getState'&&f.mutations.length)
+      throw Object.assign(Error('native snapshot changed'),{code:'STALE_SNAPSHOT'});
+  }});
+  await f.setup();
+  const first=await f.read();
+  await assert.rejects(f.approved('input','click',regularStep(first)),when==='before'?/控件或内容/:/请手动核对/);
+  const {review}=await f.control('status');
+  assert.equal(review?.action??null,when==='before'?null:'click');
+  assert.deepEqual(f.mutations,when==='before'?[]:['invoke']);
+});
+
+for(const action of ['fill','click'])test('stop after '+action+' preserves the pending review across restart until acknowledged once',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'nova-review-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const database=join(dir,'bridge.sqlite'),gate=Promise.withResolvers(),entered=Promise.withResolvers();
+  const f=fixture(t,{database,ordinary:true,before:async method=>{
+    if(method==='getState'&&f.mutations.length){entered.resolve();await gate.promise;}
+  }});
+  await f.setup();
+  const first=await f.read();
+  const task=assert.rejects(f.approved('input',action,regularStep(first,action)),/请手动核对/);
+  await entered.promise;
+  const row=f.db.prepare('SELECT * FROM computer_review').get();
+  assert.deepEqual(Object.keys(row).sort(),['action','id','slot']);
+  assert.equal(row.action,action);
+  const stopped=await f.control('stop');
+  assert.deepEqual(stopped.review,{id:row.id,action});
+  assert.equal(stopped.enabled,false);
+  await assert.rejects(f.control('acknowledge',{id:row.id}),/busy/);
+  gate.resolve();
+  await task;
+  await f.service.close();
+  const g=fixture(t,{database});
+  const resumed=await g.control('status');
+  assert.notEqual(stopped.instanceId,resumed.instanceId);
+  assert.deepEqual({...resumed.review},stopped.review);
+  assert.equal(resumed.question,null);
+  await assert.rejects(g.control('enable'),/unavailable/);
+  for(const a of ['revoke','disable','stop'])assert.equal((await g.control(a)).review.id,row.id);
+  await assert.rejects(g.control('acknowledge',{id:'older'}),/expired/);
+  const reply=await g.control('acknowledge',{id:row.id});
+  assert.equal(reply.enabled,false);
+  assert.equal(reply.review,null);
+  await assert.rejects(g.control('acknowledge',{id:row.id}),/expired/);
+  assert.equal((await g.control('enable')).enabled,true);
+  assert.deepEqual(g.calls,[]);
+  assert.deepEqual(f.mutations,[action==='fill'?'setValue':'invoke']);
+});
+
+for(const flag of ['hasUnreadableElements','truncated'])test('incomplete post-click observation retains a review for '+flag,async t=>{
+  const f=fixture(t,{ordinary:true,before:method=>{
+    if(method==='getState'&&f.mutations.length)f.state[flag]=true;
+  }});
+  await f.setup();
+  const first=await f.read();
+  await assert.rejects(f.approved('input','click',regularStep(first)),/请手动核对/);
+  assert.equal((await f.control('status')).review.action,'click');
+  assert.deepEqual(f.mutations,['invoke']);
+});
+
+test('a non-durable journal blocks dispatch even after approval',async t=>{
+  const f=fixture(t,{ordinary:true});
+  await f.setup();
+  const first=await f.read();
+  f.db.exec('PRAGMA query_only=ON');
+  await assert.rejects(f.approved('input','click',regularStep(first)),/未发送/);
+  assert.equal(f.calls.includes('invoke'),false);
+  assert.equal((await f.control('status')).review,null);
 });

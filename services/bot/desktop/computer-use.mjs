@@ -3,6 +3,7 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {createHash,randomUUID} from 'node:crypto';
 import {supportsComputerVision} from '../../agent/computer-vision.mjs';
 import {performComputerAction} from './computer-actions.mjs';
+import {computerReview} from './computer-review.mjs';
 
 const digest=text=>createHash('sha256').update(text).digest('hex');
 const heartbeatMs=6500;
@@ -27,6 +28,7 @@ const messages={
   computer_titles_only:'本轮仅授权查看窗口标题和单独确认的截图。如需读取控件或练习输入，请重新发起请求。',
   computer_vision_unavailable:'当前模型不支持窗口截图。可以使用可读控件，不会自动切换模型。',
   computer_input_uncertain:'未能确认操作结果，已停止。请手动核对，勿重复操作。',
+  computer_review_unavailable:'无法记录操作状态，未发送输入或点击。请检查本地存储。',
   computer_practice_missing:'练习应用尚未构建，请使用带电脑操作组件的候选包。',
   computer_image_too_large:'截图超出大小限制，请缩小窗口后重新发起请求。',
   computer_invalid_text:'只允许非空单行文本。普通应用最多 256 个字符，练习应用最多 64 个字符。',
@@ -39,13 +41,16 @@ const contextKey=({projectId,focus,revision})=>JSON.stringify([projectId,focus,r
 const routeKey=({id,model,baseUrl})=>JSON.stringify([id,model,baseUrl||'']);
 const publicReason=e=>messages[e?.code]||messages[e?.message]||'无法安全完成电脑操作，请检查目标窗口和系统权限后重新发起请求。';
 
-export function createComputerUse({native,requests,project,session,models,now=Date.now,
+export function createComputerUse({db,native,requests,project,session,models,now=Date.now,
   waitForPoll=(ms,signal)=>sleep(ms,undefined,{signal})}){
+  const journal=computerReview(db),instanceId=randomUUID();
+  let review=journal.pending(),dispatching=null;
   let enabled=false,disposed=false,run=null,setup=null,guide=null,revision=0,notice='',lastSeen=0,armed=null;
   const closing=new Set();
   const available=Boolean(native.available);
   const route=()=>JSON.stringify([models.activeRef(),routeKey(models.active())]);
   const reason=()=>{
+    if(review)return '上次电脑操作的结果需要手动核对。';
     if(!available)return '需要带电脑操作辅助程序的 macOS 版本。';
     if(project().focus!=='work')return '请先进入工作项目，电脑操作仅在当前项目的前台对话中可用。';
     if(models.active().id==='antigravity')return '当前模型通道不提供电脑操作，请手动选择支持工具调用的模型。';
@@ -59,13 +64,17 @@ export function createComputerUse({native,requests,project,session,models,now=Da
       a.binding.projectId===binding.projectId&&a.sessionId===binding.sessionId&&session()===binding.sessionId&&
       contextKey(project())===binding.project&&route()===binding.route;
   }
+  // The host calls this synchronously on authenticated web admission, before
+  // project routing. A later switch change must not widen an admitted turn.
+  function admit(source,record){
+    return enabled&&!disposed&&!reason()&&source==='web'&&!record.continuationOf&&!record.filmShot&&!record.deliveryRef&&
+      record.entryProject?.focus==='work'&&record.entryProject.projectId===project().projectId;
+  }
   function arm(active,record){
-    if(!enabled||!active.interactiveWeb||active.networkResume||record.continuationOf||record.filmShot||record.deliveryRef||
-        record.source!=='web'||active.binding?.focus!=='work'||reason()||active.binding.projectId!==project().projectId)return;
+    if(!active.computerOnly||!record.computerOnly||!active.interactiveWeb||active.networkResume||
+        !admit(record.source,record)||active.binding?.focus!=='work'||active.binding.projectId!==record.entryProject.projectId||
+        contextKey(record.entryProject)!==contextKey(project()))return;
     const binding={owner:active,sessionId:active.sessionId,projectId:active.binding.projectId,project:contextKey(project()),route:route()};
-    // Keep the restriction until this turn ends, even with a stale window
-    // heartbeat, a denied request, a disconnected helper or a disabled switch.
-    active.computerOnly=true;
     if(valid(binding))armed=binding;
   }
   function permits(agent){
@@ -89,6 +98,13 @@ export function createComputerUse({native,requests,project,session,models,now=Da
     clearImage(r);
     r.pending?.reject(Error('computer_stopped'));
     r.pending=null;
+    if(r.reservation){
+      // Even if a late response arrives, a stopped run cannot clear its marker.
+      review=r.reservation;
+      enabled=false;
+      notice=messages.computer_input_uncertain;
+      dismissGuide();
+    }
     const stopped=disposeClient(r);
     if(cancel&&requests.active===r.owner&&!r.owner.cancelled)void requests.cancel(r.owner.id).catch(()=>{});
     return stopped;
@@ -98,7 +114,15 @@ export function createComputerUse({native,requests,project,session,models,now=Da
     r.controller.signal.throwIfAborted();
   }
   function expire(){
-    if(!run)return;
+    if(!run){
+      const a=requests.active;
+      if(a?.computerOnly&&!a.cancelled&&(armed&&!valid(armed)||a.computerPreparing&&now()-lastSeen>heartbeatMs)){
+        armed=null;
+        notice='控制窗口失联或上下文已变化，电脑操作已停止。';++revision;
+        void requests.cancel(a.id).catch(()=>{});
+      }
+      return;
+    }
     if(!valid(run))finish(run,'控制窗口失联或上下文已变化，电脑操作已停止。',true);
     else if(run.pending&&run.pending.question.expiresAt<=now())finish(run,messages.computer_timeout,true);
   }
@@ -109,8 +133,9 @@ export function createComputerUse({native,requests,project,session,models,now=Da
     const provider=providerLabels[selected.id]??selected.id;
     let host='';
     if(selected.baseUrl){try{host=new URL(selected.baseUrl).host;}catch{}}
-    return {enabled,available,eligible:!why,reason:why,model:selected.model,provider:host?provider+' · '+host:provider,
-      vision:supportsComputerVision(selected),active:!!run,runId:run?.id??null,app:run?.app?.name??'',
+    const preparing=requests.active?.computerPreparing&&!requests.active.cancelled;
+    return {instanceId,review,enabled,available,eligible:!why,reason:why,model:selected.model,provider:host?provider+' · '+host:provider,
+      vision:supportsComputerVision(selected),active:!!(run||armed||preparing),runId:run?.id??null,app:run?.app?.name??'',
       permission:run?.readAllowed?(run.titlesOnly?'本轮仅读取窗口标题，截图另行确认':'本轮可读取窗口，截图与输入另行确认'):'',
       question:run?.pending?.question??null,previewId:run?.image?.id??null,notice,revision};
   }
@@ -148,7 +173,23 @@ export function createComputerUse({native,requests,project,session,models,now=Da
       const client=await r.client;
       const call=async(method,params,scope=signal)=>{
         current(r);scope.throwIfAborted();
-        const result=await client.request(method,params,scope);
+        const write=method==='setValue'||method==='invoke';
+        if(write){
+          try{r.reservation=journal.begin(method==='setValue'?'fill':'click');}
+          catch{throw Error('computer_review_unavailable');}
+          dispatching=r;
+        }
+        let result;
+        try{result=await client.request(method,params,scope);}
+        catch(error){
+          // This specific native rejection is guaranteed to precede dispatch.
+          // The same error from the subsequent observation is NOT proof of that.
+          if(write&&error.code==='STALE_SNAPSHOT'&&run===r){
+            journal.clear(r.reservation.id);
+            r.reservation=null;
+          }
+          throw error;
+        }
         current(r);scope.throwIfAborted();
         return result;
       };
@@ -174,12 +215,18 @@ export function createComputerUse({native,requests,project,session,models,now=Da
           '未等到稳定且可操作的目标，本次只读。请核对窗口和控件名称。':'已读取窗口控件。';
       const text=JSON.stringify(value);
       r.receipts.set(exec.callId,digest(text));
+      if(r.reservation){
+        if(!value.dispatched)throw Error('computer_input_uncertain');
+        journal.clear(r.reservation.id);
+        r.reservation=null;
+      }
       return text;
     }catch(error){
-      const message=publicReason(error);
+      const message=r.reservation?messages.computer_input_uncertain:publicReason(error);
       await finish(r,message);
       throw Error(message);
     }finally{
+      if(dispatching===r)dispatching=null;
       exec.signal.removeEventListener('abort',aborted);
       r.busy=false;++revision;
     }
@@ -222,14 +269,23 @@ export function createComputerUse({native,requests,project,session,models,now=Da
     const {action}=body;
     expire();
     if(action==='status'){lastSeen=now();return status();}
+    if(action==='acknowledge'){
+      if(!review||review.id!==body.id)throw Error('computer_expired');
+      if(dispatching||closing.size)throw Error('computer_busy');
+      journal.clear(review.id);
+      review=null;
+      ++revision;notice='已记录手动核对。电脑操作保持关闭，不会重新执行。';
+      return status();
+    }
     if(action==='disable'||action==='stop'||action==='revoke'){
       dismissGuide();
       if(action==='disable')enabled=false;
       armed=null;
       const message=action==='disable'?'电脑操作已关闭。':action==='revoke'?'当次授权已撤销。':'电脑操作已停止。';
-      finish(run,message,true);
+      if(run)finish(run,message,true);
+      else if(requests.active?.computerOnly&&!requests.active.cancelled)void requests.cancel(requests.active.id).catch(()=>{});
       if(setup){disposeClient(setup);setup=null;}
-      ++revision;notice=message;
+      ++revision;notice=review?messages.computer_input_uncertain:message;
       await Promise.allSettled([...closing]);
       return status();
     }
@@ -279,7 +335,7 @@ export function createComputerUse({native,requests,project,session,models,now=Da
     }
     return status();
   }
-  return {arm,permits,execute,control,readImage,allowsReceipt,
+  return {admit,arm,permits,execute,control,readImage,allowsReceipt,
     async end(owner){
       if(armed?.owner===owner)armed=null;
       if(run?.owner===owner)await finish(run,'本轮已结束，应用授权和截图已清除。');
