@@ -27,6 +27,24 @@ const unavailable={focus:'clarify',projectId:null,reason:'route_unavailable',que
 const attempt=(number,d)=>({attempt:number,reason:'route_unavailable',finishKind:'error',diagnostic:d});
 const viewOf=message=>render(React.createElement(ConversationMessage,{...props,message}));
 
+test('tool errors identify only verified tools and reserve recovery guidance for the prior recast failure',()=>{
+  const failure=diagnostic('unsupported_tools',{stage:'conversation',modelStep:1});
+  const previous={...request,status:'failed',diagnostic:failure,
+    toolDiagnostic:{missingTools:['recast_first_frame','recast_plan'],raw:'private history'}};
+  const view=viewOf(previous);
+  assert.match(view.container.textContent,/当时缺少分镜规划和首帧制作工具.*当前版本已补齐.*如尚未生成分镜.*继续准备分镜/);
+  assert.match(view.container.querySelector('details').textContent,/unsupported_tools.*第 1 个模型步骤.*recast_first_frame.*recast_plan/);
+  const rerender=message=>view.rerender(React.createElement(ConversationMessage,{...props,message}));
+  rerender({...previous,diagnostic:{...failure,missingTools:['private-name','recast_plan'],deferredTools:['document_read']}});
+  assert.match(view.container.textContent,/缺少 recast_plan.*延迟加载工具 document_read.*更新/);
+  assert.match(view.container.querySelector('details').textContent,/第 1 个模型步骤.*未登记工具 recast_plan.*延迟加载工具 document_read/);
+  assert.doesNotMatch(view.container.textContent,/当前版本已补齐|private/);
+  for(const toolDiagnostic of [{missingTools:['recast_plan','private-name']},{...previous.toolDiagnostic,deferredTools:['read']},undefined]){
+    rerender({...previous,toolDiagnostic});
+    assert.doesNotMatch(view.container.textContent,/当前版本已补齐|private|recast_plan/);
+  }
+});
+
 test('legacy failures show only the recorded transport phase, without inventing a reason or exposing raw details',()=>{
   const row=attempt=>({...request,status:'failed',diagnostic:{code:'model_provider_failed',modelStep:4,stage:'conversation'},
     replyTimings:{lastModelAttempt:{startedAt:1000,endedAt:8000,raw:'private remote data',...attempt}}});

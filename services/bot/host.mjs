@@ -68,7 +68,7 @@ import {taskClosureTools} from './tasks/closure-tools.mjs';
 import {createTaskHostTools,HOST_TOOL_NAMES} from './tasks/host-tools.mjs';
 import {createTaskRuntimeBridge} from './tasks/bridge.mjs';
 import {createTaskDocumentTools} from './tasks/document-tools.mjs';
-import {researchTools} from './research/config.mjs';
+import {RECAST_TOOLS} from '../agent/tool-names.mjs';
 import {createContentFetcher} from '../agent/web-fetch-content.mjs';
 import {installResearch} from './research/runtime.mjs';
 import {Requests} from './requests.mjs';
@@ -79,6 +79,7 @@ import {MODEL_RETRY_POLICY} from '../agent/model-retry.mjs';
 import {MemoryApprovals} from './memory.mjs';
 import {createComputerUse} from './desktop/computer-use.mjs';
 import {createComputerSummary,restoreComputerSummaries} from './desktop/computer-summary.mjs';
+import {restoreRecastDiagnostics} from './recast-diagnostics.mjs';
 import {computerTool} from './desktop/computer-actions.mjs';
 import {createComputerNative} from './desktop/computer-native.mjs';
 import {registerComputerVision} from '../agent/computer-vision.mjs';
@@ -90,7 +91,7 @@ import {createModelProviderStore} from './model-providers.mjs';
 import {chatTranscript,recentChatTurns,runAntigravityChat} from './antigravity-chat.mjs';
 import {createModelSettingsControls} from './model-settings-controls.mjs';
 import {createModelOAuth,googleOAuthSettings} from '../agent/model-oauth.mjs';
-import {ALLOWED_TOOLS,INSTRUCTIONS} from './policy.mjs';
+import {checkToolRegistration,foregroundToolNames,INSTRUCTIONS} from './policy.mjs';
 import {UI_CARD_INSTRUCTIONS,FILM_SCENE_INSTRUCTIONS,FIXED_RECAST_INSTRUCTIONS} from './ui-protocol.mjs';
 import {readChatImage} from './projects/chat-images.mjs';
 import {workTurnContinuity} from './projects/turn-continuity.mjs';
@@ -152,7 +153,7 @@ export async function apply(ctx,config) {
   tasks.video=new VideoService({db:ops.db,home:config.home,root:ROOT,tasks,events,credential:readVideoCredential,...videoAdapter,onReady:record=>tasks.resumeVideo(record)});
   const syncRetired=()=>writeFileSync(join(config.home,'retired.json'),JSON.stringify(ops.retired()));
   syncRetired();
-  const allowed=new Set(researchTools(ALLOWED_TOOLS,config.research)),approved=new WeakMap();
+  const allowed=new Set(foregroundToolNames(config)),approved=new WeakMap();
   const workContext=createWorkContext({inspectFile:inspectFileReference,initial:ops.list('context')[0]?.value,
     onChange:value=>{ops.put({id:'work-context',kind:'context',value});events.publish('work.context',value);}});
   // Tool calls can run in a recovered session while the user views a different project.
@@ -287,10 +288,12 @@ export async function apply(ctx,config) {
     computerSummary=createComputerSummary({ops,requests,models:modelProviders,home:config.home,
       project:()=>projectStore.state(),hasReview:computerUse.hasReview,
       clientFactory:config.chatGPTClientFactory,signal:lifetime.signal});
-    await restoreComputerSummaries(ops,async id=>{
+    const readHistory=async id=>{
       const session=ctx.sessions.get(id)??await ctx.get('sessionData').open(id,{mode:'read'});
       return session.readEvents();
-    });
+    };
+    await restoreComputerSummaries(ops,readHistory);
+    await restoreRecastDiagnostics(ops,readHistory);
     resources.assertOpen();
     resources.add(registerComputerVision(computerUse.readImage,computerUse.allowsReceipt,computerUse.readFailure));
     ctx.effect(()=>ctx.tools.register(defineTool({...computerTool,
@@ -337,7 +340,8 @@ export async function apply(ctx,config) {
     ['task_status','查询计时任务的真实状态',{id:{type:'string',required:true}},a=>ops.task(a.id)],
     ['cancel_test_task','用户明确要求取消时，取消指定计时任务',{id:{type:'string',required:true}},a=>ops.cancelTask(a.id)],
   ];
-  for(const [toolName] of moduleTools)allowed.add(toolName);
+  const toolPolicyConsistent=checkToolRegistration(moduleTools,allowed)&&
+    allowed.has(computerTool.name)===Boolean(config.desktop&&config.webAssets);
   const foregroundTools=new Set([...HOST_TOOL_NAMES,'project_manage']);
   const dailyTools=new Set(['nova_show','web_search','web_fetch','research_sources','project_list','project_context','remember','forget','recall']);
   const managementTools=new Set(['nova_show','project_list','project_context','project_manage']);
@@ -359,7 +363,7 @@ export async function apply(ctx,config) {
     if(!binding||active.cancelled||active.projectChanged||(agent.session?.id??agent.id)!==rt.chatOf(bot.id))return false;
     const fixed=isFixedRecast(projects,binding);
     if(fixed&&generatesCandidateImage(name))return false;
-    if(['recast_first_frame','recast_plan'].includes(name)&&
+    if(RECAST_TOOLS.includes(name)&&
        (!fixed||projects.store.get(binding.projectId).recastPreparation?.stage!=='unsupported_template'||active.execution?.detached))return false;
     if(active.execution?.detached&&foregroundTools.has(name))return false;
     if(name==='document_proposal_decide'&&!binding.documentDecision&&!active.documentChoices)return false;
@@ -568,7 +572,7 @@ export async function apply(ctx,config) {
     activeModelProvider:()=>modelProviders.active(),validateChatImage:input=>ctx.get('attachments').validateImage(input),
     documents:{...documents,open:(...args)=>taskHostTools.foreground(()=>documents.open(...args))},events,voice,voiceDevices,research,replyStream,modelSettings,pickDirectory,browserState:()=>desktop?.status()??{connected:false},
     desktopOpen:options=>desktop?taskHostTools.foreground(()=>desktop.handle('/desktop/open',{...options,activate:true,workbench:true})):Promise.reject(Error('browser_not_enabled')),
-    health:()=>({taskNotifications:{version:1,text:true,voice:true,problem:notifications.lastError?'task_notification_failed':null},team:{version:4,enabled:team.enabled(),reports:true,supervisor:true,dependencies:true,watch:true,overview:true,taskClosure:true,skills:true,experience:true,video:true},backgroundTasks:{version:5,agentSessions:true,eventContinuation:true,activity:true,agentDefaults:{maxSteps:0,tokenBudget:0,timeoutMs:0},executionPolicy:2,permissions:['full','read-only'],templates:['general','code','documents'],concurrency:1,defaultTimeoutMs:1800000,maxTimeoutMs:7200000},research:research.health(),modelRetry:MODEL_RETRY_POLICY,runtimeId,desktopEnabled:!!desktop,ready:!requests.closed,model:selectedModel(),botId:bot.id,sessionId:rt.chatOf(bot.id),workspace:config.workspace,permission:bot.permission,projectTools:PROJECT_TOOLS,turnTimeoutMs:TURN_TIMEOUT_MS,filmTurnTimeout:{idleMs:TURN_TIMEOUT_MS,maxMs:FILM_TURN_MAX_MS},outputMode:replyStream.enabled?'hybrid-stream':'settled-answer',replyStreaming:{version:1,enabled:replyStream.enabled,event:'reply.stream',endpoint:'/events'},executionMode:'direct',webUrl:config.webAssets?config.url:undefined}),
+    health:()=>({toolPolicyConsistent,taskNotifications:{version:1,text:true,voice:true,problem:notifications.lastError?'task_notification_failed':null},team:{version:4,enabled:team.enabled(),reports:true,supervisor:true,dependencies:true,watch:true,overview:true,taskClosure:true,skills:true,experience:true,video:true},backgroundTasks:{version:5,agentSessions:true,eventContinuation:true,activity:true,agentDefaults:{maxSteps:0,tokenBudget:0,timeoutMs:0},executionPolicy:2,permissions:['full','read-only'],templates:['general','code','documents'],concurrency:1,defaultTimeoutMs:1800000,maxTimeoutMs:7200000},research:research.health(),modelRetry:MODEL_RETRY_POLICY,runtimeId,desktopEnabled:!!desktop,ready:!requests.closed,model:selectedModel(),botId:bot.id,sessionId:rt.chatOf(bot.id),workspace:config.workspace,permission:bot.permission,projectTools:PROJECT_TOOLS,turnTimeoutMs:TURN_TIMEOUT_MS,filmTurnTimeout:{idleMs:TURN_TIMEOUT_MS,maxMs:FILM_TURN_MAX_MS},outputMode:replyStream.enabled?'hybrid-stream':'settled-answer',replyStreaming:{version:1,enabled:replyStream.enabled,event:'reply.stream',endpoint:'/events'},executionMode:'direct',webUrl:config.webAssets?config.url:undefined}),
     memoryView:()=>scopedMemory.view(),
     shutdown:()=>{setTimeout(()=>process.kill(process.pid,'SIGTERM'),100);return {stopping:true};},
   });

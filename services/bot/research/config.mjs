@@ -1,6 +1,7 @@
 import {readFileSync,existsSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
-export const RESEARCH_TOOLS=['web_search','web_fetch','web_request','research_exec','research_derive'];
+import {RESEARCH_TOOLS} from '../../agent/tool-names.mjs';
+export {RESEARCH_TOOLS};
 export const RESEARCH_VERSION=3;
 export const DEFAULT_LIMITS=Object.freeze({searchCalls:2,fetchCalls:6,execCalls:4,execMs:45000,searchMs:15000,fetchMs:10000,webMs:90000,softMs:60000});
 const read=path=>existsSync(path)?JSON.parse(readFileSync(path,'utf8')):{};

@@ -323,10 +323,19 @@ export function RecastStoryboardSession({project, state, online, messages, refre
   }
 
   const fixed = project?.recastMode === 'fixed-template' || value?.recastMode === 'fixed-template';
-  const canPrepare = fixed && bound && value?.projectId === project.id &&
-    (['failed','unprepared'].includes(value.stage) || (value.needsAnalysis && analyzeTemplate));
-  const [preparing,setPreparing] = useState(false);
-  const [prepError,setPrepError] = useState('');
+  const available = fixed && bound && online !== false && !read.error && value?.projectId === project.id;
+  const canPrepare = available && analyzeTemplate && (['failed','unprepared'].includes(value.stage) || value.needsAnalysis);
+  const analysis = useRef(null);
+  useLayoutEffect(() => {
+    // Another window can start work during recognition. A poll of our own
+    // preparation, however, must not suppress the handoff to analysis.
+    analysis.current = available && (canPrepare || value.stage === 'preparing') ? analyzeTemplate : null;
+  }, [available,canPrepare,analyzeTemplate,value?.stage]);
+  const prepFlight = useRef(null);
+  const [preparingScope,setPreparingScope] = useState(null);
+  const preparing = !!scope && preparingScope === scope;
+  const [prepFailure,setPrepFailure] = useState(null);
+  const prepError = prepFailure?.scope === scope ? prepFailure.message : '';
   const visible=started??value;
   const current=visible?.projectId===project?.id && bound;
   const working=Boolean(preparing||retakes.pendingShot||controlling||(key&&(pending===key||submitting===key))||
@@ -357,16 +366,23 @@ export function RecastStoryboardSession({project, state, online, messages, refre
     }
   }
   async function retryPreparation() {
-    if (preparing || !canPrepare) return;
-    setPreparing(true); setPrepError('');
+    if (!canPrepare || prepFlight.current === scope || liveScope.current !== scope) return;
+    prepFlight.current=scope;
+    setPreparingScope(scope); setPrepFailure(null);
     try {
       const result = await api.call('recast-storyboard-prepare',{expectedProject});
       if(liveScope.current!==scope)return;
-      if (result.stage==='unsupported_template') await analyzeTemplate?.(expectedProject);
-      else if(result.projectId===project.id)setControlResult({scope,previous:read.value,next:result});
+      if (result?.projectId!==project.id) throw Error('project_state_changed');
+      if (result.stage==='unsupported_template') await analysis.current?.(expectedProject,result.inputPaths);
+      else setControlResult({scope,previous:read.value,next:result});
     }
-    catch (error) { setPrepError(errorText(error)); }
-    finally { setPreparing(false); read.reload(); }
+    catch (error) {
+      if(liveScope.current===scope)setPrepFailure({scope,message:errorText(error)});
+    } finally {
+      if(prepFlight.current===scope)prepFlight.current=null;
+      setPreparingScope(current=>current===scope?null:current);
+      if(liveScope.current===scope)read.reload();
+    }
   }
 
   // First-frame work precedes review. Planning, rendering and assembly follow it,

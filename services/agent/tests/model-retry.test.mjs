@@ -36,6 +36,33 @@ const streamEntry=(value,{fail=false}={})=>({onEvent})=>{
  if(fail)throw failure();
  return {output:[message]};
 };
+for(const channel of ['chatgpt','compatible'])test(channel+' rejects mismatched tools locally and preserves only trusted names through Harness',async t=>{
+ const home=mkdtempSync(join(tmpdir(),'nova-tool-diagnostic-'));
+ t.after(()=>rmSync(home,{recursive:true,force:true}));
+ if(channel==='compatible')createModelProviderStore(home).save({
+   id:channel,model:'local',apiKey:'fixture',baseUrl:'https://unused.invalid',active:true,
+ });
+ const fetch=t.mock.method(globalThis,'fetch',async()=>assert.fail('must not contact provider'));
+ const h=await harness(t,[],{modelProviderHome:home});
+ for(const name of ['recast_first_frame','recast_plan','private_tool_name']){
+   h.ctx.tools.register(defineContentToolFixture({name,description:'private description',parameters:{},
+     async execute(){assert.fail('must not run');}}));
+ }
+ const events=await h.run();
+ assert.equal(h.calls.length,0);
+ assert.equal(fetch.mock.calls.length,0);
+ assert.equal(events.some(e=>['llm/retry','tool/call'].includes(e.type)),false);
+ const reason=events.findLast(e=>e.type==='turn/end').data.reason;
+ assert.equal(reason.error.code,'unsupported_tools');
+ assert.doesNotMatch(JSON.stringify(reason.error),/private/);
+ assert.throws(()=>completedReply({events}),error=>{
+   const d=errorEvent(error,'conversation');
+   assert.deepEqual(d,{type:'error',code:'unsupported_tools',modelStep:1,stage:'conversation',
+     missingTools:['recast_first_frame','recast_plan']});
+   assert.match(diagnosticHint(d),/缺少.*recast_first_frame.*recast_plan.*更新/);
+   return true;
+ });
+});
 test('a truncated SSE tool call and then an empty response retry the current step with the original tool result',async t=>{
   const home=mkdtempSync(join(tmpdir(),'nova-llm-retry-'));
   t.after(()=>rmSync(home,{recursive:true,force:true}));

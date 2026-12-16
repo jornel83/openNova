@@ -8,6 +8,7 @@ import {
   composeProductionGoal,
   composeRecastGoal,
   composeRecastKickoffPrompt,
+  composeRecastResumePrompt,
   sceneMeta,
   workflowModes,
 } from '../web/workbench-workflows.mjs';
@@ -82,6 +83,13 @@ test('recast binds the kickoff to the project and its uploaded assets without pr
   }
   const missingReceipt = composeRecastKickoffPrompt({ title: '单镜头模板', source: '自制', uploaded: {} });
   assert.doesNotMatch(missingReceipt, /inputs\//);
+});
+
+test('resumed recast analysis does not guess missing inputs or copy outside paths into the prompt', () => {
+  const paths={template:'inputs/template.mp4',before:'inputs/a.png',after:'inputs/b.png'};
+  for(const before of [undefined,'/private/a.png','inputs/../a.png','inputs/..','inputs/one\ntwo.png','inputs/dir\\a.png']){
+    assert.throws(()=>composeRecastResumePrompt({title:'旧项目',inputPaths:{...paths,before}}),/recast_input_unavailable/);
+  }
 });
 
 test('custom recasts choose a portrait and edit purpose per shot across the kickoff, host and skill', () => {

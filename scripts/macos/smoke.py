@@ -302,6 +302,7 @@ def controller_instance_probe(node, code, env, work, cycles=1):
                 snapshot = snapshot_value()
             assert snapshot['health']['workspace'] == env['OPENNOVA_WORKSPACE']
             assert snapshot['health']['ready'] is True
+            assert snapshot['health']['toolPolicyConsistent'] is True, 'foreground_tool_policy_mismatch'
             assert snapshot['messages'] == [], 'restart_created_unrequested_messages'
             current_runtime = snapshot['health']['runtimeId']
             assert current_runtime != previous_runtime, 'controller_reused_old_runtime_after_stop'

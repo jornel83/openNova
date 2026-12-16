@@ -9,6 +9,7 @@ import {chatImageTarget,prepareVisionRequest,supportsChatImages} from './chat-vi
 import {chatCompletionChunks} from './chat-completions.mjs';
 import {createModelProviderStore} from '../bot/model-providers.mjs';
 import {errorEvent} from './errors.mjs';
+import {toolFailureMessage} from './tool-diagnostic.mjs';
 import {MODEL_RETRY_POLICY} from './model-retry.mjs';
 import {randomUUID} from 'node:crypto';
 
@@ -78,10 +79,12 @@ export function createSubscriptionAdapter({LlmAdapter,LlmError},client,config,fi
         else yield* responseChunks(client,request,selected.model,preview);
       }catch(error){
         // Native LlmError preserves safe provider facts through finish and turn/end.
-        const {code,status,requestId,providerRetryAfterMs}=errorEvent(error,'conversation');
+        const diagnostic=errorEvent(error,'conversation');
+        const {code,status,requestId,providerRetryAfterMs}=diagnostic;
         const unavailable = status===503 && (selected.id!=='chatgpt' || ['api_error','server_error','model_service_unavailable','subscription_sharing_usage_unavailable'].includes(code));
         const failureCode=unavailable?'model_service_unavailable':code==='model_service_unavailable'?'agent_runtime_failed':code;
-        throw LlmError.fromFailure({message:failureCode,code:failureCode,status,requestId,providerRetryAfterMs});
+        const message=failureCode==='unsupported_tools'?toolFailureMessage(diagnostic):failureCode;
+        throw LlmError.fromFailure({message,code:failureCode,status,requestId,providerRetryAfterMs});
       }
     }
   }();

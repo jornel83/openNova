@@ -30,7 +30,7 @@ PRACTICE_ID = 'local.opennova.computer-practice'
 INTERNAL = 'internal'
 CANDIDATE = 'workbench-candidate'
 TRIAL = 'workbench-trial'
-WORKBENCH_BUILD = '41'
+WORKBENCH_BUILD = '42'
 
 
 def configure_output(channel=INTERNAL):

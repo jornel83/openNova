@@ -1,11 +1,12 @@
 /** Keep actionable SDK metadata; never forward arbitrary messages, stderr or tokens. */
 import {NOVA_MODEL_NAME,NOVA_MODEL_UNAVAILABLE} from './model.mjs';
+import {toolFailureFields,toolFailureHint} from './tool-diagnostic.mjs';
 const authorizationCodes = new Set([
   'sign_in_required', 'chatgpt_authorization_required', 'invalid_grant',
   'invalid_refresh_token', 'token_expired', 'refresh_token_expired',
   'refresh_token_invalidated', 'refresh_token_reused',
 ]);
-const requestFormatCodes = new Set(['invalid_tool_result', 'invalid_replay', 'unsupported_content', 'unsupported_role', 'unsupported_tools']);
+const requestFormatCodes = new Set(['invalid_tool_result', 'invalid_replay', 'unsupported_content', 'unsupported_role']);
 const outputFormatCodes = new Set(['duplicate_tool_call', 'unsupported_model_content', 'unsupported_model_output']);
 const providerHints = {
   antigravity_cli_missing:'没有找到官方 Antigravity CLI。请安装 agy 后重试。',
@@ -56,7 +57,7 @@ const providerHints = {
 };
 const codes = new Set([
   ...authorizationCodes,
-  ...requestFormatCodes, ...outputFormatCodes, ...Object.keys(providerHints),
+  ...requestFormatCodes, ...outputFormatCodes, ...Object.keys(providerHints),'unsupported_tools',
   'model_endpoint_rejected', 'api_error', 'network_error', 'connection_error', 'cancelled', 'secure_storage_unavailable',
   'gpt_6_1_sol_unavailable', NOVA_MODEL_UNAVAILABLE, 'invalid_agent_configuration', 'invalid_token', 'invalid_api_key',
   'subscription_sharing_usage_limit_exceeded', 'subscription_sharing_usage_unavailable',
@@ -83,6 +84,7 @@ export function errorEvent(error, stage) {
   const requestId=requestIdOf(error?.requestId);
   const retryAfter = error?.providerRetryAfterMs;
   return {type:'error', code, stage:stages.has(stage) ? stage : 'agent',
+    ...(code==='unsupported_tools'?toolFailureFields(error):{}),
     ...(stage === 'conversation' && Number.isSafeInteger(error?.modelStep) && error.modelStep > 0 ? {modelStep:error.modelStep} : {}),
     ...(Number.isInteger(status) && status >= 400 && status <= 599 ? {status} : {}),
     ...(requestId?{requestId}:{}),
@@ -102,7 +104,8 @@ export function requiresChatGPTAuthorization(value){
 export function diagnosticHint(value){
   const d=errorEvent(value,value?.stage);
   const networkHint='无法连接 ChatGPT，请检查网络或 OpenNova 的代理设置后重试。';
-  const formatHint=requestFormatCodes.has(d.code)?'OpenNova 无法将本轮的工具或对话记录转换为模型请求。'
+  const formatHint=d.code==='unsupported_tools'?toolFailureHint(d)
+    :requestFormatCodes.has(d.code)?'OpenNova 无法将本轮的工具或对话记录转换为模型请求。'
     :outputFormatCodes.has(d.code)?'模型返回的内容或工具调用格式异常，本次输出无法使用。':undefined;
   const endpointHint = d.code === 'model_endpoint_rejected' ?
     ({400:'模型服务未接受请求，请检查模型 ID 和工具调用支持。',401:'模型服务拒绝了凭据，请在模型设置中更新 API 密钥或重新授权。',

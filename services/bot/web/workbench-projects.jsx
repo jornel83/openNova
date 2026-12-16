@@ -17,6 +17,7 @@ import {
   composeProductionGoal,
   composeRecastGoal,
   composeRecastKickoffPrompt,
+  composeRecastResumePrompt,
   getSessionFile,
   getSessionMedia,
   recastSlots,
@@ -1072,6 +1073,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
     setDraftEntry(entry);
   }
   const [kickoff, setKickoff] = useState(() => readPendingKickoff(id));
+  const [analysisRequest, setAnalysisRequest] = useState(null);
   const [saving, setSaving] = useState(false);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -1211,6 +1213,11 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
   }
 
   const messages = conv.value?.messages || [];
+  // An accepted request can precede the busy snapshot. Keep a second analysis
+  // from being sent in this gap, even if preparation already returned.
+  useEffect(() => {
+    if (analysisRequest && messages.some(m => m.id === analysisRequest)) setAnalysisRequest(null);
+  }, [messages, analysisRequest]);
   const kickoffReceived = kickoff && messages.some((message) => message.id === kickoff.requestId);
   useEffect(() => {
     if (kickoffReceived) {
@@ -1385,12 +1392,16 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
               productionBusy,
               onProductionBusyChange:project?.recastMode === 'fixed-template' ? onProductionBusyChange : undefined,
               onActivate:activateProject,
-              onAnalyzeTemplate:kickoff ? undefined : async expectedProject => {
+              onAnalyzeTemplate:kickoff || analysisRequest ? undefined : async (expectedProject,inputPaths) => {
                 // A template mismatch hands off from preparation to analysis
                 // before the preparation spinner is dismissed.
                 if (!mounted.current || expectedProject.projectId !== id) return;
-                const text=composeRecastKickoffPrompt({title:project.name,source:'沿用当前项目登记的素材来源'});
-                setKickoff(await sendProjectKickoff({projectId:id,text,expectedProject}));
+                const text=composeRecastResumePrompt({title:project.name,inputPaths});
+                const requestId=crypto.randomUUID();
+                const pending=await sendProjectKickoff({projectId:id,text,expectedProject,requestId});
+                if (!mounted.current) return;
+                if (!pending) setAnalysisRequest(requestId);
+                setKickoff(pending);
                 conv.reload();
               },
               onRequestShotChange,

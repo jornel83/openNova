@@ -251,6 +251,17 @@ export function composeRecastKickoffPrompt({ title, source, uploaded, brief }) {
   ].join('\n');
 }
 
+export function composeRecastResumePrompt({title,inputPaths}) {
+  const uploaded = {};
+  for (const {key} of recastSlots) {
+    const path = inputPaths?.[key];
+    if (typeof path !== 'string' || !/^inputs\/[^/\\\p{Cc}\p{Zl}\p{Zp}]+$/u.test(path) ||
+        path === 'inputs/.' || path === 'inputs/..') throw Error('recast_input_unavailable');
+    uploaded[key] = {relativePath:path};
+  }
+  return composeRecastKickoffPrompt({title,source:'沿用当前项目登记的素材来源',uploaded});
+}
+
 export function composeBriefKickoffPrompt(modeKey, brief, choices = {}) {
   const mode = workflowModes[modeKey];
   if (!mode) return brief;

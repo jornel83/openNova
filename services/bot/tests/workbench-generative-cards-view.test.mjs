@@ -799,6 +799,84 @@ test('fixed template uploads once and goes straight to the native storyboard wit
   assert.deepEqual(opened,[project.id]);
 });
 
+test('a reopened recast project resumes a rejected first turn once using the original three registered slots',async t=>{
+  const project={id:'film-resume',name:'已保存的模板项目',sceneId:'film',recastMode:'fixed-template'};
+  const expectedProject={projectId:project.id,revision:12};
+  const state={...expectedProject,focus:'work'};
+  const inputPaths={template:'inputs/template-示例.mp4',before:'inputs/before-1.png',after:'inputs/after-2.png'};
+  const previous={id:'build-41',kind:'request',projectId:project.id,input:'原来的分镜请求',status:'failed',
+    diagnostic:{code:'unsupported_tools',stage:'conversation',modelStep:1}};
+  const prepared=Promise.withResolvers(),asks=[],prepares=[],uploads=[],actions=[];
+  let checking=false;
+  t.mock.method(api,'uploadProjectAsset',async body=>{uploads.push(body);});
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='project-detail')return {project};
+    if(name==='model-settings')return {providers:[]};
+    if(name==='snapshot')return {messages:[previous],projects:{state},busy:false};
+    if(name==='recast-storyboard')return checking ? {stage:'preparing',projectId:project.id}
+      : {stage:'missing',projectId:project.id,needsAnalysis:true};
+    if(name==='recast-storyboard-prepare'){prepares.push(body);return prepared.promise;}
+    if(name==='project-action'){actions.push(body);throw Error('unexpected project action');}
+    if(name==='ask'){asks.push(body);return {id:body.id,status:'running'};}
+    throw Error(name);
+  });
+  const view=render(React.createElement(ProjectPage,{id:project.id}));
+  const button={name:'继续准备分镜'};
+  const retry=await view.findByRole('button',button);
+  assert.equal(asks.length,0);
+  assert.equal(prepares.length,0);
+  act(()=>{fireEvent.click(retry);fireEvent.click(retry);});
+  assert.ok(view.getByText('正在按模板准备分镜…'));
+  assert.deepEqual(prepares,[{expectedProject}]);
+  checking=true;
+  await act(async()=>window.dispatchEvent(new window.Event('focus')));
+  checking=false;
+  await act(async()=>prepared.resolve({stage:'unsupported_template',projectId:project.id,inputPaths}));
+  assert.equal(asks.length,1);
+  const request=asks[0];
+  assert.ok(request.id&&request.id!==previous.id);
+  assert.equal(request.projectScoped,true);
+  assert.equal(request.source,'web');
+  assert.deepEqual(request.expectedProject,expectedProject);
+  assert.match(request.text,/模板视频：inputs\/template-示例\.mp4/);
+  assert.match(request.text,/前状态图：inputs\/before-1\.png/);
+  assert.match(request.text,/后状态图：inputs\/after-2\.png/);
+  assert.match(request.text,/recast_plan/);
+  assert.match(request.text,/recast_first_frame/);
+  assert.doesNotMatch(request.text,/请在本项目已关联素材中核对实际路径/);
+  // The old snapshot is intentionally still visible after admission.
+  assert.equal(view.queryByRole('button',button),null);
+  assert.deepEqual(actions,[]);
+  assert.deepEqual(uploads,[]);
+});
+
+test('a delayed unsupported-template result cannot send across a busy, offline or changed project',async t=>{
+  const project={id:'resume-scope',sceneId:'film',recastMode:'fixed-template'};
+  const state={projectId:project.id,revision:2,focus:'work'};
+  const resume=[],button={name:'继续准备分镜'};
+  let pending;
+  const stream=(overrides={})=>React.createElement(ProjectConversationStream,{
+    project,messages:[],online:true,busy:false,filmReview:{state,onAnalyzeTemplate:(...args)=>resume.push(args)},...overrides,
+  });
+  t.mock.method(api,'call',async name=>{
+    if(name==='recast-storyboard')return {stage:'missing',projectId:project.id,needsAnalysis:true};
+    if(name==='recast-storyboard-prepare')return pending.promise;
+    throw Error(name);
+  });
+  for(const overrides of [{busy:true},{online:false},{filmReview:{state:{...state,projectId:'other'}}},null]){
+    pending=Promise.withResolvers();
+    const view=render(stream());
+    fireEvent.click(await view.findByRole('button',button));
+    assert.ok(view.getByText('正在按模板准备分镜…'));
+    if(overrides)view.rerender(stream(overrides));
+    await act(async()=>pending.resolve({stage:'unsupported_template',projectId:overrides?project.id:'other'}));
+    assert.deepEqual(resume,[]);
+    if(overrides)assert.equal(view.queryByRole('button',button),null);
+    else assert.match(view.getByRole('alert').textContent,/当前项目/);
+    view.unmount();
+  }
+});
+
 test('recast retries only the original first message after losing its acknowledgement', async (t) => {
   const project = { id: 'recast-retry', name: '分镜核对', sceneId: 'film' };
   const state = { projectId: project.id, focus: 'work', revision: 4 };

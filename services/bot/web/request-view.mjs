@@ -1,4 +1,5 @@
 import {diagnosticHint,errorEvent} from '../../agent/errors.mjs';
+import {RECAST_TOOLS} from '../../agent/tool-names.mjs';
 import {modelRetryLabel} from '../../agent/model-retry.mjs';
 import {errorText} from './api.mjs';
 import {researchPhaseLabel} from './research-view.mjs';
@@ -82,10 +83,21 @@ export function requestFailure(message){
   if(message.status==='completed'&&!routing)return null;
   const value=message.diagnostic??routing??{code:message.error||'agent_runtime_failed',stage:'conversation'};
   const diagnostic=errorEvent(value,value.stage??'conversation');
+  // Only the host's verified historical projection can explain the earlier
+  // configuration. A new unsupported_tools failure must keep its own reason.
+  const recovered=message.toolDiagnostic;
+  const previousRecast=message.status==='failed'&&diagnostic.code==='unsupported_tools'&&diagnostic.stage==='conversation'&&
+    !diagnostic.missingTools&&!diagnostic.deferredTools&&!recovered?.deferredTools&&
+    Array.isArray(recovered?.missingTools)&&recovered.missingTools.length===RECAST_TOOLS.length&&
+    RECAST_TOOLS.every(name=>recovered.missingTools.includes(name));
   const retry=message.modelRetry;
   const retried=retry?.status==='failed' && retry.step===diagnostic.modelStep && Number.isSafeInteger(retry.startedRetries) && retry.startedRetries>0;
   const details=[`错误代码：${diagnostic.code}`,diagnostic.modelStep&&`第 ${diagnostic.modelStep} 个模型步骤`,
+    previousRecast&&'当时缺少的工具 '+RECAST_TOOLS.join('、'),
+    diagnostic.missingTools?.length&&'未登记工具 '+diagnostic.missingTools.join('、'),
+    diagnostic.deferredTools?.length&&'延迟加载工具 '+diagnostic.deferredTools.join('、'),
     failureTiming(message,diagnostic.code),retried&&`本步骤已自动重试 ${retry.startedRetries} 次`,diagnostic.status&&`HTTP ${diagnostic.status}`,diagnostic.requestId&&`服务请求：${diagnostic.requestId}`].filter(Boolean).join(' · ');
   const shortAnswerFailed=retried && retry.diagnostic?.code==='model_output_recovery_requested' && diagnostic.code==='model_output_limit';
+  if(previousRecast)return {diagnostic,details,text:'当时缺少分镜规划和首帧制作工具。当前版本已补齐。如尚未生成分镜，请在原项目点「继续准备分镜」。'};
   return {diagnostic,text:shortAnswerFailed?'本步骤改用简短回答后仍达到输出上限。可以指定本次优先回答的一个问题。':diagnosticHint(diagnostic),details};
 }

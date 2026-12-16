@@ -7,6 +7,8 @@ import {join} from 'node:path';
 import {createSubscriptionAdapter} from '../provider.mjs';
 import {createModelProviderStore} from '../../bot/model-providers.mjs';
 import {chatCompletionChunks} from '../chat-completions.mjs';
+import {projectToolRequest} from '../responses-protocol.mjs';
+import {errorEvent,diagnosticHint} from '../errors.mjs';
 import {loadSettings} from '../settings.mjs';
 import {createProjectRouter} from '../../bot/projects/routing.mjs';
 import {installModelGate} from '../../bot/model-gate.mjs';
@@ -18,6 +20,22 @@ const googleAccess = async () => ({baseUrl:'https://aiplatform.googleapis.com/v1
 const tool = {name:'lookup',description:'Lookup',parameters:{type:'object',properties:{x:{type:'integer'}}}};
 const options = {model:'gpt-6.2-sol',tools:[tool],messages:[{role:'user',content:[{type:'text',text:'test'}]}]};
 const config = {allowedTools:['lookup'],modelProviderHome:'/unused'};
+test('both tool protocols distinguish deferred from missing declarations before auth or transport',async()=>{
+  const request={...options,tools:[{...tool,name:'document_read',deferLoading:true},
+    {...tool,name:'private_name',deferLoading:true},{...tool,name:'recast_plan'},{...tool,name:'recast_plan'}]};
+  const allowedTools=['document_read'];
+  const check=error=>{
+    const d=errorEvent(error,'conversation');
+    assert.deepEqual(d,{type:'error',code:'unsupported_tools',stage:'conversation',missingTools:['recast_plan'],deferredTools:['document_read']});
+    assert.match(diagnosticHint(d),/缺少 recast_plan.*延迟加载工具 document_read/);
+    assert.doesNotMatch(JSON.stringify(error),/private/);
+    return true;
+  };
+  assert.throws(()=>projectToolRequest(request,allowedTools),check);
+  await assert.rejects(Array.fromAsync(chatCompletionChunks(google,request,{allowedTools},undefined,{
+    googleAccess:assert.fail,fetchImpl:assert.fail,
+  })),check);
+});
 function stream(...choices) {
   const data = choices.map(choice => 'data: '+JSON.stringify({choices:[{index:0,...choice}]})+'\n\n').join('')+'data: [DONE]\n\n';
   return new Response(data,{headers:{'Content-Type':'text/event-stream'}});

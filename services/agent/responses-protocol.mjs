@@ -3,6 +3,7 @@ import {visionUserContent} from './chat-vision.mjs';
 import {NOVA_MODEL,NOVA_REASONING} from './model.mjs';
 import {createResponseMonitor} from './model-response-error.mjs';
 import {createResponsePreview} from './response-preview.mjs';
+import {assertSupportedTools} from './tool-diagnostic.mjs';
 const FORMAT='opennova-responses-v1';
 const DEFAULT_TOOLS=['web_search','web_fetch'];
 export const textOf=(content,role) => {
@@ -20,10 +21,8 @@ export function toolCallBlock(item, allowed) {
 export function projectToolRequest(options, allowedTools=DEFAULT_TOOLS, selectedModel=NOVA_MODEL) {
   if (options.model!==NOVA_MODEL) throw Error('unsupported_model');
   const allowed=new Set(allowedTools);
-  const tools=(options.tools??[]).map(t=>{
-    if (!allowed.has(t.name) || t.deferLoading) throw Error('unsupported_tools');
-    return {type:'function',name:t.name,description:t.description,parameters:t.parameters,strict:false};
-  });
+  assertSupportedTools(options.tools??[],allowed);
+  const tools=(options.tools??[]).map(({name,description,parameters})=>({type:'function',name,description,parameters,strict:false}));
   // Historical tool exchanges must stay paired after disabling desktop tools.
   const replayTools = new Set([...allowed, 'computer_use']);
   const input=[];

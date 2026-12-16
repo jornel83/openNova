@@ -2,8 +2,8 @@
 import {NOVA_MODEL,NOVA_PROVIDER} from '../agent/model.mjs';
 import {join} from 'node:path';
 import {ROOT} from '../runtime/sources.mjs';
-import {ALLOWED_TOOLS,MODEL_BUDGET} from './policy.mjs';
-import {publicResearchConfig,researchTools} from './research/config.mjs';
+import {foregroundToolNames,MODEL_BUDGET} from './policy.mjs';
+import {publicResearchConfig} from './research/config.mjs';
 import {researchWebPatch} from './research/plugins.mjs';
 import {PROJECT_PLUGINS} from './project.mjs';
 export function runtimePatch({bot:b,agent:s,webAssets,root=ROOT,desktop=false,research={}}) {
@@ -18,7 +18,7 @@ return [
   {id:'preset-standard',config:{id:'standard',order:1,plugins:PROJECT_PLUGINS}},
   ...researchWebPatch({harnessRoot:s.harnessRoot,enabled:research.httpAvailable,searchAvailable:research.available,mode:research.mode,limits:research.limits}),
   {insert:[
-    {id:'opennova-chatgpt',name:join(root,'services/agent/provider.mjs'),config:{harnessRoot:s.harnessRoot,modelProviderHome:b.home,enableTools:true,replyMode:b.replyMode??'streaming',allowedTools:researchTools(desktop&&webAssets?[...ALLOWED_TOOLS,'computer_use']:ALLOWED_TOOLS,research),modelBudget:MODEL_BUDGET,requestFilter:join(root,'services/bot/model-policy.mjs'),retiredMemoryPath:join(b.home,'retired.json'),projectMemory:true}},
+    {id:'opennova-chatgpt',name:join(root,'services/agent/provider.mjs'),config:{harnessRoot:s.harnessRoot,modelProviderHome:b.home,enableTools:true,replyMode:b.replyMode??'streaming',allowedTools:foregroundToolNames({desktop,webAssets,research}),modelBudget:MODEL_BUDGET,requestFilter:join(root,'services/bot/model-policy.mjs'),retiredMemoryPath:join(b.home,'retired.json'),projectMemory:true}},
     {id:'opennova-bot',name:join(root,'services/bot/host.mjs'),config:{...b,research:publicResearchConfig(research),harnessRoot:s.harnessRoot,webAssets,desktop}},
   ]},
 ];

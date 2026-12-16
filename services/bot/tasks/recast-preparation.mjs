@@ -233,6 +233,12 @@ export async function prepareRecastStoryboard(tasks,projects,input,readBoard,pre
   return beginPreparation(tasks,projects,input,readBoard,prepare);
 }
 
+// On resume there is no upload form. Send just the three project-relative
+// paths selected by uploads(), including when reusing an older match receipt.
+function analysisInputs({projectId,args:{template,before,after}}) {
+  return {stage:'unsupported_template',projectId,inputPaths:{template,before,after}};
+}
+
 async function beginPreparation(tasks,projects,input,readBoard,prepare,resumed) {
   if (!input?.expectedProject || Object.keys(input).some(key => key !== 'expectedProject')) throw Error('project_state_changed');
   const state = projects.validateExpected(input.expectedProject);
@@ -254,7 +260,7 @@ async function beginPreparation(tasks,projects,input,readBoard,prepare,resumed) 
     if (receipt?.inputKey === selected.key) {
       if (!resumed && ['paused','cancelled'].includes(preparedInputStatus(projects,project))) return readBoard(tasks,projects,input);
       if (receipt.stage === 'ready' && receipt.recipeRevision === recipeRevision) return readBoard(tasks,projects,input);
-      if (receipt.stage === 'unsupported_template' && receipt.matchRevision === matchRevision) return {stage:receipt.stage,projectId:project.id};
+      if (receipt.stage === 'unsupported_template' && receipt.matchRevision === matchRevision) return analysisInputs(selected);
       if (receipt.stage==='failed' && recoverableImageFailure(receipt.reason) && receipt.shotIds) {
         const {shotId,shotIds,completed,imagePhase}=receipt;
         resumed={shotId,shotIds,completed,imagePhase};
@@ -314,7 +320,7 @@ async function beginPreparation(tasks,projects,input,readBoard,prepare,resumed) 
   tasks.recastSignal?.throwIfAborted();
   projects.validateExpected(input.expectedProject);
   const prepared = projects.store.active(project.id).recastPreparation;
-  if (prepared.stage === 'unsupported_template') return {stage:prepared.stage,projectId:project.id};
+  if (prepared.stage === 'unsupported_template') return analysisInputs(selected);
   return readBoard(tasks,projects,input);
 }
 

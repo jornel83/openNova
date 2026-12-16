@@ -45,6 +45,21 @@ test('unrecognized diagnostics cannot echo credentials or user text', () => {
   assert.equal(errorEvent(new Error('chatgpt_authorization_required'),'authorization').code,'chatgpt_authorization_required');
 });
 
+test('unsupported tool diagnostics retain a bounded product vocabulary on both sides of transport',()=>{
+  const privateNames=['__proto__','private-title','recast_plan /private','sk-private','constructor',null,{name:'read'}];
+  const fields={missingTools:[...privateNames,'recast_plan','recast_plan'],deferredTools:privateNames,raw:'private-token'};
+  for(const error of [{code:'unsupported_tools',...fields},{code:'unsupported_tools',message:'unsupported_tools '+JSON.stringify(fields)}]){
+    const d=errorEvent(error,'conversation');
+    assert.deepEqual(d,{type:'error',code:'unsupported_tools',stage:'conversation',missingTools:['recast_plan'],deferredTools:[]});
+    assert.match(diagnosticHint(d),/缺少 recast_plan.*延迟加载/);
+    assert.doesNotMatch(diagnosticText(d),/private|constructor|proto/);
+  }
+  assert.equal(errorEvent({code:'network_error',...fields}).missingTools,undefined);
+  for(const message of ['private','unsupported_tools not-json','unsupported_tools '+JSON.stringify({missingTools:'read'})]){
+    assert.deepEqual(errorEvent({code:'unsupported_tools',message},'conversation'),{type:'error',code:'unsupported_tools',stage:'conversation'});
+  }
+});
+
 test('refresh rejection and later local sign-in failures retain an actionable safe diagnosis',()=>{
   for(const code of ['invalid_grant','invalid_refresh_token','token_expired','refresh_token_expired','refresh_token_invalidated','refresh_token_reused','sign_in_required','chatgpt_authorization_required']){
     const error={code,message:'private-token',...(code==='invalid_grant'?{status:400}:{})};
