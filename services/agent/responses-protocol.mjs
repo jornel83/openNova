@@ -1,7 +1,7 @@
 /** Stateless Responses projection. Only completed output is executable by Harness. */
 import {visionUserContent} from './chat-vision.mjs';
 import {NOVA_MODEL,NOVA_REASONING} from './model.mjs';
-import {modelResponseError} from './model-response-error.mjs';
+import {createResponseMonitor} from './model-response-error.mjs';
 import {createResponsePreview} from './response-preview.mjs';
 const FORMAT='opennova-responses-v1';
 const DEFAULT_TOOLS=['web_search','web_fetch'];
@@ -58,11 +58,13 @@ export function projectToolRequest(options, allowedTools=DEFAULT_TOOLS, selected
 export async function* responseToolChunks(client, options, allowedTools=DEFAULT_TOOLS, onPreview, previewOptions, selectedModel=NOVA_MODEL) {
   const request=projectToolRequest(options,allowedTools,selectedModel);
   const preview=onPreview&&options.purpose!=='compaction'?createResponsePreview(onPreview,previewOptions):undefined;
+  const monitor=createResponseMonitor(preview?event=>onPreview({...event,at:Date.now()}):undefined);
   try {
   let result;
-  try { result=await client.streamItems({...request,signal:options.signal,...(preview?{onEvent:event=>preview.event(event),onTransport:event=>onPreview({...event,at:Date.now()})}:{})}); }
+  try { result=await client.streamItems({...request,signal:options.signal,onTransport:monitor.onTransport,
+    ...(preview?{onEvent:event=>preview.event(event)}:{})}); }
   catch(error) {
-    throw modelResponseError(error);
+    throw monitor.failure(error);
   }
   options.signal?.throwIfAborted();
   if (!Array.isArray(result?.output)) throw Error('incomplete_model_response');

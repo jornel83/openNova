@@ -9,7 +9,7 @@ import {once} from 'node:events';
 import {loadSettings} from '../settings.mjs';
 import {createSubscriptionAdapter} from '../provider.mjs';
 import {completedReply} from '../result.mjs';
-import {errorEvent} from '../errors.mjs';
+import {diagnosticHint,errorEvent} from '../errors.mjs';
 import {createModelProviderStore} from '../../bot/model-providers.mjs';
 const require=createRequire(join(loadSettings().harnessRoot,'packages/bundle/base/package.json'));
 const {defineContentToolFixture}=createRequire(join(loadSettings().harnessRoot,'packages/core/agent-loop/package.json'))('@deepseek-ai/dsh-tool-testkit');
@@ -187,4 +187,35 @@ test('a server error inside an HTTP 200 stream is diagnosed without retrying the
  assert.equal(h.calls.length,1);
  assert.equal(events.filter(event=>event.type==='llm/retry').length,0);
  assert.throws(()=>completedReply({events}),e=>e.code==='server_error'&&e.status===undefined&&e.requestId==='req_stream');
+});
+test('an unknown failure after three tools retains only the current attempt and model step, with no implicit retry',async t=>{
+ const calls=[1,2,3].map(n=>({output:[{type:'function_call',call_id:'lookup-'+n,name:'lookup',namespace:'opennova',arguments:'{}'}]}));
+ const fail=({onTransport})=>{
+   onTransport({type:'request-dispatched'});
+   onTransport({type:'response-headers'});
+   onTransport({type:'model-progress',progressChars:4});
+   onTransport({type:'request-ended'});
+   onTransport({type:'request-dispatched'});
+   onTransport({type:'response-headers',data:'private header'});
+   onTransport({type:'model-text',outputChars:0});
+   onTransport({type:'request-ended'});
+   throw Object.assign(Error('private body'),{code:'private_code',status:200,requestId:'req_trace',param:'private field'});
+ };
+ const h=await harness(t,[...calls,fail,text('must not run')]);
+ let executed=0;
+ h.ctx.tools.register(defineContentToolFixture({name:'lookup',description:'查询',parameters:{},
+   async execute(){executed++;return [{type:'text',text:'fixture result'}];}}));
+ const events=await h.run();
+ assert.equal(executed,3);
+ assert.equal(h.calls.length,4);
+ assert.equal(events.filter(e=>e.type==='llm/retry').length,0);
+ assert.doesNotMatch(JSON.stringify([events,h.previews]),/private/);
+ assert.throws(()=>completedReply({events}),error=>{
+   assert.deepEqual(errorEvent(error,'conversation'),{type:'error',stage:'conversation',modelStep:4,
+     code:'model_provider_before_output',requestId:'req_trace'});
+   assert.match(diagnosticHint(error),/响应头/);
+   return true;
+ });
+ assert.match(diagnosticHint({code:'model_provider_after_output'}),/部分模型输出/);
+ assert.match(diagnosticHint({code:'model_provider_failed'}),/未返回可识别/);
 });

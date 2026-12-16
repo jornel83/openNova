@@ -46,6 +46,8 @@ const providerHints = {
   model_provider_changed:'本轮绑定的模型服务配置已变更。请核对模型设置后重新发起读取。',
   invalid_model_settings:'无法读取模型设置，请检查本机的提供商配置。',
   model_provider_failed:'模型服务调用失败，未返回可识别的错误原因。已完成的操作可在记录中查看。',
+  model_provider_before_output:'已收到模型服务的响应头，但在检测到本步的首段输出前请求失败。具体原因未知。',
+  model_provider_after_output:'已检测到本步的部分模型输出，但请求在回复完成前失败。具体原因未知。',
   server_error:'ChatGPT 报告了服务端错误，请稍后重试。',
   invalid_request_error:'ChatGPT 未接受本次模型请求的格式。',
   context_length_exceeded:'本次请求超出了模型的上下文长度，可减少随请求发送的内容后重试。',

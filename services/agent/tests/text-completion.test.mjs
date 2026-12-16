@@ -27,7 +27,8 @@ test('ChatGPT snapshots the selected text model and returns the completed respon
   assert.equal(await pending,'答案');
   assert.equal(await complete(input),'答案');
   assert.deepEqual(requests.map(r=>r.model),['fixture-chatgpt','new-model']);
-  for(const {signal,onDelta,model,...body} of requests){
+  for(const {signal,onDelta,onTransport,model,...body} of requests){
+    assert.equal(typeof onTransport,'function');
     assert.deepEqual(body,{instructions:input.system,input:[{role:'user',content:input.text}]});
   }
 });
