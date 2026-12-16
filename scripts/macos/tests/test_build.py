@@ -15,6 +15,26 @@ builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
 
 
+class EditionTests(unittest.TestCase):
+    def test_trial_does_not_replace_candidate_or_internal_builds(self):
+        self.addCleanup(builder.configure_output)
+        paths, ids = set(), set()
+        for channel in [builder.INTERNAL, builder.CANDIDATE, builder.TRIAL]:
+            builder.configure_output(channel)
+            info = builder.bundle_info(channel)
+            paths.add(builder.APP)
+            ids.add(info['CFBundleIdentifier'])
+            self.assertEqual(info.get('OpenNovaNativeWindows', False), channel != builder.INTERNAL)
+            if channel == builder.TRIAL:
+                self.assertEqual(info['CFBundleDisplayName'], 'OpenNova 试用版')
+                self.assertEqual(info['CFBundleIdentifier'], 'local.opennova.workbench-trial')
+                self.assertIn('workbench-trial', builder.APP.parts)
+        self.assertEqual(len(paths), 3)
+        self.assertEqual(len(ids), 3)
+        with self.assertRaises(ValueError):
+            builder.bundle_info('typo')
+
+
 class SystemArtifactTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

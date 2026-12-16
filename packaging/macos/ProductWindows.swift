@@ -132,15 +132,16 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         )
         workConfig.userContentController.addUserScript(desktopMarker)
         chatConfig.userContentController.addUserScript(desktopMarker)
+        let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "OpenNova"
         work = Page(
-            title: "OpenNova",
+            title: name,
             frame: workRect,
             configuration: workConfig,
             seamless: true,
             minSize: NSSize(width: min(780, workRect.width), height: min(560, workRect.height))
         )
         chat = Page(
-            title: "OpenNova · 对话",
+            title: name + " · 对话",
             frame: chatRect,
             configuration: chatConfig,
             seamless: true,

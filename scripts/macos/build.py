@@ -27,13 +27,17 @@ CUA_OUTPUT = ROOT / 'output/macos/computer-use'
 CUA_PLATFORM = 'darwin-arm64'
 PRACTICE = 'OpenNova Practice.app'
 PRACTICE_ID = 'local.opennova.computer-practice'
+INTERNAL = 'internal'
+CANDIDATE = 'workbench-candidate'
+TRIAL = 'workbench-trial'
+WORKBENCH_BUILD = '39'
 
 
-def configure_output(candidate=False):
+def configure_output(channel=INTERNAL):
     global OUT, APP, RESOURCES, CODE, RUNTIME, BIN, CACHE
     OUT = ROOT / 'output/macos'
-    if candidate:
-        OUT = OUT / 'workbench-candidate'
+    if channel != INTERNAL:
+        OUT = OUT / channel
     APP = OUT / 'stage/OpenNova.app'
     RESOURCES = APP / 'Contents/Resources'
     CODE = RESOURCES / 'app'
@@ -377,7 +381,20 @@ def runtime():
     print('Runtime prepared.', flush=True)
 
 
-def assemble(candidate=False):
+def bundle_info(channel):
+    info = plistlib.loads((ROOT / 'packaging/macos/Info.plist').read_bytes())
+    if channel in (CANDIDATE, TRIAL):
+        info.update(CFBundleIdentifier='local.opennova.' + channel, CFBundleVersion=WORKBENCH_BUILD,
+                    OpenNovaNativeWindows=True, NSAppTransportSecurity={'NSAllowsLocalNetworking': True})
+        if channel == TRIAL:
+            info.update(CFBundleName='OpenNova 试用版', CFBundleDisplayName='OpenNova 试用版')
+    elif channel != INTERNAL:
+        raise ValueError('Unknown packaging channel')
+    return info
+
+
+def assemble(channel=INTERNAL):
+    candidate = channel in (CANDIDATE, TRIAL)
     # Fail before changing staging when the ignored native build output is absent.
     system_binary = verify_system_artifact(ROOT)
     if candidate:
@@ -463,19 +480,18 @@ def assemble(candidate=False):
     executable.parent.mkdir(parents=True, exist_ok=True)
     run(['/usr/bin/xcrun', 'swiftc', '-O', '-parse-as-library', '-target', 'arm64-apple-macos15.0',
          ROOT / 'packaging/macos/Launcher.swift', ROOT / 'packaging/macos/ProductWindows.swift', '-o', executable])
-    info = plistlib.loads((ROOT / 'packaging/macos/Info.plist').read_bytes())
-    if candidate:
-        info.update(CFBundleIdentifier='local.opennova.workbench-candidate', CFBundleVersion='38', OpenNovaNativeWindows=True,
-                    NSAppTransportSecurity={'NSAllowsLocalNetworking': True})
-    (APP / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+    (APP / 'Contents/Info.plist').write_bytes(plistlib.dumps(bundle_info(channel)))
     run(['/usr/bin/swift', ROOT / 'packaging/macos/make-icon.swift', RESOURCES / 'OpenNova.icns'])
     print('App assembled.', flush=True)
 
 
-def finalize():
+def finalize(channel=INTERNAL):
     print('Auditing relocatability and applying local signatures...', flush=True)
     system_artifact(CODE)
-    candidate = plistlib.loads((APP / 'Contents/Info.plist').read_bytes()).get('OpenNovaNativeWindows', False)
+    info = plistlib.loads((APP / 'Contents/Info.plist').read_bytes())
+    if info != bundle_info(channel):
+        raise RuntimeError('Staged metadata does not match channel/build. Run assemble for this channel first.')
+    candidate = info.get('OpenNovaNativeWindows', False)
     nested = (CODE / CUA_NATIVE / 'bin' / CUA_PLATFORM, APP / 'Contents/Helpers' / PRACTICE)
     sealed = verify_computer_use(*nested) if candidate else ()
     native = [path for path in APP.rglob('*') if macho(path)]
@@ -527,7 +543,8 @@ def finalize():
     run([BIN / 'node', '--input-type=module', '-e',
          "import {recordBuild} from './scripts/build-record.mjs'; recordBuild();"], cwd=CODE)
     version = json.loads((CODE / 'package.json').read_text())['version']
-    manifest = {'product': 'OpenNova', 'version': version, 'channel': 'workbench-candidate' if candidate else 'internal', 'architecture': 'arm64',
+    manifest = {'product': 'OpenNova', 'version': version, 'channel': channel, 'architecture': 'arm64',
+                'build': info['CFBundleVersion'], 'bundleIdentifier': info['CFBundleIdentifier'],
                 'minimumMacOS': '15.0', 'node': NODE_VERSION, 'python': '3.11.15',
                 'developerID': False, 'notarized': False,
                 'runtimeFiles': {str(path.relative_to(RUNTIME)): sha(path) for path in RUNTIME.rglob('*')
@@ -572,19 +589,24 @@ def disk_image():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--phase', choices=['runtime', 'computer-use', 'assemble', 'finalize', 'dmg', 'all'], default='all')
-    parser.add_argument('--candidate', action='store_true', help='Build the isolated native workbench .app (no installer).')
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument('--candidate', dest='channel', action='store_const', const=CANDIDATE,
+                          help='Build the native workbench .app using the existing candidate profile.')
+    variants.add_argument('--trial', dest='channel', action='store_const', const=TRIAL,
+                          help='Build a daily trial .app with its own bundle ID, data directory and ports.')
+    parser.set_defaults(channel=INTERNAL)
     args = parser.parse_args()
     if sys.platform != 'darwin' or capture(['/usr/bin/uname', '-m']) != 'arm64':
         parser.error('This internal builder requires Apple Silicon macOS.')
-    if args.candidate and args.phase == 'dmg':
-        parser.error('The workbench candidate is delivered as a separate .app.')
-    configure_output(args.candidate)
+    if args.channel != INTERNAL and args.phase == 'dmg':
+        parser.error('Local workbench editions are delivered as separate .app bundles.')
+    configure_output(args.channel)
     if args.phase == 'computer-use':
         build_computer_use()
         return
     OUT.mkdir(parents=True, exist_ok=True)
-    phases = {'runtime': runtime, 'assemble': lambda: assemble(args.candidate), 'finalize': finalize}
-    if not args.candidate:
+    phases = {'runtime': runtime, 'assemble': lambda: assemble(args.channel), 'finalize': lambda: finalize(args.channel)}
+    if args.channel == INTERNAL:
         phases['dmg'] = disk_image
     for name, callback in phases.items():
         if args.phase in (name, 'all'):

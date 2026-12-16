@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-/** Exercise an old and new built checkout with the same offline Bot home, then restore it. */
+/** Exercise two built checkouts or packaged Hosts with one offline Bot home, then restore it. */
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
@@ -14,13 +14,15 @@ import {ROOT,requireBuiltHarness} from '../services/runtime/sources.mjs';
 import {git} from '../services/bot/tasks/workspace.mjs';
 import {backupState,verifyBackup,restoreState,assertRestoreLocation} from '../tools/bot/state-backup.mjs';
 
-if(![3,4].includes(process.argv.length))throw Error('Usage: node scripts/verify-harness-migration.mjs <previous built OpenNova root> [candidate Contents/Resources/app]');
+if(![3,4].includes(process.argv.length))throw Error('Usage: node scripts/verify-harness-migration.mjs <previous built OpenNova root or Contents/Resources/app> [candidate Contents/Resources/app]');
 const previous=realpathSync(process.argv[2]);
 const candidate=process.argv[3]?realpathSync(process.argv[3]):ROOT;
 assert.notEqual(requireBuiltHarness(previous).manifest.components.harness.revision,
   requireBuiltHarness(candidate).manifest.components.harness.revision,'Choose a different Harness revision');
 const dir=realpathSync(mkdtempSync(join(tmpdir(),'nova-migration-')));
-const home=join(dir,'bot-state'),workspace=join(home,'workspace'),backup=join(dir,'backup');
+// The desktop Workspace is a sibling of the Bot state, outside the Bot backup.
+const home=join(dir,'bot'),workspace=join(dir,'Workspace'),backup=join(dir,'backup');
+const workspaceBackup=join(dir,'workspace-backup');
 const token=randomUUID();
 async function freePort(){
   const server=createServer();server.listen(0,'127.0.0.1');await once(server,'listening');
@@ -28,7 +30,7 @@ async function freePort(){
 }
 const port=await freePort();let webPort=await freePort();while(webPort===port)webPort=await freePort();
 const env={HOME:dir,PATH:dirname(process.execPath)+':'+process.env.PATH,TMPDIR:dir,
-  LANG:'en_US.UTF-8',DSH_HOME:join(home,'harness'),OPENNOVA_BOT_HOME:home,OPENNOVA_WORKSPACE:workspace,
+  LANG:'en_US.UTF-8',DSH_HOME:join(home,'harness'),OPENNOVA_APP_DATA:dir,OPENNOVA_BOT_HOME:home,OPENNOVA_WORKSPACE:workspace,
   OPENNOVA_CONFIG:join(dir,'voice.json'),OPENNOVA_SECRETS_FILE:join(dir,'secrets.json'),OPENNOVA_SIWC_STORAGE:join(dir,'auth'),
   OPENNOVA_ARK_KEY_FILE:join(dir,'ark.key'),OPENNOVA_GITHUB_TOKEN_FILE:join(dir,'github.token'),
   OPENNOVA_BOT_PORT:String(port),OPENNOVA_BOT_WEB_PORT:String(webPort),OPENNOVA_NODE:process.execPath};
@@ -49,21 +51,30 @@ async function waitFor(fn){
 }
 async function start(root){
   const sources=requireBuiltHarness(root);
+  const packaged=root===candidate?!!process.argv[3]:root.endsWith('/Contents/Resources/app')&&existsSync(join(root,'../../Info.plist'));
+  const hostEnv=packaged?{...env,OPENNOVA_PACKAGED:'1'}:env;
   const from=file=>import(pathToFileURL(join(root,'services/bot',file)));
   const {botSettings}=await from('settings.mjs'),{runtimePatch}=await from('configuration.mjs');
-  const bot={...botSettings(env),workspace};
+  const bot={...botSettings(hostEnv),workspace};
+  assert.equal(bot.home,home);
+  assert.equal(bot.tokenPath,join(home,'client.token'));
   writeFileSync(bot.tokenPath,token,{mode:0o600});
   const patch=runtimePatch({bot,agent:{harnessRoot:sources.harnessRoot},webAssets:join(root,'output/bot/web'),desktop:true});
   const plugins=patch.flatMap(row=>row.insert??[]);
-  // The packaged Host uses external offline providers. No test fixtures ship.
-  const fixture=name=>join(root===candidate?ROOT:root,'services/bot/tests/fixtures',name+'.mjs');
+  // Packages omit tests. Resolve both offline providers before starting either
+  // Host, keeping the previous checkout's pair only when it is complete.
+  const fixturePath=(base,name)=>join(base,'services/bot/tests/fixtures',name+'.mjs');
+  const fixtureRoot=!packaged&&root===previous&&['mock-provider','task-provider'].every(name=>existsSync(fixturePath(root,name)))?root:ROOT;
+  const fixture=name=>realpathSync(fixturePath(fixtureRoot,name));
   plugins.find(p=>p.id==='opennova-chatgpt').name=fixture('mock-provider');
   plugins.find(p=>p.id==='opennova-bot').config.agentProviderModule=fixture('task-provider');
+  console.log(root===previous?'Previous':'Candidate',sources.manifest.components.harness.revision,
+    packaged?'packaged':'checkout',fixtureRoot===ROOT?'current offline fixtures':'previous offline fixtures');
   const file=join(dir,'test.patch.json');writeFileSync(file,JSON.stringify(patch));
   logs='';
   child=spawn(process.execPath,[join(sources.harnessRoot,'apps/cli/lib/bin.js'),'--profile','web','--patch',file,
     '--host','127.0.0.1','--port',String(webPort),'--no-open'],{cwd:workspace,stdio:['ignore','pipe','pipe'],
-    env:{...env,...(root===candidate&&process.argv[3]?{OPENNOVA_PACKAGED:'1'}:{}),
+    env:{...hostEnv,
       OPENNOVA_BOT_PLUGIN:sources.botRoot,OPENNOVA_HARNESS_ROOT:sources.harnessRoot,
       NODE_OPTIONS:'--import='+JSON.stringify(join(root,'services/bot/resolve.mjs'))}});
   for(const stream of [child.stdout,child.stderr])stream.on('data',data=>{logs=(logs+data).slice(-6000);});
@@ -84,6 +95,7 @@ async function ask(id,text='hello'){
   });
 }
 try{
+  mkdirSync(home,{mode:0o700});
   mkdirSync(workspace,{recursive:true});await git(workspace,['init','-q']);
   writeFileSync(join(workspace,'sample.txt'),'original\n');
   await git(workspace,['add','sample.txt']);
@@ -144,6 +156,7 @@ try{
   console.log('Previous version created project history, a paused command and a pending supplement.');
   await backupState({home,destination:backup,port,repository:previous});
   await verifyBackup({directory:backup});
+  cpSync(workspace,workspaceBackup,{recursive:true,verbatimSymlinks:true});
   const checkTask=(d,status)=>{
     const completed=status==='completed';
     assert.equal(d.task.status,status);
@@ -222,13 +235,18 @@ try{
   checkTask(replay,'completed');
   assert.deepEqual(receipts(replay),receipts(resumed));
   await stop();console.log('Upgraded history, project, receipts, supplement delivery and idempotent resume after restart verified.');
+  writeFileSync(join(workspace,'sample.txt'),'after upgrade\n');
   renameSync(home,join(dir,'upgraded'));
+  renameSync(workspace,join(dir,'upgraded-workspace'));
+  renameSync(workspaceBackup,workspace);
+  assert.equal(readFileSync(join(workspace,'sample.txt'),'utf8'),'original\n');
+  assert.equal(readFileSync(join(dir,'upgraded-workspace','sample.txt'),'utf8'),'after upgrade\n');
   const staging=join(dir,'staging');await restoreState({directory:backup,destination:staging});
   assert.throws(()=>assertRestoreLocation(staging));renameSync(staging,home);assertRestoreLocation(home);
   await check(previous,'paused');
   assert.ok(!(await api('/snapshot')).messages.some(m=>m.id==='new-request'));
   assert.equal((await ask('rollback-request')).text,'offline:hello');
-  console.log('Rollback at original path restored pre-upgrade history and task state.');
+  console.log('Rollback at original paths restored pre-upgrade history, task state and the separate Workspace.');
 }finally{
   await stop();rmSync(dir,{recursive:true,force:true});
 }

@@ -2,10 +2,16 @@ import AppKit
 import Foundation
 
 private let nativeWindows = Bundle.main.object(forInfoDictionaryKey: "OpenNovaNativeWindows") as? Bool == true
+private let bundleID = Bundle.main.bundleIdentifier ?? ""
+private let trial = bundleID == "local.opennova.workbench-trial"
+private let edition = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "OpenNova"
 
 private func runnerArguments(_ runner: URL, diagnose: Bool = false) -> [String] {
     var arguments = [runner.path]
     if nativeWindows { arguments.append("--native-windows") }
+    if nativeWindows || bundleID.hasPrefix("local.opennova.workbench-") {
+        arguments.append("--bundle-id=" + bundleID)
+    }
     if diagnose { arguments.append("--diagnose") }
     return arguments
 }
@@ -90,7 +96,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         NSApp.mainMenu = menu
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem?.button?.title = nativeWindows ? "OpenNova" : "Nova"
+        statusItem?.button?.title = nativeWindows ? edition : "Nova"
         let statusMenu = NSMenu()
         if nativeWindows {
             statusMenu.addItem(withTitle: "打开 OpenNova 工作台", action: #selector(openWorkbench), keyEquivalent: "").target = self
@@ -127,12 +133,12 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private func buildWindow() {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 760),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = nativeWindows ? "OpenNova 候选版 · 设置与诊断" : "OpenNova · 内部测试版"
+        window.title = nativeWindows ? (trial ? "OpenNova 试用版" : "OpenNova 候选版") + " · 设置与诊断" : "OpenNova · 内部测试版"
         window.minSize = NSSize(width: 640, height: 720)
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.center()
-        let title = NSTextField(labelWithString: "OpenNova")
+        let title = NSTextField(labelWithString: edition)
         title.font = .systemFont(ofSize: 30, weight: .semibold)
         let intro = NSTextField(wrappingLabelWithString: "在这台 Mac 上登录、配置并启动你的助手。首次启动使用文字模式，语音由对话窗口中的开关控制。")
         intro.textColor = .secondaryLabelColor
@@ -151,7 +157,9 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         keyNote.font = .systemFont(ofSize: 11)
         keyNote.textColor = .secondaryLabelColor
         let footer = NSTextField(wrappingLabelWithString: "关闭此窗口会保留服务；使用“退出 OpenNova”停止本次启动的服务。浏览器需安装 Google Chrome。")
-        if nativeWindows { footer.stringValue = "候选版使用独立数据目录。按 ⌘Q 可关闭窗口并停止本次启动的服务。" }
+        if nativeWindows {
+            footer.stringValue = (trial ? "试用版单独保存数据，不会导入原版账号和历史。" : "同一通道的候选版共用数据目录。") + "按 ⌘Q 可退出并停止服务。"
+        }
         footer.font = .systemFont(ofSize: 11)
         footer.textColor = .secondaryLabelColor
         let logTitle = NSTextField(labelWithString: "运行状态")

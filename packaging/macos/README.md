@@ -21,7 +21,9 @@ Use the included Chinese installation guide for first launch, Chrome extension p
 
 ## Native workbench candidate
 
-Run `python3.11 scripts/macos/build.py --candidate` with the same build prerequisites. The signed app is written to `output/macos/workbench-candidate/stage/OpenNova.app`. To use it alongside the installed edition, place it in a different folder, such as `~/Applications/OpenNova 候选版/`, and double-click it in Finder.
+Run `python3.11 scripts/macos/build.py --candidate` with the same build prerequisites. The locally signed app is written to `output/macos/workbench-candidate/stage/OpenNova.app`. **All copies of a channel share the same user profile**, including copies renamed or moved to /Applications. Check the installed bundle ID before launch. An existing candidate can contain accounts, pending work and scheduled jobs.
+
+For a separate daily trial, run `python3.11 -B scripts/macos/build.py --trial`. The app at `output/macos/workbench-trial/stage/OpenNova.app` uses `local.opennova.workbench-trial`, `~/Library/Application Support/OpenNova Workbench Trial/` and ports 19860/19861. Verify it with `python3.11 -B scripts/macos/check_release.py output/macos/workbench-trial/stage/OpenNova.app` and the full smoke suite before copying it to `~/Applications/OpenNova 试用版.app`. The preflight matches the signed launcher against this checkout's staging copy. Keep that copy for later checks. Neither workbench channel produces a DMG. See the [daily trial, rollback and release checklist](../../docs/product/macos-workbench-trial.md).
 
 The candidate opens two AppKit windows containing the workbench and chat in WebKit. Its bundle identifier is `local.opennova.workbench-candidate`. The Bot, workspace, account and logs live under `~/Library/Application Support/OpenNova Workbench Candidate/`, with local ports 19760 and 19761. The app starts in text mode. Use **OpenNova → 设置与诊断… → 登录 ChatGPT** for the first account authorization. **窗口 → 显示工作台** and **窗口 → 显示对话** bring either window back.
 
