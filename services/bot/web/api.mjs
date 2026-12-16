@@ -247,7 +247,13 @@ export class WebApi {
     if(response.ok&&['delivery-preview','background-video-preview','background-film-production-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview','project-chat-image-preview'].includes(name))return response.blob();
     const value=await response.json();
     if(retry&&sessionExpired(response,value)){await this.session();return this.call(name,body,false);}
-    if(!response.ok)throw Object.assign(Error(value.error||'请求失败'),{code:value.error||'request_failed'});
+    if(!response.ok){
+      const error=Object.assign(Error(value.error||'请求失败'),{code:value.error||'request_failed'});
+      if(name==='computer-use'&&body.action==='answer'&&error.code==='computer_expired'&&['allow','deny'].includes(value.acceptedDecision)){
+        error.acceptedDecision=value.acceptedDecision;
+      }
+      throw error;
+    }
     if(name.startsWith('model-') && name!=='model-settings' && Array.isArray(value?.providers)) notifyModelSettingsChanged();
     return value;
   }

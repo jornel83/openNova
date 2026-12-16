@@ -45,6 +45,8 @@ export function createComputerUse({db,native,requests,project,session,models,now
   waitForPoll=(ms,signal)=>sleep(ms,undefined,{signal})}){
   const journal=computerReview(db),instanceId=randomUUID();
   let review=journal.pending(),dispatching=null;
+  // Only identify a racing answer. Never retain the prompt, target or a reusable grant.
+  let lastAnswer=null;
   let enabled=false,disposed=false,run=null,setup=null,guide=null,revision=0,notice='',lastSeen=0,armed=null;
   const closing=new Set();
   const available=Boolean(native.available);
@@ -154,6 +156,7 @@ export function createComputerUse({db,native,requests,project,session,models,now
     if(run?.busy||setup)throw Error('computer_busy');
     if(!run){
       const r={...armed,id:randomUUID(),controller:new AbortController(),vision:supportsComputerVision(models.active()),calls:new Set(),receipts:new Map()};
+      lastAnswer=null;
       run=r;
       r.onAbort=()=>finish(r,'本次电脑操作已停止。');
       r.owner.signal.addEventListener('abort',r.onAbort,{once:true});
@@ -278,6 +281,7 @@ export function createComputerUse({db,native,requests,project,session,models,now
       return status();
     }
     if(action==='disable'||action==='stop'||action==='revoke'){
+      lastAnswer=null;
       dismissGuide();
       if(action==='disable')enabled=false;
       armed=null;
@@ -298,6 +302,10 @@ export function createComputerUse({db,native,requests,project,session,models,now
     }
     if(!enabled||reason())throw Error('computer_disabled');
     if(action==='answer'||action==='preview'){
+      if(action==='answer'&&lastAnswer&&lastAnswer.expiresAt>now()&&
+          lastAnswer.runId===body.runId&&lastAnswer.questionId===body.questionId&&['allow','deny'].includes(body.decision)){
+        throw Object.assign(Error('computer_expired'),{acceptedDecision:lastAnswer.decision});
+      }
       const r=run;
       if(!r||r.id!==body.runId||!valid(r))throw Error('computer_expired');
       if(action==='preview'){
@@ -306,6 +314,7 @@ export function createComputerUse({db,native,requests,project,session,models,now
       }
       const prompt=r.pending;
       if(!prompt||prompt.question.questionId!==body.questionId||!['allow','deny'].includes(body.decision))throw Error('computer_expired');
+      lastAnswer={runId:r.id,questionId:prompt.question.questionId,decision:body.decision,expiresAt:prompt.question.expiresAt};
       r.pending=null;++revision;
       if(body.decision==='allow')prompt.resolve();
       else{prompt.reject(Error('computer_denied'));finish(r,messages.computer_denied);}

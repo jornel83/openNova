@@ -166,7 +166,8 @@ test('two authenticated windows share exactly one approval and a crash cannot re
       lastApproval = {action:'answer', runId:prompt.runId, questionId:prompt.question.questionId, decision:'allow'};
       const [first, peer] = step === 'fill' ? [second, web] : [web, second];
       await first('computer-use', lastApproval);
-      assert.equal((await peer('computer-use', lastApproval, 400)).error, 'computer_expired');
+      assert.deepEqual(await peer('computer-use', lastApproval, 400),
+        {error:'computer_expired',acceptedDecision:'allow'});
     }
     await host.until(() => calls().includes('applied-invoke'));
     const writes = () => calls().filter(m => ['setValue','invoke','applied-invoke'].includes(m));

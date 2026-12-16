@@ -93,6 +93,38 @@ function fixture(t,opts={}){
     project,selected,endpoint,window,caps,exec,input,button,data,extra,state,advance:ms=>{time+=ms;}};
 }
 
+test('only a matching recent decision can explain an expired approval to the other window',async t=>{
+  const f=fixture(t);
+  await f.setup();
+  const reading=f.execute('read',{app:f.app.name});
+  const choice=await f.question('read');
+  await f.control('answer',choice);
+  await reading;
+  const rejected=async(fields,expected)=>assert.rejects(f.control('answer',{...choice,...fields}),error=>
+    error.message==='computer_expired'&&error.acceptedDecision===expected);
+  await rejected({},'allow');
+  await rejected({decision:'deny'},'allow');
+  await rejected({runId:'other'});
+  await rejected({questionId:'other'});
+  await rejected({decision:'invalid'});
+  await f.control('revoke');
+  await rejected({});
+  assert.deepEqual(f.mutations,[]);
+});
+
+test('a denial can be identified after the run ends but cannot approve or outlive its deadline',async t=>{
+  const f=fixture(t);
+  await f.setup();
+  const reading=f.execute('read',{app:f.app.name});
+  const choice=await f.question('read');
+  await f.control('answer',{...choice,decision:'deny'});
+  await assert.rejects(reading);
+  await assert.rejects(f.control('answer',choice),{message:'computer_expired',acceptedDecision:'deny'});
+  f.advance(91000);
+  await assert.rejects(f.control('answer',choice),e=>e.message==='computer_expired'&&!e.acceptedDecision);
+  assert.ok(!f.calls.includes('getState'));
+});
+
 test('a native accessibility denial overrides reported capabilities and ends the grant',async t=>{
   const f=fixture(t,{before:name=>{
     if(name==='getState')throw Object.assign(Error('PERMISSION_DENIED: private-window -25211'),{code:'PERMISSION_DENIED'});

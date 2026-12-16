@@ -133,6 +133,45 @@ test('an answer binds the exact request and question and dismisses both windows 
   assert.equal(first.queryByRole('dialog'),null);
 });
 
+for (const [accepted, choice, expected] of [
+  ['allow','允许这一步','这一步已获允许，无需重复确认。'],
+  ['deny','拒绝','这一步已被拒绝，无需重复确认。'],
+]) test('a confirmed duplicate '+accepted+' dismisses both the approval and settings without replay', async t => {
+  const f = fixture(t, pending), view = await f.mount();
+  f.state = {...pending, question:null, revision:2};
+  f.reply = (body,retry) => {
+    if (body.action === 'status') return f.state;
+    assert.equal(retry,false);
+    throw Object.assign(Error(),{code:'computer_expired',acceptedDecision:accepted});
+  };
+  await click(button(view,choice));
+  assert.equal(view.queryByRole('dialog'),null);
+  assert.ok(view.getByText(expected));
+  f.state = {...pending, revision:3, question:{...request,questionId:'q-2'}};
+  await f.poll();
+  assert.equal(view.queryByText(expected),null);
+  assert.ok(button(view,'拒绝'));
+  assert.equal(f.calls.filter(c => c.action === 'answer').length,1);
+});
+
+for (const [code,acceptedDecision,choice,warning] of [
+  ['computer_expired','allow','拒绝',/上一条确认已获允许，本次拒绝未生效/],
+  ['computer_expired','deny','允许这一步',/上一条确认已被拒绝，本次允许未生效/],
+  ['computer_expired',undefined,'允许这一步',/上一条确认已失效/],
+  ['network',undefined,'允许这一步',/未能确认这次决定/],
+]) test('a late '+choice+' retains the correct warning for '+(acceptedDecision||code),async t=>{
+  const f = fixture(t, pending), view = await f.mount();
+  f.reply = body => {
+    if (body.action === 'status') return {...pending,question:acceptedDecision==='allow'?{...request,questionId:'q-2'}:null,revision:2};
+    throw Object.assign(Error(),{code,acceptedDecision});
+  };
+  await click(button(view,choice));
+  assert.match(view.getByRole('alert').textContent,warning);
+  if(acceptedDecision==='allow')assert.ok(button(view,'允许这一步'));
+  assert.equal(view.queryByText(/无需重复确认/),null);
+  assert.equal(f.calls.filter(c => c.action === 'answer').length,1);
+});
+
 test('expired requests, missing input targets and screenshots without vision cannot be approved', async t => {
   const f = fixture(t,{...pending, question:{...request,expiresAt:Date.now()-1}});
   const view = await f.mount();

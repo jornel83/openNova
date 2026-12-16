@@ -5,6 +5,22 @@
   flex: none;
 }
 .cc-titlebar .cu-toolbar { margin-left: auto; }
+.cu-confirmed {
+  position: fixed;
+  z-index: 100;
+  bottom: 22px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100vw - 40px);
+  padding: 9px 14px;
+  color: var(--ink-secondary);
+  background: var(--surface-elevated);
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  font-size: 13px;
+  pointer-events: none;
+}
 .cu-toolbar .cu-trigger, .cu-toolbar .cu-stop, .cu-heading .cu-stop {
   border: 1px solid var(--line-strong);
   border-radius: 999px;

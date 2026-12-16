@@ -282,6 +282,10 @@ export function ComputerUse({api}) {
       <Icon name="computer" width={15} height={15}/><span>{label}</span>
     </button>
     {stop}
+    {state.duplicate && connection === 'ready' && !open && !noticeKey && createPortal(
+      <div className="cu-confirmed" role="status">
+        {state.duplicate.decision === 'allow' ? '这一步已获允许，无需重复确认。' : '这一步已被拒绝，无需重复确认。'}
+      </div>, document.body)}
     {open && <Panel key={noticeKey} api={api} state={state} stop={stop} close={close}/>}
   </div>;
 }

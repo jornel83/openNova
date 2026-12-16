@@ -116,7 +116,13 @@ export function browserHandler({assets,events,computerUse},handle) {
       const result=await handle('/'+name,body,name==='ask');
       if(['delivery-preview','background-video-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview','project-chat-image-preview','background-film-production-preview'].includes(name))sendArtifactBytes(res,result);
       else json(res,200,result);
-    }catch(error){json(res,error.message==='cursor_reset'?409:400,{error:String(error.message||'bot_error').slice(0,300)});}
+    }catch(error){
+      const reply={error:String(error.message||'bot_error').slice(0,300)};
+      if(name==='computer-use'&&reply.error==='computer_expired'&&['allow','deny'].includes(error.acceptedDecision)){
+        reply.acceptedDecision=error.acceptedDecision;
+      }
+      json(res,error.message==='cursor_reset'?409:400,reply);
+    }
     return true;
   };
 }

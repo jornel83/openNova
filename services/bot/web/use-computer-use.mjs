@@ -10,6 +10,12 @@ export function useComputerUse(api) {
   const [connection, setConnection] = useState('loading');
   const [pending, setPending] = useState('');
   const [error, setError] = useState('');
+  const [duplicate, setDuplicate] = useState(null);
+  useEffect(() => {
+    if (!duplicate) return;
+    const timer = setTimeout(() => setDuplicate(null), 3500);
+    return () => clearTimeout(timer);
+  }, [duplicate]);
   const commands = useRef(null);
 
   useEffect(() => {
@@ -32,6 +38,8 @@ export function useComputerUse(api) {
           (last.questionChanged || approvalDetails(next) !== approvalDetails(last))) {
         next = {...next, questionChanged:true};
       }
+      if (next.instanceId !== last?.instanceId || next.question || next.review || !next.enabled ||
+          (next.active && next.runId !== last?.runId)) setDuplicate(null);
       last = next;
       ready = true;
       setStatus(next);
@@ -74,6 +82,7 @@ export function useComputerUse(api) {
       busy = action;
       setPending(action);
       setError('');
+      setDuplicate(null);
       try {
         // A session refresh may reconnect to a different service. Refresh status
         // separately and never automatically resubmit a decision or command.
@@ -89,7 +98,13 @@ export function useComputerUse(api) {
         invalidateRead();
         ready = false;
         setConnection(!e?.code || e.code === 'network' ? 'lost' : 'loading');
-        setError(action === 'stop' ? '停止结果未确认，请核对状态并重试。' :
+        const accepted = action === 'answer' && e?.code === 'computer_expired' ? e.acceptedDecision : null;
+        if (accepted && accepted === fields.decision) {
+          setDuplicate({decision:accepted});
+        } else setError(accepted === 'allow' ? '上一条确认已获允许，本次拒绝未生效。如需中止，请立即停止电脑操作。' :
+          accepted === 'deny' ? '上一条确认已被拒绝，本次允许未生效。' :
+          action === 'answer' && e?.code === 'computer_expired' ? '上一条确认已失效，请查看最新状态。' :
+          action === 'stop' ? '停止结果未确认，请核对状态并重试。' :
           action === 'answer' ? '未能确认这次决定，请核对最新请求。' :
           action === 'acknowledge' ? '未能确认提醒是否清除，请核对最新状态。' : '操作未确认，请查看当前状态后重试。');
         void refresh();
@@ -120,7 +135,7 @@ export function useComputerUse(api) {
     };
   }, [api]);
 
-  return {status, connection, pending, error,
+  return {status, connection, pending, error, duplicate,
     send:(...args) => commands.current?.send(...args),
     refresh:() => commands.current?.refresh()};
 }
