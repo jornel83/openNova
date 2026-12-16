@@ -1,6 +1,7 @@
 /** In-memory authority for one interactive project request. No saved application grants. */
 import {setTimeout as sleep} from 'node:timers/promises';
 import {createHash,randomUUID} from 'node:crypto';
+import {computerReason,computerReasonText} from '../../agent/computer-errors.mjs';
 import {supportsComputerVision} from '../../agent/computer-vision.mjs';
 import {performComputerAction} from './computer-actions.mjs';
 import {computerReview} from './computer-review.mjs';
@@ -9,44 +10,16 @@ const digest=text=>createHash('sha256').update(text).digest('hex');
 const heartbeatMs=6500;
 const questionMs=90000;
 const providerLabels={chatgpt:'ChatGPT',openai:'OpenAI',google:'Google',deepseek:'DeepSeek',compatible:'兼容接口'};
-const messages={
-  computer_denied:'未获得授权，本次电脑操作已结束。',
-  computer_timeout:'确认超时，本次电脑操作已停止。',
-  computer_invalid_wait:'仅普通应用的控件读取可指定等待目标，请填写 1 到 160 字的准确控件名称，首尾不留空格。',
-  computer_wait_timeout:'等待控件时辅助程序响应超时。请核对窗口后重新读取。',
-  computer_locked:'无法确认桌面已解锁。请解锁 Mac 后重新发起请求。',
-  computer_system_permission:'需要系统授权。请在电脑操作面板中打开系统权限，按提示为辅助程序授权。',
-  computer_app_unavailable:'目标应用未打开或无法核验身份。请先打开应用并确认名称。',
-  computer_window_unavailable:'未找到当前桌面可见的应用窗口，请恢复窗口后重新发起请求。',
-  computer_app_changed:'应用身份发生变化，原授权已失效。',
-  computer_window_changed:'窗口发生变化，请重新读取窗口后再操作。',
-  computer_read_only:'本次观察仅支持读取。请确认窗口已完整显示，且控件可用。截图后操作普通应用需先重新读取控件。',
-  computer_invalid_target:'目标控件无效。请重新读取窗口，选择该次观察列出的目标和动作。',
-  computer_target_changed:'控件或内容发生变化，原确认已失效。请重新检查目标。',
-  computer_sensitive:'当前窗口包含受保护的控件，本次操作已停止。请勿提供密码或验证码。',
-  computer_observation_required:'观察已失效，请重新读取目标窗口。',
-  computer_titles_only:'本轮仅授权查看窗口标题和单独确认的截图。如需读取控件或练习输入，请重新发起请求。',
-  computer_vision_unavailable:'当前模型不支持窗口截图。可以使用可读控件，不会自动切换模型。',
-  computer_input_uncertain:'未能确认操作结果，已停止。请手动核对，勿重复操作。',
-  computer_review_unavailable:'无法记录操作状态，未发送输入或点击。请检查本地存储。',
-  computer_practice_missing:'练习应用尚未构建，请使用带电脑操作组件的候选包。',
-  computer_image_too_large:'截图超出大小限制，请缩小窗口后重新发起请求。',
-  computer_invalid_text:'只允许非空单行文本。普通应用最多 256 个字符，练习应用最多 64 个字符。',
-  APP_UNAVAILABLE:'请先打开目标应用，并确认名称或应用标识。',
-  PERMISSION_DENIED:'macOS 拒绝了本次操作。请核对 DSH Computer Use 的辅助功能权限，截图还需屏幕录制权限。若开关已打开，请结束本次请求并重新启动应用后再试。',
-  SESSION_LOCKED:'桌面已锁定。请解锁 Mac 后重新发起请求。',
-  SESSION_UNAVAILABLE:'当前无法确认桌面状态。请检查 Mac 登录状态后重新发起请求。',
-};
 const contextKey=({projectId,focus,revision})=>JSON.stringify([projectId,focus,revision]);
 const routeKey=({id,model,baseUrl})=>JSON.stringify([id,model,baseUrl||'']);
-const publicReason=e=>messages[e?.code]||messages[e?.message]||'无法安全完成电脑操作，请检查目标窗口和系统权限后重新发起请求。';
+const publicReason=error=>computerReasonText(computerReason(error));
 
 export function createComputerUse({db,native,requests,project,session,models,now=Date.now,
   waitForPoll=(ms,signal)=>sleep(ms,undefined,{signal})}){
   const journal=computerReview(db),instanceId=randomUUID();
   let review=journal.pending(),dispatching=null;
   // Only identify a racing answer. Never retain the prompt, target or a reusable grant.
-  let lastAnswer=null;
+  let lastAnswer=null,failure=null;
   let enabled=false,disposed=false,run=null,setup=null,guide=null,revision=0,notice='',lastSeen=0,armed=null;
   const closing=new Set();
   const available=Boolean(native.available);
@@ -73,6 +46,7 @@ export function createComputerUse({db,native,requests,project,session,models,now
       record.entryProject?.focus==='work'&&record.entryProject.projectId===project().projectId;
   }
   function arm(active,record){
+    failure=null;
     if(!active.computerOnly||!record.computerOnly||!active.interactiveWeb||active.networkResume||
         !admit(record.source,record)||active.binding?.focus!=='work'||active.binding.projectId!==record.entryProject.projectId||
         contextKey(record.entryProject)!==contextKey(project()))return;
@@ -92,19 +66,19 @@ export function createComputerUse({db,native,requests,project,session,models,now
     r.image?.data.fill(0);
     r.image=null;
   }
-  function finish(r,text='',cancel=false){
+  function finish(r,text='',cancel=false,reason='computer_stopped'){
     if(!r||r!==run)return;
     run=null;armed=null;
     ++revision;notice=text;
     r.owner.signal.removeEventListener('abort',r.onAbort);
     clearImage(r);
-    r.pending?.reject(Error('computer_stopped'));
+    r.pending?.reject(Error(reason));
     r.pending=null;
     if(r.reservation){
       // Even if a late response arrives, a stopped run cannot clear its marker.
       review=r.reservation;
       enabled=false;
-      notice=messages.computer_input_uncertain;
+      notice=computerReasonText('input_uncertain');
       dismissGuide();
     }
     const stopped=disposeClient(r);
@@ -126,7 +100,7 @@ export function createComputerUse({db,native,requests,project,session,models,now
       return;
     }
     if(!valid(run))finish(run,'控制窗口失联或上下文已变化，电脑操作已停止。',true);
-    else if(run.pending&&run.pending.question.expiresAt<=now())finish(run,messages.computer_timeout,true);
+    else if(run.pending&&run.pending.question.expiresAt<=now())finish(run,computerReasonText('timeout'),true,'computer_timeout');
   }
   const timer=setInterval(()=>{try{expire();}catch{finish(run,'电脑操作已停止。',true);}},500);
   timer.unref();
@@ -225,7 +199,14 @@ export function createComputerUse({db,native,requests,project,session,models,now
       }
       return text;
     }catch(error){
-      const message=r.reservation?messages.computer_input_uncertain:publicReason(error);
+      const code=r.reservation?'input_uncertain':computerReason(error);
+      const message=computerReasonText(code);
+      // A failure is not an authorization. Keep just a one-turn match for
+      // the canonical Harness error, separate from the live run and images.
+      if((run===r||code==='denied')&&valid(r)){
+        const {owner,sessionId,projectId,project,route}=r;
+        failure={owner,sessionId,projectId,project,route,callId:exec.callId,hash:digest('Error: '+message),code};
+      }
       await finish(r,message);
       throw Error(message);
     }finally{
@@ -238,6 +219,13 @@ export function createComputerUse({db,native,requests,project,session,models,now
     const r=run;
     return !!r&&valid(r)&&!r.busy&&!signal?.aborted&&sessionId===r.sessionId&&requestId===r.owner.id&&
       typeof receipt==='string'&&r.receipts.get(callId)===digest(receipt)&&routeKey(selected)===routeKey(models.active());
+  }
+  function readFailure({sessionId,requestId,selected,callId,receipt,signal}){
+    const f=failure;
+    if(!f||run||!valid(f)||signal?.aborted||sessionId!==f.sessionId||requestId!==f.owner.id||
+       callId!==f.callId||typeof receipt!=='string'||receipt.length>1024||f.hash!==digest(receipt)||
+       !selected||routeKey(selected)!==routeKey(models.active()))return;
+    return f.code;
   }
   function readImage(request){
     const frame=run?.image;
@@ -281,7 +269,7 @@ export function createComputerUse({db,native,requests,project,session,models,now
       return status();
     }
     if(action==='disable'||action==='stop'||action==='revoke'){
-      lastAnswer=null;
+      lastAnswer=null;failure=null;
       dismissGuide();
       if(action==='disable')enabled=false;
       armed=null;
@@ -289,7 +277,7 @@ export function createComputerUse({db,native,requests,project,session,models,now
       if(run)finish(run,message,true);
       else if(requests.active?.computerOnly&&!requests.active.cancelled)void requests.cancel(requests.active.id).catch(()=>{});
       if(setup){disposeClient(setup);setup=null;}
-      ++revision;notice=review?messages.computer_input_uncertain:message;
+      ++revision;notice=review?computerReasonText('input_uncertain'):message;
       await Promise.allSettled([...closing]);
       return status();
     }
@@ -317,17 +305,18 @@ export function createComputerUse({db,native,requests,project,session,models,now
       lastAnswer={runId:r.id,questionId:prompt.question.questionId,decision:body.decision,expiresAt:prompt.question.expiresAt};
       r.pending=null;++revision;
       if(body.decision==='allow')prompt.resolve();
-      else{prompt.reject(Error('computer_denied'));finish(r,messages.computer_denied);}
+      else{prompt.reject(Error('computer_denied'));finish(r,computerReasonText('denied'));}
       return status();
     }
     if(!['permissions','practice','reveal'].includes(action))throw Error('computer_invalid_request');
     if(requests.active||run||setup)throw Error('computer_busy');
     if(action!=='reveal')dismissGuide();
+    let practiceOpened=false;
     const op={controller:new AbortController()};
     setup=op;
     try{
       const signal=op.controller.signal;
-      if(action==='practice'){const message=await native.practice(signal);signal.throwIfAborted();notice=message;}
+      if(action==='practice'){const message=await native.practice(signal);signal.throwIfAborted();notice=message;practiceOpened=true;}
       else{
         op.client=native.connect(signal);
         const client=await op.client;
@@ -342,15 +331,16 @@ export function createComputerUse({db,native,requests,project,session,models,now
       if(setup===op){setup=null;await disposeClient(op);}
       ++revision;
     }
-    return status();
+    return action==='practice'?{...status(),practiceOpened}:status();
   }
-  return {admit,arm,permits,execute,control,readImage,allowsReceipt,hasReview:()=>!!review,
+  return {admit,arm,permits,execute,control,readImage,allowsReceipt,readFailure,hasReview:()=>!!review,
     async end(owner){
+      if(failure?.owner===owner)failure=null;
       if(armed?.owner===owner)armed=null;
       if(run?.owner===owner)await finish(run,'本轮已结束，应用授权和截图已清除。');
     },
     async close(){
-      disposed=true;enabled=false;armed=null;clearInterval(timer);
+      disposed=true;enabled=false;armed=null;failure=null;clearInterval(timer);
       finish(run);dismissGuide();
       if(setup){disposeClient(setup);setup=null;}
       await Promise.allSettled([...closing]);

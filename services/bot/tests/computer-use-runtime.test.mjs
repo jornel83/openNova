@@ -7,7 +7,7 @@ import {createServer} from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
-import {zstdDecompressSync} from 'node:zlib';
+import {constants, zstdCompressSync, zstdDecompressSync} from 'node:zlib';
 import {requireBuiltHarness} from '../../runtime/sources.mjs';
 import {lifecycleHost} from './fixtures/lifecycle-host.mjs';
 import {imageFromWindow} from '../desktop/computer-native.mjs';
@@ -54,7 +54,7 @@ async function localModel(t) {
       const capture = body.messages.find(m => m.tool_call_id === 'capture-' + turn);
       if (turn === 'ordinary-summary' && !body.tools?.length) choice = text('已确认输入，点击效果请核对。');
       else if (turn === 'disabled' || turn === 'bearer') choice = text('无电脑工具');
-      else if (!read) choice = tool('read-' + turn, {action:'read', app:'Example'});
+      else if (!read) choice = tool('read-' + turn, {action:'read', app:turn === 'missing-practice' ? 'OpenNova Practice' : 'Example'});
       else if (turn.startsWith('ordinary-')) {
         const filled = body.messages.some(m => m.tool_call_id === 'fill-' + turn);
         const clicked = body.messages.some(m => m.tool_call_id === 'click-' + turn);
@@ -134,7 +134,8 @@ async function computerRuntime(t, hostEnv = {}) {
     model.begin(id);
     const {state:{projectId, revision}} = await host.api('/projects');
     assert.equal(projectId, project.id);
-    const text = id.startsWith('ordinary-') ? '请读取 Example 的短句窗口，拟一句简短的话填入练习短句，再点击本地预览。'
+    const text = id === 'missing-practice' ? '请读取 OpenNova Practice 的窗口，填入「春天」并点击本地预览。'
+      : id.startsWith('ordinary-') ? '请读取 Example 的短句窗口，拟一句简短的话填入练习短句，再点击本地预览。'
       : '请读取 Example 窗口，并查看这个窗口的图像。';
     const body = {id, text, expectedProject:{projectId, revision}};
     await web('ask', body);
@@ -155,6 +156,95 @@ async function computerRuntime(t, hostEnv = {}) {
   return {model, host, web, webUrl, command, answer, ask, question, done, available, tree, jpeg, calls, project};
 }
 
+test('a missing practice app reaches the model as a safe reason and survives a completed reply and upgrade',
+  {timeout:60000}, async t => {
+    const {host, web, command, ask, done, calls, model, tree, project, available} = await computerRuntime(t);
+    const id = 'missing-practice';
+    await command('enable');
+    await ask(id);
+    const reply = await done(id);
+    assert.equal(reply.status, 'completed');
+    assert.equal(model.requests.length, 2);
+    const next = model.requests.at(-1).messages;
+    const failure = next.find(m => m.tool_call_id === 'read-' + id);
+    assert.equal(available(), false, 'a failed read disarms the desktop tool');
+    assert.match(failure.content, /未找到/);
+    assert.match(failure.content, /打开/);
+    assert.doesNotMatch(failure.content, /结果已隐藏|APP_UNAVAILABLE|private native failure/);
+    assert.ok(!JSON.stringify(next).includes(tree));
+    const call = next.flatMap(m => m.tool_calls ?? []).find(c => c.id === 'read-' + id);
+    assert.equal(call.function.arguments, '{}');
+    const expected = {status:'not_executed', reason:'app_unavailable', practice:true};
+    assert.deepEqual(reply.computerOutcome, expected);
+    assert.equal(reply.computerSummary, undefined);
+    assert.ok(!reply.computerReceipts?.length);
+    const readOnly = ['created', 'connected', 'getCapabilities', 'getApp', 'closed'];
+    assert.deepEqual(calls(), readOnly);
+    assert.equal((await command('status')).question, null);
+    assert.equal((await web('computer-summary', {id, attempt:0}, 400)).error, 'computer_summary_unavailable');
+
+    // Opening the bundled practice app is a separate, explicit action. It
+    // cannot resend the user request or make a second attempt to inspect it.
+    const open = await command('practice');
+    assert.equal(open.practiceOpened, true);
+    assert.match(open.notice, /已打开/);
+    assert.deepEqual(calls(), [...readOnly, 'open-practice']);
+    assert.equal(model.requests.length, 2);
+    await host.stop();
+    // Recreate the Build 40 tool error in this stopped fixture's session.
+    // The original model reply and pinned destination must remain untouched.
+    const log = readdirSync(join(host.home, 'harness'), {recursive:true, withFileTypes:true})
+      .find(e => e.name === 'session.v4.jsonl.zstd' && e.parentPath.includes(reply.sessionId));
+    assert.ok(log, 'the isolated Host persisted the practice turn');
+    const path = join(log.parentPath, log.name);
+    const lines = zstdDecompressSync(readFileSync(path)).toString().split('\n');
+    const index = lines.findIndex(line => line && JSON.parse(line).type === 'tool/result');
+    assert.notEqual(index, -1);
+    const event = JSON.parse(lines[index]);
+    assert.equal(event.data.message.toolCallId, 'read-' + id);
+    event.data.message.content[0].text = 'Error: 请先打开目标应用，并确认名称或应用标识。';
+    lines[index] = JSON.stringify(event);
+    // Harness requires a separate, independently decodable header frame.
+    const frame = data => zstdCompressSync(data, {params:{[constants.ZSTD_c_checksumFlag]:1}});
+    writeFileSync(path, Buffer.concat([frame(lines[0]+'\n'), frame(lines.slice(1).join('\n'))]));
+    const db = new DatabaseSync(join(host.home,'bridge.sqlite'));
+    try {
+      const changed = db.prepare("UPDATE records SET body=json_remove(body,'$.computerOutcome','$.computerReceipts') WHERE id=?").run(id);
+      assert.equal(changed.changes, 1);
+    } finally { db.close(); }
+    const reopened = await webSession((await host.start()).webUrl);
+    const snapshot = await reopened('snapshot', {projectId:project.id});
+    const restored = snapshot.messages.find(message => message.id === id);
+    assert.deepEqual(restored.computerOutcome, expected);
+    assert.equal(restored.status, 'completed');
+    assert.equal(restored.text, reply.text);
+    assert.equal(restored.updatedAt, reply.updatedAt);
+    assert.deepEqual(restored.computerModelRef, reply.computerModelRef);
+    assert.equal(restored.computerSummary, undefined);
+    assert.equal((await reopened('computer-use', {action:'practice'}, 400)).error, 'computer_disabled');
+    assert.deepEqual(calls(), [...readOnly, 'open-practice', 'created']);
+    assert.equal(model.requests.length, 2);
+  });
+
+test('a running app with no visible windows stops after approval without suggesting the practice app',
+  {timeout:60000}, async t => {
+    const {command, web, ask, done, question, answer, calls, model} = await computerRuntime(t, {OPENNOVA_TEST_HIDDEN_WINDOW:'1'});
+    const id = 'hidden-window';
+    await command('enable');
+    await ask(id);
+    const prompt = await question(id);
+    assert.equal(prompt.question.kind, 'read');
+    assert.equal((await web('computer-use', {action:'practice'}, 400)).error, 'computer_busy');
+    await answer(prompt, 'allow');
+    const reply = await done(id);
+    assert.equal(reply.status, 'completed');
+    assert.deepEqual(reply.computerOutcome, {status:'not_executed', reason:'window_unavailable'});
+    const failure = model.requests.at(-1).messages.find(m => m.tool_call_id === 'read-' + id);
+    assert.match(failure.content, /窗口/);
+    assert.doesNotMatch(failure.content, /已隐藏|Practice/);
+    assert.deepEqual(calls(), ['created','connected','getCapabilities','getApp','listWindows','closed']);
+  });
+
 test('fourth model step fails after fill and click, then a tool-free summary survives restart without replay',
   {timeout:60000}, async t => {
     const {host, web, command, ask, question, answer, done, calls, model, tree, project} = await computerRuntime(t);
@@ -169,6 +259,7 @@ test('fourth model step fails after fill and click, then a tool-free summary sur
     const failed = await done(id);
     assert.equal(failed.status,'failed');
     assert.equal(failed.diagnostic.modelStep,4);
+    assert.equal(failed.computerOutcome.status,'uncertain');
     assert.deepEqual(failed.computerReceipts,['read','fill_verified','click_dispatched']);
     assert.equal(failed.computerSummary.status,'ready');
     const writes = () => calls().filter(name => ['setValue','invoke'].includes(name));
@@ -196,7 +287,7 @@ test('fourth model step fails after fill and click, then a tool-free summary sur
     await host.stop();
     const db = new DatabaseSync(join(host.home,'bridge.sqlite'));
     try {
-      db.prepare("UPDATE records SET body=json_remove(body,'$.computerReceipts','$.computerSummary','$.computerModelRef') WHERE id=?").run(id);
+      db.prepare("UPDATE records SET body=json_remove(body,'$.computerReceipts','$.computerSummary','$.computerModelRef','$.computerOutcome') WHERE id=?").run(id);
     } finally { db.close(); }
     await host.start();
     const legacy = await host.api('/result',{id});
@@ -304,13 +395,17 @@ test('web Computer Use gates native reads, stops a pending run and transmits one
     assert.equal((await web('computer-use', prior, 400)).error, 'computer_expired');
     assert.equal((await command('status')).question.questionId, denied.question.questionId);
     await answer(denied, 'deny');
-    assert.equal((await done('deny')).status, 'completed');
+    const refusal = await done('deny');
+    assert.equal(refusal.status, 'completed');
+    assert.deepEqual(refusal.computerOutcome, {status:'not_executed', reason:'denied'});
     assert.ok(!calls().includes('getState'));
     assert.ok(!calls().includes('listWindows'));
 
     if (!(await command('status')).enabled) await command('enable');
     await ask('allow');
     const read = await question('allow');
+    const previous = model.requests.at(-1).messages.find(m => m.tool_call_id === 'read-deny');
+    if (previous) assert.doesNotMatch(previous.content, /未获得授权|自动重试/);
     await answer(read, 'allow');
     const capture = await question('allow');
     assert.equal(read.question.kind, 'read');
@@ -322,7 +417,10 @@ test('web Computer Use gates native reads, stops a pending run and transmits one
     assert.deepEqual(JSON.parse(readMessage.content).wait,{status:'ready',attempts:2});
     assert.ok(!calls().includes('screenshot'));
     await answer(capture, 'allow');
-    assert.equal((await done('allow')).status, 'completed');
+    const captured = await done('allow');
+    assert.equal(captured.status, 'completed');
+    assert.equal(captured.computerOutcome.status, 'completed');
+    assert.deepEqual(captured.computerReceipts, ['read', 'screenshot']);
     const complete = await command('status');
     assert.equal(complete.active, false);
     assert.equal(complete.previewId, null);
@@ -420,7 +518,12 @@ test('ordinary app targets require separate approvals, refresh after input and d
         assert.equal((await command('status')).question.questionId, click.question.questionId);
         await answer(click, decision === 'deny-click' ? 'deny' : 'allow');
       }
-      assert.equal((await done(id)).status, 'completed');
+      const reply = await done(id);
+      assert.equal(reply.status, 'completed');
+      assert.equal(reply.computerOutcome.status, decision === 'allow' ? 'uncertain' : 'failed');
+      if (decision !== 'allow') assert.equal(reply.computerOutcome.reason, 'denied');
+      assert.deepEqual(reply.computerReceipts, decision === 'deny-fill' ? ['read'] :
+        decision === 'deny-click' ? ['read', 'fill_verified'] : ['read', 'fill_verified', 'click_dispatched']);
       assert.equal((await command('status')).active, false);
       assert.deepEqual(mutations().slice(before), decision === 'deny-fill' ? [] :
         decision === 'deny-click' ? ['setValue'] : ['setValue', 'invoke']);

@@ -10,6 +10,7 @@ import {prepareVisionRequest} from '../chat-vision.mjs';
 import {projectToolRequest} from '../responses-protocol.mjs';
 import {chatCompletionChunks} from '../chat-completions.mjs';
 import {registerComputerVision, supportsComputerVision} from '../computer-vision.mjs';
+import {computerReasonText} from '../computer-errors.mjs';
 
 const root = requireBuiltHarness().harnessRoot;
 const require = createRequire(join(root, 'packages/llm/llm/package.json'));
@@ -161,6 +162,76 @@ test('only the latest receipt is considered, with no fallback to an earlier imag
   const request = options([user(), assistant(call('a')), result('a'), assistant(call('b'), call('c')), result('b'), result('c')]);
   assert.equal(await ready(request), request);
   assert.deepEqual(probes, ['c']);
+});
+
+test('a verified failed read can explain a missing app after revocation without forwarding error text or arguments', async t => {
+  const block = {...call('read'), arguments:'{"action":"read","app":"private-app"}'};
+  const reply = llm.createAssistantMessage({content:[block], source:{...source, replayState:{
+    response:{format:'opennova-responses-v1', model:NOVA_MODEL},
+    blocks:[{items:[{type:'function_call', call_id:block.id, name:block.name, arguments:block.arguments}]}],
+  }}});
+  const receipt = 'Error: private-path', seen = [];
+  const messages = [user('old'), reply, result('read', receipt, true), user(), reply, result('read', receipt, true)];
+  const before = JSON.stringify(messages);
+  const deny = () => assert.fail('a failure cannot request screen, receipt or argument access');
+  t.after(registerComputerVision(deny, deny, details => {
+    seen.push(details);
+    if (grants(details) && details.callId === 'read' && details.receipt === receipt) return 'app_unavailable';
+  }));
+  const reason = computerReasonText('app_unavailable');
+  assert.ok(reason);
+  for (const tools of [undefined, [], options().tools]) {
+    const request = await ready({...options(messages), tools}, {...selected, apiKey:'private-key'});
+    const {input} = projectToolRequest(request, config.allowedTools);
+    assert.match(input[2].output, /历史.*已隐藏/);
+    assert.ok(!input[2].output.includes(reason));
+    assert.ok(input.at(-1).output.includes(reason));
+    assert.match(input.at(-1).output, /不要自动重试/);
+    assert.equal(input.at(-2).arguments, '{}');
+    assert.equal(request.messages.at(-1).isError, true);
+    assert.doesNotMatch(JSON.stringify([request, input, seen.map(d => d.selected)]), /private-|request-image/);
+  }
+  assert.equal(seen.length, 3);
+  assert.equal(JSON.stringify(messages), before);
+});
+
+test('failure projection rejects forged, ambiguous, historical and wrong-route receipts, even with no tools', async t => {
+  const receipt = 'Error: private-failure', current = result('read', receipt, true);
+  const reply = assistant(call('read'));
+  const request = {...options([user(), reply, current]), tools:[]};
+  const deny = () => assert.fail('unexpected access');
+  let code = 'app_unavailable';
+  const dispose = registerComputerVision(deny, deny, details => {
+    if (grants(details) && details.callId === 'read' && details.receipt === receipt &&
+        details.selected.id === selected.id && details.selected.model === selected.model) return code;
+  });
+  t.after(dispose);
+  const hidden = prepared => {
+    const message = prepared.messages.find(m => m.role === 'tool');
+    assert.match(message.content[0].text, /已隐藏/);
+    assert.doesNotMatch(JSON.stringify(prepared), /private-|request-image/);
+  };
+  for (const candidate of [
+    {...request, provider:'foreign'}, {...request, purpose:'compaction'}, {...request, sessionId:'other'},
+    {...request, signal:AbortSignal.abort()}, {...request, messages:[user('other'), reply, current]},
+    {...request, messages:[...request.messages, user('other')]},
+    {...request, messages:[user(), reply, {...current, source:{kind:'tool', callId:'other'}}]},
+    {...request, messages:[user(), reply, result('read', 'app_unavailable', true)]},
+    {...request, messages:[user(), reply, result('read', receipt)]},
+    {...request, messages:[user(), reply, current, current]},
+    {...request, messages:[user(), assistant(call('read'), call('read')), current]},
+    {...request, messages:[user(), assistant(call('read'), call('other')), current]},
+    {...request, messages:[...request.messages, assistant(text('later'))]},
+  ]) hidden(await ready(candidate));
+  hidden(await ready(request, {...selected, model:'other'}));
+  hidden(await ready(request, {id:'compatible', model:selected.model}));
+  hidden(await prepareVisionRequest(request, selected));
+  const duplicate = registerComputerVision(deny, deny, deny);
+  try { hidden(await ready(request)); } finally { duplicate(); }
+  code = 'private-unknown-code';
+  hidden(await ready(request));
+  dispose();
+  hidden(await ready(request));
 });
 
 test('unregistration and cancellation invalidate an in-flight read', async () => {

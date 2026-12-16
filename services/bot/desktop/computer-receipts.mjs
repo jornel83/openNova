@@ -1,3 +1,6 @@
+import {recordedComputerReason} from '../../agent/computer-errors.mjs';
+import {computerOutcome} from './computer-outcome.mjs';
+
 // This vocabulary is shared by the Host and both windows. Neither a summary
 // nor its UI needs an app name, target, input, image, observation or tool ID.
 const descriptions=new Map([
@@ -55,24 +58,39 @@ function outcome(action,message){
 }
 
 /** Trusted Harness events already scoped to a single admitted computer request. */
-export function computerReceipts(events){
+export function computerEvidence(events){
   const calls=new Map();
+  let count=0;
   for(const event of events){
     const data=event?.data;
     if(event?.type==='tool/call'){
+      if(data?.name==='computer_use')count++;
       const id=data?.callId;
       if(typeof id!=='string'||!id)continue;
       if(calls.has(id)){calls.set(id,null);continue;}
       if(data.name!=='computer_use'||calls.size>=24)continue;
-      const action=parse(data.arguments,8192)?.action;
-      calls.set(id,{turn:data.turn,step:data.step,action});
+      const args=parse(data.arguments,8192);
+      const practice=['opennova practice','local.opennova.computer-practice'].includes(
+        typeof args?.app==='string'?args.app.trim().toLowerCase():'');
+      calls.set(id,{turn:data.turn,step:data.step,action:args?.action,practice});
     }else if(event?.type==='tool/result'){
       const id=data?.message?.toolCallId,call=calls.get(id);
       if(!call)continue;
       if(call.settled||call.turn!==data.turn||call.step!==data.step){calls.set(id,null);continue;}
       call.settled=true;
-      call.code=outcome(call.action,data.message);
+      const m=data.message;
+      if(m.isError===true&&m.role==='tool'&&m.source?.kind==='tool'&&m.source.callId===id&&
+         Array.isArray(m.content)&&m.content.length===1&&m.content[0]?.type==='text'){
+        call.reason=recordedComputerReason(m.content[0].text);
+        if(!call.reason&&['read','windows'].includes(call.action))call.reason='failed';
+      }else call.code=outcome(call.action,m);
     }
   }
-  return [...calls.values()].map(call=>call?.code).filter(Boolean);
+  const steps=[...calls.values()];
+  const receipts=steps.map(call=>call?.code).filter(Boolean);
+  return {computerOutcome:computerOutcome(steps,count),...(receipts.length?{computerReceipts:receipts}:{})};
+}
+
+export function computerReceipts(events){
+  return computerEvidence(events).computerReceipts??[];
 }

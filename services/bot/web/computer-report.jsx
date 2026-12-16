@@ -1,6 +1,6 @@
 import React,{useRef,useState} from 'react';
 import {labels} from './api.mjs';
-import {computerReportLines,requestFailure} from './request-view.mjs';
+import {computerReport,requestFailure,requestStatusLabel} from './request-view.mjs';
 
 const retryable=new Set(['ready','failed','interrupted']);
 const expectedErrors=new Set(['computer_summary_unavailable','computer_summary_model_changed','computer_summary_stale','bot_busy']);
@@ -13,14 +13,43 @@ function latestSummary(saved,submitted){
   return saved.status==='pending'||saved.status==='ready'?submitted:saved;
 }
 
+function OpenPractice({api,disabled}){
+  const sending=useRef(false);
+  const [pending,setPending]=useState(false),[result,setResult]=useState(null);
+  async function open(){
+    if(disabled||sending.current)return;
+    sending.current=true;
+    setPending(true);setResult(null);
+    try{
+      // Never resend across a session refresh. The host picks the bundled
+      // practice app. No target, previous prompt or request ID is submitted.
+      const status=await api.call('computer-use',{action:'practice'},false);
+      if(status?.practiceOpened===true)setResult({ok:true,text:'已请求打开练习应用。请确认窗口可见，再手动发送练习指令。'});
+      else setResult({text:'暂时无法确认是否打开。请检查练习窗口或查看「电脑操作」面板。'});
+    }catch(error){
+      const code=error?.code||error?.message;
+      setResult({text:code==='computer_disabled'?'请先在「电脑操作」面板开启电脑操作。':
+        code==='computer_busy'||code==='bot_busy'?'有操作正在进行，请稍后再试。':
+        '暂时无法确认是否打开。请检查练习窗口或查看「电脑操作」面板。'});
+    }finally{
+      sending.current=false;setPending(false);
+    }
+  }
+  return <div className="cu-report-practice">
+    <button type="button" disabled={disabled||pending} onClick={open}>{pending?'正在打开…':'打开练习应用'}</button>
+    {result?<small role={result.ok?'status':'alert'}>{result.text}</small>
+      :<small>只打开 OpenNova Practice，不会自动重跑任务。</small>}
+  </div>;
+}
+
 /** Only the host's fixed receipt descriptions and a plain-text summary are rendered. */
-export function ComputerReport({message,api,onRefresh,disabled}){
+export function ComputerReport({message,api,onRefresh,disabled,report=computerReport(message)}){
   const sending=useRef(false);
   const [loading,setLoading]=useState(false),[submitted,setSubmitted]=useState(null),[error,setError]=useState(null);
-  const lines=computerReportLines(message);
-  if(!lines.length)return null;
+  if(!report)return null;
+  const {lines,label,reason,practice}=report;
   const failure=requestFailure(message);
-  const summary=latestSummary(message.computerSummary,submitted);
+  const summary=failure&&lines.length?latestSummary(message.computerSummary,submitted):null;
   const completed=summary?.status==='completed';
   const pending=!completed&&(loading||summary?.status==='pending');
   const available=typeof api?.call==='function'&&message.id&&Number.isSafeInteger(summary?.attempt)&&summary.attempt>=0&&
@@ -46,14 +75,20 @@ export function ComputerReport({message,api,onRefresh,disabled}){
     }
   }
   return <section className="cu-report" aria-label="电脑操作记录">
-    <strong>电脑操作记录</strong>
-    <ol>{lines.map((line,i)=><li key={i}>{line}</li>)}</ol>
-    {!completed&&<p className="cu-report-notice">模型回复中断。请先核对以上操作，避免重复执行。</p>}
-    <details>
+    <div className="cu-report-heading">
+      <strong>电脑操作记录</strong>
+      {label&&<span className={'cu-outcome cu-outcome-'+message.computerOutcome.status}>{label}</span>}
+    </div>
+    {reason&&<p>{reason}</p>}
+    {lines.length>0&&<ol>{lines.map((line,i)=><li key={i}>{line}</li>)}</ol>}
+    {practice&&typeof api?.call==='function'&&<OpenPractice api={api} disabled={disabled}/>}
+    {failure&&!completed&&<p className="cu-report-notice">{lines.length?'模型回复中断。请先核对以上操作，避免重复执行。':'本轮模型回复未完成。'}</p>}
+    {!failure&&message.status!=='completed'&&<p className="cu-report-notice">{requestStatusLabel(message)}</p>}
+    {failure&&<details>
       <summary>查看原回复错误详情</summary>
       <p>{failure.text}</p>
       <code>{failure.details}</code>
-    </details>
+    </details>}
     {completed&&<div aria-label="模型总结" role="status" className="cu-report-summary">
       <strong>模型总结</strong>
       <p>{summary.text}</p>

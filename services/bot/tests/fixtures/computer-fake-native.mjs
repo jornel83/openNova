@@ -11,6 +11,11 @@ export function createComputerNative() {
   trace('created');
   return {
     available:true, isPractice:() => false,
+    async practice(signal) {
+      signal.throwIfAborted();
+      trace('open-practice');
+      return '练习窗口已打开。';
+    },
     async connect(signal) {
       signal.throwIfAborted();
       trace('connected');
@@ -38,8 +43,11 @@ export function createComputerNative() {
           trace(method);
           switch (method) {
             case 'getCapabilities': return {sessionLocked:false, permissions:{accessibility:true, screenRecording:true}};
-            case 'getApp': return app;
-            case 'listWindows': return windows;
+            case 'getApp':
+              if (params.selector === 'OpenNova Practice')
+                throw Object.assign(Error('private native failure: '+process.env.OPENNOVA_TEST_COMPUTER_TREE), {code:'APP_UNAVAILABLE'});
+              return app;
+            case 'listWindows': return process.env.OPENNOVA_TEST_HIDDEN_WINDOW === '1' ? [] : windows;
             case 'getState':
               if (params.appHandle !== app.appHandle || params.windowId !== '1') throw Error('unexpected_window');
               return state(params.opennova === true);

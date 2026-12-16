@@ -292,7 +292,7 @@ export async function apply(ctx,config) {
       return session.readEvents();
     });
     resources.assertOpen();
-    resources.add(registerComputerVision(computerUse.readImage,computerUse.allowsReceipt));
+    resources.add(registerComputerVision(computerUse.readImage,computerUse.allowsReceipt,computerUse.readFailure));
     ctx.effect(()=>ctx.tools.register(defineTool({...computerTool,
       output:{schema:{type:'string'},render:(_,value)=>[{type:'text',text:value}]},
       execute:computerUse.execute,

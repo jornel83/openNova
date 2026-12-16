@@ -41,6 +41,53 @@ test('legacy failures show only the recorded transport phase, without inventing 
   }
 });
 
+test('companion distinguishes a missed practice window from a completed model reply and opens only by explicit request',async()=>{
+  const launch=Promise.withResolvers(),calls=[];
+  const api={call:(...args)=>{calls.push(args);return launch.promise;}};
+  const message={...request,projectId:'p',computerOnly:true,text:'无法确认窗口内容，已停止操作。',
+    computerOutcome:{status:'not_executed',reason:'app_unavailable',practice:true}};
+  const show=extra=>React.createElement(ConversationMessage,{...props,api,message,project:{projectId:'p'},online:true,...extra});
+  const view=render(show());
+  const panel=view.getByRole('region',{name:'电脑操作记录'});
+  assert.match(panel.textContent,/未执行.*当时未找到目标应用.*不会自动重跑/);
+  assert.ok(view.getByText(message.text));
+  assert.equal(panel.querySelector('details,ol'),null);
+  assert.doesNotMatch(panel.textContent,/模型回复中断|仅重试总结/);
+  const button=view.getByRole('button',{name:'打开练习应用'});
+  for(const options of [{busy:true},{online:false},{project:{projectId:'other'}}]){
+    view.rerender(show(options));
+    assert.ok(button.disabled);
+    fireEvent.click(button);
+  }
+  assert.deepEqual(calls,[]);
+  view.rerender(show());
+  await act(async()=>{fireEvent.click(button);fireEvent.click(button);});
+  assert.ok(button.disabled);
+  await act(async()=>launch.resolve({practiceOpened:true,notice:'private data'}));
+  assert.match(panel.textContent,/确认窗口可见.*手动发送/);
+  assert.doesNotMatch(panel.textContent,/private data/);
+  assert.deepEqual(calls,[['computer-use',{action:'practice'},false]]);
+});
+
+test('companion keeps completed actions, partial failures, uncertain clicks and cancellations separate from model errors',()=>{
+  const show=(status,computerReceipts,extra={})=>React.createElement(ConversationMessage,{...props,api:{call:assert.fail},online:true,
+    message:{...request,text:'',computerOnly:true,computerReceipts,computerOutcome:{status,reason:'secret text'},...extra}});
+  const view=render(show('completed',['read','fill_verified','preview_matched']));
+  const panel=view.getByRole('region',{name:'电脑操作记录'});
+  assert.match(panel.textContent,/已执行.*已填写并回读.*预览结果与输入框内容一致/);
+  view.rerender(show('failed',['read']));
+  assert.match(panel.textContent,/执行失败.*已读取窗口控件/);
+  assert.doesNotMatch(view.container.textContent,/本轮已完成|secret text|已执行|模型回复中断/);
+  view.rerender(show('uncertain',['click_dispatched'],{status:'failed',error:'model_provider_failed'}));
+  assert.match(panel.textContent,/结果待核对.*请核对实际效果.*模型回复中断.*model_provider_failed/);
+  assert.equal(panel.querySelector('button'),null);
+  view.rerender(show('not_executed',[],{status:'cancelled'}));
+  assert.match(panel.textContent,/未执行.*已取消本轮回答/);
+  view.rerender(show('secret text',[],{text:'打开练习应用'}));
+  assert.equal(view.queryByRole('region',{name:'电脑操作记录'}),null);
+  assert.equal(view.queryByRole('button',{name:'打开练习应用'}),null);
+});
+
 test('companion shows computer receipts and refreshes a failed summary without sending the task or clicking twice',async()=>{
   const failed={...request,status:'failed',computerOnly:true,diagnostic:diagnostic('model_provider_before_output',{stage:'conversation',modelStep:4}),
     computerReceipts:['read','fill_verified','preview_matched'],computerSummary:{status:'ready',attempt:0}};

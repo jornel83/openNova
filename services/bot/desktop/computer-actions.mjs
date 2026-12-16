@@ -40,9 +40,10 @@ async function capabilities(call,capture=false){
 }
 async function resolveApp(call,selector,original){
   const app=await call('getApp',{selector});
+  if(app.running===false)blocked('computer_app_not_running');
   if(app.running!==true||!clean(app.name)||!clean(app.appHandle)||!Number.isInteger(app.pid)||app.pid<1||
      !/^[0-9a-f]{64}$/.test(app.authorization?.id)||!cleanText(app.authorization.executablePath)||
-     !app.authorization.executablePath.startsWith('/'))blocked('computer_app_unavailable');
+     !app.authorization.executablePath.startsWith('/'))blocked('computer_app_identity');
   if(original&&identity(original)!==identity(app))blocked('computer_app_changed');
   return app;
 }

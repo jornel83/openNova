@@ -7,7 +7,7 @@ import {once} from 'node:events';
 import {createBridge} from '../http.mjs';
 import {Requests} from '../requests.mjs';
 import {Operations} from '../operations.mjs';
-import {computerFailure,createComputerSummary,restoreComputerSummaries} from '../desktop/computer-summary.mjs';
+import {computerReport,createComputerSummary,restoreComputerSummaries} from '../desktop/computer-summary.mjs';
 
 const ref={id:'chatgpt',model:'gpt-6.2-sol',endpointKey:'private-endpoint-hash'};
 const scope={focus:'work',projectId:'alpha',sessionId:'session-a'};
@@ -126,11 +126,11 @@ test('legacy recovery matches only the original RPC and stops at the turn bounda
   assert.deepEqual(f.read().computerSummary,{status:'interrupted',attempt:2});
   assert.equal(reads,1);
   assert.equal(f.modelCalls.length,0);
-  assert.deepEqual(computerFailure(record,events('different')),{});
-  assert.deepEqual(computerFailure(record,[...events().slice(0,-1),...events('other')]),{});
+  assert.deepEqual(computerReport(record,events('different')),{});
+  assert.deepEqual(computerReport(record,[...events().slice(0,-1),...events('other')]),{});
   const incomplete=events().filter(e=>e.type!=='tool/result'||e.data.step!==3);
-  assert.deepEqual(computerFailure(record,incomplete),{computerReceipts:['read','fill_verified']});
-  assert.equal(computerFailure({...record,foregroundProvider:'compatible'},events()).computerSummary,undefined);
+  assert.deepEqual(computerReport(record,incomplete),{computerReceipts:['read','fill_verified'],computerOutcome:{status:'uncertain',reason:'incomplete'}});
+  assert.equal(computerReport({...record,foregroundProvider:'compatible'},events()).computerSummary,undefined);
 });
 
 test('web summary is cookie and CSRF protected, never routed as a bearer command or an ask',async t=>{

@@ -93,6 +93,54 @@ function fixture(t,opts={}){
     project,selected,endpoint,window,caps,exec,input,button,data,extra,state,advance:ms=>{time+=ms;}};
 }
 
+test('a missing process permits just the exact same-turn error code after revoking all desktop access',async t=>{
+  const f=fixture(t,{before:method=>{
+    if(method==='getApp')throw Object.assign(Error('private executable and title'),{code:'APP_UNAVAILABLE'});
+  }});
+  await f.setup();
+  let receipt;
+  await assert.rejects(f.execute('read',{app:f.app.name}),error=>{
+    receipt=String(error);
+    return /未找到目标应用/.test(receipt)&&!receipt.includes('private');
+  });
+  const scope={sessionId:f.owner.sessionId,requestId:f.owner.id,selected:f.selected,callId:'call1',receipt,signal:f.owner.signal};
+  assert.equal(f.service.readFailure(scope),'app_unavailable');
+  assert.equal(f.service.allowsReceipt(scope),false);
+  assert.equal(f.service.readImage(scope),null);
+  assert.equal(f.service.permits(f.exec.agent),false);
+  for(const override of [{sessionId:'another'}, {requestId:'another'}, {callId:'call2'}, {receipt:receipt+'!'},
+    {selected:{...f.selected,model:'changed'}},{selected:{...f.selected,baseUrl:'https://other.invalid'}},
+    {signal:AbortSignal.abort()}])assert.equal(f.service.readFailure({...scope,...override}),undefined);
+  f.project.revision++;
+  assert.equal(f.service.readFailure(scope),undefined);
+  f.project.revision--;
+  await f.service.end(f.owner);
+  assert.equal(f.service.readFailure(scope),undefined);
+  assert.deepEqual(f.mutations,[]);
+});
+
+test('a stopped app, unclear process identity, ambiguous target and missing window have different safe hints',async t=>{
+  for(const [code,change,pattern] of [
+    ['app_not_running',f=>{f.app.running=false;},/尚未运行/],
+    ['app_identity',f=>{f.app.authorization.id='invalid';},/核验目标应用的身份/],
+    ['app_ambiguous',()=>{},/多个匹配/],
+    ['window_unavailable',f=>{f.window.isOnScreen=false;},/最小化/],
+  ]){
+    const f=fixture(t,{before:method=>{
+      if(method==='getApp'&&code==='app_ambiguous')throw Object.assign(Error('private'),{code:'AMBIGUOUS_APP'});
+    }});
+    change(f);await f.setup();
+    let receipt;
+    const promise=code==='window_unavailable'?f.read():f.execute('read',{app:f.app.name});
+    await assert.rejects(promise,error=>{receipt=String(error);return pattern.test(receipt);});
+    const scope={sessionId:'main',requestId:f.owner.id,selected:f.selected,callId:'call1',receipt};
+    assert.equal(f.service.readFailure(scope),code);
+    await f.control('disable');
+    assert.equal(f.service.readFailure(scope),undefined);
+    assert.deepEqual(f.mutations,[]);
+  }
+});
+
 test('only a matching recent decision can explain an expired approval to the other window',async t=>{
   const f=fixture(t);
   await f.setup();

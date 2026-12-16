@@ -1,7 +1,7 @@
 /** Serial foreground admission; client lifetimes do not own the running work. */
 import {diagnosticHint,errorEvent} from '../agent/errors.mjs';
 import {NetworkWaitQueue,interruptComputerRequest} from './projects/network-wait.mjs';
-import {computerFailure} from './desktop/computer-summary.mjs';
+import {computerReport} from './desktop/computer-summary.mjs';
 export class Requests {
   constructor(ops,run,{context,events,replyStream,admit,openDocuments,networkRecovery}={}) {
     this.admit=admit;this.openDocuments=openDocuments;
@@ -66,14 +66,16 @@ export class Requests {
       if(current.cancelled)return;
       if(!networkResume)this.ops.finish(id,{status:'running',startedAt:Date.now()});
       const result=await this.run(r,current);
-      if(!current.cancelled)this.ops.finish(id,{...result,...this.replyStream?.finish(id,result),networkResumePhase:undefined,networkWait:undefined,status:'completed'});
+      if(current.cancelled)return;
+      const report=current.computerOnly?computerReport({...this.ops.request(id),status:'completed'},current.events):{};
+      this.ops.finish(id,{...result,...report,...this.replyStream?.finish(id,result),networkResumePhase:undefined,networkWait:undefined,status:'completed'});
     }).catch(error=>{
       if(current.cancelled)return;
       const diagnostic=errorEvent(error,error?.stage??'conversation');
       if(current.checkpoint&&diagnostic.modelStep)diagnostic.modelStep+=current.checkpoint.step-1;
       const preview=this.replyStream?.finish(id,undefined,{error});
       if(!current.computerOnly&&this.network?.park(this.ops.request(id),current,diagnostic,preview))return;
-      const report=current.computerOnly?computerFailure({...this.ops.request(id),status:'failed',diagnostic},current.events):{};
+      const report=current.computerOnly?computerReport({...this.ops.request(id),status:'failed',diagnostic},current.events):{};
       this.ops.finish(id,{...preview,...report,networkResumePhase:undefined,networkWait:undefined,status:'failed',
         error:diagnostic.code,diagnostic,userMessage:diagnosticHint(diagnostic)});
     })
@@ -111,7 +113,9 @@ export class Requests {
   settle(current){
     if(this.active!==current)return;
     if(current.restoreWaitOnShutdown)this.ops.finish(current.id,{status:'waiting_network',networkResumePhase:undefined});
-    else if(current.cancelled)this.ops.finish(current.id,{...this.replyStream?.finish(current.id,undefined,{cancelled:true}),status:current.timedOut?'failed':'cancelled',networkWait:undefined,networkResumePhase:undefined,error:current.timedOut?'agent_timeout':undefined,
+    else if(current.cancelled)this.ops.finish(current.id,{
+      ...(current.computerOnly?computerReport({...this.ops.request(current.id),status:'cancelled'},current.events):{}),
+      ...this.replyStream?.finish(current.id,undefined,{cancelled:true}),status:current.timedOut?'failed':'cancelled',networkWait:undefined,networkResumePhase:undefined,error:current.timedOut?'agent_timeout':undefined,
       ...(current.timedOut?{timeoutReason:current.timeoutReason}:{}),
       diagnostic:current.timedOut?errorEvent(Error('agent_timeout'),'conversation'):undefined,
       userMessage:current.timedOut?diagnosticHint({code:'agent_timeout'}):undefined});

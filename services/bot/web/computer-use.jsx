@@ -204,7 +204,7 @@ function Controls({status:s, ready, pending, send}) {
         <p>找不到 DSH Computer Use 或无法拖入时，可从这里定位，再用权限列表的「＋」添加。</p>
         <button type="button" disabled={locked || s.active} onClick={() => send('practice')}>
           <Icon name="open"/>打开练习应用<Icon name="chevron"/></button>
-        <p>最多输入 64 个字。打开后可以在对话中这样说</p>
+        <p>先打开 OpenNova Practice，并让练习窗口保持可见。最多输入 64 个字。可在对话中这样说</p>
         <blockquote>用电脑操作读取 OpenNova Practice 的窗口，填入「春天」并点击本地预览，再检查结果。</blockquote>
       </div>
     </>}

@@ -12,6 +12,23 @@
   overflow-wrap: anywhere;
 }
 .jr-nova-body .cu-report { margin-left: 20px; }
+.cu-report-heading, .cu-report-practice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 9px;
+}
+.cu-outcome {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 6px;
+  color: var(--amber-ink);
+  background: var(--amber-bg);
+}
+.cu-outcome-failed { color: var(--danger-ink); background: var(--danger-bg); }
+.cu-outcome-completed { color: var(--accent-ink); background: var(--accent-soft); }
+.cu-report-practice small { flex: 1 1 14em; }
 .cu-report ol { margin: 0; padding-left: 1.6em; }
 .cu-report li::marker { color: var(--accent-ink); }
 .cu-report p { margin: 0; }
@@ -26,7 +43,7 @@
   gap: 6px;
 }
 .cu-report-summary p { white-space: pre-wrap; }
-.cu-report-retry button {
+.cu-report button {
   justify-self: start;
   padding: 6px 12px;
   font-size: 12.5px;
@@ -36,8 +53,8 @@
   border: 1px solid var(--surface-picked-border);
   border-radius: 9px;
 }
-.cu-report-retry button:disabled { opacity: .62; }
-.cu-report-retry button:hover:not(:disabled) { border-color: currentColor; }
+.cu-report button:disabled { opacity: .62; }
+.cu-report button:hover:not(:disabled) { border-color: currentColor; }
 
 .cu-toolbar, .cu-trigger, .cu-stop {
   display: inline-flex;

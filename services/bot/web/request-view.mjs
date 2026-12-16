@@ -4,6 +4,7 @@ import {errorText} from './api.mjs';
 import {researchPhaseLabel} from './research-view.mjs';
 import {projectRoutingFailure} from '../projects/routing-failure.mjs';
 import {computerReceiptText} from '../desktop/computer-receipts.mjs';
+import {canOpenPractice,computerReasonText} from '../desktop/computer-outcome.mjs';
 
 const retryClock = new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 
@@ -30,9 +31,26 @@ export function requestStatusLabel(message,failure){
   return errorText({message:message.error||message.status,code:message.status,diagnostic:message.diagnostic});
 }
 
-export function computerReportLines(message){
-  if(message?.status!=='failed'||!Array.isArray(message.computerReceipts))return [];
-  return message.computerReceipts.map(code=>typeof code==='string'&&computerReceiptText(code)).filter(Boolean);
+const outcomeLabels=new Map([
+  ['not_executed','未执行'],['failed','执行失败'],['completed','已执行'],['uncertain','结果待核对'],
+]);
+
+// The reply and desktop operation can finish independently. Never infer the
+// outcome or an action button from a model's text, a tool name or a prompt.
+export function computerReport(message){
+  if(!['completed','failed','cancelled','interrupted'].includes(message?.status))return null;
+  const outcome=message.computerOutcome;
+  const label=outcomeLabels.get(outcome?.status);
+  // Build 40 only supplied verified receipts on failed turns.
+  if(!label&&message.status!=='failed')return null;
+  const lines=Array.isArray(message.computerReceipts)
+    ?message.computerReceipts.map(code=>computerReceiptText(code)).filter(Boolean):[];
+  if(!label&&!lines.length)return null;
+  return {
+    lines,label,
+    reason:label&&computerReasonText(outcome.reason),
+    practice:!!label&&message.computerOnly===true&&canOpenPractice(outcome),
+  };
 }
 
 function failureTiming(message, code){

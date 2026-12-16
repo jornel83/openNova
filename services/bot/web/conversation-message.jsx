@@ -4,7 +4,7 @@ import {UserMessageCell} from '@opennova/ds-bot/user-message.js';
 import {OperationCard} from './operation-card.jsx';
 import {ResearchSources} from './research-sources.jsx';
 import {replyPresentation} from './reply-stream.mjs';
-import {computerReportLines,requestStatusLabel,requestFailure} from './request-view.mjs';
+import {computerReport,requestStatusLabel,requestFailure} from './request-view.mjs';
 import {ComputerReport} from './computer-report.jsx';
 import {errorText} from './api.mjs';
 import {TaskCard} from './tasks.jsx';
@@ -60,7 +60,7 @@ export function ConversationMessage({message,replyStream,roster,botId,sessionId,
   </section>;
   const preview=replyPresentation(message,replyStream);
   const failure=requestFailure(message);
-  const hasReport=computerReportLines(message).length>0;
+  const report=computerReport(message);
   const live=['queued','running'].includes(message.status);
   const waiting=message.status==='waiting_network';
   const recoveryProject=(waiting||message.networkResumeCount>0)
@@ -82,15 +82,16 @@ export function ConversationMessage({message,replyStream,roster,botId,sessionId,
     <div className="assistant-message">{tasks.filter(t=>t.requestId===message.id).map(task=><TaskCard key={task.id} task={task} onOpen={onOpenTask}/>)}<div className="speaker-row"><div className={'speaker-label'+(live?' is-live':'')}><span/> NOVA</div>{!cancelled&&<span className="cc-badge">{recoveryProject||(message.source==='voice'?'语音对话':'日常对话')}</span>}<span className="speaker-time">{time}</span></div>
       {!!operations.length&&<div className="inline-operations" aria-label="本轮操作">{operations.map(record=><OperationCard key={record.id} record={record} disabled={busy||!online} onAction={onAction} api={api} project={project} offline={!online} onRefresh={onRefresh} visibleReviewIds={visibleReviewIds}/>)}</div>}
       {savedMedia('image_generate')}
-      {message.status==='completed'&&!failure?<><RichTurnBody text={message.text||'本轮已完成。'} roster={roster} botId={botId} sessionId={sessionId} actions={actions} onOpenWorkbench={onOpenWorkbench}/><ResearchSources sources={message.sources} derivations={message.derivations}/></>:<>
+      {report&&<ComputerReport key={message.id} message={message} report={report} api={api} onRefresh={onRefresh}
+        disabled={busy||!online||message.projectId!==project?.projectId}/>}
+      {message.status==='completed'&&!failure?<>{(message.text||!report)&&<RichTurnBody text={message.text||'本轮已完成。'} roster={roster} botId={botId} sessionId={sessionId} actions={actions} onOpenWorkbench={onOpenWorkbench}/>}<ResearchSources sources={message.sources} derivations={message.derivations}/></>:<>
         {preview&&<div className={'reply-draft'+(preview.interrupted?' interrupted':'')} aria-label={preview.interrupted?'未完成的回答':'生成中的回答'} aria-busy={!preview.interrupted}>
           <RichTurnBody text={preview.text} preview={preview} roster={roster} botId={botId} sessionId={sessionId} actions={actions} onOpenWorkbench={onOpenWorkbench}/>
         </div>}
-        {hasReport?<ComputerReport key={message.id} message={message} api={api} onRefresh={onRefresh} disabled={busy||!online}/>
-          :(!preview||preview.interrupted||waiting)&&<p className={'turn-status '+(failure?'error':cancelled?'interrupted':live?'working':'')} role="status" aria-label={failure?'本轮失败':undefined}>{requestStatusLabel(message,failure)}</p>}
+        {!report&&(!preview||preview.interrupted||waiting)&&<p className={'turn-status '+(failure?'error':cancelled?'interrupted':live?'working':'')} role="status" aria-label={failure?'本轮失败':undefined}>{requestStatusLabel(message,failure)}</p>}
         {waiting&&onAction&&<button type="button" className="notification-task-link" disabled={!online||cancelPending} onClick={cancelWait}>取消等待</button>}
         {waiting&&cancelError&&<p role="alert">{cancelError}</p>}
-        {failure&&!hasReport&&<details className="other-operations turn-diagnostic"><summary>错误详情</summary><p>{failure.details}</p></details>}
+        {failure&&!report&&<details className="other-operations turn-diagnostic"><summary>错误详情</summary><p>{failure.details}</p></details>}
       </>}
       {savedMedia('gif_generate')}
     </div>

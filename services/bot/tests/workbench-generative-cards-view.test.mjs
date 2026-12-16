@@ -304,6 +304,38 @@ test('an older film master opens from the project conversation even after its fa
   assert.deepEqual(opened,['master-id','old-master']);
 });
 
+test('workbench keeps the practice failure and reply distinct, handles disabled, busy and uncertain launches without replay',async t=>{
+  const row={id:'read',kind:'request',projectId:'p',input:'练习',status:'completed',text:'电脑操作结果被隐藏了。',computerOnly:true,
+    computerOutcome:{status:'not_executed',reason:'app_unavailable',practice:true}};
+  const replies=[{code:'computer_disabled'},{code:'computer_busy'},{practiceOpened:false,notice:'private text'},
+    {code:'private text'},{practiceOpened:true}];
+  t.mock.method(api,'call',async()=>{const next=replies.shift();if(next.code)throw next;return next;});
+  const show=(message,extra={})=>React.createElement(ProjectConversationStream,{project:{id:'p'},messages:[message],online:true,...extra});
+  const view=render(show(row));
+  const panel=()=>view.getByRole('region',{name:'电脑操作记录'});
+  assert.match(panel().textContent,/未执行.*请先打开目标应用/);
+  assert.ok(view.getByText(row.text));
+  assert.equal(api.call.mock.calls.length,0);
+  const launch=()=>view.getByRole('button',{name:'打开练习应用'});
+  for(const options of [{online:false},{busy:true},{project:{id:'other'}}]){
+    view.rerender(show(row,options));
+    assert.ok(launch().disabled);
+  }
+  view.rerender(show(row));
+  for(const notice of [/开启电脑操作/,/稍后再试/,/无法确认是否打开/,/无法确认是否打开/,/手动发送/]){
+    await act(async()=>fireEvent.click(launch()));
+    assert.match(panel().textContent,notice);
+    assert.doesNotMatch(panel().textContent,/private text/);
+  }
+  assert.equal(api.call.mock.calls.length,5);
+  for(const call of api.call.mock.calls)assert.deepEqual(call.arguments,['computer-use',{action:'practice'},false]);
+  view.rerender(show({...row,computerOutcome:{status:'not_executed',reason:'app_unavailable'}}));
+  assert.equal(view.queryByRole('button',{name:'打开练习应用'}),null);
+  view.rerender(show({...row,text:'',computerOutcome:{status:'failed'},computerReceipts:['read']}));
+  assert.match(panel().textContent,/执行失败.*已读取窗口控件/);
+  assert.doesNotMatch(view.container.textContent,/本轮已完成|仅重试总结/);
+});
+
 test('workbench uses only the computer summary endpoint and renders durable results as inert text',async t=>{
   const project={id:'p'},state={projectId:project.id,focus:'work',revision:2};
   const failed={id:'failed',kind:'request',input:'填写并预览',projectId:project.id,binding:state,status:'failed',computerOnly:true,

@@ -361,7 +361,7 @@ export const conversationCatalog = defineCatalog(schema, {
     },
     ComputerReport: {
       props: z.object({ requestId: z.string(), disabled: z.boolean() }),
-      description: 'Local computer operation receipts for a failed reply',
+      description: 'Local computer operation status, receipts and recovery actions',
     },
     TurnStatus: {
       props: z.object({

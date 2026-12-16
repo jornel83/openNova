@@ -1,15 +1,16 @@
 import {NOVA_PROVIDER} from './model.mjs';
+import {computerReasonText} from './computer-errors.mjs';
 
 // The Host and adapter may be loaded from distinct module URLs in one process.
 // Keep the reader only. Image bytes and grants belong to the active Host turn.
 // Ambiguous simultaneous registrations have no authority to release an image.
 const readers = globalThis[Symbol.for('opennova.computerVision.readers')] ??= new Set();
 
-/** allowsReceipt must synchronously confirm the session, turn, call, original
- * text and model route. The reader can then return null or {data:Buffer,mediaType}. */
-export function registerComputerVision(reader, allowsReceipt) {
+/** Both callbacks verify the session, turn, call, original text and model
+ * route synchronously. A failure code never authorizes receipt or image access. */
+export function registerComputerVision(reader, allowsReceipt, readFailure) {
   if (typeof reader !== 'function') throw TypeError('computer_vision_reader_required');
-  const entry = {reader, allowsReceipt};
+  const entry = {reader, allowsReceipt, readFailure};
   readers.add(entry);
   return () => readers.delete(entry);
 }
@@ -19,7 +20,7 @@ export function supportsComputerVision(selected) {
 }
 
 // Only the most recent assistant step in the current user turn can supply
-// pixels. A new step supersedes the previous screen even in the same turn.
+// pixels or a verified error. A new step supersedes the previous screen.
 function latestReceipt(messages, user) {
   const step = messages.findLastIndex(m => m.role === 'assistant');
   if (user < 0 || step <= user) return;
@@ -41,22 +42,24 @@ function latestReceipt(messages, user) {
     calls.delete(id);
     after = i + 1;
   }
-  if (calls.size || !result || result.isError || !result.content.length ||
+  if (calls.size || !result || !result.content.length ||
       result.content.some(b => b.type !== 'text' || typeof b.text !== 'string')) return;
   const callId = result.toolCallId;
   // Responses may use the provider's original items instead of content on replay.
   const replay = assistant.source.replayState;
   if (replay?.response?.format === 'opennova-responses-v1') {
+    if (!Array.isArray(replay.blocks) || replay.blocks.some(block => !Array.isArray(block?.items))) return;
     const matching = replay.blocks.flatMap(block => block.items).filter(item =>
-      item.type === 'function_call' && item.call_id === callId);
+      item?.type === 'function_call' && item.call_id === callId);
     if (matching.length !== 1 || matching[0].name !== 'computer_use') return;
   }
   const receipt = result.content.map(block => block.text).join('');
   if (!receipt) return;
-  return {after, index, callId, receipt};
+  return {after, index, callId, receipt, isError:result.isError};
 }
 
 const hidden = '[电脑操作结果已隐藏。请勿推断窗口内容或自动重试。]';
+const historical = '[历史电脑操作结果已隐藏。请勿沿用过去的窗口状态或授权。以本轮请求和新授权为准。]';
 const marked = /\{\s*"source"\s*:\s*"opennova\.computer-use"/;
 
 // Chat Completions uses the canonical blocks. Responses may replay the original
@@ -82,7 +85,7 @@ function projectArguments(message, allowed) {
 
 // A clipped transcript may omit the original tool call or the end of its
 // JSON result. The source prefix can only hide data, never authorize a read.
-function projectReceipts(original, messages, user, entry, scope) {
+function projectReceipts(original, messages, user, entry, scope, failure) {
   let outgoing = messages;
   const calls = new Map();
   // Call IDs may repeat in another turn. An approval covers only its issuer.
@@ -102,16 +105,17 @@ function projectReceipts(original, messages, user, entry, scope) {
     const receipt = message.content.map(b => b.type === 'text' ? b.text : '').join('');
     if (!computer && !marked.test(receipt)) continue;
     const origin = computer && original[call.index].source;
-    if (computer && entry && call.index > user && origin?.kind === 'model' && origin.provider === NOVA_PROVIDER &&
-        message.source?.kind === 'tool' &&
-        message.source.callId === callId && message.content.every(b => b.type === 'text') &&
+    const paired = origin?.kind === 'model' && origin.provider === NOVA_PROVIDER &&
+      message.source?.kind === 'tool' && message.source.callId === callId;
+    if (paired && entry && call.index > user && !message.isError && message.content.every(b => b.type === 'text') &&
         entry.allowsReceipt?.({...scope, callId, receipt}) === true) {
       if (!approved.has(call.index)) approved.set(call.index, new Set());
       approved.get(call.index).add(callId);
       continue;
     }
     if (outgoing === messages) outgoing = messages.slice();
-    outgoing[i] = {...message, content:[{type:'text', text:hidden}]};
+    const text = failure?.index === i ? failure.text : paired && i < user ? historical : hidden;
+    outgoing[i] = {...message, content:[{type:'text', text}]};
   }
   for (const [i, message] of messages.entries()) {
     if (message.role !== 'assistant') continue;
@@ -127,17 +131,26 @@ export async function withComputerVision(options, selected, messages, maxBytes, 
   const {sessionId, signal} = options;
   const user = messages.findLastIndex(m => m.role === 'user' && (!m.source || m.source.kind === 'user'));
   const requestId = messages[user]?.source?.rpcId;
-  const [entry] = enabled && readers.size === 1 && options.purpose === undefined &&
+  const [host] = enabled && readers.size === 1 && options.purpose === undefined &&
     (options.provider === undefined || options.provider === NOVA_PROVIDER) &&
-    typeof sessionId === 'string' && sessionId && typeof requestId === 'string' && requestId &&
-    options.tools?.some(tool => tool.name === 'computer_use') ? readers : [];
+    typeof sessionId === 'string' && sessionId && typeof requestId === 'string' && requestId ? readers : [];
   // Never pass provider credentials to the Host reader.
   const {id, model, baseUrl} = selected;
   const scope = {sessionId, requestId, signal, selected:{id, model, ...(baseUrl ? {baseUrl} : {})}};
-  const outgoing = projectReceipts(options.messages, messages, user, entry, scope);
-  if (!entry || !supportsComputerVision(selected)) return outgoing;
-  const match = latestReceipt(options.messages, user);
-  if (!match || outgoing[match.index] !== options.messages[match.index]) return outgoing;
+  // A failed call closes its grant and can remove the tool from the next step.
+  // Only a fixed reason may survive that transition. Never replay error text,
+  // arguments or a previous screen, including when the model has no tools.
+  const match = host && latestReceipt(options.messages, user);
+  let failure;
+  if (match?.isError === true && !signal?.aborted) {
+    const code = host.readFailure?.({...scope, callId:match.callId, receipt:match.receipt});
+    const reason = computerReasonText(code);
+    if (reason) failure = {index:match.index, text:'[电脑操作已停止。' + reason + '请向用户说明原因，不要自动重试。]'};
+  }
+  const entry = options.tools?.some(tool => tool.name === 'computer_use') ? host : undefined;
+  const outgoing = projectReceipts(options.messages, messages, user, entry, scope, failure);
+  if (!entry || !supportsComputerVision(selected) || !match || match.isError ||
+      outgoing[match.index] !== options.messages[match.index]) return outgoing;
   const {after, callId, receipt} = match;
   signal?.throwIfAborted();
   const image = await entry.reader({...scope, callId, receipt});
