@@ -27,6 +27,77 @@ const unavailable={focus:'clarify',projectId:null,reason:'route_unavailable',que
 const attempt=(number,d)=>({attempt:number,reason:'route_unavailable',finishKind:'error',diagnostic:d});
 const viewOf=message=>render(React.createElement(ConversationMessage,{...props,message}));
 
+test('legacy failures show only the recorded transport phase, without inventing a reason or exposing raw details',()=>{
+  const row=attempt=>({...request,status:'failed',diagnostic:{code:'model_provider_failed',modelStep:4,stage:'conversation'},
+    replyTimings:{lastModelAttempt:{startedAt:1000,endedAt:8000,raw:'private remote data',...attempt}}});
+  const view=viewOf(row({phase:'first_response',headersAt:7500}));
+  assert.match(view.container.querySelector('details').textContent,/第 4 个模型步骤.*已收到响应头，未检测到模型输出/);
+  assert.doesNotMatch(view.container.textContent,/private remote data/);
+  view.rerender(React.createElement(ConversationMessage,{...props,message:row({phase:'stream',headersAt:4000,firstProgressAt:5000})}));
+  assert.match(view.container.querySelector('details').textContent,/已收到部分输出/);
+  for(const attempt of [{},{headersAt:9000},{headersAt:0}]){
+    view.rerender(React.createElement(ConversationMessage,{...props,message:row(attempt)}));
+    assert.doesNotMatch(view.container.textContent,/已收到响应头/);
+  }
+});
+
+test('companion shows computer receipts and refreshes a failed summary without sending the task or clicking twice',async()=>{
+  const failed={...request,status:'failed',computerOnly:true,diagnostic:diagnostic('model_provider_before_output',{stage:'conversation',modelStep:4}),
+    computerReceipts:['read','fill_verified','preview_matched'],computerSummary:{status:'ready',attempt:0}};
+  const pending=Promise.withResolvers(),calls=[];
+  let refreshes=0;
+  const api={call:(...args)=>{calls.push(args);return pending.promise;}};
+  const renderMessage=(summary,extra={})=>React.createElement(ConversationMessage,{...props,message:{...failed,computerSummary:summary},
+    api,online:true,onRefresh:()=>{refreshes++;},...extra});
+  const view=render(renderMessage(failed.computerSummary));
+  const panel=view.getByRole('region',{name:'电脑操作记录'});
+  assert.match(panel.textContent,/已读取窗口控件.*已填写并回读.*预览结果与输入框内容一致/);
+  assert.match(panel.textContent,/脱敏.*原模型.*不调用工具.*消耗模型额度/);
+  assert.match(panel.querySelector('details').textContent,/model_provider_before_output.*第 4 个模型步骤/);
+  const retry=view.getByRole('button',{name:'仅重试总结'});
+  await act(async()=>{fireEvent.click(retry);fireEvent.click(retry);});
+  assert.ok(retry.disabled);
+  assert.deepEqual(calls,[['computer-summary',{id:request.id,attempt:0}]]);
+  const error={status:'failed',attempt:1,diagnostic:diagnostic('model_provider_after_output',{stage:'conversation',raw:'secret'})};
+  await act(async()=>pending.resolve({computerSummary:error}));
+  assert.equal(refreshes,1);
+  assert.match(panel.textContent,/总结未完成.*部分模型输出/);
+  assert.doesNotMatch(panel.textContent,/secret/);
+  assert.equal(view.getByRole('button',{name:'仅重试总结'}).disabled,false);
+  view.rerender(renderMessage({status:'pending',attempt:2}));
+  assert.equal(view.getByRole('button',{name:'正在生成总结…'}).disabled,true);
+  view.rerender(renderMessage({status:'interrupted',attempt:2},{online:false}));
+  assert.match(panel.textContent,/上次总结已中断/);
+  assert.ok(view.getByRole('button',{name:'仅重试总结'}).disabled);
+  view.rerender(renderMessage({status:'completed',attempt:3,text:'[链接](https://example.org) <img src=x>'}));
+  assert.equal(view.getByLabelText('模型总结').querySelector('p').textContent,'[链接](https://example.org) <img src=x>');
+  assert.equal(panel.querySelector('a,img,button'),null);
+  assert.equal(calls.length,1);
+});
+
+test('a newer completed snapshot wins over an outstanding summary request in another window',async()=>{
+  const row={...request,status:'failed',computerOnly:true,error:'model_provider_failed',computerReceipts:['fill_verified']};
+  const pending=Promise.withResolvers(),api={call:()=>pending.promise};
+  const show=computerSummary=>React.createElement(ConversationMessage,{...props,message:{...row,computerSummary},online:true,api});
+  const view=render(show({status:'ready',attempt:0}));
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:'仅重试总结'})));
+  view.rerender(show({status:'completed',attempt:2,text:'来自较新尝试的总结'}));
+  assert.equal(view.queryByText('正在生成总结…'),null);
+  await act(async()=>pending.resolve({computerSummary:{status:'failed',attempt:1}}));
+  assert.match(view.getByLabelText('模型总结').textContent,/来自较新尝试的总结/);
+  assert.equal(view.queryByRole('button',{name:'仅重试总结'}),null);
+});
+
+test('unconfirmed and partial computer receipts never claim success or enable an ineligible summary',()=>{
+  const row={...request,status:'failed',error:'model_provider_failed',computerOnly:true,
+    computerReceipts:['click_dispatched','preview_dispatched','unknown_private_data',{tree:'secret'}]};
+  const view=render(React.createElement(ConversationMessage,{...props,message:row,online:true,api:{call:assert.fail}}));
+  const panel=view.getByRole('region',{name:'电脑操作记录'});
+  assert.match(panel.textContent,/请核对实际效果.*请核对预览结果/);
+  assert.doesNotMatch(panel.textContent,/内容一致|unknown_private_data|secret/);
+  assert.equal(panel.querySelector('button'),null);
+});
+
 test('companion shows the waiting project and cancels only the parked request even when another request is busy',async()=>{
   const row={...request,id:'parked',status:'waiting_network',binding:{projectContext:{project:{name:'医美05'}}},networkWait:{step:2,reason:'model_changed'}};
   const pending=Promise.withResolvers(),actions=[];

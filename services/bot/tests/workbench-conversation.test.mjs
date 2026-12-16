@@ -23,6 +23,20 @@ test('the project continuation button belongs to the latest work request and ign
   assert.equal(button([{...deadline,sessionId:undefined}]),undefined);
 });
 
+test('only the host can offer a summary of recorded computer actions and the ordinary continuation is suppressed',()=>{
+  const project={id:'p'},failure={id:'turn',status:'failed',kind:'request',projectId:project.id,
+    binding:{focus:'work'},diagnostic:{stage:'conversation',code:'model_endpoint_timeout'},
+    computerReceipts:['click_dispatched'],computerSummary:{status:'ready',attempt:0}};
+  const build=(options={})=>buildConversationSpec({project,messages:[failure],...options}).elements;
+  const node=build()['turn-0-computer-report'];
+  assert.deepEqual(node,{type:'ComputerReport',props:{requestId:'turn',disabled:false}});
+  assert.equal(validateEmbeddedSpec({root:'x',elements:{x:node}}),null);
+  assert.equal(build()['turn-0-continue'],undefined);
+  for(const options of [{online:false},{busy:true},{messageLocked:true},{project:{id:'other'}}])
+    assert.equal(build(options)['turn-0-computer-report'].props.disabled,true);
+  assert.equal(build({messages:[{...failure,computerReceipts:['not_from_host']}]})['turn-0-computer-report'],undefined);
+});
+
 test('buildConversationSpec renders empty project intro card with linked tasks', () => {
   const spec = buildConversationSpec({
     project: { id: 'p1', name: '眼周演示片', goal: '整理分镜与音轨' },

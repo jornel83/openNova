@@ -3,6 +3,7 @@ import {modelRetryLabel} from '../../agent/model-retry.mjs';
 import {errorText} from './api.mjs';
 import {researchPhaseLabel} from './research-view.mjs';
 import {projectRoutingFailure} from '../projects/routing-failure.mjs';
+import {computerReceiptText} from '../desktop/computer-receipts.mjs';
 
 const retryClock = new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 
@@ -29,9 +30,23 @@ export function requestStatusLabel(message,failure){
   return errorText({message:message.error||message.status,code:message.status,diagnostic:message.diagnostic});
 }
 
-function timeoutTiming(message, code){
+export function computerReportLines(message){
+  if(message?.status!=='failed'||!Array.isArray(message.computerReceipts))return [];
+  return message.computerReceipts.map(code=>typeof code==='string'&&computerReceiptText(code)).filter(Boolean);
+}
+
+function failureTiming(message, code){
   const attempt=message.replyTimings?.lastModelAttempt;
   if(!attempt||!Number.isFinite(attempt.endedAt))return '';
+  // Older builds stored the stream phase separately from the generic failure.
+  if(['model_provider_failed','model_provider_before_output','model_provider_after_output'].includes(code)){
+    const {startedAt,headersAt,endedAt,phase,firstProgressAt}=attempt;
+    if(![startedAt,headersAt].every(Number.isFinite)||startedAt>headersAt||headersAt>endedAt)return '';
+    const headers='已收到响应头';
+    if(phase==='first_response'&&firstProgressAt==null)return headers+'，未检测到模型输出';
+    if(phase==='stream'&&Number.isFinite(firstProgressAt)&&firstProgressAt>=headersAt&&firstProgressAt<=endedAt)return headers+'，已收到部分输出';
+    return headers;
+  }
   let start,label;
   if(code==='model_first_response_timeout'&&attempt.phase==='first_response'){
     start=attempt.startedAt;label='等待首次输出';
@@ -52,7 +67,7 @@ export function requestFailure(message){
   const retry=message.modelRetry;
   const retried=retry?.status==='failed' && retry.step===diagnostic.modelStep && Number.isSafeInteger(retry.startedRetries) && retry.startedRetries>0;
   const details=[`错误代码：${diagnostic.code}`,diagnostic.modelStep&&`第 ${diagnostic.modelStep} 个模型步骤`,
-    timeoutTiming(message,diagnostic.code),retried&&`本步骤已自动重试 ${retry.startedRetries} 次`,diagnostic.status&&`HTTP ${diagnostic.status}`,diagnostic.requestId&&`服务请求：${diagnostic.requestId}`].filter(Boolean).join(' · ');
+    failureTiming(message,diagnostic.code),retried&&`本步骤已自动重试 ${retry.startedRetries} 次`,diagnostic.status&&`HTTP ${diagnostic.status}`,diagnostic.requestId&&`服务请求：${diagnostic.requestId}`].filter(Boolean).join(' · ');
   const shortAnswerFailed=retried && retry.diagnostic?.code==='model_output_recovery_requested' && diagnostic.code==='model_output_limit';
   return {diagnostic,text:shortAnswerFailed?'本步骤改用简短回答后仍达到输出上限。可以指定本次优先回答的一个问题。':diagnosticHint(diagnostic),details};
 }

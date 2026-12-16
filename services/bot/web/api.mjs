@@ -6,6 +6,9 @@ import {diagnosticHint,diagnosticText,errorEvent} from '../../agent/errors.mjs';
 const voiceDeviceLabels={voice_device_settings_changed:'设备设置已在其他窗口更新，请刷新并核对后保存。',voice_device_not_available:'所选设备已断开或不支持这个方向，请刷新设备列表。',voice_control_unavailable:'音频正在准备，请稍后再操作。',voice_devices_unsupported:'设备选择目前支持 macOS，请使用系统声音设置。',voice_devices_build_failed:'音频设备组件准备失败，请检查终端中的提示后重试。',voice_devices_unavailable:'暂时无法读取设备列表，请确认设备连接后刷新。',voice_device_settings_save_failed:'设备选择保存失败，请检查本地数据目录后重试。',voice_device_settings_invalid:'已保存的设备设置无法读取，请检查本地配置。',invalid_voice_devices:'设备选择无效，请刷新后重新选择。'};
 export const labels={
   ...sparkErrors,
+  computer_summary_unavailable:'这条记录暂时无法单独总结，请核对已有操作。',
+  computer_summary_model_changed:'模型已切换，请选回原模型后再生成总结。',
+  computer_summary_stale:'总结状态已更新，请先查看最新记录。',
   invalid_project_edition:'这份成果引用无效，请重新打开原对话中的版本记录。',
   candidate_review_not_configured:'当前实例尚未登记候选版验收程序，请检查 Bot HOME 下的 candidate-review.json。',
   candidate_review_project_mismatch:'验收程序登记在另一个项目，请核对当前项目。',
@@ -241,7 +244,7 @@ export class WebApi {
     let response;
     if(name==='computer-use'&&body.action==='status'&&globalThis.document?.hidden)return null;
     const timeout=name==='computer-use'&&['status','stop'].includes(body.action)?3000:['recast-storyboard-prepare','recast-storyboard-confirm'].includes(name)?330000:
-      name==='recast-storyboard-regenerate'?120000:30000;
+      name==='recast-storyboard-regenerate'?120000:name==='computer-summary'?60000:30000;
     try{response=await fetch(this.base+'/web/api/'+name,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-OpenNova-Web':'1','X-OpenNova-CSRF':this.csrf},body:JSON.stringify(body),signal:AbortSignal.timeout(timeout)});}
     catch{throw Object.assign(Error('连接中断，请检查 Bot 服务；重新连接后可以继续查看结果。'),{code:'network'});}
     if(response.ok&&['delivery-preview','background-video-preview','background-film-production-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview','project-chat-image-preview'].includes(name))return response.blob();

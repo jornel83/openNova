@@ -1408,6 +1408,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
             onCancelRequest={(requestId) => void cancelProjectRequest(requestId)}
             onActivateProject={() => void activateProject().catch(e=>setError(errorText(e)))}
             onContinueRequest={(requestId) => void sendProjectMessage(PROJECT_CONTINUATION_TEXT, false, requestId)}
+            onRefresh={conv.reload}
             onApproveOperation={(approvalId) => void decideOperation('approve', approvalId)}
             onRejectOperation={(approvalId) => void decideOperation('reject', approvalId)}
           />

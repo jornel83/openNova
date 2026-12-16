@@ -1,6 +1,7 @@
 /** Serial foreground admission; client lifetimes do not own the running work. */
 import {diagnosticHint,errorEvent} from '../agent/errors.mjs';
 import {NetworkWaitQueue,interruptComputerRequest} from './projects/network-wait.mjs';
+import {computerFailure} from './desktop/computer-summary.mjs';
 export class Requests {
   constructor(ops,run,{context,events,replyStream,admit,openDocuments,networkRecovery}={}) {
     this.admit=admit;this.openDocuments=openDocuments;
@@ -72,7 +73,8 @@ export class Requests {
       if(current.checkpoint&&diagnostic.modelStep)diagnostic.modelStep+=current.checkpoint.step-1;
       const preview=this.replyStream?.finish(id,undefined,{error});
       if(!current.computerOnly&&this.network?.park(this.ops.request(id),current,diagnostic,preview))return;
-      this.ops.finish(id,{...preview,networkResumePhase:undefined,networkWait:undefined,status:'failed',
+      const report=current.computerOnly?computerFailure({...this.ops.request(id),status:'failed',diagnostic},current.events):{};
+      this.ops.finish(id,{...preview,...report,networkResumePhase:undefined,networkWait:undefined,status:'failed',
         error:diagnostic.code,diagnostic,userMessage:diagnosticHint(diagnostic)});
     })
       .finally(async()=>{try{await current.cancelling;}catch{}if(current.cancelError)return;this.settle(current);});

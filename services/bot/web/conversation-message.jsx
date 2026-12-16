@@ -4,7 +4,8 @@ import {UserMessageCell} from '@opennova/ds-bot/user-message.js';
 import {OperationCard} from './operation-card.jsx';
 import {ResearchSources} from './research-sources.jsx';
 import {replyPresentation} from './reply-stream.mjs';
-import {requestStatusLabel,requestFailure} from './request-view.mjs';
+import {computerReportLines,requestStatusLabel,requestFailure} from './request-view.mjs';
+import {ComputerReport} from './computer-report.jsx';
 import {errorText} from './api.mjs';
 import {TaskCard} from './tasks.jsx';
 import {filmReportText} from './task-view.mjs';
@@ -59,6 +60,7 @@ export function ConversationMessage({message,replyStream,roster,botId,sessionId,
   </section>;
   const preview=replyPresentation(message,replyStream);
   const failure=requestFailure(message);
+  const hasReport=computerReportLines(message).length>0;
   const live=['queued','running'].includes(message.status);
   const waiting=message.status==='waiting_network';
   const recoveryProject=(waiting||message.networkResumeCount>0)
@@ -84,10 +86,11 @@ export function ConversationMessage({message,replyStream,roster,botId,sessionId,
         {preview&&<div className={'reply-draft'+(preview.interrupted?' interrupted':'')} aria-label={preview.interrupted?'未完成的回答':'生成中的回答'} aria-busy={!preview.interrupted}>
           <RichTurnBody text={preview.text} preview={preview} roster={roster} botId={botId} sessionId={sessionId} actions={actions} onOpenWorkbench={onOpenWorkbench}/>
         </div>}
-        {(!preview||preview.interrupted||waiting)&&<p className={'turn-status '+(failure?'error':cancelled?'interrupted':live?'working':'')} role="status" aria-label={failure?'本轮失败':undefined}>{requestStatusLabel(message,failure)}</p>}
+        {hasReport?<ComputerReport key={message.id} message={message} api={api} onRefresh={onRefresh} disabled={busy||!online}/>
+          :(!preview||preview.interrupted||waiting)&&<p className={'turn-status '+(failure?'error':cancelled?'interrupted':live?'working':'')} role="status" aria-label={failure?'本轮失败':undefined}>{requestStatusLabel(message,failure)}</p>}
         {waiting&&onAction&&<button type="button" className="notification-task-link" disabled={!online||cancelPending} onClick={cancelWait}>取消等待</button>}
         {waiting&&cancelError&&<p role="alert">{cancelError}</p>}
-        {failure&&<details className="other-operations turn-diagnostic"><summary>错误详情</summary><p>{failure.details}</p></details>}
+        {failure&&!hasReport&&<details className="other-operations turn-diagnostic"><summary>错误详情</summary><p>{failure.details}</p></details>}
       </>}
       {savedMedia('gif_generate')}
     </div>

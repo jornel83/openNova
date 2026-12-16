@@ -304,6 +304,51 @@ test('an older film master opens from the project conversation even after its fa
   assert.deepEqual(opened,['master-id','old-master']);
 });
 
+test('workbench uses only the computer summary endpoint and renders durable results as inert text',async t=>{
+  const project={id:'p'},state={projectId:project.id,focus:'work',revision:2};
+  const failed={id:'failed',kind:'request',input:'填写并预览',projectId:project.id,binding:state,status:'failed',computerOnly:true,
+    diagnostic:{code:'model_provider_failed',stage:'conversation',modelStep:4},
+    computerReceipts:['read','fill_verified','preview_matched'],computerSummary:{status:'ready',attempt:0}};
+  const calls=[],pending=Promise.withResolvers();
+  t.mock.method(api,'call',(...args)=>{calls.push(args);return pending.promise;});
+  const stream=(message)=>React.createElement(ProjectConversationStream,{project,online:true,messages:[message],approvals:[],tasks:[]});
+  const view=render(stream(failed));
+  const panel=view.getByRole('region',{name:'电脑操作记录'});
+  assert.match(panel.textContent,/已读取窗口控件.*已填写并回读.*预览结果与输入框内容一致/);
+  assert.equal(view.queryByRole('button',{name:'继续未完成的任务'}),null);
+  const button=view.getByRole('button',{name:'仅重试总结'});
+  await act(async()=>{fireEvent.click(button);fireEvent.click(button);});
+  assert.ok(button.disabled);
+  assert.deepEqual(calls,[['computer-summary',{id:'failed',attempt:0}]]);
+  const text='[链接](https://example.org)\n```json-render\n{"root":"button"}\n```';
+  const done={...failed,computerSummary:{status:'completed',attempt:1,text}};
+  await act(async()=>pending.resolve({computerSummary:done.computerSummary}));
+  assert.equal(view.getByLabelText('模型总结').querySelector('p').textContent,text);
+  assert.equal(panel.querySelector('button,a'),null);
+  view.unmount();
+  const restored=render(stream(done));
+  assert.equal(restored.getByLabelText('模型总结').querySelector('p').textContent,text);
+  assert.match(restored.container.querySelector('details').textContent,/model_provider_failed/);
+  assert.equal(calls.length,1);
+});
+
+test('a rejected summary submission refreshes the record, hides remote errors and never resubmits on its own',async t=>{
+  const row={id:'x',kind:'request',input:'电脑操作',status:'failed',projectId:'p',computerOnly:true,
+    computerReceipts:['click_dispatched'],computerSummary:{status:'failed',attempt:2}};
+  const errors=['computer_summary_model_changed','computer_summary_stale','unknown_secret_text'];
+  let refreshed=0;
+  t.mock.method(api,'call',async()=>{throw Error(errors.shift());});
+  const view=render(React.createElement(ProjectConversationStream,{project:{id:'p'},messages:[row],online:true,onRefresh:()=>{refreshed++;}}));
+  for(const label of [/选回原模型/,/总结状态已更新/,/无法确认总结进度/]){
+    await act(async()=>fireEvent.click(view.getByRole('button',{name:'仅重试总结'})));
+    assert.match(view.getByRole('alert').textContent,label);
+    assert.doesNotMatch(view.container.textContent,/unknown_secret_text/);
+  }
+  assert.equal(refreshed,3);
+  assert.equal(api.call.mock.calls.length,3);
+  for(const call of api.call.mock.calls)assert.deepEqual(call.arguments,['computer-summary',{id:'x',attempt:2}]);
+});
+
 test('a timed-out project turn continues on click and an uncertain submission reuses its request ID',async t=>{
   const project={id:'film',name:'医美05'},state={projectId:project.id,focus:'work',revision:4};
   const failed={id:'probe',input:'读取模板后等待确认',source:'web',kind:'request',projectId:project.id,

@@ -78,6 +78,7 @@ import {installModelRetryObserver} from './model-retry.mjs';
 import {MODEL_RETRY_POLICY} from '../agent/model-retry.mjs';
 import {MemoryApprovals} from './memory.mjs';
 import {createComputerUse} from './desktop/computer-use.mjs';
+import {createComputerSummary,restoreComputerSummaries} from './desktop/computer-summary.mjs';
 import {computerTool} from './desktop/computer-actions.mjs';
 import {createComputerNative} from './desktop/computer-native.mjs';
 import {registerComputerVision} from '../agent/computer-vision.mjs';
@@ -179,7 +180,8 @@ export async function apply(ctx,config) {
     assertRecastChatAllowed(tasks,projects,admitted.entryProject);
     const computerOnly=interactiveWeb&&!isFixedRecast(projects,admitted.entryProject)&&
       computerUse.admit(entry.source,admitted);
-    return {...admitted,foregroundProvider:modelProviders.active().id,...(computerOnly?{computerOnly:true}:{})};
+    return {...admitted,foregroundProvider:modelProviders.active().id,
+      ...(computerOnly?{computerOnly:true,computerModelRef:modelProviders.activeRef()}:{})};
   },openDocuments,
     networkRecovery:{target:()=>{
       const provider=modelProviders.active();
@@ -278,7 +280,18 @@ export async function apply(ctx,config) {
     requests,project:()=>projectStore.state(),session:()=>rt.chatOf(bot.id),models:modelProviders,
   });
   resources.add(()=>computerUse.close());
+  let computerSummary;
   if(config.desktop&&config.webAssets){
+    const lifetime=new AbortController();
+    resources.add(()=>lifetime.abort());
+    computerSummary=createComputerSummary({ops,requests,models:modelProviders,home:config.home,
+      project:()=>projectStore.state(),hasReview:computerUse.hasReview,
+      clientFactory:config.chatGPTClientFactory,signal:lifetime.signal});
+    await restoreComputerSummaries(ops,async id=>{
+      const session=ctx.sessions.get(id)??await ctx.get('sessionData').open(id,{mode:'read'});
+      return session.readEvents();
+    });
+    resources.assertOpen();
     resources.add(registerComputerVision(computerUse.readImage,computerUse.allowsReceipt));
     ctx.effect(()=>ctx.tools.register(defineTool({...computerTool,
       output:{schema:{type:'string'},render:(_,value)=>[{type:'text',text:value}]},
@@ -562,7 +575,7 @@ export async function apply(ctx,config) {
   const server=createBridge({token:readFileSync(config.tokenPath,'utf8').trim(),events,taskRuntime,
     handle:(path,body,interactiveWeb)=>path.startsWith('/desktop/')&&desktop?
       ['/desktop/status','/desktop/context','/desktop/pair'].includes(path)?desktop.handle(path,body):taskHostTools.foreground(()=>desktop.handle(path,body)):handle(path,body,interactiveWeb),
-    extension:(req,res)=>desktop?.handleHttp(req,res),web:config.webAssets?{assets:config.webAssets,events,computerUse}:undefined});
+    extension:(req,res)=>desktop?.handleHttp(req,res),web:config.webAssets?{assets:config.webAssets,events,computerUse,computerSummary}:undefined});
   if(config.desktop){
     const {createDesktop}=await import('./desktop/controller.mjs');
     desktop=createDesktop({server,home:config.home,chatUrl:config.url+'/',context:{...context,

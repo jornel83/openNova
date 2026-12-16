@@ -344,7 +344,7 @@ export function createComputerUse({db,native,requests,project,session,models,now
     }
     return status();
   }
-  return {admit,arm,permits,execute,control,readImage,allowsReceipt,
+  return {admit,arm,permits,execute,control,readImage,allowsReceipt,hasReview:()=>!!review,
     async end(owner){
       if(armed?.owner===owner)armed=null;
       if(run?.owner===owner)await finish(run,'本轮已结束，应用授权和截图已清除。');

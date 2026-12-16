@@ -4,6 +4,7 @@ import {randomBytes, randomUUID} from 'node:crypto';
 import {once} from 'node:events';
 import {readdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {createServer} from 'node:http';
+import {DatabaseSync} from 'node:sqlite';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
 import {zstdDecompressSync} from 'node:zlib';
@@ -51,11 +52,17 @@ async function localModel(t) {
       requests.push(body);
       const read = body.messages.find(m => m.tool_call_id === 'read-' + turn);
       const capture = body.messages.find(m => m.tool_call_id === 'capture-' + turn);
-      if (turn === 'disabled' || turn === 'bearer') choice = text('无电脑工具');
+      if (turn === 'ordinary-summary' && !body.tools?.length) choice = text('已确认输入，点击效果请核对。');
+      else if (turn === 'disabled' || turn === 'bearer') choice = text('无电脑工具');
       else if (!read) choice = tool('read-' + turn, {action:'read', app:'Example'});
       else if (turn.startsWith('ordinary-')) {
         const filled = body.messages.some(m => m.tool_call_id === 'fill-' + turn);
         const clicked = body.messages.some(m => m.tool_call_id === 'click-' + turn);
+        if (clicked && turn === 'ordinary-summary') {
+          res.writeHead(400, {'content-type':'application/json'});
+          res.end(JSON.stringify({error:{message:'private service error'}}));
+          return;
+        }
         const action = filled ? 'click' : 'fill';
         const view = receipt(body, (filled ? 'fill-' : 'read-') + turn);
         const target = view?.targets?.find(entry => entry.action === action);
@@ -147,6 +154,57 @@ async function computerRuntime(t, hostEnv = {}) {
   const available = () => model.requests.at(-1).tools?.some(t => t.function.name === 'computer_use') ?? false;
   return {model, host, web, webUrl, command, answer, ask, question, done, available, tree, jpeg, calls, project};
 }
+
+test('fourth model step fails after fill and click, then a tool-free summary survives restart without replay',
+  {timeout:60000}, async t => {
+    const {host, web, command, ask, question, answer, done, calls, model, tree, project} = await computerRuntime(t);
+    const id = 'ordinary-summary';
+    await command('enable');
+    await ask(id);
+    for (const step of ['read','fill','click']) {
+      const prompt = await question(id);
+      assert.equal(prompt.question.target?.action ?? prompt.question.kind, step);
+      await answer(prompt,'allow');
+    }
+    const failed = await done(id);
+    assert.equal(failed.status,'failed');
+    assert.equal(failed.diagnostic.modelStep,4);
+    assert.deepEqual(failed.computerReceipts,['read','fill_verified','click_dispatched']);
+    assert.equal(failed.computerSummary.status,'ready');
+    const writes = () => calls().filter(name => ['setValue','invoke'].includes(name));
+    assert.deepEqual(writes(),['setValue','invoke']);
+    const before = model.requests.length;
+    const {computerSummary} = await web('computer-summary',{id,attempt:0});
+    assert.deepEqual(computerSummary,{status:'completed',attempt:1,text:'已确认输入，点击效果请核对。'});
+    const last = model.requests.at(-1);
+    assert.equal(last.tools,undefined);
+    for (const value of [model.phrase,tree,failed.input,'private service error','computer_use'])
+      assert.ok(!JSON.stringify(last).includes(value));
+    assert.equal((await web('computer-summary',{id,attempt:0},400)).error,'computer_summary_stale');
+    await host.stop();
+    const {webUrl} = await host.start();
+    const reopened = await webSession(webUrl);
+    const snapshot = await reopened('snapshot',{projectId:project.id});
+    const saved = snapshot.messages.find(message => message.id===id);
+    assert.deepEqual(saved.computerSummary,computerSummary);
+    assert.deepEqual(saved.computerReceipts,failed.computerReceipts);
+    assert.equal(model.requests.length,before+1);
+    assert.deepEqual(writes(),['setValue','invoke']);
+
+    // Simulate an older journal without the new projections. This compatible
+    // endpoint has no pinned destination in that version, so display only.
+    await host.stop();
+    const db = new DatabaseSync(join(host.home,'bridge.sqlite'));
+    try {
+      db.prepare("UPDATE records SET body=json_remove(body,'$.computerReceipts','$.computerSummary','$.computerModelRef') WHERE id=?").run(id);
+    } finally { db.close(); }
+    await host.start();
+    const legacy = await host.api('/result',{id});
+    assert.deepEqual(legacy.computerReceipts,failed.computerReceipts);
+    assert.equal(legacy.computerSummary,undefined);
+    assert.equal(model.requests.length,before+1);
+    assert.deepEqual(writes(),['setValue','invoke']);
+  });
 
 test('two authenticated windows share exactly one approval and a crash cannot replay the applied click',
   {timeout:90000}, async t => {

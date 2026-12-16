@@ -1,3 +1,44 @@
+.cu-report {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-elevated);
+  color: var(--ink-body);
+  border-radius: 12px;
+  padding: 12px 14px;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.jr-nova-body .cu-report { margin-left: 20px; }
+.cu-report ol { margin: 0; padding-left: 1.6em; }
+.cu-report li::marker { color: var(--accent-ink); }
+.cu-report p { margin: 0; }
+.cu-report .cu-report-notice, .cu-report [role="alert"] { color: var(--amber-ink); }
+.cu-report details, .cu-report small { color: var(--ink-secondary); font-size: 12px; }
+.cu-report summary { cursor: pointer; }
+.cu-report code { white-space: pre-wrap; font-size: 11.5px; }
+.cu-report-retry, .cu-report-summary {
+  padding-top: 9px;
+  border-top: 1px solid var(--line-soft);
+  display: grid;
+  gap: 6px;
+}
+.cu-report-summary p { white-space: pre-wrap; }
+.cu-report-retry button {
+  justify-self: start;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  border: 1px solid var(--surface-picked-border);
+  border-radius: 9px;
+}
+.cu-report-retry button:disabled { opacity: .62; }
+.cu-report-retry button:hover:not(:disabled) { border-color: currentColor; }
+
 .cu-toolbar, .cu-trigger, .cu-stop {
   display: inline-flex;
   align-items: center;

@@ -1,7 +1,7 @@
 import { replyPresentation } from './reply-stream.mjs';
 import { partitionDeliveries } from './delivery-presentation.mjs';
 import { feedbackRetake } from '../recast-activity.mjs';
-import { requestFailure, requestStatusLabel } from './request-view.mjs';
+import { computerReportLines, requestFailure, requestStatusLabel } from './request-view.mjs';
 import { canContinueProjectRequest } from '../projects/continuation.mjs';
 import { filmReportText, filmTaskSummary, projectTaskStatusLabel } from './task-view.mjs';
 import { errorText } from './api.mjs';
@@ -735,7 +735,15 @@ export function buildConversationSpec({
       }
 
       const waiting = message.status === 'waiting_network';
-      if (!preview || preview.interrupted || waiting) {
+      const hasReport = computerReportLines(message).length > 0;
+      if (hasReport) {
+        const reportId = `${base}-computer-report`;
+        elements[reportId] = {
+          type: 'ComputerReport',
+          props: { requestId: message.id, disabled: busy || messageLocked || !online || message.projectId !== activeProjectId },
+        };
+        turnChildren.push(reportId);
+      } else if (!preview || preview.interrupted || waiting) {
         const statusId = `${base}-status`;
         elements[statusId] = {
           type: 'TurnStatus',
@@ -763,7 +771,7 @@ export function buildConversationSpec({
         };
         turnChildren.push(cancelId);
       }
-      if (message === latestRequest && canContinueProjectRequest(message, activeProjectId)) {
+      if (!hasReport && !message.computerSummary && message === latestRequest && canContinueProjectRequest(message, activeProjectId)) {
         const continueId = `${base}-continue`;
         elements[continueId] = {
           type: 'ActionChip',
