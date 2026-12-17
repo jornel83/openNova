@@ -28,6 +28,11 @@ export async function modelEndpointReachable(target,signal) {
 
 const delayFor=attempt=>Math.min(60_000,5000*2**Math.min(attempt-1,4));
 
+export function interruptComputerRequest(ops,id) {
+  ops.finish(id,{status:'interrupted',error:'computer_interrupted',networkWait:undefined,
+    networkResumePhase:undefined,modelRetry:undefined,diagnostic:undefined,userMessage:undefined});
+}
+
 export class NetworkWaitQueue {
   constructor({ops,target,reason,available,resume,probe=modelEndpointReachable,now=Date.now}) {
     Object.assign(this,{ops,target,reason,available,resume,probe,now});
@@ -37,7 +42,7 @@ export class NetworkWaitQueue {
     this.desktopPins=new Map();
   }
   restore(record) {
-    if(record.status==='waiting_network'&&record.networkWait)this.waiting.set(record.id,record.networkWait);
+    if(record.computerOnly!==true&&record.status==='waiting_network'&&record.networkWait)this.waiting.set(record.id,record.networkWait);
   }
   start() {this.started=true;this.schedule();}
   stop() {
@@ -54,7 +59,8 @@ export class NetworkWaitQueue {
   park(record,active,diagnostic,preview) {
     // Only a failed native model step in a committed project conversation may
     // enter recovery. Routing, maintenance, tool failures and user stops cannot.
-    if(diagnostic.code!=='model_network_unavailable'||diagnostic.stage!=='conversation'||!diagnostic.modelStep||
+    if(record.computerOnly===true||active.computerOnly===true||
+       diagnostic.code!=='model_network_unavailable'||diagnostic.stage!=='conversation'||!diagnostic.modelStep||
        !record.sessionId||!active.started||active.projectChanged||active.binding?.focus!=='work'||!active.networkTarget)return false;
     const prior=active.networkResume?active.checkpoint:null;
     const attempt=prior?prior.attempt+1:1;
@@ -78,15 +84,21 @@ export class NetworkWaitQueue {
     this.timer.unref?.();
   }
   later(id,wait,reason) {
+    // A failed or rejected probe also crosses an asynchronous boundary.
+    if(!this.canWait(this.ops.request(id)))return;
     const attempt=reason==='offline'?wait.attempt+1:wait.attempt;
     const nextRetryAt=this.now()+(reason==='offline'?delayFor(attempt):60_000);
     const next={...wait,attempt,reason,nextRetryAt};
     this.ops.finish(id,{networkWait:next});this.waiting.set(id,next);
   }
+  canWait(record) {
+    if(record.status==='waiting_network'&&record.computerOnly!==true)return true;
+    this.waiting.delete(record.id);this.desktopPins.delete(record.id);
+    if(record.status==='waiting_network')interruptComputerRequest(this.ops,record.id);
+    return false;
+  }
   validate(record,wait) {
-    if(record.status!=='waiting_network'){
-      this.waiting.delete(record.id);this.desktopPins.delete(record.id);return null;
-    }
+    if(!this.canWait(record))return null;
     const reason=this.reason(record);
     if(reason==='stale'){
       this.waiting.delete(record.id);this.desktopPins.delete(record.id);

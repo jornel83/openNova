@@ -1,14 +1,15 @@
 /**
- * URL validation and content-type classification for the local HTTP(S) fetch
- * provider — the pure, network-free half. The provider's `fetch()` composes
- * these with transport (redirect following, byte caps, decoding).
+ * URL validation, content-type classification, and charset resolution for the
+ * local HTTP(S) fetch provider — the pure, network-free half. The provider's
+ * `fetch()` composes these with transport (redirect following, byte caps,
+ * decoding).
  *
  * @module @deepseek-ai/dsh-web-fetch-http/policy
  */
 
 import { WebError } from '@deepseek-ai/dsh-web'
 
-/** Maximum accepted request URL length enforced by the public fetch provider. */
+/** Maximum accepted request URL length enforced by the fetch provider. */
 export const WEB_FETCH_MAX_URL_LENGTH = 2048
 
 /** The body kinds this provider decodes. */
@@ -55,8 +56,7 @@ export function validateFetchUrl(input: string): URL {
 
 /**
  * Two URLs are same-origin when scheme, hostname, and port match. A redirect
- * that crosses origins is refused so each new origin requires a fresh tool call
- * and public-address validation.
+ * that crosses origins is refused so each new origin requires a fresh tool call.
  *
  * @param a - one of the two URLs to compare.
  * @param b - the other URL to compare.
@@ -84,14 +84,10 @@ export function classifyContentType(contentType: string | null): FetchableKind |
 }
 
 /**
- * Extract the `charset` parameter from a response `Content-Type`, lower-cased,
- * or `undefined` when absent. The provider feeds this label to `TextDecoder`
- * so a non-UTF-8 response is decoded with its declared encoding rather than
- * silently mangled into replacement characters.
+ * Extract the lower-cased `charset` parameter from a response `Content-Type`.
  *
- * @param contentType - the raw `Content-Type` header, or `null` when the
- *   response carries none.
- * @returns the lower-cased charset label, or `undefined` when none is declared.
+ * @param contentType - the raw header, or `null` when absent.
+ * @returns the charset parameter, or `undefined` when none is declared.
  */
 export function parseCharset(contentType: string | null): string | undefined {
   const match = /;\s*charset\s*=\s*"?([^";]+)"?/i.exec(contentType ?? '')
@@ -99,72 +95,31 @@ export function parseCharset(contentType: string | null): string | undefined {
 }
 
 /**
- * Build a `TextDecoder` for the declared charset, falling back to UTF-8 when
- * none is declared. Throws {@link WebError} `WEB_UNSUPPORTED_CONTENT_TYPE` when
- * the label is present but not a charset `TextDecoder` recognizes — better to
- * fail loudly than return mojibake.
+ * Resolve the declared charset, defaulting to UTF-8 when absent. A malformed
+ * comma- or whitespace-joined declaration containing a UTF-8 label uses a fatal
+ * UTF-8 decoder; other unsupported declarations throw `WEB_UNSUPPORTED_CONTENT_TYPE`.
+ * UTF-8 recovery is a preference, not proof of the original encoding.
  *
- * @param charset - the declared charset label (from {@link parseCharset}), or
- *   `undefined` to default to UTF-8.
- * @returns a decoder for the declared (or defaulted) encoding.
+ * @param charset - the declared charset parameter, or `undefined` to default.
+ * @returns a decoder; callers must report fatal decoding failures and flush at
+ *   EOF unless they deliberately truncated the bytes.
  */
 export function decoderForCharset(charset: string | undefined): TextDecoder {
-  if (charset === undefined) return new TextDecoder('utf-8')
+  const declared = charset ?? 'utf-8'
   try {
-    return new TextDecoder(charset)
+    return new TextDecoder(declared)
   } catch (error: unknown) {
-    throw new WebError(`unsupported charset "${charset}"`, 'WEB_UNSUPPORTED_CONTENT_TYPE', { cause: error })
+    if (declared.split(/[\s,]+/).some(isUtf8Label)) return new TextDecoder('utf-8', { fatal: true })
+    throw new WebError(`unsupported charset "${declared}"`, 'WEB_UNSUPPORTED_CONTENT_TYPE', { cause: error })
   }
 }
 
-/**
- * Validate anonymous request headers before network dispatch.
- * @param headers - explicitly supplied headers.
- * @returns lowercase header names with unchanged values.
- */
-export function publicHeaders(headers: Record<string, string> = {}): Record<string, string> {
-  const result: Record<string, string> = {}
-  for (const [name, value] of Object.entries(headers)) {
-    const key = name.toLowerCase()
-    if (!['accept', 'accept-language', 'referer', 'user-agent'].includes(key) || /[\r\n]/.test(value)) {
-      throw new WebError('unsupported public request header', 'WEB_BLOCKED_URL')
-    }
-    if (key === 'referer') validateFetchUrl(value)
-    result[key] = value
+/** Whether a label names UTF-8, including its standard aliases. */
+function isUtf8Label(label: string): boolean {
+  try {
+    return new TextDecoder(label).encoding === 'utf-8'
+  } catch (_error: unknown) {
+    // An unsupported label does not authorize UTF-8 recovery.
+    return false
   }
-  return result
-}
-
-/**
- * Choose decoding from explicit override, HTTP charset, BOM, HTML meta, then UTF-8.
- * @param bytes - bounded response bytes.
- * @param kind - response body classification.
- * @param contentType - HTTP Content-Type.
- * @param override - explicit charset, if supplied.
- * @param success - whether an HTTP failure must retain its status despite a bad charset.
- * @returns the effective decoder.
- */
-export function responseEncoding(
-  bytes: Uint8Array,
-  kind: FetchableKind,
-  contentType: string | null,
-  override: string | undefined,
-  success: boolean,
-): TextDecoder {
-  if (override !== undefined) return decoderForCharset(override)
-  const declared = parseCharset(contentType)
-  if (declared !== undefined) {
-    try { return decoderForCharset(declared) } catch (error: unknown) { if (success) throw error }
-  }
-  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le')
-  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be')
-  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return new TextDecoder('utf-8')
-  if (kind === 'html') {
-    const prefix = new TextDecoder('latin1').decode(bytes.subarray(0, 4096))
-    const meta = /<meta\b[^>]*\bcharset\s*=\s*["']?\s*([a-z0-9_-]+)/i.exec(prefix)
-    if (meta?.[1]) {
-      try { return decoderForCharset(meta[1]) } catch (error: unknown) { if (success) throw error }
-    }
-  }
-  return new TextDecoder('utf-8')
 }

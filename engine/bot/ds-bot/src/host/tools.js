@@ -473,8 +473,7 @@ export function install(rt) {
     if (agent === undefined || hiddenQuestion.has(agent) || !rt.isBotSession(agent.session?.id)) return
     if (typeof agent.ctx?.tools?.restrict !== 'function') return
     try {
-      // restrict() throws on a name this profile does not serve.
-      if (!ctx.tools.schemas(agent).some(schema => schema.name === BLOCKING_QUESTION_TOOL)) return
+      // Deny even when a later preset is the first to offer this tool.
       agent.ctx.tools.restrict({ deny: [BLOCKING_QUESTION_TOOL] })
       hiddenQuestion.add(agent)
     } catch (error) {

@@ -1,10 +1,9 @@
-// Scheduled tasks. DSH's schedule service stores each task with the Session it belongs
-// to and, when it is due, sends its prompt to that Session as a new message. This
+// Scheduled tasks. DSH's Host-wide schedule service sends a task's prompt to
+// its target Session when due. This
 // module lists the team's tasks for Settings, creates and removes them there, and moves
 // a Bot's tasks along when its chat goes on in a fresh part, so the Bot keeps seeing
 // them. A group chat's task lives on the group's own Session, so the reminder reaches
-// the group like a message from the user (see reminderText). DSH 0.2.0 mounts the service only with its Automation tasks bundle on, so
-// the service is optional and every endpoint reports whether it is there.
+// the group like a message from the user (see reminderText). The service is optional.
 
 const MAX_TITLE = 120
 const TIME = /^([01]\d|2[0-3]):[0-5]\d$/
@@ -28,16 +27,9 @@ export function reminderText(text) {
   return lines.length === 0 ? text : lines.map(prompt => `[Scheduled task] ${prompt}`).join('\n')
 }
 
-// The create request that gives a stored record its timing again, for a move.
-function requestOf(record) {
-  const base = { title: record.title, prompt: record.prompt }
-  if (record.kind === 'after' || record.kind === 'at') return { ...base, at: record.scheduledAt }
-  if (record.kind === 'every') return { ...base, every_seconds: record.everySeconds }
-  if (record.kind === 'daily') return { ...base, daily: { time: record.time, time_zone: record.timeZone } }
-  if (record.kind === 'weekly') return { ...base, weekly: { time: record.time, time_zone: record.timeZone, weekdays: record.weekdays } }
-  if (record.kind === 'cron') return { ...base, cron: { expression: record.expression, time_zone: record.timeZone } }
-  return null
-}
+// Host tasks may also target a future Session or create a new Session on delivery.
+const targetOf = entry => entry.target?.kind === 'session' ? entry.target.sessionId : undefined
+const sessionTarget = sessionId => ({ kind: 'session', sessionId })
 
 // The settings form's timing as a create request selector.
 function selectorOf(when) {
@@ -47,21 +39,21 @@ function selectorOf(when) {
       const at = new Date(String(when.at ?? ''))
       if (Number.isNaN(at.getTime())) throw invalid('Pick a date and time')
       if (at.getTime() <= Date.now()) throw invalid('Pick a time in the future')
-      return { at: at.toISOString() }
+      return { kind: 'at', at: at.toISOString() }
     }
     case 'daily':
       if (!TIME.test(String(when.time))) throw invalid('Pick a time of day')
-      return { daily: { time: `${when.time}:00`, time_zone: zone } }
+      return { kind: 'daily', daily: { time: `${when.time}:00`, time_zone: zone } }
     case 'weekly': {
       if (!TIME.test(String(when.time))) throw invalid('Pick a time of day')
       const weekdays = [...new Set((Array.isArray(when.weekdays) ? when.weekdays : []).map(Number))].filter(day => Number.isInteger(day) && day >= 1 && day <= 7).sort()
       if (weekdays.length === 0) throw invalid('Pick at least one day')
-      return { weekly: { time: `${when.time}:00`, time_zone: zone, weekdays } }
+      return { kind: 'weekly', weekly: { time: `${when.time}:00`, time_zone: zone, weekdays } }
     }
     case 'every': {
       const minutes = Number(when.minutes)
       if (!Number.isInteger(minutes) || minutes < 1 || minutes > 7 * 24 * 60) throw invalid('Repeat every 1 minute to 7 days')
-      return { every_seconds: minutes * 60 }
+      return { kind: 'every', every_seconds: minutes * 60 }
     }
     default:
       throw invalid('Pick when it runs')
@@ -94,9 +86,11 @@ export function install(rt) {
     if (service === null) return { available: false, tasks: [] }
     const tasks = []
     for (const entry of await service.catalog()) {
-      const owner = ownerOf(entry.sessionId)
+      const sessionId = targetOf(entry)
+      if (!sessionId) continue
+      const owner = ownerOf(sessionId)
       if (!known(owner)) continue
-      tasks.push({ ...entry, ...owner })
+      tasks.push({ ...entry, sessionId, ...owner })
     }
     return { available: true, tasks }
   }
@@ -113,36 +107,43 @@ export function install(rt) {
       if (title === '') throw invalid('Give the task a name')
       if (title.length > MAX_TITLE) throw invalid(`Keep the name under ${MAX_TITLE} characters`)
       if (prompt === '') throw invalid('Say what the Bot should do')
-      await service.create(bot ? rt.chatOf(bot.id) : room.id, { title, prompt, ...selectorOf(body.when) })
+      const target = sessionTarget(bot ? rt.chatOf(bot.id) : room.id)
+      await service.create({ title, prompt, timing: selectorOf(body.when), target })
       return schedulesView()
     },
     async 'schedule-delete'(body) {
       if (service === null) throw invalid('Automation tasks are off in DSH')
-      if (ownerOf(body.sessionId) === undefined) throw invalid('No such task')
-      await service.delete({ sessionId: body.sessionId, id: body.id })
+      if (!known(ownerOf(body.sessionId))) throw invalid('No such task')
+      const entry = await service.view({ id: body.id })
+      if (targetOf(entry) !== body.sessionId) throw invalid('No such task')
+      const result = await service.edit({ action: 'delete', id: entry.id, expectedUpdatedAt: entry.updatedAt ?? null })
+      if (!result.deleted) throw invalid('Task changed. Refresh and try again.')
       return schedulesView()
     },
   }
 
-  // A fresh part takes over the earlier part's active tasks: each is created again on
-  // the fresh Session before the old one goes, so a failure leaves it where it was.
+  // Retarget in place, preserving task ids, timing and delivery receipts. Only the
+  // exact previous Session moves, never unrelated Host tasks or ended deliveries.
   async function moveSchedules(fromId, toId) {
-    if (service === null) return
+    const current = service
+    if (current === null) return
     let records
     try {
-      records = await service.list({ sessionId: fromId })
+      records = await current.catalog()
     } catch (error) {
       rt.warn('ds-bot: tasks of %s not moved: %s', fromId, error?.message ?? error)
       return
     }
     for (const record of records) {
-      const request = requestOf(record)
-      if (request === null || (request.at !== undefined && Date.parse(request.at) <= Date.now())) continue
+      if (targetOf(record) !== fromId || record.status === 'ended') continue
       try {
-        await service.create(toId, request)
-        await service.delete({ sessionId: fromId, id: record.id })
+        const result = await current.edit({
+          action: 'update', id: record.id, expectedUpdatedAt: record.updatedAt ?? null,
+          patch: { target: sessionTarget(toId) },
+        })
+        if (result.code) throw new Error(result.code)
       } catch (error) {
-        rt.warn('ds-bot: task %s stayed with the earlier part: %s', record.title, error?.message ?? error)
+        rt.warn('ds-bot: task %s not moved: %s', record.title, error?.message ?? error)
       }
     }
   }

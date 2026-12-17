@@ -14,7 +14,7 @@ import {readJson} from '../tasks/agent-files.mjs';
 import {resolveTaskPath,hasFullFilesystemAccess} from '../tasks/filesystem.mjs';
 import {readPreviewBytes} from '../images/preview.mjs';
 import {verifySkillSnapshot} from './bundle.mjs';
-import {authorizeFilmTool,checkFilmFirstFrame,effectiveFilmScope,isCurrentFilmVideo} from '../tasks/film-production.mjs';
+import {authorizeFilmTool,checkFilmFirstFrame,effectiveFilmScope,filmProjectPath,isCurrentFilmVideo,readFilmReceipt} from '../tasks/film-production.mjs';
 import {arkSubmissionRejection} from './video-submission.mjs';
 import {verifyFilmExport} from '../tasks/film-production-evidence.mjs';
 import {seedanceFast,sparkVeda,recastMedia} from '../aesthetic-video-models.mjs';
@@ -61,6 +61,29 @@ function savedDownload(record){
   return {task_id:record.remoteTaskId,status:'succeeded',path,size_bytes:size,sha256};
 }
 export const videoConfigHash=config=>hash(JSON.stringify(stable(config)));
+// The frozen submission config references the host's immutable first-frame copy.
+// Restore its project path only for comparison with the original approved hash.
+export function verifiedVedaUpload(task,record,agentHome,shotId){
+  const shot=task.filmProduction.shots.find(s=>s.id===shotId);
+  try{
+    if(!task.recastStoryboard||!shot?.firstFrame||shot.model!==sparkVeda.id||record.provider!==sparkVeda.id||
+        record.taskId!==task.id||record.artifact||record.overlayBase||!/^veda_[a-f0-9]{32}$/.test(record.remoteTaskId)||
+        record.outputDir!==filmProjectPath(task,shot.outputDir))throw Error();
+    const {value:config,sha256:configSha256}=readFilmReceipt(join(record.outputDir,'config.json'));
+    const {value:receipt}=readFilmReceipt(join(record.outputDir,'task.json'));
+    const frameSha256=shot.firstFrame.sha256,original=filmProjectPath(task,shot.firstFrame.path);
+    const path=config.first_frame_path;
+    if(config.model!==sparkVeda.id||receipt.id!==record.remoteTaskId||receipt.provider!==record.provider||
+        receipt.status!=='submission_not_confirmed'||receipt.not_accepted!==false||
+        !['spark_submit_unconfirmed','spark_upload_interrupted'].includes(receipt.error_code)||
+        !/^first-frame-[a-zA-Z0-9]{6}$/.test(basename(dirname(path)))||basename(path)!==frameSha256+'.png'||
+        dirname(dirname(path))!==agentHome||realpathSync(path)!==path||
+        videoConfigHash({...config,first_frame_path:original})!==record.configHash||
+        hash(JSON.stringify([[original,frameSha256]]))!==record.referenceDigest)throw Error();
+    checkFilmFirstFrame(task,shot);
+    return {taskId:record.remoteTaskId,frameSha256,configSha256};
+  }catch{throw Object.assign(Error('spark_upload_conflict'),{resumeCode:'spark_upload_conflict'});}
+}
 const copy=value=>JSON.parse(JSON.stringify(value));
 const argumentKeys={video_generate:['config','config_path','output_dir','task_id','filename','poll_seconds','timeout_seconds'],video_validate:['config','config_path'],video_submit:['config','config_path','output_dir'],video_status:['task_id','output_dir'],video_wait:['task_id','output_dir','poll_seconds','timeout_seconds'],video_download:['task_id','output_dir','filename'],video_edit:['config','config_path','dry_run']};
 const allowedResultKeys=new Set(['status','task_id','output_dir','path','size_bytes','metadata','settings','reference_count','video_reference_count','generation_mode','first_frame','asset_validation','plan','timed_out','phase','error','sha256','submission_rejection',
@@ -169,8 +192,10 @@ function safeResult(value,key=''){
 /** Spawn only the bundled CLI; credentials are process environment, never JSON. */
 export function createVideoTransport({root=ROOT,spawn=nodeSpawn,python=process.env.OPENNOVA_PYTHON||'python3',timeoutMs}={}){
   return ({name,args,workspace,credential='',signal,toolRoot=root,supervisedEdit=false,
-    spark=sparkModels.has(args.config?.model),onSparkProgress})=>new Promise((resolveDone,reject)=>{
-    const limit=timeoutMs??(spark?170000:120000);
+    spark=sparkModels.has(args.config?.model),onSparkProgress,uploadResume})=>new Promise((resolveDone,reject)=>{
+    const uploading=spark&&(uploadResume||args.config?.model===sparkVeda.id&&args.config.first_frame_path&&
+      ['video_submit','video_generate'].includes(name));
+    const limit=timeoutMs??(uploading?930000:spark?170000:120000);
     const controller=new AbortController(),combined=AbortSignal.any([controller.signal,...(supervisedEdit?[]:[AbortSignal.timeout(limit)]),...(signal?[signal]:[])]);
     if(combined.aborted){reject(Error('video_cancelled'));return;}
     let child,stdout='',bytes=0,settled=false,killTimer;
@@ -179,8 +204,23 @@ export function createVideoTransport({root=ROOT,spawn=nodeSpawn,python=process.e
     const abort=()=>{kill('SIGTERM');killTimer=setTimeout(()=>kill('SIGKILL'),1000);killTimer.unref();};
     try{
       const env={...process.env,PYTHONDONTWRITEBYTECODE:'1'};delete env.ARK_API_KEY;if(credential)env.ARK_API_KEY=credential;
+      // A shell variable, polling request, or model-authored tool argument must
+      // never opt a read-only retrieval into a dispatch.
+      delete env.OPENNOVA_VEDA_RESUME_UPLOAD;
+      delete env.OPENNOVA_VEDA_RESUME_FRAME_SHA256;
+      delete env.OPENNOVA_VEDA_RESUME_CONFIG_SHA256;
+      if(uploadResume){
+        if(!spark||name!=='video_generate'||args.config||args.task_id!==uploadResume.taskId||
+            !/^veda_[a-f0-9]{32}$/.test(args.task_id)||
+            ![uploadResume.configSha256,uploadResume.frameSha256].every(h=>typeof h==='string'&&/^[a-f0-9]{64}$/.test(h))){
+          finish(Error('invalid_video_arguments'));return;
+        }
+        env.OPENNOVA_VEDA_RESUME_UPLOAD=uploadResume.taskId;
+        env.OPENNOVA_VEDA_RESUME_FRAME_SHA256=uploadResume.frameSha256;
+        env.OPENNOVA_VEDA_RESUME_CONFIG_SHA256=uploadResume.configSha256;
+      }
       if(spark)env.OPENNOVA_SPARK_BRIDGE='1';
-      if(args.config?.model===sparkVeda.id&&['video_submit','video_generate','video_validate'].includes(name)){
+      if(uploadResume||args.config?.model===sparkVeda.id&&['video_submit','video_generate','video_validate'].includes(name)){
         try{env.OPENNOVA_VEDA_MEMORY_GIB=String(vedaMemoryGiB(env));}
         catch(error){error.beforeSubmit=true;finish(error);return;}
       }
@@ -400,7 +440,7 @@ export class VideoService {
         prompt:prompt||recipe.prompt,duration:recipe.duration,ratio:task.recastStoryboard.mediaProfile?.motion?.ratio??recastMedia.motion.ratio,...(retake?.seed!==undefined?{seed:retake.seed}:{})};
       let receipt;
       try{
-        if(!resume)await validateRecastSources(task,signal);
+        if(!resume||resume.uploadResume)await validateRecastSources(task,signal);
         receipt=await this.execute({taskId:task.id,runId:run.id,stepId:'recast-'+hash(shot.id).slice(0,32),name:'video_generate',
           args:{...(resume?{task_id:resume.remoteTaskId}:{config}),output_dir:join(workspace,shot.outputDir)},signal});
       }catch(error){
@@ -686,9 +726,19 @@ export class VideoService {
     let result,observedId,beforeSubmit=false;
     try{
       const callArgs={output_dir:record.outputDir,filename,timeout_seconds:0,...fresh?{config:submitConfig}:{task_id:record.remoteTaskId}};
+      const resume=live.run.recastResume;
+      let uploadResume;
+      if(recast&&!fresh&&resume?.uploadResume&&resume.recordId===record.id){
+        if(!live.run.recastGeneration||resume.remoteTaskId!==record.remoteTaskId||
+            !live.task.filmActions?.some(a=>a.kind==='recastRetry'&&a.uploadResume===true&&
+              a.shotId===resume.shotId&&a.resultRunId===runId&&a.revision===live.task.filmRevision))
+          throw Error('recast_retry_stale');
+        uploadResume=verifiedVedaUpload(live.task,record,this.tasks.agentHome(live.task),resume.shotId);
+      }
       const raw=savedDownload(record)??safeResult(await withSparkVideo(this.db,record,progress=>{
-        const request={name,args:callArgs,workspace:binding.workspace,toolRoot:binding.toolRoot,credential,signal:combined,...progress};
-        return recast&&fresh?this.submitRecast(request,taskId,runId):this.transport(request);
+        const request={name,args:callArgs,workspace:binding.workspace,toolRoot:binding.toolRoot,credential,signal:combined,...progress,
+          ...(uploadResume?{uploadResume}:{})};
+        return recast&&(fresh||uploadResume)?this.submitRecast(request,taskId,runId):this.transport(request);
       }),credential);
       if(idOk(raw.task_id))observedId=raw.task_id;
       result=fresh?this.submissionRefusal(record,raw,combined):undefined;
@@ -701,7 +751,8 @@ export class VideoService {
           record.artifact=result.artifacts[0];
           if(recast)record.recastQuality=await reviewRecastClip(this.tasks,record,record.artifact,combined).catch(()=>undefined);
         }
-        if(recast&&!record.resumeCode&&result.error&&pendingStates.has(record.remoteStatus))record=noteRecastFailure(record,result.error,result.phase);
+        if(recast&&!record.resumeCode&&result.error&&pendingStates.has(record.remoteStatus))
+          record=noteRecastFailure(record,result.error_code??result.error,result.phase);
       }
     }catch(error){
       const remoteId=record.remoteTaskId??observedId??this.diskState(record.outputDir)?.id;

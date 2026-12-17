@@ -13,6 +13,7 @@ import { ImagePreviewButton } from './image-preview-button.jsx';
 import { ArkCredentialNotice } from './ark-credential-notice.jsx';
 import { api } from './workbench-data.mjs';
 import { errorText } from './api.mjs';
+import { ComputerReport } from './computer-report.jsx';
 import { buildConversationSpec, filmReviewKey } from './workbench-conversation-spec.mjs';
 import { resolveAestheticVideoModelField } from '../aesthetic-video-models.mjs';
 import { filmEditionButton, filmEditionConfirmation } from '../film-edition-confirmation.mjs';
@@ -20,6 +21,16 @@ import { filmEditionButton, filmEditionConfirmation } from '../film-edition-conf
 import {RecastStoryboardContext, RecastStoryboardSession, matchesRecastEdition} from './recast-storyboard.jsx';
 
 const CardVisibility = createContext(null);
+const ComputerReportContext = createContext(null);
+
+// The embedded card allowlist excludes this host node. Keep the model's summary
+// out of the JSON renderer so its text cannot bind state or define new actions.
+function ComputerReportView({ props }) {
+  const { messages, onRefresh } = useContext(ComputerReportContext);
+  const message = messages?.find(row => row.id === props.requestId);
+  return message && <ComputerReport key={message.id} message={message} api={api}
+    onRefresh={onRefresh} disabled={props.disabled}/>;
+}
 
 function readHiddenCards(storageKey) {
   try {
@@ -347,6 +358,10 @@ export const conversationCatalog = defineCatalog(schema, {
         streaming: z.boolean().optional(),
       }),
       description: 'Formatted prose and code block inside a Nova turn',
+    },
+    ComputerReport: {
+      props: z.object({ requestId: z.string(), disabled: z.boolean() }),
+      description: 'Local computer operation status, receipts and recovery actions',
     },
     TurnStatus: {
       props: z.object({
@@ -952,6 +967,7 @@ const { registry } = defineRegistry(conversationCatalog, {
       </div>
     ),
     MarkdownProse: ({ props }) => <MarkdownView text={props.text} streaming={!!props.streaming} />,
+    ComputerReport: ComputerReportView,
     TurnStatus: ({ props }) => (
       <div className={`jr-status jr-status-${props.tone}`} role="status">
         <div className="jr-status-line">
@@ -1166,6 +1182,7 @@ export function ProjectConversationStream({
   onCancelRequest,
   onActivateProject,
   onContinueRequest,
+  onRefresh,
   onApproveOperation,
   onRejectOperation,
 }) {
@@ -1223,11 +1240,13 @@ export function ProjectConversationStream({
         Preview={WorkspaceMediaPreview}>
       <FilmReviewContext.Provider value={{...filmReview,busy,online}}>
         <DeliveryContext.Provider value={{byId,records,proposalIds,feedback:onDeliveryFeedback,focus:onFocusDelivery,onOpenTask,feedbackVersions}}>
+        <ComputerReportContext.Provider value={{messages,onRefresh}}>
         <JSONUIProvider handlers={handlers}>
           <ConversationRenderer project={project} sceneLabel={sceneLabel} messages={messages} tasks={tasks}
             approvals={approvals} deliveries={deliveries} replyStream={replyStream} busy={busy}
             messageLocked={messageLocked} stopping={stopping} online={online} loading={loading}/>
         </JSONUIProvider>
+        </ComputerReportContext.Provider>
         </DeliveryContext.Provider>
       </FilmReviewContext.Provider>
       </RecastStoryboardSession>

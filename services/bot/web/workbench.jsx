@@ -1,3 +1,5 @@
+import {ComputerControls} from './computer-inline.jsx';
+import { MarkdownDelegateProvider } from '@deepseek-ai/dsh-client-ui-primitives';
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { projectScenes } from '../projects/scenes.mjs';
@@ -165,6 +167,7 @@ function SearchModal({ open, onClose, projects, onOpenProject, onOpenStaff, onOp
 }
 
 function Workbench() {
+  const [approvalSlot, setApprovalSlot] = useState(null);
   const [hash, setHash] = useState(openingHash);
   const route = workbenchRoute(hash);
   const [theme, setTheme] = useState(() => (preference('theme', 'light') === 'dark' ? 'dark' : 'light'));
@@ -498,6 +501,7 @@ function Workbench() {
               </nav>
             </div>
             <div className="wb-topbar-right">
+              <ComputerControls api={api} surface="workbench" slot={approvalSlot} />
               {nativeWindow ? (
                 <button
                   type="button"
@@ -507,12 +511,12 @@ function Workbench() {
                   onClick={() => { try { nativeWindow.postMessage('open-chat'); } catch {} }}
                 >
                   <span className="wb-companion-ring" aria-hidden="true" />
-                  <span>{connected ? 'Nova 伴随窗已连接' : '连接中断'}</span>
+                  <span>{connected ? '打开 Nova 伴随窗' : '连接中断'}</span>
                 </button>
               ) : (
                 <div className="wb-companion-pill" data-offline={connected ? 'false' : 'true'}>
                   <span className="wb-companion-ring" aria-hidden="true" />
-                  <span>{connected ? 'Nova 伴随窗已连接' : '连接中断'}</span>
+                  <span>{connected ? '本机服务已连接' : '连接中断'}</span>
                 </div>
               )}
               <div className="wb-mode-switch" role="group" aria-label="外观模式切换">
@@ -522,6 +526,7 @@ function Workbench() {
             </div>
           </header>
 
+          <div ref={setApprovalSlot} className="cu-slot" />
           <div className="wb-main" ref={mainRef}>
             {route.menu === 'work' && (
               <>
@@ -599,4 +604,9 @@ function Workbench() {
   );
 }
 
-createRoot(document.getElementById('root')).render(<Workbench />);
+// A verified delivery can supply a narrower per-file action in a nested provider.
+createRoot(document.getElementById('root')).render(
+  <MarkdownDelegateProvider resolveFileAction={() => undefined}>
+    <Workbench />
+  </MarkdownDelegateProvider>
+);

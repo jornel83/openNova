@@ -8,6 +8,7 @@ import {textOf,toolCallBlock,blockChunks} from './responses-protocol.mjs';
 import {getGoogleModelAccess} from './google-oauth.mjs';
 import {isGoogleNeon} from './model.mjs';
 import {MODEL_RETRY_POLICY} from './model-retry.mjs';
+import {assertSupportedTools} from './tool-diagnostic.mjs';
 
 const sdk = createRequire(join(ROOT,'engine/siwc/packages/local/package.json'));
 const FORMAT = 'opennova-chat-completions-v1';
@@ -90,7 +91,7 @@ function messagesFor(options, provider) {
       if (!msg.toolCallId) throw Error('invalid_tool_result');
       messages.push({role:'tool', tool_call_id:msg.toolCallId, content:textOf(msg.content)});
     } else if (['user','system','developer'].includes(msg.role)) {
-      messages.push({role:msg.role === 'developer' ? 'system' : msg.role, content:(msg.role==='user'&&visionUserContent(msg.content,'chat'))||textOf(msg.content)});
+      messages.push({role:msg.role === 'developer' ? 'system' : msg.role, content:(msg.role==='user'&&visionUserContent(msg.content,'chat'))||textOf(msg.content,msg.role)});
     } else throw Error('unsupported_role');
   }
   return messages;
@@ -155,6 +156,9 @@ async function readChoice(response, controller, preview, onProgress, maxResponse
 
 export async function* chatCompletionChunks(selected, options, config, onPreview, {fetchImpl=fetch,googleAccess=getGoogleModelAccess,hasAddress=hasExternalAddress}={}) {
   if (selected.id === 'antigravity') throw Error('antigravity_host_tools_unsupported');
+  const exposed=options.purpose==='compaction'?[]:options.tools??[];
+  assertSupportedTools(exposed,new Set(config.allowedTools));
+  const tools=exposed.map(({name,description,parameters})=>({type:'function',function:{name,description,parameters}}));
   const preview = onPreview && options.purpose !== 'compaction' ? event => onPreview({...event,at:Date.now()}) : undefined;
   const controller = new AbortController();
   const idle = new AbortController();
@@ -175,11 +179,6 @@ export async function* chatCompletionChunks(selected, options, config, onPreview
       const {accessToken,baseUrl} = await googleAccess(config.modelProviderHome,{signal});
       provider = {...provider,apiKey:accessToken,baseUrl};
     }
-    const allowed = new Set(config.allowedTools);
-    const tools = (options.purpose === 'compaction' ? [] : options.tools ?? []).map(tool => {
-      if (!allowed.has(tool.name) || tool.deferLoading) throw Error('unsupported_tools');
-      return {type:'function', function:{name:tool.name,description:tool.description,parameters:tool.parameters}};
-    });
     const body = {model:provider.model, messages:messagesFor(options,provider), stream:true};
     if (provider.id === 'google' && options.reasoningEffort) body.reasoning_effort = options.reasoningEffort;
     if (options.outputRecovery === 'short' && options.purpose === undefined) {

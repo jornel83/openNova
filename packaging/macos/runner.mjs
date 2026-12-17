@@ -21,9 +21,20 @@ export function runtimeLayout(root=resolve(HERE,'../..'),env=process.env,home=ho
     botHome:resolve(env.OPENNOVA_BOT_HOME||join(data,'bot')),settings:join(config,'voice.local.json'),secrets:join(config,'secrets.local.json'),
     node:join(bin,'node'),python:join(runtime,'python/bin/python3.11'),url:`http://127.0.0.1:${port}`};
 }
-export function candidateLayout(root=resolve(HERE,'../..'),home=homedir()){
-  return runtimeLayout(root,{OPENNOVA_APP_DATA:join(home,'Library/Application Support/OpenNova Workbench Candidate'),
-    OPENNOVA_BOT_PORT:'19760',OPENNOVA_BOT_WEB_PORT:'19761'},home);
+const profiles=new Map([
+  ['local.opennova.workbench-candidate',['OpenNova Workbench Candidate',19760,19761]],
+  ['local.opennova.workbench-trial',['OpenNova Workbench Trial',19860,19861]],
+]);
+// The signed launcher's bundle ID selects the persistent profile. Window mode alone
+// cannot distinguish two installed editions, and inherited overrides may point at live data.
+export function controllerLayout(args,root=resolve(HERE,'../..'),home=homedir(),env=process.env){
+  const ids=args.filter(arg=>arg.startsWith('--bundle-id=')).map(arg=>arg.slice('--bundle-id='.length));
+  if(!args.includes('--native-windows')&&!ids.length)return runtimeLayout(root,env,home);
+  const profile=ids.length===1&&profiles.get(ids[0]);
+  if(!profile||!args.includes('--native-windows'))throw Error('无法确认 OpenNova 的数据目录，已停止启动。');
+  const [folder,port,webPort]=profile;
+  return runtimeLayout(root,{OPENNOVA_APP_DATA:join(home,'Library/Application Support',folder),
+    OPENNOVA_BOT_PORT:String(port),OPENNOVA_BOT_WEB_PORT:String(webPort)},home);
 }
 const readJSON=(path,fallback={})=>{try{return JSON.parse(readFileSync(path,'utf8'));}catch(error){if(error.code==='ENOENT')return fallback;throw Error('配置文件无法读取，请查看配置目录。');}};
 function atomicJSON(path,value){
@@ -118,12 +129,13 @@ function acquireInstance(layout){
 export async function main(args=process.argv.slice(2)){
   process.umask(0o077);
   const nativeWindows=args.includes('--native-windows');
-  const layout=nativeWindows?candidateLayout():runtimeLayout();
+  const layout=controllerLayout(args);
   if(args.includes('--diagnose')){
     const required={node:layout.node,python:layout.python,keychain:join(layout.root,'output/bin/siwc-keychain'),web:join(layout.root,'output/bot/web/index.html'),harness:join(layout.root,'engine/harness/apps/cli/lib/bin.js'),vad:join(layout.runtime,'models/silero_vad.onnx')};
     if(nativeWindows)required.workbench=join(layout.root,'output/bot/web/workbench.html');
     const files=Object.fromEntries(Object.entries(required).map(([key,path])=>[key,{path,exists:existsSync(path)}]));
-    console.log(JSON.stringify({type:'diagnostic',platform:process.platform,arch:process.arch,node:process.versions.node,data:layout.data,files},null,2));
+    console.log(JSON.stringify({type:'diagnostic',platform:process.platform,arch:process.arch,node:process.versions.node,
+      data:layout.data,port:layout.port,webPort:layout.webPort,files},null,2));
     process.exitCode=Object.values(files).every(item=>item.exists)?0:1;return;
   }
   ensureConfiguration(layout);
@@ -223,7 +235,7 @@ export async function main(args=process.argv.slice(2)){
   }
   function authorize(){
     if(login?.exitCode===null){emit('error',{text:'登录窗口已打开，请先完成当前授权。'});return;}
-    const child=spawn(layout.node,[fileURLToPath(import.meta.url),'--authorize'],{env:process.env,cwd:layout.workspace,stdio:['ignore','pipe','pipe']});login=child;
+    const child=spawn(layout.node,[fileURLToPath(import.meta.url),...args,'--authorize'],{env:process.env,cwd:layout.workspace,stdio:['ignore','pipe','pipe']});login=child;
     for(const stream of [child.stdout,child.stderr]){
       const lines=createInterface({input:stream});lines.on('line',line=>{
         log(line);const match=line.match(/http:\/\/127\.0\.0\.1:\d+\/login\b/);

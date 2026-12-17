@@ -71,7 +71,13 @@ test('fixed preparation binds registered originals once, blocks obsolete plans, 
   assert.equal((await recastStoryboard(tasks,projects,input)).stage,'unprepared');
   await assert.rejects(recastStoryboard(tasks,projects,{...input,manifestSha256:first.manifestSha256},{confirm:true}),/recast_storyboard_changed/);
   const unknown=async()=>({stage:'unsupported_template'});
-  await prepareRecastStoryboard(tasks,projects,input,recastStoryboard,unknown);
+  const analysis=await prepareRecastStoryboard(tasks,projects,input,recastStoryboard,unknown);
+  assert.deepEqual(analysis,{stage:'unsupported_template',projectId:film.id,inputPaths:{
+    template:'inputs/template.mp4',before:'inputs/before-old.png',after:'inputs/after-changed.png',
+  }});
+  // Continue from registered inputs without a form, re-upload or second recognition.
+  assert.deepEqual(await prepareRecastStoryboard(tasks,projects,input,recastStoryboard,
+    async()=>assert.fail('the existing template receipt must be reused')),analysis);
   const missing=await recastStoryboard(tasks,projects,input);
   assert.equal(missing.stage,'missing');
   assert.ok(missing.needsAnalysis);

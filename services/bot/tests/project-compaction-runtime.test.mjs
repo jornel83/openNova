@@ -11,7 +11,7 @@ import {git} from '../tasks/workspace.mjs';
 import {ROOT,requireBuiltHarness} from '../../runtime/sources.mjs';
 import {botSettings} from '../settings.mjs';
 import {runtimePatch} from '../configuration.mjs';
-import {INPUT} from './fixtures/project-compaction-provider.mjs';
+import {INPUT,MODEL_BUDGET} from './fixtures/project-compaction-provider.mjs';
 
 async function freePort(){const server=createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port;}
 
@@ -73,7 +73,8 @@ test('native long-context part rollover preserves A scope through other projects
   assert.equal(scope.sessionId,after.sessionId);assert.equal(scope.cwd,join(home,'alpha'));
   assert.notEqual(after.sessionId,originalSession);assert.ok(scope.segments.some(segment=>segment.sessionId===originalSession));
   assert.equal(seen.handoff,true);assert.ok(scope.segments.some(segment=>segment.note?.includes('A_COMPACTION_ONLY')));
-  assert.ok(scope.segments.find(segment=>segment.sessionId===originalSession).tokens>=Math.floor((32000-4096)*0.8),'native measured tokens exceeded the actual check line');
+  const checkLine=Math.floor((MODEL_BUDGET.contextWindow-MODEL_BUDGET.defaultMaxTokens)*0.8);
+  assert.ok(scope.segments.find(segment=>segment.sessionId===originalSession).tokens>=checkLine,'native measured tokens exceeded the actual check line');
   const saved=structuredClone(scope);
   for(const [id,input,target] of [['b-after-a',INPUT.beta,beta.id],['daily-after-a',INPUT.daily,null]]){
     const reply=await ask(id,input),value=JSON.parse(reply.text);
@@ -90,5 +91,5 @@ test('native long-context part rollover preserves A scope through other projects
   assert.equal(restored.sessionId,saved.sessionId);assert.deepEqual(restored.segments,saved.segments);
   const maintenance=traces().filter(row=>['steward','note','checkpoint'].includes(row.kind));
   assert.ok(maintenance.every(row=>row.a&&!row.b&&!row.daily));
-  t.diagnostic(JSON.stringify({action,native:true,maintenance:maintenance.map(row=>row.kind),measuredTokens:saved.segments[0].tokens,checkLine:Math.floor((32000-4096)*0.8),newSession:originalSession!==saved.sessionId,oldParts:saved.segments.length,projectIsolation:true,restartPreserved:true}));
+  t.diagnostic(JSON.stringify({action,native:true,maintenance:maintenance.map(row=>row.kind),measuredTokens:saved.segments[0].tokens,checkLine,newSession:originalSession!==saved.sessionId,oldParts:saved.segments.length,projectIsolation:true,restartPreserved:true}));
 });

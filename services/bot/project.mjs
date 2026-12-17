@@ -3,10 +3,10 @@ import {realpathSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 
-export const PROJECT_TOOLS=['glob','grep','read','write','edit','bash'];
+export {PROJECT_TOOLS} from '../agent/tool-names.mjs';
 export const PROJECT_PLUGINS=[
   {id:'agent-instructions',name:'@deepseek-ai/dsh-agent-instructions',config:{maxBytes:65536}},
-  {id:'tool-fs',name:'@deepseek-ai/dsh-tool-fs'},
+  {id:'tool-fs',name:'@deepseek-ai/dsh-tool-fs',config:{read:true,readImage:false,write:true,edit:true,applyPatch:false}},
   {id:'tool-fs-search',name:'@deepseek-ai/dsh-tool-fs-search',config:{sampleOverCapGlobResults:false}},
   {id:'tool-bash',name:'@deepseek-ai/dsh-tool-bash',config:{enableRunInBackground:false,promoteOnTimeout:false}},
 ];

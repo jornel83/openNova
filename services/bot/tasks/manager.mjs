@@ -279,9 +279,9 @@ export class TaskManager {
     else if(task.recastStoryboard&&task.filmAutoCompose?.revision===task.filmRevision&&!task.filmAutoCompose.runId&&
         !extra.filmEditPlan&&!extra.summaryRecovery&&!extra.managementTrigger&&!extra.filmReceiptOnly&&!extra.trigger)extra={...extra,recastGeneration:true};
     let skills=task.kind==='agent'&&!task.managementReview?(previous&&previous.assignmentVersion===task.assignmentVersion&&previous.skills!==undefined?previous.skills:this.skills?.snapshot(task)??[]):[];
-    // An explicit shot retry starts a new submission. Pick up fixes in the video
-    // launcher without changing the creative workflow or any prior run snapshot.
-    if(extra.recastRetry&&extra.recastGeneration){
+    // Explicit retries and interrupted upload repairs need the current launcher.
+    // Ordinary status reads keep the prior executor and cannot dispatch a job.
+    if((extra.recastRetry||extra.recastResume?.uploadResume)&&extra.recastGeneration){
       const video=this.skills.snapshot(task).find(skill=>skill.name==='video-production');
       if(!video)throw Error('video_skill_required');
       skills=skills.map(skill=>skill.name==='video-production'?video:skill);

@@ -1,0 +1,168 @@
+diff --git a/engine/harness/packages/client/ui-primitives/README.i18n.yaml b/engine/harness/packages/client/ui-primitives/README.i18n.yaml
+index 8e3a25c916..31d667e5ab 100644
+--- a/engine/harness/packages/client/ui-primitives/README.i18n.yaml
++++ b/engine/harness/packages/client/ui-primitives/README.i18n.yaml
+@@ -24,8 +24,8 @@
+   en: ba57395620c1aab5
+   zh: 551f454132fb4669
+ /deepseek-ai-dsh-client-ui-primitives/use-this-package/rendering-agent-output:
+-  en: ac9e3611636471ee
+-  zh: e15182400fe2dca8
++  en: e8e6592375a13ffc
++  zh: e592cc51f951184a
+ /deepseek-ai-dsh-client-ui-primitives/use-this-package/localizing-copy:
+   en: feafe4919db13609
+   zh: 5216b661f4f84220
+diff --git a/engine/harness/packages/client/ui-primitives/README.md b/engine/harness/packages/client/ui-primitives/README.md
+index 7e6a3f2c44..4a73461eab 100644
+--- a/engine/harness/packages/client/ui-primitives/README.md
++++ b/engine/harness/packages/client/ui-primitives/README.md
+@@ -118,6 +118,8 @@ An open hover card closes immediately when an ancestor of its anchor becomes ine
+ 
+ The pure Markdown helper `formatQuoteText` normalizes CRLF and CR line endings, then prefixes each line with `> `.
+ 
++An owner can set `resolveFileAction` to restrict local links to approved destinations, including hostless file URIs. It takes precedence over `openFile`. Unknown files stay plain text.
++
+ The nearest `MarkdownDelegateProvider` supplies optional `openExternalLink` and `openFile` navigation callbacks. Nested providers replace the enclosing capabilities, and callback changes reach already-rendered links without rebuilding Markdown. Its `openFile` makes local Markdown links clickable after settlement. Paths support percent escapes, `#L24` / `#L24-L30` fragments, and `:24` / `:24-30` / `:24:5` suffixes. Ranges open at their first line; columns are consumed but not selected. Fragments disable suffix parsing. Zero, unsafe integers, descending ranges, and unsupported fragments open the file without selecting a line. Literal `?`, `#`, and numeric colon suffixes in filenames must be percent-encoded. A destination with a backslash and no URL scheme (a drive letter is not one) is a Windows path when it has no `/` or has a backslash before a letter or digit. Such a path keeps every backslash, including one before punctuation, and still decodes character references, so `D:\repo\.github` is not read as an escaped `.`. The tooltip uses the decoded path and supplies the accessible name when the label is empty. The callback receives that path and optional line; the label and file icon remain visible. Without a callback, local links remain text. Queries, malformed escapes, and control characters never reach the file opener.
+ 
+ Explicit `./`, `../`, slash/backslash-rooted paths (including UNC), and Windows drive paths such as `C:/work/file.ts` take precedence over URL parsing. Otherwise, destinations accepted by the absolute URL parser remain URLs: `index.ts:24`, `Makefile:12`, and `localhost:3000` are links, without adding a protocol or testing whether they can open. Use `./index.ts:24` for a file reference. Other destinations are paths. Authored links reject `javascript:`, `vbscript:`, `data:`, and `blob:`; other parseable protocols retain native navigation. HTTP(S) links retain delegated navigation and modified-click behavior. No click-time failure notice is added.
+diff --git a/engine/harness/packages/client/ui-primitives/README.zh.md b/engine/harness/packages/client/ui-primitives/README.zh.md
+index d87d8c6a71..1d75c8ee8c 100644
+--- a/engine/harness/packages/client/ui-primitives/README.zh.md
++++ b/engine/harness/packages/client/ui-primitives/README.zh.md
+@@ -118,6 +118,8 @@ kind: "package-reference"
+ 
+ 纯 Markdown 工具 `formatQuoteText` 规范化 CRLF 和 CR 换行符，再为每行添加 `> ` 前缀。
+ 
++使用 `resolveFileAction` 可将本地链接限制在已批准的文件范围内，支持不带主机名的文件 URI。该回调优先于 `openFile`，未识别的文件按纯文本显示。
++
+ 最近的 `MarkdownDelegateProvider` 提供可选的 `openExternalLink` 和 `openFile` 导航回调。嵌套 Provider 替换外层能力，回调变化无需重新构建 Markdown 即可到达已渲染链接。其 `openFile` 使本地 Markdown 链接在落定后可点击。路径支持百分号转义、`#L24` / `#L24-L30` 片段或 `:24` / `:24-30` / `:24:5` 后缀。范围定位到起始行；列号会被移除但不参与定位。有片段时不解析后缀。零、超出安全整数范围的值、倒序范围及不支持的片段只打开文件，不指定行号。文件名中的字面 `?`、`#` 和数字冒号后缀必须百分号编码。含反斜杠且无 URL 协议（盘符不算 URL 协议）的目标，若不含 `/`，或在字母或数字前有反斜杠，即为 Windows 路径。此类路径保留所有反斜杠（包括标点前的反斜杠），仍会解码字符引用，因此 `D:\repo\.github` 不会被读作转义的 `.`。悬停提示使用解码后的路径，并在标签为空时提供可访问名称。回调接收该路径和可选行号；标签与文件图标保留。不传回调时，本地链接仍为文本。查询串、格式错误的转义和控制字符不会传给文件打开器。
+ 
+ 明确的 `./`、`../`、斜杠或反斜杠开头的路径（包括 UNC），以及 `C:/work/file.ts` 这样的 Windows 盘符路径优先于 URL 解析。其余目标若能被绝对 URL 解析器接受，就保留为 URL：`index.ts:24`、`Makefile:12` 和 `localhost:3000` 均为链接，不补协议，也不预先检查能否打开。文件引用使用 `./index.ts:24`。其他目标视为路径。正文链接禁止 `javascript:`、`vbscript:`、`data:` 和 `blob:`；其余可解析的协议保留原生导航。HTTP(S) 链接保留委托导航和修饰键点击行为。不添加点击后的失败提示。
+diff --git a/engine/harness/packages/client/ui-primitives/src/client/markdown/MarkdownDelegate.tsx b/engine/harness/packages/client/ui-primitives/src/client/markdown/MarkdownDelegate.tsx
+index df0491c34e..de96a6a36f 100644
+--- a/engine/harness/packages/client/ui-primitives/src/client/markdown/MarkdownDelegate.tsx
++++ b/engine/harness/packages/client/ui-primitives/src/client/markdown/MarkdownDelegate.tsx
+@@ -53,6 +53,12 @@ export interface MarkdownDelegate {
+    * @param options - First line to reveal when the destination specifies a line or range.
+    */
+   readonly openFile?: ((path: string, options?: { line?: number }) => void) | undefined
++  /**
++   * Restrict settled file links to actions approved by their owner, overriding openFile.
++   * @param path - Decoded local destination, including a hostless file URI.
++   * @returns A callback for a recognized file or undefined to leave plain text.
++   */
++  readonly resolveFileAction?: ((path: string) => (() => void) | undefined) | undefined
+   /**
+    * Render one fence whose language is final: it has a language and content.
+    * Absent, the document renders fences with its built-in code and math blocks;
+@@ -80,12 +86,13 @@ export function MarkdownDelegateProvider({
+   children,
+   openExternalLink,
+   openFile,
++  resolveFileAction,
+   fileImages,
+   getTriggerProps,
+   renderCode,
+ }: MarkdownDelegateProviderProps): ReactNode {
+-  const delegate = useMemo(() => ({ openExternalLink, openFile, fileImages, getTriggerProps, renderCode }),
+-    [openExternalLink, openFile, fileImages, getTriggerProps, renderCode])
++  const delegate = useMemo(() => ({ openExternalLink, openFile, resolveFileAction, fileImages, getTriggerProps, renderCode }),
++    [openExternalLink, openFile, resolveFileAction, fileImages, getTriggerProps, renderCode])
+   return (
+     <MarkdownDelegateContext.Provider value={delegate}>
+       {children}
+diff --git a/engine/harness/packages/client/ui-primitives/src/client/markdown/render.tsx b/engine/harness/packages/client/ui-primitives/src/client/markdown/render.tsx
+index 75e06ce387..d89c57b7a7 100644
+--- a/engine/harness/packages/client/ui-primitives/src/client/markdown/render.tsx
++++ b/engine/harness/packages/client/ui-primitives/src/client/markdown/render.tsx
+@@ -601,8 +601,10 @@ function MarkdownAnchor({ href, glyph, children }: {
+   readonly glyph: boolean
+   readonly children: ReactNode[]
+ }): ReactNode {
+-  const { openExternalLink, getTriggerProps } = useMarkdownDelegate()
+-  const external = ['http:', 'https:'].includes(new URL(href).protocol)
++  const { openExternalLink, getTriggerProps, resolveFileAction } = useMarkdownDelegate()
++  const protocol = new URL(href).protocol
++  const external = ['http:', 'https:'].includes(protocol)
++  if (resolveFileAction && !external && protocol !== 'mailto:') return <>{children}</>
+   const open = external ? openExternalLink : undefined
+   return (
+     <a
+@@ -623,21 +625,34 @@ function MarkdownAnchor({ href, glyph, children }: {
+ 
+ /** Local destinations use the scoped file delegate after settlement. */
+ function renderAnchor(url: string, children: ReactNode[], key: Key, glyph = true, streaming = false): ReactNode {
+-  const file = parseFileLink(url)
++  const fileUri = /^file:\/\/\/(?!\/)/i.test(url)
++  const file = parseFileLink(fileUri ? url.slice('file://'.length) : url)
+   if (file !== undefined) {
+     if (streaming) return <Fragment key={key}>{children}</Fragment>
+-    return <MarkdownFileLink key={key} file={file} glyph={glyph}>{children}</MarkdownFileLink>
++    return <MarkdownFileLink key={key} file={file} fileUri={fileUri ? url : undefined} glyph={glyph}>{children}</MarkdownFileLink>
+   }
+   return renderSafeLink(normalizeUri(url), children, key, glyph)
+ }
+ 
+-function MarkdownFileLink({ file, glyph, children }: {
++function MarkdownFileLink({ file, fileUri, glyph, children }: {
++  readonly fileUri: string | undefined
+   readonly file: { path: string; line?: number }
+   readonly glyph: boolean
+   readonly children: ReactNode[]
+ }): ReactNode {
+-  const { openFile, fileImages, getTriggerProps } = useMarkdownDelegate()
++  const { openFile, resolveFileAction, fileImages, getTriggerProps } = useMarkdownDelegate()
+   const [load] = useState(nextImageLoad)
++  if (resolveFileAction !== undefined) {
++    const activate = resolveFileAction(file.path)
++    if (activate === undefined) return <>{children}</>
++    return (
++      <button type="button" className={clsx(css.fileMention, css.fileLink)} onClick={activate}>
++        {glyph && <LinkIconMedium kind={classifyLinkPath(file.path)} className={css.linkIcon} />}
++        {children}
++      </button>
++    )
++  }
++  if (fileUri !== undefined) return renderSafeLink(normalizeUri(fileUri), children, 'uri', glyph)
+   if (openFile === undefined) return <>{children}</>
+   // Pure-image anchors already contain their preview and keep one navigation target.
+   const preview = glyph && classifyLinkPath(file.path) === 'image' ? fileImages : undefined
+diff --git a/engine/harness/packages/client/ui-primitives/tests/markdown-file-actions.client.spec.tsx b/engine/harness/packages/client/ui-primitives/tests/markdown-file-actions.client.spec.tsx
+new file mode 100644
+index 0000000000..b1d509e600
+--- /dev/null
++++ b/engine/harness/packages/client/ui-primitives/tests/markdown-file-actions.client.spec.tsx
+@@ -0,0 +1,32 @@
++// @vitest-environment jsdom
++import { cleanup, fireEvent, render } from '@testing-library/react'
++import { afterEach, expect, it, vi } from 'vitest'
++import { MarkdownDelegateProvider } from '../src/client/index.ts'
++import { MarkdownText } from './markdown-test-components.tsx'
++
++afterEach(cleanup)
++
++it('uses only resolved actions for settled paths and hostless file links', () => {
++  const openFile = vi.fn()
++  const activate = vi.fn()
++  const resolve = vi.fn((path: string) => path === '/工作/a b.mp4' ? activate : undefined)
++  const text = '[video](file:///%E5%B7%A5%E4%BD%9C/a%20b.mp4) [other](./private) [remote](file://example.com/data) [malformed](file:///%ZZ)'
++  const show = (streaming: boolean, restrict: boolean) => (
++    <MarkdownDelegateProvider openFile={openFile} resolveFileAction={restrict ? resolve : undefined}>
++      <MarkdownText text={text} streaming={streaming} />
++    </MarkdownDelegateProvider>
++  )
++  const view = render(show(true, true))
++  expect(resolve).not.toHaveBeenCalled()
++  view.rerender(show(false, true))
++  expect(view.getAllByRole('button')).toHaveLength(1)
++  expect(resolve).toHaveBeenCalledWith('./private')
++  expect(new Set(resolve.mock.calls.map(([path]) => path))).toEqual(new Set(['/工作/a b.mp4', './private']))
++  expect(view.container.querySelector('a')).toBeNull()
++  fireEvent.click(view.getByRole('button', { name: 'video' }))
++  expect(activate).toHaveBeenCalledOnce()
++  expect(openFile).not.toHaveBeenCalled()
++  view.rerender(show(false, false))
++  expect(view.queryByRole('button', { name: 'video' })).toBeNull()
++  expect(view.getByRole('button', { name: 'other' })).toBeDefined()
++})

@@ -12,6 +12,8 @@ test('required time context survives suppression and refreshes across local midn
  t.mock.timers.enable({apis:['Date'],now:new Date('2026-10-12T15:59:00Z').valueOf()});
  const ctx=new Context();
  try {
+  await ctx.plugin(require('@deepseek-ai/dsh-session-data-persisted').default);
+  await ctx.plugin(require('@deepseek-ai/dsh-session-projection').default);
   await ctx.plugin(SystemPrompt,{includeRuntimeContext:false});
   apply(ctx,{timeZone:'Asia/Shanghai'});
   const assembly=await ctx.systemPrompt.assemble();

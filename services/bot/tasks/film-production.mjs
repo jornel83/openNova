@@ -200,6 +200,27 @@ function previousComposeRequest(db,task,run,status){
   }catch{} // The timeline can be removed between polling and the filesystem check.
 }
 
+// Build 42 reserved an ID before uploading, then lost the distinction between
+// an unconfirmed handoff and a slow running job after five failed polls.
+// This is a read-only projection. Only the locked Spark check can permit start.
+function shotRecoveryCode(task,shot,record,action){
+  const code=record.resumeCode;
+  if(!task.recastStoryboard||!shot.firstFrame||record.provider!==sparkVeda.id||
+      !/^veda_[a-f0-9]{32}$/.test(record.remoteTaskId)||record.following||record.artifact||record.overlayBase||
+      code!=='video_poll_stalled'||record.taskId!==task.id)return code;
+  const result=action?.result;
+  try{
+    if(record.outputDir!==filmProjectPath(task,shot.outputDir))return code;
+    const {value}=readFilmReceipt(join(record.outputDir,'task.json'));
+    if(value.id===record.remoteTaskId&&value.provider===record.provider&&value.not_accepted===false&&
+        value.status==='submission_not_confirmed'&&['spark_submit_unconfirmed','spark_upload_interrupted'].includes(value.error_code)&&
+        action?.videoRecordId===record.id&&result?.task_id===value.id&&
+        (!result.error_code||['spark_submit_unconfirmed','spark_upload_interrupted'].includes(result.error_code)))
+      return 'spark_upload_interrupted';
+  }catch{} // Keep the original read-only recovery if evidence is incomplete.
+  return code;
+}
+
 export function filmStatus(db,task,{verify=true,cache}={}){
   const plan=task.filmProduction;
   if(!plan)throw Error('film_production_not_found');
@@ -230,12 +251,13 @@ export function filmStatus(db,task,{verify=true,cache}={}){
     const projected=r.resumeCode||status==='running'&&r.lastError?'unknown':['succeeded','failed','running'].includes(status)?status:['expired','cancelled'].includes(status)?'failed':['pending','submitted','queued','processing'].includes(status)?'pending':'unknown';
     const artifact=r.artifact;
     const action=r.generationActionId&&hasTable(db,'task_video_action')?row(db,'task_video_action',r.generationActionId):undefined;
+    const recoveryCode=shotRecoveryCode(task,shot,r,action);
     const metadata=action?.result?.metadata;
     const measurements=metadata&&Number.isFinite(metadata.duration)?{metadata:{duration:metadata.duration,width:metadata.width,height:metadata.height,fps:metadata.fps,has_audio:metadata.has_audio}}:{};
     return {...shot,...attempts,...measurements,status:projected,recordId:r.id,sourceTaskId:r.taskId,remoteTaskId:r.remoteTaskId,following:!!r.following,
       ...(connection?{connection}:{}),
       ...(r.recastQuality?{quality:r.recastQuality}:{}),
-      ...(r.resumeCode?{recoveryCode:r.resumeCode,failureMessage:recoveryMessage(shot.id,r.resumeCode)}:{}),
+      ...(recoveryCode?{recoveryCode,failureMessage:recoveryMessage(shot.id,recoveryCode)}:{}),
       ...(projected==='failed'&&r.route==='local'?{failureMessage:shot.id+' '+(filmEditErrorText(r.lastError)||'本地图形合成失败。')}:
         projected==='failed'&&shot.model===sparkVeda.id?vedaFailure(shot.id,action?.result,r.lastError):{}),
       ...(r.submissionCorrection?{submissionCorrection:r.submissionCorrection}:{}),...(r.submissionRejection?{submissionRejection:r.submissionRejection}:{}),

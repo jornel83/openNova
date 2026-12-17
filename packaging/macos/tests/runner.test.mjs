@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,rmSync,statSync,writeFileSync,mkdirSync,existsSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {runtimeLayout,candidateLayout,ensureConfiguration,saveSettings,settingsSummary,appEnvironment} from '../runner.mjs';
+import {runtimeLayout,controllerLayout,ensureConfiguration,saveSettings,settingsSummary,appEnvironment} from '../runner.mjs';
 
 function fixture(t){
   const data=mkdtempSync(join(tmpdir(),'opennova-app-test-'));
@@ -20,11 +20,12 @@ test('packaged profile lives outside application resources and is initialized pr
   assert.equal(JSON.parse(readFileSync(l.settings)).tts.provider,'doubao');
   assert.equal(settingsSummary(l).hasAsrKey,false);
 });
-test('the native candidate keeps its Bot, workspace, account and ports separate from the installed app',t=>{
+test('different native profiles isolate the Bot, workspace, accounts and ports even with inherited overrides',t=>{
   const home=mkdtempSync(join(tmpdir(),'opennova-native-layout-'));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
   const root=join(home,'OpenNova.app/Contents/Resources/app');
-  const daily=runtimeLayout(root,{},home), candidate=candidateLayout(root,home);
+  const daily=controllerLayout([],root,home,{});
+  const candidate=controllerLayout(['--native-windows','--bundle-id=local.opennova.workbench-candidate'],root,home);
   const env=appEnvironment(candidate,{OPENNOVA_BOT_HOME:daily.botHome,OPENNOVA_WORKSPACE:daily.workspace,OPENNOVA_SIWC_STORAGE:join(daily.data,'auth')});
   assert.deepEqual([candidate.port,candidate.webPort],[19760,19761]);
   assert.ok(![daily.port,daily.webPort].includes(candidate.port)&&![daily.port,daily.webPort].includes(candidate.webPort));
@@ -32,7 +33,22 @@ test('the native candidate keeps its Bot, workspace, account and ports separate 
   assert.equal(env.OPENNOVA_BOT_HOME,join(candidate.data,'bot'));
   assert.equal(env.OPENNOVA_WORKSPACE,join(candidate.data,'Workspace'));
   assert.equal(env.OPENNOVA_SIWC_STORAGE,join(candidate.data,'auth'));
+  const trial=controllerLayout(['--native-windows','--bundle-id=local.opennova.workbench-trial'],root,home,env);
+  assert.deepEqual([trial.port,trial.webPort],[19860,19861]);
+  assert.equal(trial.data,join(home,'Library/Application Support/OpenNova Workbench Trial'));
+  assert.equal(candidate.data,join(home,'Library/Application Support/OpenNova Workbench Candidate'));
+  ensureConfiguration(trial);
+  const trialEnv=appEnvironment(trial,env);
+  assert.equal(trialEnv.OPENNOVA_SIWC_STORAGE,join(trial.data,'auth'));
+  assert.equal(trialEnv.OPENNOVA_BOT_HOME,join(trial.data,'bot'));
+  assert.equal(trialEnv.OPENNOVA_WORKSPACE,join(trial.data,'Workspace'));
+  assert.equal(existsSync(candidate.data),false);
   assert.equal(existsSync(daily.data),false);
+});
+test('an ambiguous or broken workbench launch never falls back to existing user data',()=>{
+  const trial='--bundle-id=local.opennova.workbench-trial',native='--native-windows';
+  for(const args of [[native],[trial],[native,'--bundle-id=unknown'],[native,trial,trial]])
+    assert.throws(()=>controllerLayout(args),/数据目录/);
 });
 test('saving settings preserves blank credentials and never returns their values',t=>{
   const l=fixture(t);

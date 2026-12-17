@@ -47,7 +47,6 @@ export function fakeContext({ services = {} } = {}) {
         guards.push(guard)
         return () => {}
       },
-      schemas: () => [],
     },
     systemPrompt: {
       section(section) {

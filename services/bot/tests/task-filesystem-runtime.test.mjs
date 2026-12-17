@@ -136,3 +136,18 @@ test('management review keeps its evidence-only filesystem even if a full flag i
   assert.deepEqual(d.runs[0].jobs.map(job=>[job.tool,job.status]),[['read','completed'],['read','failed'],['review_decide','completed']]);
   assert.equal(d.runs[0].jobs[1].error,'outside_task_workspace');assert.ok(!d.runs[0].jobs[1].output?.includes('HOST_FILE_MARKER'));
 });
+
+test('read-only native tools cannot expand the home directory of the worker',{timeout:60000},async t=>{
+  const {external,tasks}=fixture(t),previous=process.env.HOME;
+  process.env.HOME=external;
+  t.after(()=>{if(previous===undefined)delete process.env.HOME;else process.env.HOME=previous;});
+  start(tasks,'readonly-home',[
+    ['read',{file_path:'~/sample.txt'}],['glob',{path:'~',pattern:'*.txt'}],['grep',{path:'~',pattern:'HOST_FILE_MARKER'}],
+  ],{permission:'read-only'});
+  const d=await done(tasks,'readonly-home');
+  assert.equal(d.runs[0].jobs.length,3);
+  for(const job of d.runs[0].jobs){
+    assert.equal(job.error,'outside_task_workspace');
+    assert.doesNotMatch(job.output??'',/HOST_FILE_MARKER/);
+  }
+});

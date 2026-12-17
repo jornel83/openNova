@@ -20,7 +20,7 @@ function fixture(t,{video=false}={}){
     writeFileSync(join(root,'skills','video-production','scripts','video_tool.py'),readFileSync(new URL('../../../skills/video-production/scripts/video_tool.py',import.meta.url)));
     writeFileSync(join(root,'tools','video','tool.py'),"def main():\n print('original bundled video')\n return 0\n");
     writeFileSync(join(root,'tools/spark_transport.py'),readFileSync(join(ROOT,'tools/spark_transport.py')));
-    for(const file of ['spark_h3.py','spark_veda.py','veda_worker.py','veda_workflow.json','aesthetic_edit.py','aesthetic_timeline.ass'])
+    for(const file of ['spark_h3.py','spark_veda.py','veda_upload.py','veda_worker.py','veda_workflow.json','aesthetic_edit.py','aesthetic_timeline.ass'])
       writeFileSync(join(root,'tools','video',file),readFileSync(new URL('../../../tools/video/'+file,import.meta.url)));
     writeFileSync(join(root,'tools','video','tool-definitions.json'),'[]');
   }
@@ -64,7 +64,7 @@ test('video launcher remains functional in a frozen repository-shaped bundle wit
   assert.deepEqual(readFileSync(join(saved.archiveRoot,helper)),readFileSync(join(f.root,helper)));
   writeFileSync(join(f.root,helper),'raise AssertionError("later transport")\n');
   assert.notEqual(f.reopen().snapshot({assignedBotId:'employee'})[0].version,saved.version);
-  for(const file of ['spark_veda.py','veda_worker.py','veda_workflow.json','aesthetic_edit.py','aesthetic_timeline.ass'])
+  for(const file of ['spark_veda.py','veda_upload.py','veda_worker.py','veda_workflow.json','aesthetic_edit.py','aesthetic_timeline.ass'])
     assert.deepEqual(readFileSync(join(saved.archiveRoot,'tools','video',file)),readFileSync(join(f.root,'tools','video',file)));
   writeFileSync(join(f.root,'tools','video','tool.py'),"raise RuntimeError('CHANGED_TOOL_MUST_NOT_RUN')\n");
   const result=spawnSync('python3.11',[join(saved.resourceBase.path,'scripts','video_tool.py')],{encoding:'utf8',env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}});
@@ -82,6 +82,14 @@ test('frozen video CLI uses the bundled Spark transport and old executors never 
   });
   assert.equal(result.status,0,result.stderr||result.stdout);
   assert.equal(JSON.parse(result.stdout).result.status,'validated');
+  const upload='tools/video/veda_upload.py',veda='tools/video/spark_veda.py';
+  const original=bundle.files.get(veda),helperBytes=bundle.files.get(upload);
+  bundle.files.delete(upload);
+  assert.throws(()=>verifySkillSnapshot(archiveBundle(f.home,bundle)),/skill_snapshot_changed/);
+  bundle.files.set(veda,Buffer.from('# previous Veda archive with shared transport\n'));
+  verifySkillSnapshot(archiveBundle(f.home,bundle));
+  bundle.files.set(veda,original);
+  bundle.files.set(upload,helperBytes);
   bundle.files.delete(helper);
   const incomplete=archiveBundle(f.home,bundle);
   assert.throws(()=>verifySkillSnapshot(incomplete),/skill_snapshot_changed/);

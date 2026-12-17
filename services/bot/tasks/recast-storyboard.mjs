@@ -40,7 +40,8 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
   }
   if(retry){
     if(confirm||draftVersion!==undefined||revisionProjectId||
-        !keys(input,['expectedProject','manifestSha256','taskId','runId','shotId','filmRevision'])||
+        !keys(input,['expectedProject','manifestSha256','taskId','runId','shotId','filmRevision','uploadResume'])||
+        (Object.hasOwn(input,'uploadResume')&&input.uploadResume!==true)||
         !['taskId','runId','shotId'].every(k=>typeof input[k]==='string'&&input[k].length>0&&input[k].length<=100)||
         !Number.isSafeInteger(input.filmRevision)||input.filmRevision<1)invalid();
     confirm=true;

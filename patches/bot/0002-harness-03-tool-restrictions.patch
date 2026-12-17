@@ -1,0 +1,457 @@
+diff --git a/engine/bot/ds-bot/src/host/agents.js b/engine/bot/ds-bot/src/host/agents.js
+index 2ca06f2898..859b6bc3a8 100644
+--- a/engine/bot/ds-bot/src/host/agents.js
++++ b/engine/bot/ds-bot/src/host/agents.js
+@@ -21,8 +21,8 @@ export function install(rt) {
+ 
+   // A DSH Agent Session must not offer the team tools: its agent sees only the
+   // global dsh surface minus this plugin's registrations. A Session whose deny
+-  // has not landed yet (schemas not up, restrict hook missing, a transient
+-  // throw) stays on the retry list until it sticks or the Session leaves.
++  // has not landed yet (restrict hook missing or a transient error) stays on the
++  // retry list until it sticks or the Session leaves.
+   const restricted = new WeakSet()
+   const RETRY_MS = 5_000
+   const pendingRestrict = new Set()
+@@ -48,17 +48,13 @@ export function install(rt) {
+       pendingRestrict.delete(agent)
+       return
+     }
+-    // Unknown names make restrict() throw, so only deny what this profile serves.
+-    const known = new Set(ctx.tools.schemas(agent).map(schema => schema.name))
+-    const deny = TEAM_TOOLS.filter(name => known.has(name))
+-    // An empty list can mean the schemas are not up yet, and a missing restrict
+-    // hook means the Agent is still being put together; both retry.
+-    if (deny.length === 0 || typeof agent.ctx?.tools?.restrict !== 'function') {
++    // DSH 0.3 accepts a deny mask before a preset loads its tools.
++    if (typeof agent.ctx?.tools?.restrict !== 'function') {
+       scheduleRetry(agent)
+       return
+     }
+     try {
+-      agent.ctx.tools.restrict({ deny })
++      agent.ctx.tools.restrict({ deny: TEAM_TOOLS })
+       restricted.add(agent)
+       pendingRestrict.delete(agent)
+     } catch (error) {
+@@ -68,7 +64,7 @@ export function install(rt) {
+   }
+   // Fires when a root Session resolves its agent, including sessions saved earlier.
+   ctx.on('agent/created', ({ agent }) => {
+-    void rt.load()
++    return rt.load()
+       .then(() => restrictTeamTools(agent))
+       .catch(error => rt.warn('ds-bot: tool restrict on agent/created failed: %s', error))
+   })
+diff --git a/engine/bot/ds-bot/src/host/schedules.js b/engine/bot/ds-bot/src/host/schedules.js
+index b5929ffd01..bcca4a3dc0 100644
+--- a/engine/bot/ds-bot/src/host/schedules.js
++++ b/engine/bot/ds-bot/src/host/schedules.js
+@@ -1,10 +1,9 @@
+-// Scheduled tasks. DSH's schedule service stores each task with the Session it belongs
+-// to and, when it is due, sends its prompt to that Session as a new message. This
++// Scheduled tasks. DSH's Host-wide schedule service sends a task's prompt to
++// its target Session when due. This
+ // module lists the team's tasks for Settings, creates and removes them there, and moves
+ // a Bot's tasks along when its chat goes on in a fresh part, so the Bot keeps seeing
+ // them. A group chat's task lives on the group's own Session, so the reminder reaches
+-// the group like a message from the user (see reminderText). DSH 0.2.0 mounts the service only with its Automation tasks bundle on, so
+-// the service is optional and every endpoint reports whether it is there.
++// the group like a message from the user (see reminderText). The service is optional.
+ 
+ const MAX_TITLE = 120
+ const TIME = /^([01]\d|2[0-3]):[0-5]\d$/
+@@ -28,16 +27,9 @@ export function reminderText(text) {
+   return lines.length === 0 ? text : lines.map(prompt => `[Scheduled task] ${prompt}`).join('\n')
+ }
+ 
+-// The create request that gives a stored record its timing again, for a move.
+-function requestOf(record) {
+-  const base = { title: record.title, prompt: record.prompt }
+-  if (record.kind === 'after' || record.kind === 'at') return { ...base, at: record.scheduledAt }
+-  if (record.kind === 'every') return { ...base, every_seconds: record.everySeconds }
+-  if (record.kind === 'daily') return { ...base, daily: { time: record.time, time_zone: record.timeZone } }
+-  if (record.kind === 'weekly') return { ...base, weekly: { time: record.time, time_zone: record.timeZone, weekdays: record.weekdays } }
+-  if (record.kind === 'cron') return { ...base, cron: { expression: record.expression, time_zone: record.timeZone } }
+-  return null
+-}
++// Host tasks may also target a future Session or create a new Session on delivery.
++const targetOf = entry => entry.target?.kind === 'session' ? entry.target.sessionId : undefined
++const sessionTarget = sessionId => ({ kind: 'session', sessionId })
+ 
+ // The settings form's timing as a create request selector.
+ function selectorOf(when) {
+@@ -47,21 +39,21 @@ function selectorOf(when) {
+       const at = new Date(String(when.at ?? ''))
+       if (Number.isNaN(at.getTime())) throw invalid('Pick a date and time')
+       if (at.getTime() <= Date.now()) throw invalid('Pick a time in the future')
+-      return { at: at.toISOString() }
++      return { kind: 'at', at: at.toISOString() }
+     }
+     case 'daily':
+       if (!TIME.test(String(when.time))) throw invalid('Pick a time of day')
+-      return { daily: { time: `${when.time}:00`, time_zone: zone } }
++      return { kind: 'daily', daily: { time: `${when.time}:00`, time_zone: zone } }
+     case 'weekly': {
+       if (!TIME.test(String(when.time))) throw invalid('Pick a time of day')
+       const weekdays = [...new Set((Array.isArray(when.weekdays) ? when.weekdays : []).map(Number))].filter(day => Number.isInteger(day) && day >= 1 && day <= 7).sort()
+       if (weekdays.length === 0) throw invalid('Pick at least one day')
+-      return { weekly: { time: `${when.time}:00`, time_zone: zone, weekdays } }
++      return { kind: 'weekly', weekly: { time: `${when.time}:00`, time_zone: zone, weekdays } }
+     }
+     case 'every': {
+       const minutes = Number(when.minutes)
+       if (!Number.isInteger(minutes) || minutes < 1 || minutes > 7 * 24 * 60) throw invalid('Repeat every 1 minute to 7 days')
+-      return { every_seconds: minutes * 60 }
++      return { kind: 'every', every_seconds: minutes * 60 }
+     }
+     default:
+       throw invalid('Pick when it runs')
+@@ -94,9 +86,11 @@ export function install(rt) {
+     if (service === null) return { available: false, tasks: [] }
+     const tasks = []
+     for (const entry of await service.catalog()) {
+-      const owner = ownerOf(entry.sessionId)
++      const sessionId = targetOf(entry)
++      if (!sessionId) continue
++      const owner = ownerOf(sessionId)
+       if (!known(owner)) continue
+-      tasks.push({ ...entry, ...owner })
++      tasks.push({ ...entry, sessionId, ...owner })
+     }
+     return { available: true, tasks }
+   }
+@@ -113,36 +107,43 @@ export function install(rt) {
+       if (title === '') throw invalid('Give the task a name')
+       if (title.length > MAX_TITLE) throw invalid(`Keep the name under ${MAX_TITLE} characters`)
+       if (prompt === '') throw invalid('Say what the Bot should do')
+-      await service.create(bot ? rt.chatOf(bot.id) : room.id, { title, prompt, ...selectorOf(body.when) })
++      const target = sessionTarget(bot ? rt.chatOf(bot.id) : room.id)
++      await service.create({ title, prompt, timing: selectorOf(body.when), target })
+       return schedulesView()
+     },
+     async 'schedule-delete'(body) {
+       if (service === null) throw invalid('Automation tasks are off in DSH')
+-      if (ownerOf(body.sessionId) === undefined) throw invalid('No such task')
+-      await service.delete({ sessionId: body.sessionId, id: body.id })
++      if (!known(ownerOf(body.sessionId))) throw invalid('No such task')
++      const entry = await service.view({ id: body.id })
++      if (targetOf(entry) !== body.sessionId) throw invalid('No such task')
++      const result = await service.edit({ action: 'delete', id: entry.id, expectedUpdatedAt: entry.updatedAt ?? null })
++      if (!result.deleted) throw invalid('Task changed. Refresh and try again.')
+       return schedulesView()
+     },
+   }
+ 
+-  // A fresh part takes over the earlier part's active tasks: each is created again on
+-  // the fresh Session before the old one goes, so a failure leaves it where it was.
++  // Retarget in place, preserving task ids, timing and delivery receipts. Only the
++  // exact previous Session moves, never unrelated Host tasks or ended deliveries.
+   async function moveSchedules(fromId, toId) {
+-    if (service === null) return
++    const current = service
++    if (current === null) return
+     let records
+     try {
+-      records = await service.list({ sessionId: fromId })
++      records = await current.catalog()
+     } catch (error) {
+       rt.warn('ds-bot: tasks of %s not moved: %s', fromId, error?.message ?? error)
+       return
+     }
+     for (const record of records) {
+-      const request = requestOf(record)
+-      if (request === null || (request.at !== undefined && Date.parse(request.at) <= Date.now())) continue
++      if (targetOf(record) !== fromId || record.status === 'ended') continue
+       try {
+-        await service.create(toId, request)
+-        await service.delete({ sessionId: fromId, id: record.id })
++        const result = await current.edit({
++          action: 'update', id: record.id, expectedUpdatedAt: record.updatedAt ?? null,
++          patch: { target: sessionTarget(toId) },
++        })
++        if (result.code) throw new Error(result.code)
+       } catch (error) {
+-        rt.warn('ds-bot: task %s stayed with the earlier part: %s', record.title, error?.message ?? error)
++        rt.warn('ds-bot: task %s not moved: %s', record.title, error?.message ?? error)
+       }
+     }
+   }
+diff --git a/engine/bot/ds-bot/src/host/time-context.js b/engine/bot/ds-bot/src/host/time-context.js
+index 4aef4d72ef..986d603f2c 100644
+--- a/engine/bot/ds-bot/src/host/time-context.js
++++ b/engine/bot/ds-bot/src/host/time-context.js
+@@ -23,7 +23,7 @@ export function install(rt) {
+     // A loaded DSH clock covers every step itself. Its listener may run before or
+     // after this one (a reload reorders them), so its presence is read from its
+     // projection, not from the messages added so far.
+-    if (ctx.get?.('sessionProjections')?.stateOf(agent.session, 'timeContext') !== undefined) return decision
++    if (agent.session?.readonlyView?.().getState('timeContext')?.meta.registered) return decision
+     if (decision.messages.some(message => isClock(message.source))) return decision
+     const now = Date.now()
+     for await (const event of rt.eventsBackwards(agent.id, signal, Infinity)) {
+diff --git a/engine/bot/ds-bot/src/host/tools.js b/engine/bot/ds-bot/src/host/tools.js
+index ffaf7827c1..c6c01cd7f0 100644
+--- a/engine/bot/ds-bot/src/host/tools.js
++++ b/engine/bot/ds-bot/src/host/tools.js
+@@ -473,8 +473,7 @@ export function install(rt) {
+     if (agent === undefined || hiddenQuestion.has(agent) || !rt.isBotSession(agent.session?.id)) return
+     if (typeof agent.ctx?.tools?.restrict !== 'function') return
+     try {
+-      // restrict() throws on a name this profile does not serve.
+-      if (!ctx.tools.schemas(agent).some(schema => schema.name === BLOCKING_QUESTION_TOOL)) return
++      // Deny even when a later preset is the first to offer this tool.
+       agent.ctx.tools.restrict({ deny: [BLOCKING_QUESTION_TOOL] })
+       hiddenQuestion.add(agent)
+     } catch (error) {
+diff --git a/engine/bot/ds-bot/test/agents.test.js b/engine/bot/ds-bot/test/agents.test.js
+index cb1b2608c6..c1be1c044b 100644
+--- a/engine/bot/ds-bot/test/agents.test.js
++++ b/engine/bot/ds-bot/test/agents.test.js
+@@ -22,7 +22,6 @@ function start(team, { config = {} } = {}) {
+   const restricted = []
+   const renamed = []
+   let sessions = 0
+-  ctx.tools.schemas = () => [...TEAM_TOOLS, 'read', 'write'].map(name => ({ name }))
+   Object.assign(ctx, {
+     workspaceRegistry: {
+       get: id => workspaces.get(id),
+@@ -254,7 +253,8 @@ test('team tools are restricted on DSH Agent Sessions but not on Bot Sessions',
+     },
+   })
+   await flush()
+-  assert.equal(restricted.length, 0)
++  // The Bot masks only the blocking question, even before a preset serves it.
++  assert.deepEqual(restricted.splice(0), [{ sessionId: 'm1', filter: { deny: ['ask_user_question'] } }])
+   // Creating the agent records the session, then restrict fires on its own agent.
+   const agent = (await call('add-agent')).value
+   assert.equal(restricted.length, 1)
+diff --git a/engine/bot/ds-bot/test/blocking-question.test.js b/engine/bot/ds-bot/test/blocking-question.test.js
+index 4b9db5a6bf..067f17c1ad 100644
+--- a/engine/bot/ds-bot/test/blocking-question.test.js
++++ b/engine/bot/ds-bot/test/blocking-question.test.js
+@@ -25,7 +25,7 @@ const team = () => ({
+ 
+ // dsh keeps one Agent per Session and fires agent/created, waiting for its listeners,
+ // the first time a Session resolves one. restrict() calls are recorded per Session.
+-async function setup({ served = ['read', 'ask_user', QUESTION] } = {}) {
++async function setup() {
+   const home = mkdtempSync(join(tmpdir(), 'ds-bot-blocking-question-'))
+   writeFileSync(join(home, 'state.json'), JSON.stringify(team()))
+   const ctx = fakeContext()
+@@ -49,7 +49,6 @@ async function setup({ served = ['read', 'ask_user', QUESTION] } = {}) {
+     await created(agent)
+     return agent
+   }
+-  ctx.tools.schemas = () => served.map(name => ({ name }))
+   Object.assign(ctx, {
+     llm: {
+       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
+@@ -111,11 +110,11 @@ test('ds-bot resolving a Bot\'s Agent again does not hide the tool twice', async
+   assert.equal(hiddenIn('writer').length, 1)
+ })
+ 
+-test('a profile without the tool gets no mask, which restrict() would refuse', async (t) => {
+-  const { agentFor, hidden, guard, stop } = await setup({ served: ['read', 'ask_user'] })
++test('the deny mask is installed before the profile offers the blocking tool', async (t) => {
++  const { agentFor, hiddenIn, guard, stop } = await setup()
+   t.after(stop)
+   await agentFor('writer')
+-  assert.deepEqual(hidden, [])
++  assert.deepEqual(hiddenIn('writer'), [['writer', [QUESTION]]])
+   // The guard still holds should a later profile serve it.
+   assert.match(guard(QUESTION, 'writer'), /Bots cannot use ask_user_question/)
+ })
+diff --git a/engine/bot/ds-bot/test/fake-ctx.js b/engine/bot/ds-bot/test/fake-ctx.js
+index 62fed26b0f..5b58199cfb 100644
+--- a/engine/bot/ds-bot/test/fake-ctx.js
++++ b/engine/bot/ds-bot/test/fake-ctx.js
+@@ -47,7 +47,6 @@ export function fakeContext({ services = {} } = {}) {
+         guards.push(guard)
+         return () => {}
+       },
+-      schemas: () => [],
+     },
+     systemPrompt: {
+       section(section) {
+diff --git a/engine/bot/ds-bot/test/harness-resolve.mjs b/engine/bot/ds-bot/test/harness-resolve.mjs
+index 1baaad0d7a..b2e7f8b770 100644
+--- a/engine/bot/ds-bot/test/harness-resolve.mjs
++++ b/engine/bot/ds-bot/test/harness-resolve.mjs
+@@ -36,12 +36,15 @@ process.env.DSH_HARNESS = harness
+ // A checkout links the packages into its base bundle; an npm install has them at its root.
+ const base = resolve(harness, 'packages/bundle/base/package.json')
+ const anchor = pathToFileURL(existsSync(base) ? base : resolve(harness, 'package.json')).href
++// The session mention API now belongs to the Web bundle.
++const web = resolve(harness, 'packages/bundle/web-app/package.json')
++const webAnchor = existsSync(web) ? pathToFileURL(web).href : anchor
+ const pluginUrl = `${pathToFileURL(plugin).href}/`
+ 
+ registerHooks({
+   resolve(specifier, context, nextResolve) {
+     if (specifier.startsWith('@deepseek-ai/') && context.parentURL?.startsWith(pluginUrl)) {
+-      return nextResolve(specifier, { ...context, parentURL: anchor })
++      return nextResolve(specifier, { ...context, parentURL: specifier === '@deepseek-ai/dsh-session-reference' ? webAnchor : anchor })
+     }
+     return nextResolve(specifier, context)
+   },
+diff --git a/engine/bot/ds-bot/test/schedules.test.js b/engine/bot/ds-bot/test/schedules.test.js
+index f019f7a159..8dfc1f0b24 100644
+--- a/engine/bot/ds-bot/test/schedules.test.js
++++ b/engine/bot/ds-bot/test/schedules.test.js
+@@ -5,7 +5,7 @@ import { join } from 'node:path'
+ import { test } from 'node:test'
+ import { apply } from '../index.js'
+ import { fakeContext } from './fake-ctx.js'
+-import { reminderText } from '../src/host/schedules.js'
++import { install, reminderText } from '../src/host/schedules.js'
+ 
+ const TEAM = {
+   version: 1,
+@@ -27,17 +27,20 @@ function scheduleService() {
+   let next = 1
+   return {
+     tasks,
+-    async create(sessionId, request) {
++    async create({ target, title, prompt, timing }) {
+       const id = `schedule-${next++}`
+-      const kind = Object.keys(request).find(key => !['title', 'prompt'].includes(key))
+-      const record = { id, kind, title: request.title, prompt: request.prompt, timing: request[kind], scheduledAt: '2030-01-01T01:00:00.000Z' }
+-      tasks.set(id, { sessionId, record })
++      const record = { id, kind: timing.kind, title, prompt, target, timing, status: 'active', updatedAt: '2026-12-01T00:00:00Z' }
++      tasks.set(id, record)
+       return record
+     },
+-    async list({ sessionId }) { return [...tasks.values()].filter(task => task.sessionId === sessionId).map(task => task.record) },
+-    async catalog() { return [...tasks.values()].map(task => ({ ...task.record, sessionId: task.sessionId, status: 'active' })) },
+-    async delete({ sessionId, id }) {
+-      if (tasks.get(id)?.sessionId !== sessionId) return { id, deleted: false, code: 'schedule_not_found' }
++    async catalog() { return [...tasks.values()] },
++    async view({ id }) { return tasks.get(id) ?? { id, code: 'schedule_not_found' } },
++    async edit({ id, action, expectedUpdatedAt, patch }) {
++      const entry = tasks.get(id)
++      if (!entry) return { id, code: 'schedule_not_found' }
++      if (expectedUpdatedAt !== entry.updatedAt) return { id, code: 'schedule_conflict' }
++      if (action === 'update') return Object.assign(entry, patch)
++      assert.equal(action, 'delete')
+       tasks.delete(id)
+       return { id, deleted: true }
+     },
+@@ -71,21 +74,26 @@ test('tasks are created on the Bot’s current part, listed by Bot, and deleted'
+   const daily = await call('schedule-create', { target: 'w1', title: ' Briefing ', prompt: 'Sum up the day', when: { kind: 'daily', time: '09:00', timeZone: 'Asia/Shanghai' } })
+   assert.equal(daily.ok, true, JSON.stringify(daily))
+   const [created] = [...schedule.tasks.values()]
+-  assert.equal(created.sessionId, 'w2')
+-  assert.deepEqual(created.record.timing, { time: '09:00:00', time_zone: 'Asia/Shanghai' })
+-  assert.equal(created.record.title, 'Briefing')
++  assert.deepEqual(created.target, { kind: 'session', sessionId: 'w2' })
++  assert.deepEqual(created.timing, { kind: 'daily', daily: { time: '09:00:00', time_zone: 'Asia/Shanghai' } })
++  assert.equal(created.title, 'Briefing')
+ 
+-  await schedule.create('w1', { title: 'Old part', prompt: 'x', every_seconds: 3600 })
+-  await schedule.create('outside', { title: 'Not ours', prompt: 'x', every_seconds: 3600 })
++  const timing = { kind: 'every', every_seconds: 3600 }
++  await schedule.create({ target: { kind: 'session', sessionId: 'w1' }, title: 'Old part', prompt: 'x', timing })
++  const outside = await schedule.create({ target: { kind: 'session', sessionId: 'outside' }, title: 'Not ours', prompt: 'x', timing })
++  await schedule.create({ target: { kind: 'new_once', sessionId: 'w2' }, title: 'Pending', prompt: 'x', timing })
++  const forged = await call('schedule-delete', { sessionId: 'w2', id: outside.id })
++  assert.match(forged.error.message, /No such task/)
++  assert.ok(schedule.tasks.has(outside.id))
+   const listed = (await call('schedules', {})).value
+   assert.equal(listed.available, true)
+   assert.deepEqual(listed.tasks.map(task => [task.title, task.botId]), [['Briefing', 'w1'], ['Old part', 'w1']])
+ 
+   const weekly = await call('schedule-create', { target: 'm1', title: 'Week', prompt: 'Plan', when: { kind: 'weekly', time: '18:30', timeZone: 'UTC', weekdays: [5, 1, 1, 9] } })
+   assert.equal(weekly.ok, true)
+-  assert.deepEqual([...schedule.tasks.values()].at(-1).record.timing, { time: '18:30:00', time_zone: 'UTC', weekdays: [1, 5] })
++  assert.deepEqual([...schedule.tasks.values()].at(-1).timing, { kind: 'weekly', weekly: { time: '18:30:00', time_zone: 'UTC', weekdays: [1, 5] } })
+   const every = await call('schedule-create', { target: 'm1', title: 'Ping', prompt: 'Check', when: { kind: 'every', minutes: 30 } })
+-  assert.equal([...schedule.tasks.values()].at(-1).record.timing, 1800, JSON.stringify(every))
++  assert.deepEqual([...schedule.tasks.values()].at(-1).timing, { kind: 'every', every_seconds: 1800 }, JSON.stringify(every))
+ 
+   for (const [when, message] of [
+     [{ kind: 'at', at: '2000-01-01T00:00:00Z' }, /future/],
+@@ -98,7 +106,7 @@ test('tasks are created on the Bot’s current part, listed by Bot, and deleted'
+   }
+   assert.match((await call('schedule-create', { target: 'm1', title: '', prompt: 'y', when: { kind: 'every', minutes: 5 } })).error.message, /name/)
+ 
+-  const removed = await call('schedule-delete', { sessionId: 'w2', id: created.record.id })
++  const removed = await call('schedule-delete', { sessionId: 'w2', id: created.id })
+   assert.deepEqual(removed.value.tasks.map(task => task.title), ['Old part', 'Week', 'Ping'])
+   assert.match((await call('schedule-delete', { sessionId: 'outside', id: 'schedule-3' })).error.message, /No such task/)
+ })
+@@ -109,7 +117,7 @@ test('a group chat task lives on the group Session and lists under the group', a
+   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+   const made = await call('schedule-create', { target: 'g1', title: 'Standup', prompt: 'Where are we?', when: { kind: 'daily', time: '10:00', timeZone: 'UTC' } })
+   assert.equal(made.ok, true, JSON.stringify(made))
+-  assert.equal([...schedule.tasks.values()][0].sessionId, 'g1')
++  assert.equal([...schedule.tasks.values()][0].target.sessionId, 'g1')
+   assert.deepEqual(made.value.tasks.map(task => [task.title, task.roomId, task.botId]), [['Standup', 'g1', undefined]])
+   assert.match((await call('schedule-create', { target: 'nobody', title: 'x', prompt: 'y', when: { kind: 'every', minutes: 5 } })).error.message, /No such Bot or group chat/)
+ })
+@@ -121,3 +129,29 @@ test('a due reminder reaches a group as its prompts', () => {
+   assert.equal(reminderText(batch), '[Scheduled task] One\n[Scheduled task] Two')
+   assert.equal(reminderText('plain text'), 'plain text')
+ })
++
++test('part rollover retargets only its pending tasks and preserves identities and receipts', async (t) => {
++  const schedule = scheduleService()
++  const ctx = fakeContext({ services: { schedule } })
++  t.after(() => ctx.dispose())
++  const rt = { ctx, warn: assert.fail }
++  install(rt)
++  const timing = { kind: 'every', every_seconds: 3600 }
++  const records = [
++    ['active', 'session', 'old'],
++    ['paused', 'session', 'old'],
++    ['ended', 'session', 'old'],
++    ['active', 'session', 'another'],
++    ['active', 'new_once', 'old'],
++  ]
++  for (const [status, kind, sessionId] of records) {
++    const task = await schedule.create({ title: 'T', prompt: 'P', target: { kind, sessionId }, timing })
++    Object.assign(task, { status, lastDelivery: { id: task.id } })
++  }
++  const before = structuredClone(await schedule.catalog())
++  await rt.moveSchedules('old', 'fresh')
++  const after = await schedule.catalog()
++  assert.deepEqual(after, before.map((entry, i) => i < 2
++    ? { ...entry, target: { kind: 'session', sessionId: 'fresh' } }
++    : entry))
++})
+diff --git a/engine/bot/ds-bot/test/time-context.test.js b/engine/bot/ds-bot/test/time-context.test.js
+index c0d5905a13..0572491497 100644
+--- a/engine/bot/ds-bot/test/time-context.test.js
++++ b/engine/bot/ds-bot/test/time-context.test.js
+@@ -75,21 +75,21 @@ test('a loaded DSH clock gets no second clock in either listener order', async (
+   const { apply: nativeClock } = await import(pathToFileURL(createRequire(bundle).resolve('@deepseek-ai/dsh-time-context')).href)
+   const run = async (nativeFirst) => {
+     const projections = new Map()
+-    const ctx = fakeContext({
+-      services: {
+-        sessionProjections: {
+-          register: (definition) => { projections.set(definition.key, definition) },
+-          stateOf: (_session, key) => projections.get(key)?.init(),
+-        },
++    const ctx = fakeContext()
++    ctx.fiber = { assertActive() {} }
++    ctx.sessionProjections = {
++      register: async (definition) => {
++        projections.set(definition.key, definition)
++        return { stateOf: () => definition.init() }
+       },
+-    })
+-    ctx.sessionProjections = ctx.get('sessionProjections')
++    }
+     // Prepended listeners run last-registered first.
+     ctx.on = (name, listener) => { ctx.listeners.set(name, [listener, ...(ctx.listeners.get(name) ?? [])]) }
+     const rt = { ctx, config: { timeZone: 'UTC' }, load: async () => {}, isBotSession: () => true, async* eventsBackwards() {} }
+-    if (nativeFirst) { nativeClock(ctx, { timeZone: 'UTC' }); install(rt) } else { install(rt); nativeClock(ctx, { timeZone: 'UTC' }) }
++    if (nativeFirst) { await nativeClock(ctx, { timeZone: 'UTC' }); install(rt) } else { install(rt); await nativeClock(ctx, { timeZone: 'UTC' }) }
+     const hooks = ctx.listeners.get('agent/pre-step')
+-    const payload = { agent: { id: 'bot', session: { seq: 0, eventAt() {} } }, turn: 1, step: 1, signal: new AbortController().signal }
++    const session = { readonlyView: () => ({ getState: key => ({ meta: { registered: projections.has(key) } }) }) }
++    const payload = { agent: { id: 'bot', session }, turn: 1, step: 1, signal: new AbortController().signal }
+     const user = { role: 'user', content: [{ type: 'text', text: 'Hello' }], source: { kind: 'user' } }
+     const invoke = at => at === hooks.length ? { kind: 'enter', messages: [user] } : hooks[at](payload, () => invoke(at + 1))
+     return (await invoke(0)).messages.map(message => message.source.kind)

@@ -66,7 +66,10 @@ export async function recoverPackagedSessions({ctx,rt,home,workspace,env=process
   if(env.OPENNOVA_PACKAGED!=='1'||rt.readOnly())return {recovered:0};
   const persistence=ctx.get?.('sessionPersistence');
   const root=join(home,'harness','sessions');
-  if(persistence?.name!=='session-persistence-jsonl'||typeof persistence.config?.root!=='string'||resolve(persistence.config.root)!==resolve(root))return {recovered:0};
+  // In 0.3 the service name identifies the interface shared by all backends.
+  // Only the JSONL implementation owns the session.lock layout checked below.
+  const {JsonlSessionPersistence}=await import('../../engine/harness/packages/session/session-persistence-jsonl/lib/index.js');
+  if(!(persistence instanceof JsonlSessionPersistence)||typeof persistence.config?.root!=='string'||resolve(persistence.config.root)!==resolve(root))return {recovered:0};
   // Do not follow a substituted store root into another profile's data.
   try{if(!(await lstat(root)).isDirectory())return {recovered:0};}
   catch(error){if(error.code==='ENOENT')return {recovered:0};throw error;}

@@ -1,8 +1,11 @@
 import {diagnosticHint,errorEvent} from '../../agent/errors.mjs';
+import {RECAST_TOOLS} from '../../agent/tool-names.mjs';
 import {modelRetryLabel} from '../../agent/model-retry.mjs';
 import {errorText} from './api.mjs';
 import {researchPhaseLabel} from './research-view.mjs';
 import {projectRoutingFailure} from '../projects/routing-failure.mjs';
+import {computerReceiptText} from '../desktop/computer-receipts.mjs';
+import {canOpenPractice,computerReasonText} from '../desktop/computer-outcome.mjs';
 
 const retryClock = new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 
@@ -29,9 +32,40 @@ export function requestStatusLabel(message,failure){
   return errorText({message:message.error||message.status,code:message.status,diagnostic:message.diagnostic});
 }
 
-function timeoutTiming(message, code){
+const outcomeLabels=new Map([
+  ['not_executed','未执行'],['failed','执行失败'],['completed','已执行'],['uncertain','结果待核对'],
+]);
+
+// The reply and desktop operation can finish independently. Never infer the
+// outcome or an action button from a model's text, a tool name or a prompt.
+export function computerReport(message){
+  if(!['completed','failed','cancelled','interrupted'].includes(message?.status))return null;
+  const outcome=message.computerOutcome;
+  const label=outcomeLabels.get(outcome?.status);
+  // Build 40 only supplied verified receipts on failed turns.
+  if(!label&&message.status!=='failed')return null;
+  const lines=Array.isArray(message.computerReceipts)
+    ?message.computerReceipts.map(code=>computerReceiptText(code)).filter(Boolean):[];
+  if(!label&&!lines.length)return null;
+  return {
+    lines,label,
+    reason:label&&computerReasonText(outcome.reason),
+    practice:!!label&&message.computerOnly===true&&canOpenPractice(outcome),
+  };
+}
+
+function failureTiming(message, code){
   const attempt=message.replyTimings?.lastModelAttempt;
   if(!attempt||!Number.isFinite(attempt.endedAt))return '';
+  // Older builds stored the stream phase separately from the generic failure.
+  if(['model_provider_failed','model_provider_before_output','model_provider_after_output'].includes(code)){
+    const {startedAt,headersAt,endedAt,phase,firstProgressAt}=attempt;
+    if(![startedAt,headersAt].every(Number.isFinite)||startedAt>headersAt||headersAt>endedAt)return '';
+    const headers='已收到响应头';
+    if(phase==='first_response'&&firstProgressAt==null)return headers+'，未检测到模型输出';
+    if(phase==='stream'&&Number.isFinite(firstProgressAt)&&firstProgressAt>=headersAt&&firstProgressAt<=endedAt)return headers+'，已收到部分输出';
+    return headers;
+  }
   let start,label;
   if(code==='model_first_response_timeout'&&attempt.phase==='first_response'){
     start=attempt.startedAt;label='等待首次输出';
@@ -49,10 +83,21 @@ export function requestFailure(message){
   if(message.status==='completed'&&!routing)return null;
   const value=message.diagnostic??routing??{code:message.error||'agent_runtime_failed',stage:'conversation'};
   const diagnostic=errorEvent(value,value.stage??'conversation');
+  // Only the host's verified historical projection can explain the earlier
+  // configuration. A new unsupported_tools failure must keep its own reason.
+  const recovered=message.toolDiagnostic;
+  const previousRecast=message.status==='failed'&&diagnostic.code==='unsupported_tools'&&diagnostic.stage==='conversation'&&
+    !diagnostic.missingTools&&!diagnostic.deferredTools&&!recovered?.deferredTools&&
+    Array.isArray(recovered?.missingTools)&&recovered.missingTools.length===RECAST_TOOLS.length&&
+    RECAST_TOOLS.every(name=>recovered.missingTools.includes(name));
   const retry=message.modelRetry;
   const retried=retry?.status==='failed' && retry.step===diagnostic.modelStep && Number.isSafeInteger(retry.startedRetries) && retry.startedRetries>0;
   const details=[`错误代码：${diagnostic.code}`,diagnostic.modelStep&&`第 ${diagnostic.modelStep} 个模型步骤`,
-    timeoutTiming(message,diagnostic.code),retried&&`本步骤已自动重试 ${retry.startedRetries} 次`,diagnostic.status&&`HTTP ${diagnostic.status}`,diagnostic.requestId&&`服务请求：${diagnostic.requestId}`].filter(Boolean).join(' · ');
+    previousRecast&&'当时缺少的工具 '+RECAST_TOOLS.join('、'),
+    diagnostic.missingTools?.length&&'未登记工具 '+diagnostic.missingTools.join('、'),
+    diagnostic.deferredTools?.length&&'延迟加载工具 '+diagnostic.deferredTools.join('、'),
+    failureTiming(message,diagnostic.code),retried&&`本步骤已自动重试 ${retry.startedRetries} 次`,diagnostic.status&&`HTTP ${diagnostic.status}`,diagnostic.requestId&&`服务请求：${diagnostic.requestId}`].filter(Boolean).join(' · ');
   const shortAnswerFailed=retried && retry.diagnostic?.code==='model_output_recovery_requested' && diagnostic.code==='model_output_limit';
+  if(previousRecast)return {diagnostic,details,text:'当时缺少分镜规划和首帧制作工具。当前版本已补齐。如尚未生成分镜，请在原项目点「继续准备分镜」。'};
   return {diagnostic,text:shortAnswerFailed?'本步骤改用简短回答后仍达到输出上限。可以指定本次优先回答的一个问题。':diagnosticHint(diagnostic),details};
 }

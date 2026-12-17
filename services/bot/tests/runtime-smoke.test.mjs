@@ -52,6 +52,7 @@ test('included Harness hosts the tracked Bot plugin, shared requests, cancellati
   }
   const health=await start();assert.equal(health.workspace,b.workspace);
   assert.equal(health.desktopEnabled,true);
+  assert.equal(health.toolPolicyConsistent,true);
   assert.equal((await api('/desktop/status')).paired,false);
   assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status,200);
   await api('/ask',{id:'first',text:'hello',source:'text'});

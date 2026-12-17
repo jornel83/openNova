@@ -184,7 +184,7 @@ class SparkVideoRecoveryTest(unittest.TestCase):
     def test_standalone_snapshot_without_package_initializers_loads_its_local_transport(self):
         target = self.root / 'tools/video'
         target.mkdir(parents=True)
-        for name in ('tool.py', 'spark_h3.py', 'spark_veda.py', 'aesthetic_edit.py'):
+        for name in ('tool.py', 'spark_h3.py', 'spark_veda.py', 'veda_upload.py', 'aesthetic_edit.py'):
             shutil.copy2(Path(tool.__file__).parent / name, target / name)
         shutil.copy2(spark_transport.__file__, target.parent)
         launcher = self.root / 'ssh'

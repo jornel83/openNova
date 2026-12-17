@@ -15,7 +15,7 @@ const React=require('react'),{render,fireEvent,act,cleanup}=require('@testing-li
 const directory=mkdtempSync(join(tmpdir(),'nova-document-comparison-'));
 const bundle=await build({entryPoints:[join(root,'services/bot/web/operation-card.jsx')],bundle:true,write:false,
   platform:'node',format:'cjs',jsx:'automatic',loader:{'.css':'empty','.module.css':'empty','.wasm':'binary'},
-  alias:{'@deepseek-ai/dsh-client-ui-primitives':require.resolve('@deepseek-ai/dsh-client-ui-primitives')},
+  alias:{'@deepseek-ai/dsh-client-ui-primitives':join(root,'services/bot/web/harness-ui.jsx')},
   plugins:[{name:'shared-react',setup(builder){
     builder.onResolve({filter:/^react(?:-dom)?(?:\/.*)?$/},args=>({path:require.resolve(args.path),external:true}));
   }}]});

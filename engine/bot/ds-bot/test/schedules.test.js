@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { apply } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
-import { reminderText } from '../src/host/schedules.js'
+import { install, reminderText } from '../src/host/schedules.js'
 
 const TEAM = {
   version: 1,
@@ -27,17 +27,20 @@ function scheduleService() {
   let next = 1
   return {
     tasks,
-    async create(sessionId, request) {
+    async create({ target, title, prompt, timing }) {
       const id = `schedule-${next++}`
-      const kind = Object.keys(request).find(key => !['title', 'prompt'].includes(key))
-      const record = { id, kind, title: request.title, prompt: request.prompt, timing: request[kind], scheduledAt: '2030-01-01T01:00:00.000Z' }
-      tasks.set(id, { sessionId, record })
+      const record = { id, kind: timing.kind, title, prompt, target, timing, status: 'active', updatedAt: '2026-12-01T00:00:00Z' }
+      tasks.set(id, record)
       return record
     },
-    async list({ sessionId }) { return [...tasks.values()].filter(task => task.sessionId === sessionId).map(task => task.record) },
-    async catalog() { return [...tasks.values()].map(task => ({ ...task.record, sessionId: task.sessionId, status: 'active' })) },
-    async delete({ sessionId, id }) {
-      if (tasks.get(id)?.sessionId !== sessionId) return { id, deleted: false, code: 'schedule_not_found' }
+    async catalog() { return [...tasks.values()] },
+    async view({ id }) { return tasks.get(id) ?? { id, code: 'schedule_not_found' } },
+    async edit({ id, action, expectedUpdatedAt, patch }) {
+      const entry = tasks.get(id)
+      if (!entry) return { id, code: 'schedule_not_found' }
+      if (expectedUpdatedAt !== entry.updatedAt) return { id, code: 'schedule_conflict' }
+      if (action === 'update') return Object.assign(entry, patch)
+      assert.equal(action, 'delete')
       tasks.delete(id)
       return { id, deleted: true }
     },
@@ -71,21 +74,26 @@ test('tasks are created on the Bot’s current part, listed by Bot, and deleted'
   const daily = await call('schedule-create', { target: 'w1', title: ' Briefing ', prompt: 'Sum up the day', when: { kind: 'daily', time: '09:00', timeZone: 'Asia/Shanghai' } })
   assert.equal(daily.ok, true, JSON.stringify(daily))
   const [created] = [...schedule.tasks.values()]
-  assert.equal(created.sessionId, 'w2')
-  assert.deepEqual(created.record.timing, { time: '09:00:00', time_zone: 'Asia/Shanghai' })
-  assert.equal(created.record.title, 'Briefing')
+  assert.deepEqual(created.target, { kind: 'session', sessionId: 'w2' })
+  assert.deepEqual(created.timing, { kind: 'daily', daily: { time: '09:00:00', time_zone: 'Asia/Shanghai' } })
+  assert.equal(created.title, 'Briefing')
 
-  await schedule.create('w1', { title: 'Old part', prompt: 'x', every_seconds: 3600 })
-  await schedule.create('outside', { title: 'Not ours', prompt: 'x', every_seconds: 3600 })
+  const timing = { kind: 'every', every_seconds: 3600 }
+  await schedule.create({ target: { kind: 'session', sessionId: 'w1' }, title: 'Old part', prompt: 'x', timing })
+  const outside = await schedule.create({ target: { kind: 'session', sessionId: 'outside' }, title: 'Not ours', prompt: 'x', timing })
+  await schedule.create({ target: { kind: 'new_once', sessionId: 'w2' }, title: 'Pending', prompt: 'x', timing })
+  const forged = await call('schedule-delete', { sessionId: 'w2', id: outside.id })
+  assert.match(forged.error.message, /No such task/)
+  assert.ok(schedule.tasks.has(outside.id))
   const listed = (await call('schedules', {})).value
   assert.equal(listed.available, true)
   assert.deepEqual(listed.tasks.map(task => [task.title, task.botId]), [['Briefing', 'w1'], ['Old part', 'w1']])
 
   const weekly = await call('schedule-create', { target: 'm1', title: 'Week', prompt: 'Plan', when: { kind: 'weekly', time: '18:30', timeZone: 'UTC', weekdays: [5, 1, 1, 9] } })
   assert.equal(weekly.ok, true)
-  assert.deepEqual([...schedule.tasks.values()].at(-1).record.timing, { time: '18:30:00', time_zone: 'UTC', weekdays: [1, 5] })
+  assert.deepEqual([...schedule.tasks.values()].at(-1).timing, { kind: 'weekly', weekly: { time: '18:30:00', time_zone: 'UTC', weekdays: [1, 5] } })
   const every = await call('schedule-create', { target: 'm1', title: 'Ping', prompt: 'Check', when: { kind: 'every', minutes: 30 } })
-  assert.equal([...schedule.tasks.values()].at(-1).record.timing, 1800, JSON.stringify(every))
+  assert.deepEqual([...schedule.tasks.values()].at(-1).timing, { kind: 'every', every_seconds: 1800 }, JSON.stringify(every))
 
   for (const [when, message] of [
     [{ kind: 'at', at: '2000-01-01T00:00:00Z' }, /future/],
@@ -98,7 +106,7 @@ test('tasks are created on the Bot’s current part, listed by Bot, and deleted'
   }
   assert.match((await call('schedule-create', { target: 'm1', title: '', prompt: 'y', when: { kind: 'every', minutes: 5 } })).error.message, /name/)
 
-  const removed = await call('schedule-delete', { sessionId: 'w2', id: created.record.id })
+  const removed = await call('schedule-delete', { sessionId: 'w2', id: created.id })
   assert.deepEqual(removed.value.tasks.map(task => task.title), ['Old part', 'Week', 'Ping'])
   assert.match((await call('schedule-delete', { sessionId: 'outside', id: 'schedule-3' })).error.message, /No such task/)
 })
@@ -109,7 +117,7 @@ test('a group chat task lives on the group Session and lists under the group', a
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
   const made = await call('schedule-create', { target: 'g1', title: 'Standup', prompt: 'Where are we?', when: { kind: 'daily', time: '10:00', timeZone: 'UTC' } })
   assert.equal(made.ok, true, JSON.stringify(made))
-  assert.equal([...schedule.tasks.values()][0].sessionId, 'g1')
+  assert.equal([...schedule.tasks.values()][0].target.sessionId, 'g1')
   assert.deepEqual(made.value.tasks.map(task => [task.title, task.roomId, task.botId]), [['Standup', 'g1', undefined]])
   assert.match((await call('schedule-create', { target: 'nobody', title: 'x', prompt: 'y', when: { kind: 'every', minutes: 5 } })).error.message, /No such Bot or group chat/)
 })
@@ -120,4 +128,30 @@ test('a due reminder reaches a group as its prompts', () => {
   const batch = ['[SCHEDULE REMINDER BATCH]', 'framing', `reminders_json: ${JSON.stringify([{ schedule_id: 'a', reminder_prompt: 'One' }, { schedule_id: 'b', reminder_prompt: 'Two' }])}`].join('\n')
   assert.equal(reminderText(batch), '[Scheduled task] One\n[Scheduled task] Two')
   assert.equal(reminderText('plain text'), 'plain text')
+})
+
+test('part rollover retargets only its pending tasks and preserves identities and receipts', async (t) => {
+  const schedule = scheduleService()
+  const ctx = fakeContext({ services: { schedule } })
+  t.after(() => ctx.dispose())
+  const rt = { ctx, warn: assert.fail }
+  install(rt)
+  const timing = { kind: 'every', every_seconds: 3600 }
+  const records = [
+    ['active', 'session', 'old'],
+    ['paused', 'session', 'old'],
+    ['ended', 'session', 'old'],
+    ['active', 'session', 'another'],
+    ['active', 'new_once', 'old'],
+  ]
+  for (const [status, kind, sessionId] of records) {
+    const task = await schedule.create({ title: 'T', prompt: 'P', target: { kind, sessionId }, timing })
+    Object.assign(task, { status, lastDelivery: { id: task.id } })
+  }
+  const before = structuredClone(await schedule.catalog())
+  await rt.moveSchedules('old', 'fresh')
+  const after = await schedule.catalog()
+  assert.deepEqual(after, before.map((entry, i) => i < 2
+    ? { ...entry, target: { kind: 'session', sessionId: 'fresh' } }
+    : entry))
 })

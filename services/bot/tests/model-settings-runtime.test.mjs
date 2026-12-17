@@ -14,7 +14,7 @@ test('model settings drive project routing and conversation immediately and surv
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     const routing = body.messages.some(message => message.role === 'system' && message.content.includes('话题与项目路由器'));
-    const system = body.messages.find(message => message.role === 'system')?.content ?? '';
+    const system = body.messages.filter(message => message.role === 'system').map(message => message.content);
     calls.push({path:req.url,model:body.model,authorized:req.headers.authorization===`Bearer ${key}`,routing,system});
     const content = routing ? JSON.stringify({focus:'daily',projectId:null}) : `本地回复 ${body.model}`;
     res.writeHead(200,{'content-type':'text/event-stream'});
@@ -46,8 +46,15 @@ test('model settings drive project routing and conversation immediately and surv
     assert.ok(issued.some(call => !call.routing),'foreground conversation reached the configured model');
     assert.ok(issued.every(call => call.model === model && call.authorized && call.path === '/v1/chat/completions'));
     for (const call of issued.filter(call => !call.routing)) {
-      assert.ok(call.system.includes(`powered by the ${model} model`), 'conversation identifies the model that received the request');
-      assert.ok(!call.system.includes('powered by the gpt-6.2-sol model'));
+      // Harness 0.3 appends a superseding persona to an existing session. The
+      // original system head remains part of the history, even after restart.
+      const personas = call.system.filter(text => text.includes('You are a coding agent powered by the '));
+      assert.ok(personas.at(-1)?.includes(`powered by the ${model} model`), 'current persona identifies the model that received the request');
+      if (model==='edited-model') {
+        assert.ok(personas[0].includes('powered by the first-model model'));
+        assert.match(personas.at(-1),/replaces the earlier instructions from deployment:persona-prefix/);
+      }
+      assert.ok(!call.system.some(text => text.includes('powered by the gpt-6.2-sol model')));
     }
   }
   await ask('model-first','first-model');

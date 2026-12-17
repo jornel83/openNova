@@ -50,7 +50,11 @@ for(const [signal,format] of [['SIGTERM','docx'],['SIGKILL',process.platform==='
   const body=format==='pdf'?execFileSync('/usr/bin/swift',['-e','import PDFKit; import Foundation; print(PDFDocument(url:URL(fileURLWithPath:CommandLine.arguments[1]))!.string!)',delivered],{encoding:'utf8'}):execFileSync('python3',['-I','-c','import sys,zipfile;print(zipfile.ZipFile(sys.argv[1]).read("word/document.xml").decode())',delivered],{encoding:'utf8'});
   assert.match(body,/NATIVE_ORIGINAL_ONLY/);
   assert.equal(existsSync(join(b.workspace,filename)),false);
-  await f.stop(signal);writeFileSync(join(dir,'finish'),'1');await f.start();
+  await f.stop(signal);await f.start();
+  // SIGKILL stops the host before its worker necessarily observes the exit.
+  // Releasing the shared gate during shutdown can let run 1 finish normally.
+  await f.until(()=>check(d=>d.runs.length===2),30000);
+  writeFileSync(join(dir,'finish'),'1');
   const final=await f.until(()=>check(d=>d.task.status==='completed'&&d.task.cleanupConfirmed&&d),50000);
   assert.equal(final.runs.length,2);
   for(const run of final.runs){

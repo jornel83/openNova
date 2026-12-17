@@ -1,13 +1,15 @@
 /** Stateless Responses projection. Only completed output is executable by Harness. */
 import {visionUserContent} from './chat-vision.mjs';
 import {NOVA_MODEL,NOVA_REASONING} from './model.mjs';
-import {modelResponseError} from './model-response-error.mjs';
+import {createResponseMonitor} from './model-response-error.mjs';
 import {createResponsePreview} from './response-preview.mjs';
+import {assertSupportedTools} from './tool-diagnostic.mjs';
 const FORMAT='opennova-responses-v1';
 const DEFAULT_TOOLS=['web_search','web_fetch'];
-export const textOf=content => {
+export const textOf=(content,role) => {
   if (!Array.isArray(content) || content.some(b=>b.type!=='text')) throw Error('unsupported_content');
-  return content.map(b=>b.text).join('');
+  // Harness logs separate system sections and replacement notices without separators.
+  return content.map(b=>b.text).join(role==='system'?'\n\n':'');
 };
 export function toolCallBlock(item, allowed) {
   if (!item.call_id || typeof item.call_id!=='string' || !allowed.has(item.name) ||
@@ -19,10 +21,10 @@ export function toolCallBlock(item, allowed) {
 export function projectToolRequest(options, allowedTools=DEFAULT_TOOLS, selectedModel=NOVA_MODEL) {
   if (options.model!==NOVA_MODEL) throw Error('unsupported_model');
   const allowed=new Set(allowedTools);
-  const tools=(options.tools??[]).map(t=>{
-    if (!allowed.has(t.name) || t.deferLoading) throw Error('unsupported_tools');
-    return {type:'function',name:t.name,description:t.description,parameters:t.parameters,strict:false};
-  });
+  assertSupportedTools(options.tools??[],allowed);
+  const tools=(options.tools??[]).map(({name,description,parameters})=>({type:'function',name,description,parameters,strict:false}));
+  // Historical tool exchanges must stay paired after disabling desktop tools.
+  const replayTools = new Set([...allowed, 'computer_use']);
   const input=[];
   for (const m of options.messages) {
     if (m.role==='tool') {
@@ -41,12 +43,12 @@ export function projectToolRequest(options, allowedTools=DEFAULT_TOOLS, selected
           if (b.type==='text') input.push({role:'assistant',content:b.text});
           else if (b.type==='tool-call') {
             const item={type:'function_call',call_id:b.id,name:b.name,namespace:'opennova',arguments:b.arguments};
-            toolCallBlock(item,allowed);input.push(item);
+            toolCallBlock(item,replayTools);input.push(item);
           } else throw Error('unsupported_content');
         }
       }
     } else if (['system','developer','user'].includes(m.role)) {
-      input.push({role:m.role==='system'?'developer':m.role,content:(m.role==='user'&&visionUserContent(m.content,'responses'))||textOf(m.content)});
+      input.push({role:m.role==='system'?'developer':m.role,content:(m.role==='user'&&visionUserContent(m.content,'responses'))||textOf(m.content,m.role)});
     } else throw Error('unsupported_role');
   }
   return {model:selectedModel,...(selectedModel===NOVA_MODEL?{reasoning:NOVA_REASONING}:{}),input,...(options.system?{instructions:options.system}:{}),
@@ -55,11 +57,13 @@ export function projectToolRequest(options, allowedTools=DEFAULT_TOOLS, selected
 export async function* responseToolChunks(client, options, allowedTools=DEFAULT_TOOLS, onPreview, previewOptions, selectedModel=NOVA_MODEL) {
   const request=projectToolRequest(options,allowedTools,selectedModel);
   const preview=onPreview&&options.purpose!=='compaction'?createResponsePreview(onPreview,previewOptions):undefined;
+  const monitor=createResponseMonitor(preview?event=>onPreview({...event,at:Date.now()}):undefined);
   try {
   let result;
-  try { result=await client.streamItems({...request,signal:options.signal,...(preview?{onEvent:event=>preview.event(event),onTransport:event=>onPreview({...event,at:Date.now()})}:{})}); }
+  try { result=await client.streamItems({...request,signal:options.signal,onTransport:monitor.onTransport,
+    ...(preview?{onEvent:event=>preview.event(event)}:{})}); }
   catch(error) {
-    throw modelResponseError(error);
+    throw monitor.failure(error);
   }
   options.signal?.throwIfAborted();
   if (!Array.isArray(result?.output)) throw Error('incomplete_model_response');

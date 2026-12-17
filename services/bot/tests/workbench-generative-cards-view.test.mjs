@@ -37,7 +37,7 @@ const bundle = await build({
   jsx: 'automatic',
   alias: {
     '@opennova/ds-bot': join(root, 'engine/bot/ds-bot/src/client'),
-    '@deepseek-ai/dsh-client-ui-primitives': require.resolve('@deepseek-ai/dsh-client-ui-primitives'),
+    '@deepseek-ai/dsh-client-ui-primitives': join(root,'services/bot/web/harness-ui.jsx'),
   },
   loader: { '.css': 'empty', '.module.css': 'empty', '.wasm': 'binary' },
   plugins: [
@@ -302,6 +302,113 @@ test('an older film master opens from the project conversation even after its fa
   view.rerender(React.createElement(ProjectPage,{id:project.id,showInfo:true,onTask:id=>opened.push(id)}));
   await act(async()=>fireEvent.click(view.getByRole('button',{name:/换角样片.*v0.*成片已认可/})));
   assert.deepEqual(opened,['master-id','old-master']);
+});
+
+test('workbench keeps the practice failure and reply distinct, handles disabled, busy and uncertain launches without replay',async t=>{
+  const row={id:'read',kind:'request',projectId:'p',input:'练习',status:'completed',text:'电脑操作结果被隐藏了。',computerOnly:true,
+    computerOutcome:{status:'not_executed',reason:'app_unavailable',practice:true}};
+  const replies=[{code:'computer_disabled'},{code:'computer_busy'},{practiceOpened:false,notice:'private text'},
+    {code:'private text'},{practiceOpened:true}];
+  t.mock.method(api,'call',async()=>{const next=replies.shift();if(next.code)throw next;return next;});
+  const show=(message,extra={})=>React.createElement(ProjectConversationStream,{project:{id:'p'},messages:[message],online:true,...extra});
+  const view=render(show(row));
+  const panel=()=>view.getByRole('region',{name:'电脑操作记录'});
+  assert.match(panel().textContent,/未执行.*请先打开目标应用/);
+  assert.ok(view.getByText(row.text));
+  assert.equal(api.call.mock.calls.length,0);
+  const launch=()=>view.getByRole('button',{name:'打开练习应用'});
+  for(const options of [{online:false},{busy:true},{project:{id:'other'}}]){
+    view.rerender(show(row,options));
+    assert.ok(launch().disabled);
+  }
+  view.rerender(show(row));
+  for(const notice of [/开启电脑操作/,/稍后再试/,/无法确认是否打开/,/无法确认是否打开/,/手动发送/]){
+    await act(async()=>fireEvent.click(launch()));
+    assert.match(panel().textContent,notice);
+    assert.doesNotMatch(panel().textContent,/private text/);
+  }
+  assert.equal(api.call.mock.calls.length,5);
+  for(const call of api.call.mock.calls)assert.deepEqual(call.arguments,['computer-use',{action:'practice'},false]);
+  view.rerender(show({...row,computerOutcome:{status:'not_executed',reason:'app_unavailable'}}));
+  assert.equal(view.queryByRole('button',{name:'打开练习应用'}),null);
+  view.rerender(show({...row,text:'',computerOutcome:{status:'failed'},computerReceipts:['read']}));
+  assert.match(panel().textContent,/执行失败.*已读取窗口控件/);
+  assert.doesNotMatch(view.container.textContent,/本轮已完成|仅重试总结/);
+});
+
+test('workbench offers retry only for a safe timeout and discloses the model call before submitting',async t=>{
+  const row={id:'timeout',kind:'request',projectId:'p',input:'查看示例窗口',status:'cancelled',computerOnly:true,
+    computerOutcome:{status:'not_executed',reason:'timeout'},computerRetryAvailable:true};
+  const replies=['computer_disabled','computer_retry_model_changed','computer_retry_unavailable','private detail'];
+  t.mock.method(api,'call',async()=>{throw Error(replies.shift());});
+  const show=(message,extra={})=>React.createElement(ProjectConversationStream,{project:{id:'p'},messages:[message],online:true,...extra});
+  const view=render(show(row));
+  const panel=()=>view.getByRole('region',{name:'电脑操作记录'});
+  const action=()=>view.queryByRole('button',{name:'重新发起请求'});
+  assert.match(panel().textContent,/确认超时.*重新调用原模型.*模型额度.*重新确认/);
+  for(const options of [{online:false},{busy:true},{project:{id:'other'}}]){
+    view.rerender(show(row,options));
+    assert.ok(action().disabled);
+  }
+  for(const patch of [{computerRetryAvailable:undefined},{computerOnly:false},{status:'completed'},
+    {computerReceipts:['read']},{computerOutcome:{status:'not_executed',reason:'denied'}},{computerOutcome:{status:'uncertain'}}]){
+    view.rerender(show({...row,...patch}));
+    assert.equal(action(),null);
+  }
+  view.rerender(show(row));
+  assert.equal(api.call.mock.calls.length,0);
+  for(const notice of [/开启电脑操作/,/选回原来的提供商和模型/,/最新记录/,/无法确认是否已发起/]){
+    await act(async()=>fireEvent.click(action()));
+    assert.match(view.getByRole('alert').textContent,notice);
+    assert.doesNotMatch(panel().textContent,/private detail/);
+  }
+  assert.equal(api.call.mock.calls.length,4);
+  for(const call of api.call.mock.calls)assert.deepEqual(call.arguments,['computer-retry',{id:row.id},false]);
+});
+
+test('workbench uses only the computer summary endpoint and renders durable results as inert text',async t=>{
+  const project={id:'p'},state={projectId:project.id,focus:'work',revision:2};
+  const failed={id:'failed',kind:'request',input:'填写并预览',projectId:project.id,binding:state,status:'failed',computerOnly:true,
+    diagnostic:{code:'model_provider_failed',stage:'conversation',modelStep:4},
+    computerReceipts:['read','fill_verified','preview_matched'],computerSummary:{status:'ready',attempt:0}};
+  const calls=[],pending=Promise.withResolvers();
+  t.mock.method(api,'call',(...args)=>{calls.push(args);return pending.promise;});
+  const stream=(message)=>React.createElement(ProjectConversationStream,{project,online:true,messages:[message],approvals:[],tasks:[]});
+  const view=render(stream(failed));
+  const panel=view.getByRole('region',{name:'电脑操作记录'});
+  assert.match(panel.textContent,/已读取窗口控件.*已填写并回读.*预览结果与输入框内容一致/);
+  assert.equal(view.queryByRole('button',{name:'继续未完成的任务'}),null);
+  const button=view.getByRole('button',{name:'仅重试总结'});
+  await act(async()=>{fireEvent.click(button);fireEvent.click(button);});
+  assert.ok(button.disabled);
+  assert.deepEqual(calls,[['computer-summary',{id:'failed',attempt:0}]]);
+  const text='[链接](https://example.org)\n```json-render\n{"root":"button"}\n```';
+  const done={...failed,computerSummary:{status:'completed',attempt:1,text}};
+  await act(async()=>pending.resolve({computerSummary:done.computerSummary}));
+  assert.equal(view.getByLabelText('模型总结').querySelector('p').textContent,text);
+  assert.equal(panel.querySelector('button,a'),null);
+  view.unmount();
+  const restored=render(stream(done));
+  assert.equal(restored.getByLabelText('模型总结').querySelector('p').textContent,text);
+  assert.match(restored.container.querySelector('details').textContent,/model_provider_failed/);
+  assert.equal(calls.length,1);
+});
+
+test('a rejected summary submission refreshes the record, hides remote errors and never resubmits on its own',async t=>{
+  const row={id:'x',kind:'request',input:'电脑操作',status:'failed',projectId:'p',computerOnly:true,
+    computerReceipts:['click_dispatched'],computerSummary:{status:'failed',attempt:2}};
+  const errors=['computer_summary_model_changed','computer_summary_stale','unknown_secret_text'];
+  let refreshed=0;
+  t.mock.method(api,'call',async()=>{throw Error(errors.shift());});
+  const view=render(React.createElement(ProjectConversationStream,{project:{id:'p'},messages:[row],online:true,onRefresh:()=>{refreshed++;}}));
+  for(const label of [/选回原模型/,/总结状态已更新/,/无法确认总结进度/]){
+    await act(async()=>fireEvent.click(view.getByRole('button',{name:'仅重试总结'})));
+    assert.match(view.getByRole('alert').textContent,label);
+    assert.doesNotMatch(view.container.textContent,/unknown_secret_text/);
+  }
+  assert.equal(refreshed,3);
+  assert.equal(api.call.mock.calls.length,3);
+  for(const call of api.call.mock.calls)assert.deepEqual(call.arguments,['computer-summary',{id:'x',attempt:2}]);
 });
 
 test('a timed-out project turn continues on click and an uncertain submission reuses its request ID',async t=>{
@@ -720,6 +827,84 @@ test('fixed template uploads once and goes straight to the native storyboard wit
   await act(async()=>fireEvent.click(view.getByRole('button',{name:/创建项目/})));
   assert.deepEqual(events,['project-action','template','before','after','recast-storyboard-prepare']);
   assert.deepEqual(opened,[project.id]);
+});
+
+test('a reopened recast project resumes a rejected first turn once using the original three registered slots',async t=>{
+  const project={id:'film-resume',name:'已保存的模板项目',sceneId:'film',recastMode:'fixed-template'};
+  const expectedProject={projectId:project.id,revision:12};
+  const state={...expectedProject,focus:'work'};
+  const inputPaths={template:'inputs/template-示例.mp4',before:'inputs/before-1.png',after:'inputs/after-2.png'};
+  const previous={id:'build-41',kind:'request',projectId:project.id,input:'原来的分镜请求',status:'failed',
+    diagnostic:{code:'unsupported_tools',stage:'conversation',modelStep:1}};
+  const prepared=Promise.withResolvers(),asks=[],prepares=[],uploads=[],actions=[];
+  let checking=false;
+  t.mock.method(api,'uploadProjectAsset',async body=>{uploads.push(body);});
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='project-detail')return {project};
+    if(name==='model-settings')return {providers:[]};
+    if(name==='snapshot')return {messages:[previous],projects:{state},busy:false};
+    if(name==='recast-storyboard')return checking ? {stage:'preparing',projectId:project.id}
+      : {stage:'missing',projectId:project.id,needsAnalysis:true};
+    if(name==='recast-storyboard-prepare'){prepares.push(body);return prepared.promise;}
+    if(name==='project-action'){actions.push(body);throw Error('unexpected project action');}
+    if(name==='ask'){asks.push(body);return {id:body.id,status:'running'};}
+    throw Error(name);
+  });
+  const view=render(React.createElement(ProjectPage,{id:project.id}));
+  const button={name:'继续准备分镜'};
+  const retry=await view.findByRole('button',button);
+  assert.equal(asks.length,0);
+  assert.equal(prepares.length,0);
+  act(()=>{fireEvent.click(retry);fireEvent.click(retry);});
+  assert.ok(view.getByText('正在按模板准备分镜…'));
+  assert.deepEqual(prepares,[{expectedProject}]);
+  checking=true;
+  await act(async()=>window.dispatchEvent(new window.Event('focus')));
+  checking=false;
+  await act(async()=>prepared.resolve({stage:'unsupported_template',projectId:project.id,inputPaths}));
+  assert.equal(asks.length,1);
+  const request=asks[0];
+  assert.ok(request.id&&request.id!==previous.id);
+  assert.equal(request.projectScoped,true);
+  assert.equal(request.source,'web');
+  assert.deepEqual(request.expectedProject,expectedProject);
+  assert.match(request.text,/模板视频：inputs\/template-示例\.mp4/);
+  assert.match(request.text,/前状态图：inputs\/before-1\.png/);
+  assert.match(request.text,/后状态图：inputs\/after-2\.png/);
+  assert.match(request.text,/recast_plan/);
+  assert.match(request.text,/recast_first_frame/);
+  assert.doesNotMatch(request.text,/请在本项目已关联素材中核对实际路径/);
+  // The old snapshot is intentionally still visible after admission.
+  assert.equal(view.queryByRole('button',button),null);
+  assert.deepEqual(actions,[]);
+  assert.deepEqual(uploads,[]);
+});
+
+test('a delayed unsupported-template result cannot send across a busy, offline or changed project',async t=>{
+  const project={id:'resume-scope',sceneId:'film',recastMode:'fixed-template'};
+  const state={projectId:project.id,revision:2,focus:'work'};
+  const resume=[],button={name:'继续准备分镜'};
+  let pending;
+  const stream=(overrides={})=>React.createElement(ProjectConversationStream,{
+    project,messages:[],online:true,busy:false,filmReview:{state,onAnalyzeTemplate:(...args)=>resume.push(args)},...overrides,
+  });
+  t.mock.method(api,'call',async name=>{
+    if(name==='recast-storyboard')return {stage:'missing',projectId:project.id,needsAnalysis:true};
+    if(name==='recast-storyboard-prepare')return pending.promise;
+    throw Error(name);
+  });
+  for(const overrides of [{busy:true},{online:false},{filmReview:{state:{...state,projectId:'other'}}},null]){
+    pending=Promise.withResolvers();
+    const view=render(stream());
+    fireEvent.click(await view.findByRole('button',button));
+    assert.ok(view.getByText('正在按模板准备分镜…'));
+    if(overrides)view.rerender(stream(overrides));
+    await act(async()=>pending.resolve({stage:'unsupported_template',projectId:overrides?project.id:'other'}));
+    assert.deepEqual(resume,[]);
+    if(overrides)assert.equal(view.queryByRole('button',button),null);
+    else assert.match(view.getByRole('alert').textContent,/当前项目/);
+    view.unmount();
+  }
 });
 
 test('recast retries only the original first message after losing its acknowledgement', async (t) => {
@@ -2060,6 +2245,64 @@ test('recast retry explains the matching historical failure and resumes exactly 
   assert.deepEqual(updates,['film-08']);
   await refresh({...running,production:{progress:{label:'S04 生成中'}}});
   assert.match(card.textContent,/S04 生成中/);
+});
+
+test('an interrupted upload requires a matching receipt, explains automatic continuation and sends explicit consent only once',async t=>{
+  const common={projectId:'film-08',taskId:'film',groupId:'film',createdAt:10,version:'v8',capabilities:{}};
+  const shot={...common,id:'partial',status:'unknown',kind:'video',title:'S01 样片',
+    source:{type:'film',shotId:'S01',recordId:'failed-video',runId:'run-2'}};
+  const old={...shot,id:'old',source:{...shot.source,runId:'run-1'}};
+  const report={...common,id:'report',kind:'status',title:'医美换角色成片',status:'failed',summary:'此前查询失败。',
+    source:{type:'report',reportId:'report-2',runId:'run-2'}};
+  const {view,calls,refresh,failed,running,expectedProject}=failedRecastStream(t,{deliveries:[old,shot,report]});
+  await view.findByRole('region',{name:'本地制作分镜'});
+  const retry={...failed.retry,mode:'resume',uploadResume:true,remoteTaskId:'original',message:'S01 首帧上传尚未确认。'};
+  const target={id:'S01',kind:'generate',recordId:retry.recordId,remoteTaskId:retry.remoteTaskId,
+    recoveryCode:'spark_upload_interrupted',failureMessage:retry.message,status:'unknown'};
+  const board={...failed,retry,production:{...failed.production,taskStatus:'failed',shots:[target]}};
+  const card=view.getByRole('region',{name:'本地制作分镜'});
+  for(const stale of [{...board,retry:{...retry,remoteTaskId:'other'}},{...board,retry:{...retry,uploadResume:undefined}},
+    {...board,production:{...board.production,shots:[{...target,following:true}] }},
+    {...board,production:{...board.production,shots:[{...target,recoveryCode:'spark_upload_conflict'}]}}]){
+    await refresh(stale);
+    assert.equal(within(card).queryByRole('button',{name:/续传|继续取回|重试/}),null);
+  }
+  await refresh({...board,production:{...board.production,shots:[{...target,recoveryCode:'spark_upload_memory_changed'}]},
+    retry:{...retry,message:'请恢复 Veda 内存设置。',retake:true}});
+  assert.match(card.textContent,/请恢复 Veda 内存设置/);
+  assert.ok(within(card).getByRole('button',{name:'续传 S01 并重做本镜'}));
+  assert.doesNotMatch(card.textContent,/自动生成 S04/);
+  await refresh(board);
+  const button=view.getByRole('button',{name:'续传 S01 并继续出片'});
+  assert.match(card.textContent,/尚未启动且已上传部分与本地首帧一致.*原编号.*若 Spark 已接单，只取回原结果/);
+  assert.match(card.textContent,/自动生成 S04 并合成成片/);
+  assert.doesNotMatch(card.textContent,/不会重新生成/);
+  assert.match(document.getElementById('delivery-partial').textContent,/首帧上传待确认/);
+  assert.match(document.getElementById('delivery-old').textContent,/已发出，结果未知/);
+  assert.doesNotMatch(document.getElementById('delivery-report').textContent,/此前查询失败/);
+  fireEvent.click(view.getByRole('button',{name:'查看 S01 续传选项'}));
+  assert.equal(document.activeElement,button);
+  assert.equal(calls.length,0);
+  fireEvent.click(button);fireEvent.click(button);
+  assert.deepEqual(calls.map(({name,body})=>({name,body})),[{name:'recast-storyboard-retry',body:{
+    expectedProject,manifestSha256:failed.manifestSha256,taskId:'film',runId:'run-2',filmRevision:1,shotId:'S01',uploadResume:true}}]);
+  await act(async()=>calls[0].resolve(running));
+  await refresh({...running,production:{...running.production,taskStatus:'running',shots:[{id:'S01',kind:'generate',status:'unknown'}],
+    progress:{phase:'generating',shotId:'S01',upload:true,label:'S01 正在上传首帧 31%',summary:'已传 622.5 KiB / 1.97 MiB · 上段平均 7 KiB/s。'}}});
+  const progress=view.getByRole('region',{name:'制作进度'});
+  assert.match(progress.textContent,/上传首帧 31%.*0 \/ 1 镜已完成.*7 KiB\/s/);
+  assert.equal(within(progress).getByRole('progressbar').value,0);
+});
+
+test('ordinary receipt recovery retains its read-only language and sends no upload consent',async t=>{
+  const {view,calls,refresh,failed,running}=failedRecastStream(t);
+  await view.findByRole('region',{name:'本地制作分镜'});
+  await refresh({...failed,retry:{...failed.retry,mode:'resume',message:'暂时无法下载视频。'}});
+  assert.match(view.container.textContent,/继续取回 S01，不会重新生成/);
+  fireEvent.click(view.getByRole('button',{name:'继续取回 S01'}));
+  assert.equal(calls.length,1);
+  assert.equal('uploadResume' in calls[0].body,false);
+  await act(async()=>calls[0].resolve(running));
 });
 
 test('a stale recast retry cannot replace a newer run or another project, or offer retries without permission',async t=>{

@@ -3,6 +3,9 @@
 import {filmEditErrorText} from '../film-edit-messages.mjs';
 
 const messages={
+  spark_upload_interrupted:'首帧上传尚未确认，需核对原任务并续传。',
+  spark_upload_conflict:'原任务或首帧校验不一致，已停止续传。请保留原文件并核对任务。',
+  spark_upload_memory_changed:'请先将 Veda 内存上限恢复为原任务设置，再续传。',
   video_clip_too_short:'取回的视频短于要求时长。',
   video_clip_unreadable:'无法读取取回的视频，请检查文件完整性。',
   video_clip_trim_failed:'本地视频裁切或时长校验失败，请检查 FFmpeg 和磁盘空间。',
@@ -18,6 +21,8 @@ function permanent(error){
   if(Object.hasOwn(messages,error?.resumeCode))return error.resumeCode;
   const text=String(error?.message??error);
   const code=error?.resumeCode??text;
+  // The initial dispatch can return a stable code as a result string.
+  if(code.startsWith('spark_upload_')&&Object.hasOwn(messages,code))return code;
   if(code.startsWith('recast_overlay_')&&filmEditErrorText(code))return code;
   if(/Spark output is shorter/.test(text))return 'video_clip_too_short';
   if(/Cannot inspect video|video_artifact_invalid/.test(text))return 'video_clip_unreadable';
@@ -30,7 +35,8 @@ function permanent(error){
 
 export function noteRecastFailure(record,error,phase){
   const attempts=(record.followFailures??0)+1;
-  const code=permanent(error)??(attempts>=5?(phase==='downloading'?'video_download_stalled':'video_poll_stalled'):null);
+  const code=permanent(error)??(phase==='uploading'?'spark_upload_interrupted':
+    attempts>=5?(phase==='downloading'?'video_download_stalled':'video_poll_stalled'):null);
   return {...record,followFailures:attempts,lastError:code??'video_followup_retry',
     ...(code?{resumeCode:code}:{})};
 }
@@ -41,6 +47,7 @@ export function retryDelay(record,base){
 }
 
 export function recoveryMessage(id,code){
+  if(code?.startsWith('spark_upload_')&&Object.hasOwn(messages,code))return id+' '+messages[code]+'已保留原任务编号。';
   if(code?.startsWith('recast_overlay_'))return id+' '+filmEditErrorText(code)+'已保留生成底片，可复检并继续本地叠加。';
   return id+' '+(messages[code]??messages.video_poll_stalled)+'已暂停自动查询，保留原任务编号，未重新提交。';
 }

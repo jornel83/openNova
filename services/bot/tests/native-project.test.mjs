@@ -7,6 +7,7 @@ import {pathToFileURL} from 'node:url';
 import {mkdtempSync,realpathSync,rmSync,writeFileSync,readFileSync,chmodSync,statSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {loadSettings} from '../../agent/settings.mjs';
+import {executeTool,installToolScope} from '../tool-scope.mjs';
 import {PROJECT_PLUGINS} from '../project.mjs';
 const root=loadSettings().harnessRoot,require=createRequire(join(root,'packages/bundle/base/package.json'));
 const moduleOf=name=>import(pathToFileURL(name==='@deepseek-ai/dsh-bash-local'?join(root,'packages/shell/bash-local/lib/index.js'):require.resolve(name)).href);
@@ -14,12 +15,12 @@ const {Context}=await moduleOf('@deepseek-ai/cordis');
 async function fixture(t){
  const cwd=realpathSync(mkdtempSync(join(tmpdir(),'nova-native-'))),ctx=new Context();
  t.after(async()=>{await ctx.fiber.dispose();rmSync(cwd,{recursive:true,force:true});});
- for(const name of ['llm','session','session-projection','system-prompt','fs-local','working-directory','tools','agent','agent-loop','subprocess-local','shell-env','bash-local']){
-  const m=await moduleOf('@deepseek-ai/dsh-'+name);await ctx.plugin(m.default??m,name==='agent-loop'?{agents:[]}:{});
+ for(const name of ['llm','session-store','session-data-persisted','session-projection','system-prompt','fs-local','working-directory','tools','tool-registry-native','agent','agent-loop','subprocess-local','shell-env','bash-local']){
+  const m=await moduleOf('@deepseek-ai/dsh-'+name);await ctx.plugin(m.default??m,{});
  }
  for(const p of PROJECT_PLUGINS.filter(p=>p.id!=='agent-instructions')){const m=await moduleOf(p.name);await ctx.plugin(m.default??m,p.config??{});}
  const agent=await ctx.agentLoop.create('native-project-test',{}, {cwd});let call=0;
- const execute=(name,args,signal=new AbortController().signal)=>ctx.tools.execute({name,arguments:args,agent,signal,callId:'test-'+ ++call});
+ const execute=(name,args,signal=new AbortController().signal)=>executeTool(ctx.tools,{name,args,agent,signal,callId:'test-'+ ++call});
  return {cwd,ctx,agent,execute};
 }
 test('native tools browse, search, read and edit real files, preserving executable mode',async t=>{
@@ -44,4 +45,33 @@ test('native foreground shell timeout and cancellation end commands and their ch
  }
  await new Promise(r=>setTimeout(r,2300));
  assert.equal(existsSync(join(cwd,'timeout-leak')),false);assert.equal(existsSync(join(cwd,'cancel-leak')),false);
+});
+test('tool snapshot excludes other sessions, stale calls and a depleted research budget',async t=>{
+ const {ctx,agent}=await fixture(t);
+ const {ToolStep}=await moduleOf('@deepseek-ai/dsh-tools/pipeline');
+ const {defineTool}=await moduleOf('@deepseek-ai/dsh-tools');
+ const other=await ctx.agentLoop.create('another-project');
+ let active=agent,budget=1,wrapped=0;
+ ctx.tools.register(defineTool({name:'research_test',description:'test',parameters:{},output:{schema:{type:'string'},render:(_,v)=>[{type:'text',text:v}]},execute:async()=>'ok'}));
+ await installToolScope(ctx,root,(owner,name)=>owner===active&&['read','research_test'].includes(name),{visible:name=>name!=='research_test'||budget>0});
+ ctx.on('tools/execute',async(exec,next)=>{wrapped++;if(exec.name==='research_test')budget--;return next();});
+ const capture=owner=>ToolStep.capture(ctx.tools,owner);
+ const step=capture(agent);
+ assert.deepEqual(step.declarations.map(entry=>entry.name).sort(),['read','research_test']);
+ assert.deepEqual(capture(other).declarations,[]);
+ const submit=async(toolStep,name)=>{
+  const {results}=await ctx.tools.execute({agent:toolStep.agent,toolStep,signal:new AbortController().signal,
+   calls:[{type:'tool-call',name,id:'call',arguments:'{}'}]});
+  return results[0].result;
+ };
+ assert.equal((await submit(step,'research_test')).isError,false);
+ assert.deepEqual(capture(agent).declarations.map(entry=>entry.name),['read']);
+ assert.equal((await submit(step,'research_test')).isError,true);
+ assert.equal((await submit(step,'write')).isError,true);
+ assert.equal((await submit(step,'not_registered')).isError,true);
+ active=other;
+ assert.equal((await submit(step,'read')).isError,true);
+ assert.deepEqual(capture(agent).declarations,[]);
+ assert.deepEqual(capture(other).declarations.map(entry=>entry.name),['read']);
+ assert.equal(wrapped,1);
 });

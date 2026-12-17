@@ -1,14 +1,31 @@
 import {HANDOFF_INSTRUCTIONS} from './projects/handoff.mjs';
 import {IMAGE_GENERATION_INSTRUCTIONS} from './images/generator.mjs';
 import {DOCUMENT_GENERATION_INSTRUCTIONS} from './documents/generator.mjs';
-import {SKILL_TOOLS,SKILL_INSTRUCTIONS} from './skills/tools.mjs';
-import {PROJECT_CONTEXT_TOOLS} from './projects/tools.mjs';
-import {TEAM_TOOLS,TEAM_INSTRUCTIONS,TEAM_WATCH_INSTRUCTIONS} from './team/tools.mjs';
-import {PROJECT_TOOLS} from './project.mjs';
-import {TASK_CLOSURE_TOOLS,TASK_CLOSURE_INSTRUCTIONS} from './tasks/closure-tools.mjs';
+import {SKILL_INSTRUCTIONS} from './skills/tools.mjs';
+import {TEAM_INSTRUCTIONS,TEAM_WATCH_INSTRUCTIONS} from './team/tools.mjs';
+import {TASK_CLOSURE_INSTRUCTIONS} from './tasks/closure-tools.mjs';
+import {ALLOWED_TOOLS,RECAST_TOOLS} from '../agent/tool-names.mjs';
+import {researchTools} from './research/config.mjs';
 // These are experiment budgets, not claims about the model's maximum context.
 export const MODEL_BUDGET={contextWindow:64000,defaultMaxTokens:4096,googleNeonDefaultMaxTokens:8192};
-export const ALLOWED_TOOLS=[...PROJECT_CONTEXT_TOOLS,'project_handoff','project_edition','project_experiment',...SKILL_TOOLS,...PROJECT_TOOLS,...TEAM_TOOLS,...TASK_CLOSURE_TOOLS,'background_task_review','background_task_management','background_task_reassign','background_task_dependencies','background_agent_rule','background_agent_automation','background_agent_start','background_agent_message','background_agent_pause','background_agent_continue','background_agent_diff','background_agent_apply','background_task_start','background_task_list','background_task_status','film_production_status','film_production_set_planned_model','film_production_review','background_task_log','background_task_cancel','background_task_retry','browser_open','browser_read','browser_click','browser_fill','browser_scroll','browser_close','nova_show','document_open','document_read','document_generate','document_proposal_decide','research_note','image_generate','gif_generate','gif_review','media_export','project_media_characters','remember','forget','recall','read_own_chat','start_test_task','task_status','cancel_test_task'];
+export {ALLOWED_TOOLS};
+
+// Both sides derive the same ceiling. Project, session and consent checks
+// further narrow this list when the host selects tools for each model step.
+export function foregroundToolNames({desktop,webAssets,research}){
+  return researchTools(desktop&&webAssets?[...ALLOWED_TOOLS,'computer_use']:ALLOWED_TOOLS,research);
+}
+
+// Don't expand the model's permissions when someone adds a module. Keep
+// unrelated sessions usable and fail the release checks on any mismatch.
+export function checkToolRegistration(definitions,allowed){
+  const seen=new Set();
+  for(const [name] of definitions){
+    if(!allowed.has(name)||seen.has(name))return false;
+    seen.add(name);
+  }
+  return RECAST_TOOLS.every(name=>seen.has(name));
+}
 const RESULT_INSTRUCTIONS=[HANDOFF_INSTRUCTIONS,
   '交接说明、验收记录或实验记录的历史版本由 sourceId 固定。先查相应交接轮次或实验，阅读或导出这个固定版本用 project_edition，不自行重写历史说明。新建常规 Word/PDF 仍用 document_generate。',
   '登记已有实验的输入、模型版本、配置、日志和样音，或对照两轮结果时，使用 project_experiment。结论引用实际记录的测量或评价，说明哪些指标仍需人工试听。',

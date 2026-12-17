@@ -1,11 +1,12 @@
 /** Keep actionable SDK metadata; never forward arbitrary messages, stderr or tokens. */
 import {NOVA_MODEL_NAME,NOVA_MODEL_UNAVAILABLE} from './model.mjs';
+import {toolFailureFields,toolFailureHint} from './tool-diagnostic.mjs';
 const authorizationCodes = new Set([
   'sign_in_required', 'chatgpt_authorization_required', 'invalid_grant',
   'invalid_refresh_token', 'token_expired', 'refresh_token_expired',
   'refresh_token_invalidated', 'refresh_token_reused',
 ]);
-const requestFormatCodes = new Set(['invalid_tool_result', 'invalid_replay', 'unsupported_content', 'unsupported_role', 'unsupported_tools']);
+const requestFormatCodes = new Set(['invalid_tool_result', 'invalid_replay', 'unsupported_content', 'unsupported_role']);
 const outputFormatCodes = new Set(['duplicate_tool_call', 'unsupported_model_content', 'unsupported_model_output']);
 const providerHints = {
   antigravity_cli_missing:'没有找到官方 Antigravity CLI。请安装 agy 后重试。',
@@ -21,6 +22,7 @@ const providerHints = {
   antigravity_location_unsupported:'Google Antigravity 暂不支持当前访问地区，未能生成回复。',
   antigravity_timeout:'Antigravity CLI 等待超时，请核对会话后重试。',
   antigravity_host_tools_unsupported:'此操作依赖 OpenNova 专用工具或任务预算，当前 Antigravity 模式无法执行。请手动选择支持该操作的模式。',
+  computer_image_unreadable:'本次屏幕图像格式无效或超出图片限额，未发送给模型。请重新获取屏幕图像。',
   chat_image_model_unsupported:'当前模型通道不支持图片分析，请切换到支持图片的 Gemini 或 ChatGPT 模型。',
   chat_image_request_rejected:'模型服务未接受含参考图的请求。请确认所选模型支持图片输入，或换用支持图片的模型重试。',
   chat_image_unreadable:'无法解码本轮参考图片，请重新选择图片后发送。',
@@ -45,6 +47,8 @@ const providerHints = {
   model_provider_changed:'本轮绑定的模型服务配置已变更。请核对模型设置后重新发起读取。',
   invalid_model_settings:'无法读取模型设置，请检查本机的提供商配置。',
   model_provider_failed:'模型服务调用失败，未返回可识别的错误原因。已完成的操作可在记录中查看。',
+  model_provider_before_output:'已收到模型服务的响应头，但在检测到本步的首段输出前请求失败。具体原因未知。',
+  model_provider_after_output:'已检测到本步的部分模型输出，但请求在回复完成前失败。具体原因未知。',
   server_error:'ChatGPT 报告了服务端错误，请稍后重试。',
   invalid_request_error:'ChatGPT 未接受本次模型请求的格式。',
   context_length_exceeded:'本次请求超出了模型的上下文长度，可减少随请求发送的内容后重试。',
@@ -53,7 +57,7 @@ const providerHints = {
 };
 const codes = new Set([
   ...authorizationCodes,
-  ...requestFormatCodes, ...outputFormatCodes, ...Object.keys(providerHints),
+  ...requestFormatCodes, ...outputFormatCodes, ...Object.keys(providerHints),'unsupported_tools',
   'model_endpoint_rejected', 'api_error', 'network_error', 'connection_error', 'cancelled', 'secure_storage_unavailable',
   'gpt_6_1_sol_unavailable', NOVA_MODEL_UNAVAILABLE, 'invalid_agent_configuration', 'invalid_token', 'invalid_api_key',
   'subscription_sharing_usage_limit_exceeded', 'subscription_sharing_usage_unavailable',
@@ -80,6 +84,7 @@ export function errorEvent(error, stage) {
   const requestId=requestIdOf(error?.requestId);
   const retryAfter = error?.providerRetryAfterMs;
   return {type:'error', code, stage:stages.has(stage) ? stage : 'agent',
+    ...(code==='unsupported_tools'?toolFailureFields(error):{}),
     ...(stage === 'conversation' && Number.isSafeInteger(error?.modelStep) && error.modelStep > 0 ? {modelStep:error.modelStep} : {}),
     ...(Number.isInteger(status) && status >= 400 && status <= 599 ? {status} : {}),
     ...(requestId?{requestId}:{}),
@@ -99,7 +104,8 @@ export function requiresChatGPTAuthorization(value){
 export function diagnosticHint(value){
   const d=errorEvent(value,value?.stage);
   const networkHint='无法连接 ChatGPT，请检查网络或 OpenNova 的代理设置后重试。';
-  const formatHint=requestFormatCodes.has(d.code)?'OpenNova 无法将本轮的工具或对话记录转换为模型请求。'
+  const formatHint=d.code==='unsupported_tools'?toolFailureHint(d)
+    :requestFormatCodes.has(d.code)?'OpenNova 无法将本轮的工具或对话记录转换为模型请求。'
     :outputFormatCodes.has(d.code)?'模型返回的内容或工具调用格式异常，本次输出无法使用。':undefined;
   const endpointHint = d.code === 'model_endpoint_rejected' ?
     ({400:'模型服务未接受请求，请检查模型 ID 和工具调用支持。',401:'模型服务拒绝了凭据，请在模型设置中更新 API 密钥或重新授权。',

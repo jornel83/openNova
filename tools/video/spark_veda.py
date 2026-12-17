@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shlex
 import tarfile
+import time
 import uuid
 
 if __package__:
@@ -45,8 +46,7 @@ def job_directory(task_id):
     return 'opennova-video/' + task_id
 
 
-def submit(hostname, task_id, frame, fields):
-    directory = job_directory(task_id)
+def _files(task_id, frame, fields):
     graph = json.loads((ROOT / 'veda_workflow.json').read_text())
     conditioning = graph['conditioning']['inputs']
     conditioning.update(prompt=fields['prompt'], length=fields['frames'])
@@ -59,13 +59,146 @@ def submit(hostname, task_id, frame, fields):
         # The deployed T6 text workflow uses this node with its optional image disconnected.
         del graph['first_frame'], conditioning['first_frame']
     else:
-        image = frame.read_bytes()
+        image = frame if isinstance(frame, bytes) else frame.read_bytes()
+        if (not image.startswith((b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff')) or
+                'expected_frame_sha256' in fields and fields['expected_frame_sha256'] != hashlib.sha256(image).hexdigest()):
+            raise spark_h3.transport.SparkError('spark_upload_conflict')
         name = 'frame.png' if image.startswith(b'\x89PNG') else 'frame.jpg'
         graph['first_frame']['inputs']['image'] = name
         job['first_frame_sha256'] = hashlib.sha256(image).hexdigest()
-        files.append(('input/' + name, image))
     files.extend([('job.json', json.dumps(job).encode()),
                   ('workflow.json', json.dumps(graph, ensure_ascii=False).encode())])
+    if frame is not None:
+        files.append(('input/' + name, image))
+    return files
+
+
+def _packet_size(rate):
+    # Aim for ~30 seconds of useful progress on each round trip. A failed
+    # packet is reconciled by probing the on-disk SHA, never a guessed offset.
+    return max(128 * 1024, min(4 * 1024 * 1024, rate * 30))
+
+
+def _packet_timeout(size, rate):
+    # Include sign-in/SSH handshake time, the receiver and room for jitter.
+    return min(240, max(60, 45 + 2 * size / max(2048, rate or 4096)))
+
+
+def _transfer(hostname, task_id, files, *, resume=False, stage_only=False):
+    transport = spark_h3.transport
+    deadline = time.monotonic() + 880
+    receiver = (ROOT / 'veda_upload.py').read_text()
+    manifest = json.dumps({name: [len(body), hashlib.sha256(body).hexdigest()]
+                           for name, body in files}, separators=(',', ':'))
+    header = b''.join(payload for _, payload in files[:-1])
+    image = files[-1][1]
+    total = len(image)
+    if not 0 < total <= 30 * 1024 * 1024:
+        raise transport.SparkError('spark_upload_conflict')
+    offset = rate = failures = 0
+    include_header = True
+    action = 'probe' if resume else 'new'
+    commit_sent = False
+    conflict = transport.SparkError('spark_upload_conflict')
+    interrupted = transport.SparkError('spark_upload_interrupted')
+    if resume:
+        transport._progress('verifying', upload=(0, total, 0))
+    else:
+        transport._progress('connecting')
+    while True:
+        start = time.monotonic()
+        if start >= deadline:
+            break
+        chunk = b''
+        body = None
+        if action in ('new', 'append'):
+            chunk = image[offset:offset + _packet_size(rate)]
+            body = (header if include_header else b'') + chunk
+            transport._progress('uploading', failures, upload=(offset, total, rate))
+        elif action == 'start':
+            commit_sent = True
+            transport._progress('submitting', failures)
+        command = shlex.join(['python3', '-I', '-B', '-c', receiver, task_id, action, manifest,
+                              str(offset), hashlib.sha256(image[:offset]).hexdigest(),
+                              str(len(chunk)), hashlib.sha256(chunk).hexdigest()])
+        timeout = _packet_timeout(len(body or b''), rate)
+        try:
+            with transport.upload_window(min(deadline, start + timeout)):
+                reply = spark_h3.run_ssh(hostname, command, body=body)
+        except OSError as exc:
+            # A failed initial connection before sending a byte can be
+            # retried normally. Once an ID may exist, only probe that ID.
+            early = action == 'new' and getattr(exc, 'before_dispatch', False)
+            if action == 'new' and getattr(exc, 'code', None) == 'spark_auth_failed':
+                raise transport.SparkError('spark_auth_failed', before_dispatch=True) from None
+            if early and (not exc.retryable or failures == len(transport.RETRY_DELAYS)):
+                raise
+            if not early:
+                action = 'probe'
+            reply = None
+        if reply is not None and (not isinstance(reply, dict) or reply.get('id') != task_id):
+            raise conflict
+        if reply is None or reply.get('status') in ('busy', 'interrupted'):
+            if body:
+                rate //= 2
+            if reply is not None:
+                action = 'probe'
+            if failures == len(transport.RETRY_DELAYS):
+                break
+            delay = transport.RETRY_DELAYS[failures]
+            if deadline <= time.monotonic() + delay:
+                break
+            failures += 1
+            transport._progress('retrying', failures, 'spark_upload_interrupted')
+            time.sleep(delay)
+            continue
+        status = reply.get('status')
+        if isinstance(status, str) and status in spark_h3.STATES:
+            if stage_only:
+                raise conflict
+            return reply
+        if status != 'partial' or action == 'start':
+            raise conflict
+        current = reply.get('offset')
+        if (type(current) is not int or not offset <= current <= total or
+                reply.get('prefix') != hashlib.sha256(image[:current]).hexdigest() or
+                type(reply.get('needMetadata')) is not bool or
+                body is not None and current != offset + len(chunk)):
+            raise conflict
+        if current > offset:
+            if body is not None:
+                rate = max(1, int((current - offset) / max(time.monotonic() - start, 0.001)))
+            # Only confirmed progress resets the retry limit.
+            failures = 0
+        include_header = reply['needMetadata']
+        offset = current
+        if offset < total:
+            action = 'append'
+        else:
+            if include_header:
+                raise conflict
+            transport._progress('verifying', failures, upload=(offset, total, rate))
+            if stage_only:
+                return {'id': task_id, 'status': 'staged'}
+            action = 'start'
+    if commit_sent:
+        raise transport.SparkError('spark_submit_unconfirmed')
+    raise interrupted
+
+
+def resume_upload(hostname, task_id, frame, fields, *, stage_only=False):
+    """Verify a saved first frame and finish only the original Spark handoff."""
+    job_directory(task_id)
+    if frame is None or type(stage_only) is not bool:
+        raise spark_h3.transport.SparkError('spark_upload_conflict')
+    return _transfer(hostname, task_id, _files(task_id, frame, fields), resume=True, stage_only=stage_only)
+
+
+def submit(hostname, task_id, frame, fields):
+    directory = job_directory(task_id)
+    files = _files(task_id, frame, fields)
+    if frame is not None:
+        return _transfer(hostname, task_id, files)
     payload = io.BytesIO()
     with tarfile.open(fileobj=payload, mode='w') as archive:
         for key, data in files:

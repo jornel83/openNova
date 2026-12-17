@@ -13,18 +13,31 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
-def configure_output(candidate=False):
+CUA_NATIVE = Path('engine/harness/packages/computer-use/cua-macos/native')
+CUA_OUTPUT = ROOT / 'output/macos/computer-use'
+CUA_PLATFORM = 'darwin-arm64'
+PRACTICE = 'OpenNova Practice.app'
+PRACTICE_ID = 'local.opennova.computer-practice'
+INTERNAL = 'internal'
+CANDIDATE = 'workbench-candidate'
+TRIAL = 'workbench-trial'
+WORKBENCH_BUILD = '44'
+
+
+def configure_output(channel=INTERNAL):
     global OUT, APP, RESOURCES, CODE, RUNTIME, BIN, CACHE
     OUT = ROOT / 'output/macos'
-    if candidate:
-        OUT = OUT / 'workbench-candidate'
+    if channel != INTERNAL:
+        OUT = OUT / channel
     APP = OUT / 'stage/OpenNova.app'
     RESOURCES = APP / 'Contents/Resources'
     CODE = RESOURCES / 'app'
@@ -34,8 +47,8 @@ def configure_output(candidate=False):
 
 
 configure_output()
-NODE_VERSION = '24.14.1'
-NODE_SHA256 = '25495ff85bd89e2d8a24d88566d7e2f827c6b0d3d872b2cebf75371f93fcb1fe'
+NODE_VERSION = '24.24.0'
+NODE_SHA256 = 'a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14'
 VAD_SHA256 = '1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3'
 VAD_REV = '1e261b036686cd0017d500ee96acd1c4ba572a9d'
 MACH_MAGIC = {b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'}
@@ -111,6 +124,98 @@ def verify_system_artifact(root):
     run(['/usr/bin/lipo', binary, '-verify_arch', 'arm64'], stdout=subprocess.DEVNULL)
     run(['/usr/bin/codesign', '--verify', '--strict', binary])
     return binary
+
+
+def cua_application(directory):
+    """Read the same immutable generation as the macOS provider, checking all signed bytes."""
+    receipt = directory / 'current.json'
+    if directory.is_symlink() or receipt.is_symlink() or not receipt.is_file():
+        raise RuntimeError('Missing/unsafe Computer Use receipt: ' + str(receipt))
+    record = json.loads(receipt.read_text())
+    if not isinstance(record, dict) or set(record) != {'bundle'} or not isinstance(record['bundle'], str) \
+            or not re.fullmatch('[a-f0-9]{64}', record['bundle']):
+        raise RuntimeError('Invalid Computer Use generation: ' + str(receipt))
+    application = directory / record['bundle'] / 'DSH Computer Use.app'
+    if application.parent.is_symlink() or application.is_symlink() or not application.is_dir():
+        raise RuntimeError('Missing/unsafe Computer Use application: ' + str(application))
+    digest = runpy.run_path(str(ROOT / CUA_NATIVE / 'build_app.py'))['bundle_digest']
+    if digest(application) != record['bundle']:
+        raise RuntimeError('Computer Use bundle digest mismatch: ' + str(application))
+    return application
+
+
+def verify_application(application, identifier, executable, companion=None):
+    """Check the two independent applications without starting either or asking for permissions."""
+    contents = application / 'Contents'
+    info = plistlib.loads((contents / 'Info.plist').read_bytes())
+    if application.is_symlink() or info.get('CFBundleIdentifier') != identifier or info.get('CFBundleExecutable') != executable:
+        raise RuntimeError('Unexpected nested application identity: ' + str(application))
+    binaries = [contents / 'MacOS' / executable]
+    if companion:
+        binaries.append(contents / 'Helpers' / companion)
+    for binary in binaries:
+        if not macho(binary) or not os.access(binary, os.X_OK):
+            raise RuntimeError('Missing/invalid application binary: ' + str(binary))
+        run(['/usr/bin/lipo', binary, '-verify_arch', 'arm64'], stdout=subprocess.DEVNULL)
+    run(['/usr/bin/codesign', '--verify', '--deep', '--strict', application])
+
+
+def verify_computer_use(directory, practice):
+    helper = cua_application(directory)
+    verify_application(helper, 'com.deepseek.harness.computer-use', 'dsh-cua-native', 'dsh-app-cast-helper')
+    verify_application(practice, PRACTICE_ID, 'OpenNovaPractice')
+    return helper, practice
+
+
+def build_computer_use():
+    """Local candidate only. Keep all SwiftPM scratch files and signed generations outside engine/."""
+    native = ROOT / CUA_NATIVE
+    scratch = CUA_OUTPUT / 'scratch'
+    output = CUA_OUTPUT / CUA_PLATFORM
+    CUA_OUTPUT.mkdir(parents=True, exist_ok=True)
+    # The bundled upstream target hits actor-isolation errors in Swift 6 mode on
+    # Xcode 16 and CLT 6.2.4. Keep diagnostics visible in Swift 5 language mode.
+    run(['/usr/bin/xcrun', 'swift', 'build', '--package-path', native, '--scratch-path', scratch,
+         '--configuration', 'release', '--product', 'dsh-cua-native', '--arch', 'arm64',
+         '-Xswiftc', '-swift-version', '-Xswiftc', '5'])
+    run([BIN / 'node' if (BIN / 'node').exists() else 'node',
+         native.parents[1] / 'app-cast/native/build.mjs', '--arch', 'arm64',
+         '--output-directory', scratch / 'app-cast'])
+    # Use upstream's signer, receipt writer and digest format, including the
+    # nested capture companion. Local signing requires no Keychain identity.
+    publish = runpy.run_path(str(native / 'build_app.py'))['publish']
+    publish(scratch / 'release/dsh-cua-native', output, '-', native / 'Info.plist',
+            scratch / 'app-cast/dsh-app-cast-helper', variant='release')
+    with tempfile.TemporaryDirectory(dir=CUA_OUTPUT) as stage:
+        practice = Path(stage) / PRACTICE
+        executable = practice / 'Contents/MacOS/OpenNovaPractice'
+        executable.parent.mkdir(parents=True)
+        run(['/usr/bin/xcrun', 'swiftc', '-O', '-parse-as-library', '-target', 'arm64-apple-macos15.0',
+             ROOT / 'packaging/macos/Practice.swift', '-o', executable])
+        info = dict(CFBundleIdentifier=PRACTICE_ID, CFBundleName=practice.stem, CFBundleDisplayName=practice.stem,
+                    CFBundleExecutable=executable.name, CFBundlePackageType='APPL', CFBundleVersion='1',
+                    LSMinimumSystemVersion='15.0', NSHighResolutionCapable=True, LSMultipleInstancesProhibited=True)
+        (practice / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+        run(['/usr/bin/codesign', '--force', '--sign', '-', '--options', 'runtime', '--timestamp=none', practice])
+        helper, _ = verify_computer_use(output, practice)
+        if (CUA_OUTPUT / PRACTICE).exists():
+            shutil.rmtree(CUA_OUTPUT / PRACTICE)
+        practice.rename(CUA_OUTPUT / PRACTICE)
+    print('Verified Computer Use helper and practice app:', helper, CUA_OUTPUT / PRACTICE, flush=True)
+
+
+def stage_computer_use(code, app):
+    """Only ship the selected generation. Do not copy caches, toolchains or earlier builds."""
+    source = CUA_OUTPUT / CUA_PLATFORM
+    helper, practice = verify_computer_use(source, CUA_OUTPUT / PRACTICE)
+    destination = code / CUA_NATIVE / 'bin' / CUA_PLATFORM
+    target = app / 'Contents/Helpers' / PRACTICE
+    shutil.copytree(helper, destination / helper.parent.name / helper.name)
+    copy(source / 'current.json', destination / 'current.json')
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(practice, target)
+    verify_computer_use(destination, target)
 
 
 def dependencies(path):
@@ -276,9 +381,24 @@ def runtime():
     print('Runtime prepared.', flush=True)
 
 
-def assemble(candidate=False):
+def bundle_info(channel):
+    info = plistlib.loads((ROOT / 'packaging/macos/Info.plist').read_bytes())
+    if channel in (CANDIDATE, TRIAL):
+        info.update(CFBundleIdentifier='local.opennova.' + channel, CFBundleVersion=WORKBENCH_BUILD,
+                    OpenNovaNativeWindows=True, NSAppTransportSecurity={'NSAllowsLocalNetworking': True})
+        if channel == TRIAL:
+            info.update(CFBundleName='OpenNova 试用版', CFBundleDisplayName='OpenNova 试用版')
+    elif channel != INTERNAL:
+        raise ValueError('Unknown packaging channel')
+    return info
+
+
+def assemble(channel=INTERNAL):
+    candidate = channel in (CANDIDATE, TRIAL)
     # Fail before changing staging when the ignored native build output is absent.
     system_binary = verify_system_artifact(ROOT)
+    if candidate:
+        build_computer_use()
     if CODE.is_symlink():
         raise RuntimeError('Staging code directory must not be a symlink.')
     if CODE.exists():
@@ -297,6 +417,7 @@ def assemble(candidate=False):
     for pattern in ['engine/harness/apps/*/{kind}/**/*',
                     'engine/harness/packages/*/*/{kind}/**/*',
                     'engine/harness/vendor/*/{kind}/**/*',
+                    'engine/harness/vendor/im/*/{kind}/**/*',
                     'engine/harness/native/system/packages/*/{kind}/**/*',
                     'engine/siwc/packages/local/{kind}/**/*']:
         for kind in ('lib', 'dist', 'prebuilds'):
@@ -326,6 +447,8 @@ def assemble(candidate=False):
         copy(source, CODE / 'config' / source.name)
     run([BIN / 'node', ROOT / 'scripts/macos/stage-node.mjs', '--source', ROOT, '--target', CODE])
     verify_system_artifact(CODE)
+    if candidate:
+        stage_computer_use(CODE, APP)
     for path in CODE.rglob('*'):
         if path.is_file() and path.name in ('.modules.yaml', '.pnpm-workspace-state-v1.json', '.package-lock.json'):
             path.unlink()
@@ -357,18 +480,20 @@ def assemble(candidate=False):
     executable.parent.mkdir(parents=True, exist_ok=True)
     run(['/usr/bin/xcrun', 'swiftc', '-O', '-parse-as-library', '-target', 'arm64-apple-macos15.0',
          ROOT / 'packaging/macos/Launcher.swift', ROOT / 'packaging/macos/ProductWindows.swift', '-o', executable])
-    info = plistlib.loads((ROOT / 'packaging/macos/Info.plist').read_bytes())
-    if candidate:
-        info.update(CFBundleIdentifier='local.opennova.workbench-candidate', CFBundleVersion='31', OpenNovaNativeWindows=True,
-                    NSAppTransportSecurity={'NSAllowsLocalNetworking': True})
-    (APP / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+    (APP / 'Contents/Info.plist').write_bytes(plistlib.dumps(bundle_info(channel)))
     run(['/usr/bin/swift', ROOT / 'packaging/macos/make-icon.swift', RESOURCES / 'OpenNova.icns'])
     print('App assembled.', flush=True)
 
 
-def finalize():
+def finalize(channel=INTERNAL):
     print('Auditing relocatability and applying local signatures...', flush=True)
     system_artifact(CODE)
+    info = plistlib.loads((APP / 'Contents/Info.plist').read_bytes())
+    if info != bundle_info(channel):
+        raise RuntimeError('Staged metadata does not match channel/build. Run assemble for this channel first.')
+    candidate = info.get('OpenNovaNativeWindows', False)
+    nested = (CODE / CUA_NATIVE / 'bin' / CUA_PLATFORM, APP / 'Contents/Helpers' / PRACTICE)
+    sealed = verify_computer_use(*nested) if candidate else ()
     native = [path for path in APP.rglob('*') if macho(path)]
     libs = Dylibs()
     for name in ('ffmpeg', 'ffprobe'):
@@ -379,6 +504,8 @@ def finalize():
     if compatibility_licenses.exists():
         shutil.copytree(compatibility_licenses, RUNTIME / 'licenses/macos15-bottles', dirs_exist_ok=True)
     for path in native:
+        if any(path.is_relative_to(bundle) for bundle in sealed):
+            continue
         if any(dep.startswith('/') and not dep.startswith(('/System/', '/usr/lib/')) for dep in dependencies(path)):
             libs.collect(path, path)
     for path in APP.rglob('*'):
@@ -398,6 +525,9 @@ def finalize():
         if any(tuple(map(int, value.split('.'))) > (15, 0, 0) for value in versions):
             raise RuntimeError('Native binary requires newer macOS: ' + str(path.relative_to(APP)) + ': ' + ','.join(versions))
         deployment[str(path.relative_to(APP))] = versions
+        # Audit dependencies and minimum OS above, but preserve nested signatures.
+        if any(path.is_relative_to(bundle) for bundle in sealed):
+            continue
         run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none', path],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     probe_env = {**os.environ, 'DYLD_BIND_AT_LAUNCH': '1', 'PATH': str(BIN) + ':/usr/bin:/bin'}
@@ -413,12 +543,15 @@ def finalize():
     run([BIN / 'node', '--input-type=module', '-e',
          "import {recordBuild} from './scripts/build-record.mjs'; recordBuild();"], cwd=CODE)
     version = json.loads((CODE / 'package.json').read_text())['version']
-    candidate = plistlib.loads((APP / 'Contents/Info.plist').read_bytes()).get('OpenNovaNativeWindows', False)
-    manifest = {'product': 'OpenNova', 'version': version, 'channel': 'workbench-candidate' if candidate else 'internal', 'architecture': 'arm64',
+    manifest = {'product': 'OpenNova', 'version': version, 'channel': channel, 'architecture': 'arm64',
+                'build': info['CFBundleVersion'], 'bundleIdentifier': info['CFBundleIdentifier'],
                 'minimumMacOS': '15.0', 'node': NODE_VERSION, 'python': '3.11.15',
                 'developerID': False, 'notarized': False,
                 'runtimeFiles': {str(path.relative_to(RUNTIME)): sha(path) for path in RUNTIME.rglob('*')
                                  if path.is_file() and not path.is_symlink()}}
+    if candidate:
+        manifest['computerUse'] = {'helperBundle': sealed[0].parent.name, 'practiceBundleId': PRACTICE_ID,
+                                   'signing': 'ad-hoc', 'swiftLanguageMode': '5'}
     (RESOURCES / 'release.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
     (OUT / 'deployment-targets.json').write_text(json.dumps(deployment, indent=2) + '\n')
     for path in APP.rglob('*'):
@@ -428,6 +561,8 @@ def finalize():
     run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none', APP],
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     run(['/usr/bin/codesign', '--verify', '--deep', '--strict', '--verbose=2', APP])
+    if candidate and verify_computer_use(*nested) != sealed:
+        raise RuntimeError('Computer Use generation changed during packaging.')
     print('App signature and dependency checks passed.', flush=True)
 
 
@@ -453,17 +588,25 @@ def disk_image():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--phase', choices=['runtime', 'assemble', 'finalize', 'dmg', 'all'], default='all')
-    parser.add_argument('--candidate', action='store_true', help='Build the isolated native workbench .app (no installer).')
+    parser.add_argument('--phase', choices=['runtime', 'computer-use', 'assemble', 'finalize', 'dmg', 'all'], default='all')
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument('--candidate', dest='channel', action='store_const', const=CANDIDATE,
+                          help='Build the native workbench .app using the existing candidate profile.')
+    variants.add_argument('--trial', dest='channel', action='store_const', const=TRIAL,
+                          help='Build a daily trial .app with its own bundle ID, data directory and ports.')
+    parser.set_defaults(channel=INTERNAL)
     args = parser.parse_args()
     if sys.platform != 'darwin' or capture(['/usr/bin/uname', '-m']) != 'arm64':
         parser.error('This internal builder requires Apple Silicon macOS.')
-    if args.candidate and args.phase == 'dmg':
-        parser.error('The workbench candidate is delivered as a separate .app.')
-    configure_output(args.candidate)
+    if args.channel != INTERNAL and args.phase == 'dmg':
+        parser.error('Local workbench editions are delivered as separate .app bundles.')
+    configure_output(args.channel)
+    if args.phase == 'computer-use':
+        build_computer_use()
+        return
     OUT.mkdir(parents=True, exist_ok=True)
-    phases = {'runtime': runtime, 'assemble': lambda: assemble(args.candidate), 'finalize': finalize}
-    if not args.candidate:
+    phases = {'runtime': runtime, 'assemble': lambda: assemble(args.channel), 'finalize': lambda: finalize(args.channel)}
+    if args.channel == INTERNAL:
         phases['dmg'] = disk_image
     for name, callback in phases.items():
         if args.phase in (name, 'all'):

@@ -5,10 +5,11 @@ import { join } from 'node:path';
 import { createClient } from './chatgpt.mjs';
 import { responseChunks } from './provider-core.mjs';
 import { responseToolChunks } from './responses-protocol.mjs';
-import {prepareVisionRequest,supportsChatImages} from './chat-vision.mjs';
+import {chatImageTarget,prepareVisionRequest,supportsChatImages} from './chat-vision.mjs';
 import {chatCompletionChunks} from './chat-completions.mjs';
 import {createModelProviderStore} from '../bot/model-providers.mjs';
 import {errorEvent} from './errors.mjs';
+import {toolFailureMessage} from './tool-diagnostic.mjs';
 import {MODEL_RETRY_POLICY} from './model-retry.mjs';
 import {randomUUID} from 'node:crypto';
 
@@ -37,6 +38,9 @@ export function createSubscriptionAdapter({LlmAdapter,LlmError},client,config,fi
   const pinned = config.pinModelProvider && (config.modelProviderRef ? store.resolveRef(config.modelProviderRef) : store?.active());
   const selection = () => pinned || store?.active() || {id:'chatgpt',model:NOVA_MODEL};
   return new class SubscriptionAdapter extends LlmAdapter {
+    imageRequestTarget(_provider,_model,image) {
+      return chatImageTarget(image);
+    }
     providerRetryPolicy(provider){
       return provider===NOVA_PROVIDER?MODEL_RETRY_POLICY:undefined;
     }
@@ -65,8 +69,9 @@ export function createSubscriptionAdapter({LlmAdapter,LlmError},client,config,fi
         // Antigravity owns its agent loop. Internal model calls must never send its tasks to an API.
         if(selected.id==='antigravity')throw Error('antigravity_host_tools_unsupported');
         const filtered=filter(options,config,selected);
-        const request=await prepareVisionRequest(filtered,selected,getAttachments());
-        if(request.model!==NOVA_MODEL)throw Error('unsupported_model');
+        if(filtered.model!==NOVA_MODEL)throw Error('unsupported_model');
+        const computerVision=config.enableTools && config.allowedTools?.includes('computer_use');
+        const request=await prepareVisionRequest(filtered,selected,getAttachments(),{computerVision});
         const attemptId=randomUUID();
         const preview=onPreview?event=>onPreview({sessionId:options.sessionId,purpose:options.purpose,attemptId,...event}):undefined;
         if(selected.id!=='chatgpt') yield* chatCompletionChunks(selected,request,config,preview);
@@ -74,10 +79,12 @@ export function createSubscriptionAdapter({LlmAdapter,LlmError},client,config,fi
         else yield* responseChunks(client,request,selected.model,preview);
       }catch(error){
         // Native LlmError preserves safe provider facts through finish and turn/end.
-        const {code,status,requestId,providerRetryAfterMs}=errorEvent(error,'conversation');
+        const diagnostic=errorEvent(error,'conversation');
+        const {code,status,requestId,providerRetryAfterMs}=diagnostic;
         const unavailable = status===503 && (selected.id!=='chatgpt' || ['api_error','server_error','model_service_unavailable','subscription_sharing_usage_unavailable'].includes(code));
         const failureCode=unavailable?'model_service_unavailable':code==='model_service_unavailable'?'agent_runtime_failed':code;
-        throw new LlmError(failureCode,failureCode,{status,requestId,providerRetryAfterMs});
+        const message=failureCode==='unsupported_tools'?toolFailureMessage(diagnostic):failureCode;
+        throw LlmError.fromFailure({message,code:failureCode,status,requestId,providerRetryAfterMs});
       }
     }
   }();

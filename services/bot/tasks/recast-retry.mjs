@@ -26,6 +26,8 @@ export function recastRetryInfo(tasks,task,production,{plan,recipes,workspace,ti
   if(!run.recastGeneration||run.taskId!==task.id||run.status!==task.status||run.assignmentVersion!==task.assignmentVersion||
       job.status!==task.status||job.cleanupConfirmed!==true)return blocked;
   const mode=failed.status==='planned'?'preflight':failed.recoveryCode?'resume':null;
+  if(failed.recoveryCode==='spark_upload_conflict')return blocked;
+  const uploadResume=['spark_upload_interrupted','spark_upload_memory_changed'].includes(failed.recoveryCode);
   if(mode==='preflight'){
     if(production.preflightShotId!==failed.id||
         (run.recastPreflight?run.recastPreflight.outputDir!==failed.outputDir:!job.cleanupAfterReboot)||
@@ -54,6 +56,7 @@ export function recastRetryInfo(tasks,task,production,{plan,recipes,workspace,ti
   if(lstatSync(filmProjectPath(task,task.filmProduction.exportPath),{throwIfNoEntry:false}))
     return {failureMessage:'成片路径已有文件，请先核对现有成片。'};
   return {retry:{shotId:failed.id,recordId:failed.recordId,runId:task.runId,filmRevision:task.filmRevision,
+    ...(uploadResume?{uploadResume:true}:{}),
     ...(mode?{mode,...(retake?{retake:true}:{}),...(mode==='resume'?{remoteTaskId:failed.remoteTaskId}:{})}:{}),
     message:blocked.failureMessage,remainingShots:generated.filter(s=>s.status!=='succeeded').map(s=>s.id)}};
 }
@@ -69,6 +72,8 @@ export async function retryRecastStoryboard(tasks,input,readBoard){
     if(task.runId!==runId||task.filmRevision!==filmRevision)throw Error('recast_retry_stale');
     if(board.production.shots.some(s=>s.status==='succeeded'&&s.fileStatus!=='available'))throw Error('recast_retry_output_missing');
     if(!board.retry||board.retry.shotId!==shotId)throw Error('recast_retry_unavailable');
+    // A stale "retrieve only" button cannot authorize starting an unfinished upload.
+    if(input.uploadResume!==board.retry.uploadResume)throw Error('recast_retry_stale');
     if(tasks.closed)throw Error('host_stopping');
     if(tasks.applying)throw Error('task_workspace_busy');
     tasks.assertOpen(task);
@@ -87,15 +92,16 @@ export async function retryRecastStoryboard(tasks,input,readBoard){
     const previous=tasks.row('run',runId);
     const needsVeda=board.production.shots.find(s=>s.id===shotId)?.route!=='local';
     if(board.retry.mode){
-      const {mode,recordId,remoteTaskId}=board.retry;
+      const {mode,recordId,remoteTaskId,uploadResume}=board.retry;
       const resume=mode==='resume';
-      if(!resume&&needsVeda)vedaMemoryGiB();
+      if((!resume||uploadResume)&&needsVeda)vedaMemoryGiB();
       const action={id,kind:'recastRetry',mode,runId,shotId,revision:task.filmRevision,at:Date.now()};
+      if(uploadResume)action.uploadResume=true;
       (task.filmActions??=[]).push(action);
       task.followSubmittedFilmVideo=true;
-      tasks.newRun(task,previous.number+1,resume?'仅用原任务编号续取 '+shotId+'。':'复检后继续制作 '+shotId+'。',{
+      tasks.newRun(task,previous.number+1,uploadResume?'核验并续传原任务 '+shotId+'，继续制作。':resume?'仅用原任务编号续取 '+shotId+'。':'复检后继续制作 '+shotId+'。',{
         recastGeneration:true,
-        ...(resume?{recastResume:{shotId,recordId,remoteTaskId}}:{recastRecheck:shotId,recastRetry:true}),
+        ...(resume?{recastResume:{shotId,recordId,remoteTaskId,...(uploadResume?{uploadResume:true}:{})}}:{recastRecheck:shotId,recastRetry:true}),
         ...(previous.recastRetake?{recastRetake:previous.recastRetake}:{}),
         instructionSource:{kind:'user',actionId:id,previousRunId:runId}});
       action.resultRunId=task.runId;

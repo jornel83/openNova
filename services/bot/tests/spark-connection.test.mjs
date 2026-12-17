@@ -35,9 +35,49 @@ test('connection labels belong to one transient job and clear when its observer 
   await withSparkVideo(db,{...record,provider:'ark'},async options=>assert.deepEqual(options,{}));
 });
 
+test('Veda reports only validated transfer counters, separate from GPU progress and durable receipts',async()=>{
+  const db={},record={id:'video',provider:'minimax-h3-veda',runId:'first'};
+  await withSparkVideo(db,record,async({onSparkProgress})=>{
+    const stream=new PassThrough();
+    observeSpark(stream,onSparkProgress);
+    function emit(values){
+      stream.write('OPENNOVA_SPARK '+JSON.stringify({phase:'uploading',attempt:0,uploadedBytes:637440,totalBytes:2063826,
+        bytesPerSecond:7168,details:'private',...values})+'\n');
+    }
+    const progress=()=>filmProgress({shots:[{id:'S03',kind:'generate',status:'unknown',connection:videoConnection(db,record)}]});
+    for(const invalid of [{uploadedBytes:-1},{totalBytes:0},{uploadedBytes:2063827},{bytesPerSecond:1.2},
+      {uploadedBytes:'3'},{bytesPerSecond:Number.MAX_SAFE_INTEGER+1},{bytesPerSecond:-1},{totalBytes:null}])emit(invalid);
+    assert.equal(videoConnection(db,record),undefined);
+    emit({});
+    assert.deepEqual(videoConnection(db,record),{phase:'uploading',uploadedBytes:637440,totalBytes:2063826,bytesPerSecond:7168});
+    assert.equal(videoConnection(db,{...record,runId:'second'}),undefined);
+    assert.match(progress().label,/S03 正在上传首帧 31%/);
+    assert.match(progress().summary,/622.5 KiB \/ 1.97 MiB · 上段平均 7 KiB\/s/);
+    assert.equal(progress().upload,true);
+    emit({uploadedBytes:2063825,bytesPerSecond:0});
+    assert.match(progress().label,/99%/);
+    assert.doesNotMatch(progress().summary,/B\/s/);
+    emit({phase:'verifying',uploadedBytes:2063826});
+    assert.match(progress().label,/核验首帧/);
+    assert.doesNotMatch(progress().label,/已接单|已生成/);
+    stream.end('OPENNOVA_SPARK {"phase":"checking","attempt":0}\n');
+    assert.equal(videoConnection(db,record),'checking');
+    assert.equal(progress().upload,undefined);
+  });
+  assert.equal(videoConnection(db,record),undefined);
+  for(const [recoveryCode,expect] of [['spark_upload_interrupted',/上传待确认/],['spark_upload_conflict',/核验未通过/],
+    ['spark_upload_memory_changed',/内存设置待恢复/]]){
+    const progress=filmProgress({shots:[{id:'S03',kind:'generate',status:'unknown',recoveryCode}],outputStatus:'available'});
+    assert.equal(progress.phase,'generation_attention');
+    assert.match(progress.label,expect);
+    assert.doesNotMatch(progress.label,/恢复取回/);
+  }
+});
+
 test('image and video connection codes present safe, specific advice',()=>{
   for(const [code,text] of [['spark_connection_timeout',/连接 Spark 超时/],['spark_auth_failed',/身份验证/],
-      ['spark_submit_unconfirmed',/避免重复生成/]]){
+      ['spark_submit_unconfirmed',/避免重复生成/],['spark_upload_interrupted',/首帧上传尚未确认/],['spark_upload_conflict',/停止续传/],
+      ['spark_upload_memory_changed',/恢复原任务的内存设置/]]){
     const message=vedaFailure('S01',{error_code:code},'private').failureMessage;
     assert.match(message,text);
     assert.doesNotMatch(message,/private/);

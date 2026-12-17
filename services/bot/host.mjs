@@ -68,7 +68,7 @@ import {taskClosureTools} from './tasks/closure-tools.mjs';
 import {createTaskHostTools,HOST_TOOL_NAMES} from './tasks/host-tools.mjs';
 import {createTaskRuntimeBridge} from './tasks/bridge.mjs';
 import {createTaskDocumentTools} from './tasks/document-tools.mjs';
-import {researchTools} from './research/config.mjs';
+import {RECAST_TOOLS} from '../agent/tool-names.mjs';
 import {createContentFetcher} from '../agent/web-fetch-content.mjs';
 import {installResearch} from './research/runtime.mjs';
 import {Requests} from './requests.mjs';
@@ -77,6 +77,14 @@ import {installModelGate} from './model-gate.mjs';
 import {installModelRetryObserver} from './model-retry.mjs';
 import {MODEL_RETRY_POLICY} from '../agent/model-retry.mjs';
 import {MemoryApprovals} from './memory.mjs';
+import {createComputerUse} from './desktop/computer-use.mjs';
+import {createComputerSummary,restoreComputerSummaries} from './desktop/computer-summary.mjs';
+import {createComputerRetry} from './desktop/computer-retry.mjs';
+import {restoreRecastDiagnostics} from './recast-diagnostics.mjs';
+import {computerTool} from './desktop/computer-actions.mjs';
+import {createComputerNative} from './desktop/computer-native.mjs';
+import {registerComputerVision} from '../agent/computer-vision.mjs';
+import {installToolScope,executeTool} from './tool-scope.mjs';
 import {admitText,withoutNativeChannel,ownResources} from './lifecycle.mjs';
 import {createBridge} from './http.mjs';
 import {createControls} from './controls.mjs';
@@ -84,7 +92,7 @@ import {createModelProviderStore} from './model-providers.mjs';
 import {chatTranscript,recentChatTurns,runAntigravityChat} from './antigravity-chat.mjs';
 import {createModelSettingsControls} from './model-settings-controls.mjs';
 import {createModelOAuth,googleOAuthSettings} from '../agent/model-oauth.mjs';
-import {ALLOWED_TOOLS,INSTRUCTIONS} from './policy.mjs';
+import {checkToolRegistration,foregroundToolNames,INSTRUCTIONS} from './policy.mjs';
 import {UI_CARD_INSTRUCTIONS,FILM_SCENE_INSTRUCTIONS,FIXED_RECAST_INSTRUCTIONS} from './ui-protocol.mjs';
 import {readChatImage} from './projects/chat-images.mjs';
 import {workTurnContinuity} from './projects/turn-continuity.mjs';
@@ -146,7 +154,7 @@ export async function apply(ctx,config) {
   tasks.video=new VideoService({db:ops.db,home:config.home,root:ROOT,tasks,events,credential:readVideoCredential,...videoAdapter,onReady:record=>tasks.resumeVideo(record)});
   const syncRetired=()=>writeFileSync(join(config.home,'retired.json'),JSON.stringify(ops.retired()));
   syncRetired();
-  const allowed=new Set(researchTools(ALLOWED_TOOLS,config.research)),approved=new WeakSet();
+  const allowed=new Set(foregroundToolNames(config)),approved=new WeakMap();
   const workContext=createWorkContext({inspectFile:inspectFileReference,initial:ops.list('context')[0]?.value,
     onChange:value=>{ops.put({id:'work-context',kind:'context',value});events.publish('work.context',value);}});
   // Tool calls can run in a recovered session while the user views a different project.
@@ -169,10 +177,14 @@ export async function apply(ctx,config) {
     openDocuments=createTracker({port:config.port});
     resources.add(()=>openDocuments.close());
   }
-  requests=new Requests(ops,run,{context,events,replyStream,admit:entry=>{
+  requests=new Requests(ops,run,{context,events,replyStream,admit:(entry,interactiveWeb)=>{
     const admitted=projects.admit(entry);
     assertRecastChatAllowed(tasks,projects,admitted.entryProject);
-    return {...admitted,foregroundProvider:modelProviders.active().id};
+    const computerOnly=interactiveWeb&&!isFixedRecast(projects,admitted.entryProject)&&
+      computerUse.admit(entry.source,admitted);
+    if(entry.computerRetryOf&&!computerOnly)throw Error('computer_disabled');
+    return {...admitted,foregroundProvider:modelProviders.active().id,
+      ...(computerOnly?{computerOnly:true,computerModelRef:modelProviders.activeRef()}:{})};
   },openDocuments,
     networkRecovery:{target:()=>{
       const provider=modelProviders.active();
@@ -181,7 +193,7 @@ export async function apply(ctx,config) {
   // The Harness's model variable names the stable adapter route. Give the
   // persona the upstream model ID that the adapter will send for this turn.
   ctx.systemPrompt.variable('opennova_model',()=>modelProviders.active().model);
-  const modelOAuth=createModelOAuth({home:config.home});
+  const modelOAuth=createModelOAuth({home:config.home,clientFactory:config.chatGPTClientFactory});
   resources.add(()=>modelOAuth.close());
   const modelSettings=createModelSettingsControls({store:modelProviders,oauth:modelOAuth,
     googleSettings:()=>googleOAuthSettings(config.home),exclusive:fn=>requests.exclusive(fn)});
@@ -249,12 +261,15 @@ export async function apply(ctx,config) {
       const timeout=AbortSignal.timeout(15000),signal=callerSignal?AbortSignal.any([callerSignal,timeout]):timeout;
       const agent=await rt.resolveAgent(rt.chatOf(bot.id));
       signal.throwIfAborted();
-      approved.add(signal);
+      if(!['remember','forget'].includes(tool))throw Error('invalid_memory_tool');
+      const callId='approval-'+randomUUID();
+      approved.set(agent,{tool,callId,signal});
       try {
-        const result=await ctx.tools.execute({name:tool,arguments:args,callId:'approval-'+Date.now(),agent,signal});
-        if(result.isError)throw Error('memory_apply_failed: '+(result.error?.code||'unknown_tool_error'));
+        selectTools(agent);
+        const result=await executeTool(ctx.tools,{name:tool,args,callId,agent,signal});
+        if(result.isError)throw Error('memory_apply_failed: '+(result.error?.info?.code||'unknown_tool_error'));
         return result.content?.filter(b=>b.type==='text').map(b=>b.text).join('')||'';
-      }finally{approved.delete(signal);}
+      }finally{approved.delete(agent);}
     },
     invalidate:async()=>{
       syncRetired();
@@ -262,6 +277,34 @@ export async function apply(ctx,config) {
     },
   });
   const scopedMemory=new ProjectMemory({ops,projects,getRequest:()=>requests.active});
+  const computerUse=createComputerUse({
+    db:ops.db,
+    logDirectory:join(process.env.OPENNOVA_PACKAGED==='1'&&process.env.OPENNOVA_APP_DATA||config.home,'logs'),
+    native:config.desktop&&config.webAssets?createComputerNative(ctx,config.harnessRoot):{available:false},
+    requests,project:()=>projectStore.state(),session:()=>rt.chatOf(bot.id),models:modelProviders,
+  });
+  resources.add(()=>computerUse.close());
+  let computerSummary,computerRetry;
+  if(config.desktop&&config.webAssets){
+    const lifetime=new AbortController();
+    resources.add(()=>lifetime.abort());
+    computerSummary=createComputerSummary({ops,requests,models:modelProviders,home:config.home,
+      project:()=>projectStore.state(),hasReview:computerUse.hasReview,
+      clientFactory:config.chatGPTClientFactory,signal:lifetime.signal});
+    computerRetry=createComputerRetry({ops,requests,projects,models:modelProviders,computerUse});
+    const readHistory=async id=>{
+      const session=ctx.sessions.get(id)??await ctx.get('sessionData').open(id,{mode:'read'});
+      return session.readEvents();
+    };
+    await restoreComputerSummaries(ops,readHistory);
+    await restoreRecastDiagnostics(ops,readHistory);
+    resources.assertOpen();
+    resources.add(registerComputerVision(computerUse.readImage,computerUse.allowsReceipt,computerUse.readFailure));
+    ctx.effect(()=>ctx.tools.register(defineTool({...computerTool,
+      output:{schema:{type:'string'},render:(_,value)=>[{type:'text',text:value}]},
+      execute:computerUse.execute,
+    })));
+  }
   const moduleTools=[
     ...projectTools(projects,()=>requests.active),
     createHandoffTool(projects,()=>requests.active),
@@ -301,7 +344,8 @@ export async function apply(ctx,config) {
     ['task_status','查询计时任务的真实状态',{id:{type:'string',required:true}},a=>ops.task(a.id)],
     ['cancel_test_task','用户明确要求取消时，取消指定计时任务',{id:{type:'string',required:true}},a=>ops.cancelTask(a.id)],
   ];
-  for(const [toolName] of moduleTools)allowed.add(toolName);
+  const toolPolicyConsistent=checkToolRegistration(moduleTools,allowed)&&
+    allowed.has(computerTool.name)===Boolean(config.desktop&&config.webAssets);
   const foregroundTools=new Set([...HOST_TOOL_NAMES,'project_manage']);
   const dailyTools=new Set(['nova_show','web_search','web_fetch','research_sources','project_list','project_context','remember','forget','recall']);
   const managementTools=new Set(['nova_show','project_list','project_context','project_manage']);
@@ -314,17 +358,25 @@ export async function apply(ctx,config) {
       return JSON.stringify(await toolScope.run(requests.active.execution,run));
     }finally{actors.revoke(actor);}
   }})));
-  ctx.tools.guard(exec=>allowed.has(exec.name)?undefined:'Tool is outside the OpenNova experiment scope.');
+  const selectTools=await installToolScope(ctx,config.harnessRoot,(agent,name)=>{
+    if(name===computerTool.name)return computerUse.permits(agent)&&!isFixedRecast(projects,requests.active.binding);
+    if(requests.active?.computerOnly)return false;
+    if(!allowed.has(name))return false;
+    if(approved.get(agent)?.tool===name)return true;
+    const active=requests.active,binding=active?.binding;
+    if(!binding||active.cancelled||active.projectChanged||(agent.session?.id??agent.id)!==rt.chatOf(bot.id))return false;
+    const fixed=isFixedRecast(projects,binding);
+    if(fixed&&generatesCandidateImage(name))return false;
+    if(RECAST_TOOLS.includes(name)&&
+       (!fixed||projects.store.get(binding.projectId).recastPreparation?.stage!=='unsupported_template'||active.execution?.detached))return false;
+    if(active.execution?.detached&&foregroundTools.has(name))return false;
+    if(name==='document_proposal_decide'&&!binding.documentDecision&&!active.documentChoices)return false;
+    return (binding.focus!=='daily'||dailyTools.has(name))&&(binding.focus!=='manage'||managementTools.has(name));
+  },{visible:name=>research.allows?.(name)!==false});
   ctx.on('agent/pre-step',(payload,next)=>staleRequest(payload.messages,requests.active)?{kind:'reject'}:next(),{prepend:true});
   ctx.on('system-prompt/assemble',async(assembly,context,next)=>{
-    const result=await next(),binding=requests.active?.binding,focus=binding?.focus;
-    const fixed=isFixedRecast(projects,binding);
-    const customTemplate=fixed&&projects.store.get(binding.projectId).recastPreparation?.stage==='unsupported_template';
-    return {...result,sections:result.sections.filter(s=>s.name!=='bot-memory'),tools:result.tools.filter(t=>
-      allowed.has(t.name)&&(!fixed||!generatesCandidateImage(t.name))&&(!['recast_first_frame','recast_plan'].includes(t.name)||customTemplate&&!requests.active?.execution?.detached)&&
-      (!requests.active?.execution?.detached||!foregroundTools.has(t.name))&&
-      (t.name!=='document_proposal_decide'||!!binding?.documentDecision||!!requests.active?.documentChoices)&&
-      (focus!=='daily'||dailyTools.has(t.name))&&(focus!=='manage'||managementTools.has(t.name)))};
+    const result=await next();
+    return {...result,sections:result.sections.filter(s=>s.name!=='bot-memory')};
   });
   ctx.systemPrompt.context({name:'opennova-experiment',order:9900,required:true,interpolate:false,text:()=>{
     const binding=requests.active?.binding;
@@ -357,7 +409,8 @@ export async function apply(ctx,config) {
     return next();
   });
   ctx.on('tools/execute',async(exec,next)=>{
-    if(!approved.has(exec.signal)){
+    const approval=approved.get(exec.agent);
+    if(!approval||approval.signal!==exec.signal||approval.callId!==exec.callId||approval.tool!==exec.name){
       const active=requests.active,sessionId=exec.agent?.session?.id??exec.agent?.id;
       if(!active?.binding||active.cancelled||sessionId!==rt.chatOf(bot.id)||active.projectChanged)throw Error('project_request_mismatch');
       if(active.execution?.detached&&foregroundTools.has(exec.name))throw Error('original_project_foreground_required');
@@ -421,6 +474,8 @@ export async function apply(ctx,config) {
       if(active.cancelled)return;
       const sessionId=rt.chatOf(bot.id);
       active.sessionId=sessionId;
+      active.computerPreparing=false;
+      if(!isFixedRecast(projects,active.binding))computerUse.arm(active,record);
       const recent=recentChatTurns(ops.db,record);
       if(antigravity){
         const response=await runAntigravityChat({ops,record,active,memory:scopedMemory,recent});
@@ -494,6 +549,7 @@ export async function apply(ctx,config) {
     }
     finally{
       active.deadline.close();research.finish(record.id);
+      await computerUse.end(active);
       if(active.execution?.detached){
         active.restoringSelection=true;
         const selected=projectStore.state();
@@ -520,14 +576,14 @@ export async function apply(ctx,config) {
     activeModelProvider:()=>modelProviders.active(),validateChatImage:input=>ctx.get('attachments').validateImage(input),
     documents:{...documents,open:(...args)=>taskHostTools.foreground(()=>documents.open(...args))},events,voice,voiceDevices,research,replyStream,modelSettings,pickDirectory,browserState:()=>desktop?.status()??{connected:false},
     desktopOpen:options=>desktop?taskHostTools.foreground(()=>desktop.handle('/desktop/open',{...options,activate:true,workbench:true})):Promise.reject(Error('browser_not_enabled')),
-    health:()=>({taskNotifications:{version:1,text:true,voice:true,problem:notifications.lastError?'task_notification_failed':null},team:{version:4,enabled:team.enabled(),reports:true,supervisor:true,dependencies:true,watch:true,overview:true,taskClosure:true,skills:true,experience:true,video:true},backgroundTasks:{version:5,agentSessions:true,eventContinuation:true,activity:true,agentDefaults:{maxSteps:0,tokenBudget:0,timeoutMs:0},executionPolicy:2,permissions:['full','read-only'],templates:['general','code','documents'],concurrency:1,defaultTimeoutMs:1800000,maxTimeoutMs:7200000},research:research.health(),modelRetry:MODEL_RETRY_POLICY,runtimeId,desktopEnabled:!!desktop,ready:!requests.closed,model:selectedModel(),botId:bot.id,sessionId:rt.chatOf(bot.id),workspace:config.workspace,permission:bot.permission,projectTools:PROJECT_TOOLS,turnTimeoutMs:TURN_TIMEOUT_MS,filmTurnTimeout:{idleMs:TURN_TIMEOUT_MS,maxMs:FILM_TURN_MAX_MS},outputMode:replyStream.enabled?'hybrid-stream':'settled-answer',replyStreaming:{version:1,enabled:replyStream.enabled,event:'reply.stream',endpoint:'/events'},executionMode:'direct',webUrl:config.webAssets?config.url:undefined}),
+    health:()=>({toolPolicyConsistent,taskNotifications:{version:1,text:true,voice:true,problem:notifications.lastError?'task_notification_failed':null},team:{version:4,enabled:team.enabled(),reports:true,supervisor:true,dependencies:true,watch:true,overview:true,taskClosure:true,skills:true,experience:true,video:true},backgroundTasks:{version:5,agentSessions:true,eventContinuation:true,activity:true,agentDefaults:{maxSteps:0,tokenBudget:0,timeoutMs:0},executionPolicy:2,permissions:['full','read-only'],templates:['general','code','documents'],concurrency:1,defaultTimeoutMs:1800000,maxTimeoutMs:7200000},research:research.health(),modelRetry:MODEL_RETRY_POLICY,runtimeId,desktopEnabled:!!desktop,ready:!requests.closed,model:selectedModel(),botId:bot.id,sessionId:rt.chatOf(bot.id),workspace:config.workspace,permission:bot.permission,projectTools:PROJECT_TOOLS,turnTimeoutMs:TURN_TIMEOUT_MS,filmTurnTimeout:{idleMs:TURN_TIMEOUT_MS,maxMs:FILM_TURN_MAX_MS},outputMode:replyStream.enabled?'hybrid-stream':'settled-answer',replyStreaming:{version:1,enabled:replyStream.enabled,event:'reply.stream',endpoint:'/events'},executionMode:'direct',webUrl:config.webAssets?config.url:undefined}),
     memoryView:()=>scopedMemory.view(),
     shutdown:()=>{setTimeout(()=>process.kill(process.pid,'SIGTERM'),100);return {stopping:true};},
   });
   const server=createBridge({token:readFileSync(config.tokenPath,'utf8').trim(),events,taskRuntime,
-    handle:(path,body)=>path.startsWith('/desktop/')&&desktop?
-      ['/desktop/status','/desktop/context','/desktop/pair'].includes(path)?desktop.handle(path,body):taskHostTools.foreground(()=>desktop.handle(path,body)):handle(path,body),
-    extension:(req,res)=>desktop?.handleHttp(req,res),web:config.webAssets?{assets:config.webAssets,events}:undefined});
+    handle:(path,body,interactiveWeb)=>path.startsWith('/desktop/')&&desktop?
+      ['/desktop/status','/desktop/context','/desktop/pair'].includes(path)?desktop.handle(path,body):taskHostTools.foreground(()=>desktop.handle(path,body)):handle(path,body,interactiveWeb),
+    extension:(req,res)=>desktop?.handleHttp(req,res),web:config.webAssets?{assets:config.webAssets,events,computerUse,computerSummary,computerRetry}:undefined});
   if(config.desktop){
     const {createDesktop}=await import('./desktop/controller.mjs');
     desktop=createDesktop({server,home:config.home,chatUrl:config.url+'/',context:{...context,

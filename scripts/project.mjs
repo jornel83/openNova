@@ -148,7 +148,8 @@ async function ensureStartupBuild(){
 export async function main(args=process.argv.slice(2)) {
   const [command,...options]=args;
   if(!command||['help','--help','-h'].includes(command)){console.log(HELP);return;}
-  if(Number(process.versions.node.split('.')[0])!==24)throw Error('OpenNova requires Node 24');
+  const [major,minor,patch]=process.versions.node.split('.').map(Number);
+  if(major!==24||minor<22||(minor===22&&patch<3))throw Error('OpenNova requires Node >=24.22.3 <25');
   if(command==='doctor'){
     if(options.length)throw Error('unknown_option');
     const info=doctor();console.log(JSON.stringify(info,null,2));

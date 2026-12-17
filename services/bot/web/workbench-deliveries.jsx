@@ -10,6 +10,7 @@ import {FilmReviewContext} from './film-review-card.jsx';
 import {RecastStoryboardContext} from './recast-storyboard.jsx';
 import {filmReportText} from './task-view.mjs';
 import {filmNativeSpecAnswer} from '../film-spec-answer.mjs';
+import {uploadLabel} from '../spark-messages.mjs';
 
 export const DeliveryContext = createContext({});
 const statusLabels = {
@@ -181,17 +182,18 @@ function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepte
   const [answer,setAnswer] = useState(''), [confirmCancel,setConfirmCancel] = useState(false);
   const {id,version,source={},capabilities={}} = item;
   const board = recast?.board;
-  const failedTask = item.status === 'failed' && board?.stage === 'started' &&
-    item.projectId === board.projectId && item.taskId === board.taskId;
+  const sameTask = board?.stage === 'started' && item.projectId === board.projectId && item.taskId === board.taskId;
+  const failedTask = item.status === 'failed' && sameTask;
   const retry = failedTask && board.retry;
   // The remote receipt can predate the current execution report. Never attach
   // a new failure reason to an earlier attempt at the same shot.
-  const shot = failedTask && source.type === 'film' && source.recordId &&
+  const shot = sameTask && source.type === 'film' && source.recordId &&
     board.production?.shots?.find(s => s.id === source.shotId && s.recordId === source.recordId);
+  const upload = ['unknown','working'].includes(item.status) && source.runId === board?.production?.runId && uploadLabel(shot);
   const failedShot = retry && source.type === 'film' && source.shotId === retry.shotId &&
     (retry.recordId ? source.recordId === retry.recordId : source.runId === retry.runId);
   const failedRun = retry && source.type === 'report' && !source.artifactId && source.runId === retry.runId;
-  const summary = shot?.failureMessage || (failedShot ? retry.message : source.type === 'report' && item.status === 'failed'
+  const summary = ((failedTask || upload) && shot?.failureMessage) || (failedShot || (failedRun && retry.uploadResume) ? retry.message : source.type === 'report' && item.status === 'failed'
     ? filmReportText(item.summary) : item.summary);
   const key='delivery:'+JSON.stringify([id,version]);
   const bound = state?.focus==='work' && state.projectId===item.projectId && Number.isSafeInteger(state.revision);
@@ -199,7 +201,7 @@ function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepte
   const approved = item.accepted;
   const sent = item.feedbackAt || feedbackVersions?.has(JSON.stringify([id,version]));
   const label = item.status==='working' && submitted==='cancel' ? '已请求取消' :
-    item.status==='waiting_input' && submitted==='answer' ? '已提交回答' : applied || item.applied ? '已应用' : approved ? '已选定' : sent ? '已提意见' : statusLabels[item.status] || item.status;
+    item.status==='waiting_input' && submitted==='answer' ? '已提交回答' : applied || item.applied ? '已应用' : approved ? '已选定' : sent ? '已提意见' : upload || statusLabels[item.status] || item.status;
   const disabled = !online || working;
   const legacyKey=source.type==='operation' && item.kind==='image' && source.operationId ? 'image:'+source.operationId : null;
   const hiddenKey=visibility?.hidden.has(key) ? key : legacyKey && visibility?.hidden.has(legacyKey) ? legacyKey : null;
@@ -276,7 +278,7 @@ function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepte
     </div> : <button type="button" className="wb-btn-secondary" disabled={disabled || busy} onClick={()=>setConfirmCancel(true)}>取消本轮任务</button>)}
     <div className="jr-delivery-actions">
       {failedRun && recast.focusRetry && <button type="button" className="wb-btn-secondary"
-        onClick={recast.focusRetry}>查看 {retry.shotId} 重试选项</button>}
+        onClick={recast.focusRetry}>查看 {retry.shotId} {retry.uploadResume?'续传选项':'重试选项'}</button>}
       {!bound && (capabilities.open || capabilities.feedback || capabilities.accept || capabilities.apply || capabilities.answer || capabilities.cancel || capabilities.reviewAccept || capabilities.reviewReturn || item.proposal || source.sourceId) &&
         <button type="button" disabled={!online || busy} className="wb-btn-secondary" onClick={()=>void activate()}>切换到此项目处理</button>}
       {bound && capabilities.open && <button type="button" className="wb-btn-secondary" disabled={disabled}

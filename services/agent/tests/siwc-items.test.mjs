@@ -74,6 +74,29 @@ test('callback failure closes the body and yields a sanitized failure',async t=>
  await assert.rejects(call({onEvent(){throw Error('private callback');}}),e=>!e.message.includes('private callback'));assert.equal(cancelled,true);
 });
 for(const name of ['text','items']){
+ test(name+' diagnoses unknown SSE failures by observed transport progress, even without a live preview',async t=>{
+   const options={model:'gpt-6.2-sol',messages:[{role:'user',content:[{type:'text',text:'fixture'}]}]};
+   const run=()=>Array.fromAsync(name==='items'?responseToolChunks({streamItems:call},options):
+     responseChunks({streamResponse:request=>text.streamResponse('fixture-token',request,new AbortController().signal)},options));
+   let frames;
+   t.mock.method(globalThis,'fetch',async()=>response(frames));
+   const failure=code=>({type:'response.failed',response:{error:{code,message:'private remote text'}}});
+   for (const [prefix,remote,expected] of [
+     [[], 'private_remote_code', 'model_provider_before_output'],
+     [[{type:'response.created'}], 'model_provider_after_output', 'model_provider_before_output'],
+     [[{type:'response.output_text.delta',delta:'partial'}], 'private_remote_code', 'model_provider_after_output'],
+     [[{type:'response.function_call_arguments.delta',delta:'private argument'}], 'model_provider_before_output', 'model_provider_after_output'],
+     [[{type:'response.reasoning_text.delta',delta:'private reasoning'}], 'rate_limit_exceeded', 'rate_limit_exceeded'],
+   ]){
+     frames=[...prefix,failure(remote)];
+     await assert.rejects(run(),error=>{
+       assert.equal(error.code,expected);
+       assert.equal(error.status,undefined);
+       assert.doesNotMatch(JSON.stringify(error),/private|partial/);
+       return true;
+     });
+   }
+ });
  test(name+' adapter parks only on confirmed local SIWC errors before headers or during output',async t=>{
    const options={model:'gpt-6.2-sol',messages:[{role:'user',content:[{type:'text',text:'fixture'}]}]};
    const run=()=>Array.fromAsync(name==='items'?responseToolChunks({streamItems:call},options):

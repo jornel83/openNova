@@ -13,7 +13,7 @@ globalThis.window=dom.window;globalThis.document=dom.window.document;globalThis.
 const React=require('react'),{render,fireEvent,cleanup,within}=require('@testing-library/react');
 const directory=mkdtempSync(join(tmpdir(),'nova-task-notification-view-'));
 const bundle=await build({stdin:{contents:"export {ConversationMessage,TaskNotices} from './services/bot/web/conversation-message.jsx';",resolveDir:root},bundle:true,write:false,platform:'node',format:'cjs',jsx:'automatic',
-  alias:{'@opennova/ds-bot':join(root,'engine/bot/ds-bot/src/client'),'@deepseek-ai/dsh-client-ui-primitives':require.resolve('@deepseek-ai/dsh-client-ui-primitives')},
+  alias:{'@opennova/ds-bot':join(root,'engine/bot/ds-bot/src/client'),'@deepseek-ai/dsh-client-ui-primitives':join(root,'services/bot/web/harness-ui.jsx')},
   loader:{'.css':'empty','.module.css':'empty','.wasm':'binary'},
   plugins:[{name:'shared-react',setup(builder){builder.onResolve({filter:/^react(?:-dom)?(?:\/.*)?$/},args=>({path:require.resolve(args.path),external:true}));}}]});
 writeFileSync(join(directory,'views.cjs'),bundle.outputFiles[0].text);

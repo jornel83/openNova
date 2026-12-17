@@ -2,6 +2,24 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { projectRequest, responseChunks } from '../provider-core.mjs';
 import { completedReply } from '../result.mjs';
+import {projectToolRequest} from '../responses-protocol.mjs';
+import {chatCompletionChunks} from '../chat-completions.mjs';
+import {NOVA_MODEL} from '../model.mjs';
+
+test('all model transports preserve system section boundaries, history updates, and user fragments',async()=>{
+  const message=(role,...parts)=>({role,content:parts.map(text=>({type:'text',text}))});
+  const options={model:NOVA_MODEL,messages:[message('system','Persona','Project'),message('user','one','two'),
+    message('system','Project retired','Updated context')]};
+  const expected=['Persona\n\nProject','onetwo','Project retired\n\nUpdated context'];
+  for(const project of [projectRequest,projectToolRequest])assert.deepEqual(project(options).input.map(m=>m.content),expected);
+  let sent;
+  const fetchImpl=async(_url,init)=>{
+    sent=JSON.parse(init.body).messages;
+    return new Response('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n');
+  };
+  await Array.fromAsync(chatCompletionChunks({id:'compatible',model:'offline',baseUrl:'http://localhost.invalid/v1'},options,{},undefined,{fetchImpl}));
+  assert.deepEqual(sent.map(m=>m.content),expected);
+});
 
 test('preserves complete conversation, maps system messages without dropping history', () => {
   const request = projectRequest({ model: 'gpt-6.2-sol', messages: [

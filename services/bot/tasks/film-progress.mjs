@@ -1,6 +1,12 @@
-import {sparkPhases} from '../spark-messages.mjs';
+import {sparkPhases,uploadLabel} from '../spark-messages.mjs';
 import {filmEditErrorText} from '../film-edit-messages.mjs';
 import {preflightMessage} from './recast-recovery.mjs';
+
+function size(bytes){
+  if(bytes<1024)return bytes+' B';
+  if(bytes<1024**2)return Number((bytes/1024).toFixed(1))+' KiB';
+  return Number((bytes/1024**2).toFixed(2))+' MiB';
+}
 
 /** Project the current edition from host receipts, file checks and the user's recorded reviews. */
 export function filmProgress(status,{canResume=false,newExport=false,editAction,editPlan}={}){
@@ -15,6 +21,18 @@ export function filmProgress(status,{canResume=false,newExport=false,editAction,
   const phase=(phase,label,summary,shotId)=>({phase,label,summary,...shotId?{shotId}:{},
     acceptedShotIds,reviewShotIds,hideFromDock:phase==='accepted',canRequestEdit});
   const shotName=s=>s.id+(s.previousAttempts?.length?' 新版':'');
+  // A retake keeps the previous export. Its review state is not the progress
+  // of the current upload, and no byte count says the GPU accepted a job.
+  const transfer=shots.find(uploadLabel);
+  if(transfer){
+    const label=shotName(transfer)+' '+uploadLabel(transfer);
+    if(transfer.recoveryCode)return phase('generation_attention',label,transfer.failureMessage,transfer.id);
+    const {phase:step,uploadedBytes,totalBytes,bytesPerSecond}=transfer.connection;
+    const rate=bytesPerSecond>0?' · 上段平均 '+size(bytesPerSecond)+'/s':'';
+    const detail=step==='verifying'?'正在比对首帧文件，请等待 Spark 回执。':
+      '已传 '+size(uploadedBytes)+' / '+size(totalBytes)+rate+'。接单状态以 Spark 回执为准。';
+    return {...phase('generating',label,detail,transfer.id),upload:true};
+  }
   if(status.outputStatus==='available'){
     if(status.output?.review?.status==='accepted'&&status.output.review.sha256===status.output.sha256)
       return phase('accepted','成片已认可','已保存你对当前成片文件的认可。');

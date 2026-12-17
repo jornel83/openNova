@@ -154,7 +154,8 @@ export function RecastStoryboardSession({project, state, online, messages, refre
   // A retry keeps the approved manifest but changes the execution it belongs to.
   const key = board ? JSON.stringify([project.id, state.revision, board.manifestSha256, board.stage, board.taskId,
     board.production?.runId, board.production?.revision,
-    board.retry?.runId, board.retry?.filmRevision, board.retry?.shotId, board.retry?.recordId]) : null;
+    board.retry?.runId, board.retry?.filmRevision, board.retry?.shotId, board.retry?.recordId,
+    board.retry?.mode, board.retry?.uploadResume, board.retry?.remoteTaskId]) : null;
   const active = useRef(null);
   useLayoutEffect(() => {
     active.current = key;
@@ -175,12 +176,21 @@ export function RecastStoryboardSession({project, state, online, messages, refre
   // Keep the successful receipt visible until polling catches up with this dispatch.
   const started = receipt?.key === key ? receipt.value : board?.stage === 'started' ? board : null;
   const retry = started === board && board?.stage === 'started' ? board.retry : null;
+  const production = started?.production;
+  const retryShot = retry && production?.shots?.find(s=>s.id===retry.shotId);
+  // Ordinary retrieval must never imply consent to complete an upload and start the GPU job.
+  const uploadResume = retry?.uploadResume === true && retry.mode === 'resume' &&
+    ['spark_upload_interrupted','spark_upload_memory_changed'].includes(retryShot?.recoveryCode) &&
+    retryShot.status === 'unknown' && !retryShot.following && !retryShot.artifact &&
+    !!retry.recordId && retryShot.recordId === retry.recordId &&
+    !!retry.remoteTaskId && retryShot.remoteTaskId === retry.remoteTaskId;
   const canRetry = Boolean(retry?.runId && board.taskId && board.generateShots.includes(retry.shotId) &&
+    (uploadResume || (!retry.uploadResume && !retryShot?.recoveryCode?.startsWith('spark_upload_'))) &&
     Number.isSafeInteger(retry.filmRevision) && retry.filmRevision > 0 &&
     (!board.production?.runId || board.production.runId === retry.runId) &&
     (board.production?.revision == null || board.production.revision === retry.filmRevision));
   const remaining = canRetry ? (retry.remainingShots ?? []).filter(id => id !== retry.shotId) : [];
-  const failureMessage = ['paused','cancelled'].includes(started?.production?.taskStatus) ? null : canRetry ? retry.message || retry.shotId+' 生成中断。' : started?.failureMessage;
+  const failureMessage = ['paused','cancelled'].includes(production?.taskStatus) ? null : canRetry ? retry.message || retry.shotId+' 生成中断。' : started?.failureMessage;
   const revision = submitted?.board === board ? {stage:'revising',shotId:submitted.shotId} : board?.revisionRequest;
   const canRecoverImage=revision?.stage==='failed' && !!revision.feedback &&
     ['recast_image_pending','recast_image_disconnected','recast_image_status_unknown',
@@ -191,9 +201,7 @@ export function RecastStoryboardSession({project, state, online, messages, refre
   const editing = board && !started && revision?.stage !== 'revising' && editor?.key === key &&
     board.previews.find(s => s.canRevise && s.id === editor.shotId);
   const history = board && !started ? recentFeedback(board,messages) : null;
-  const production = started?.production;
-  const retryShot = canRetry && production?.shots?.find(s=>s.id===retry.shotId);
-  const redoOverlay = retryShot?.recoveryCode?.startsWith('recast_overlay_');
+  const redoOverlay = canRetry && retryShot?.recoveryCode?.startsWith('recast_overlay_');
   // A fresh view can see a request on the host before a new run exists.
   const dispatchBlocked = online === false || pending === key || controlling || !!read.error || !!board?.dispatching;
   const retakes = useRecastRetakes({api,expectedProject,disabled:dispatchBlocked,
@@ -303,7 +311,7 @@ export function RecastStoryboardSession({project, state, online, messages, refre
       const request = {expectedProject, manifestSha256:board.manifestSha256};
       const result = retrying
         ? await api.call('recast-storyboard-retry', {...request,taskId:board.taskId,runId:retry.runId,
-            filmRevision:retry.filmRevision,shotId:retry.shotId})
+            filmRevision:retry.filmRevision,shotId:retry.shotId,...(uploadResume?{uploadResume:true}:{})})
         : await confirmBoard(request);
       if (active.current !== key) return;
       if (result.stage !== 'started' || result.projectId !== project.id || result.version !== board.version ||
@@ -323,10 +331,19 @@ export function RecastStoryboardSession({project, state, online, messages, refre
   }
 
   const fixed = project?.recastMode === 'fixed-template' || value?.recastMode === 'fixed-template';
-  const canPrepare = fixed && bound && value?.projectId === project.id &&
-    (['failed','unprepared'].includes(value.stage) || (value.needsAnalysis && analyzeTemplate));
-  const [preparing,setPreparing] = useState(false);
-  const [prepError,setPrepError] = useState('');
+  const available = fixed && bound && online !== false && !read.error && value?.projectId === project.id;
+  const canPrepare = available && analyzeTemplate && (['failed','unprepared'].includes(value.stage) || value.needsAnalysis);
+  const analysis = useRef(null);
+  useLayoutEffect(() => {
+    // Another window can start work during recognition. A poll of our own
+    // preparation, however, must not suppress the handoff to analysis.
+    analysis.current = available && (canPrepare || value.stage === 'preparing') ? analyzeTemplate : null;
+  }, [available,canPrepare,analyzeTemplate,value?.stage]);
+  const prepFlight = useRef(null);
+  const [preparingScope,setPreparingScope] = useState(null);
+  const preparing = !!scope && preparingScope === scope;
+  const [prepFailure,setPrepFailure] = useState(null);
+  const prepError = prepFailure?.scope === scope ? prepFailure.message : '';
   const visible=started??value;
   const current=visible?.projectId===project?.id && bound;
   const working=Boolean(preparing||retakes.pendingShot||controlling||(key&&(pending===key||submitting===key))||
@@ -357,16 +374,23 @@ export function RecastStoryboardSession({project, state, online, messages, refre
     }
   }
   async function retryPreparation() {
-    if (preparing || !canPrepare) return;
-    setPreparing(true); setPrepError('');
+    if (!canPrepare || prepFlight.current === scope || liveScope.current !== scope) return;
+    prepFlight.current=scope;
+    setPreparingScope(scope); setPrepFailure(null);
     try {
       const result = await api.call('recast-storyboard-prepare',{expectedProject});
       if(liveScope.current!==scope)return;
-      if (result.stage==='unsupported_template') await analyzeTemplate?.(expectedProject);
-      else if(result.projectId===project.id)setControlResult({scope,previous:read.value,next:result});
+      if (result?.projectId!==project.id) throw Error('project_state_changed');
+      if (result.stage==='unsupported_template') await analysis.current?.(expectedProject,result.inputPaths);
+      else setControlResult({scope,previous:read.value,next:result});
     }
-    catch (error) { setPrepError(errorText(error)); }
-    finally { setPreparing(false); read.reload(); }
+    catch (error) {
+      if(liveScope.current===scope)setPrepFailure({scope,message:errorText(error)});
+    } finally {
+      if(prepFlight.current===scope)prepFlight.current=null;
+      setPreparingScope(current=>current===scope?null:current);
+      if(liveScope.current===scope)read.reload();
+    }
   }
 
   // First-frame work precedes review. Planning, rendering and assembly follow it,
@@ -447,7 +471,8 @@ export function RecastStoryboardSession({project, state, online, messages, refre
         </div>}
         {failureMessage && <p role="status" className="wb-error">{failureMessage}</p>}
         {redoOverlay && <p>只重新处理 {retry.shotId} 的本地图形，不重复提交 Spark。</p>}
-        {canRetry && !redoOverlay && retry.mode==='resume' && <p>将按原任务号继续取回 {retry.shotId}，不会重新生成。</p>}
+        {canRetry && uploadResume && <p>先核对 {retry.shotId} 的原任务。确认尚未启动且已上传部分与本地首帧一致后，才会沿用原编号续传并启动生成。若 Spark 已接单，只取回原结果。</p>}
+        {canRetry && !redoOverlay && !uploadResume && retry.mode==='resume' && <p>将按原任务号继续取回 {retry.shotId}，不会重新生成。</p>}
         {canRetry && retryShot?.route!=='local' && retry.mode==='preflight' && <p>{retry.shotId} 尚未派发。请检查素材和本地服务，复检通过后继续。</p>}
         {canRetry && retry.retake && <p>只恢复本镜，保留原成片。</p>}
         {canRetry && !retry.retake && <p>{board.generateShots.length > remaining.length+1 ? '保留已完成的片段。' : '沿用已确认的分镜。'}{retry.shotId} 重试成功后，{remaining.length
@@ -459,7 +484,9 @@ export function RecastStoryboardSession({project, state, online, messages, refre
         </>}
         {started ? <div className="wb-card-actions">
           {canRetry && <button type="button" ref={retryButton} className="wb-btn-primary" disabled={shotActionBlocked}
-            onClick={() => void startProduction(true)}>{pending === key ? '正在提交重试…' : redoOverlay?'复检并叠加 '+retry.shotId:retry.mode==='resume'?'继续取回 '+retry.shotId:
+            onClick={() => void startProduction(true)}>{pending === key ? '正在提交重试…' :
+              uploadResume?'续传 '+retry.shotId+(retry.retake?' 并重做本镜':' 并继续出片'):
+              redoOverlay?'复检并叠加 '+retry.shotId:retry.mode==='resume'?'继续取回 '+retry.shotId:
               retry.mode==='preflight'?'复检并继续 '+retry.shotId:'重试 '+retry.shotId+' 并继续出片'}</button>}
           {production?.restore && <button type="button" className="wb-btn-secondary"
             disabled={shotActionBlocked} onClick={usePrevious}>

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,symlinkSync,rmSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
-import {tmpdir} from 'node:os';
+import {homedir,tmpdir} from 'node:os';
 import {hasFullFilesystemAccess,resolveTaskPath} from '../tasks/filesystem.mjs';
 
 function fixture(t){
@@ -76,4 +76,25 @@ test('read-only skill access rejects file and directory symlinks escaping its pi
   assert.equal(readFileSync(resolveTaskPath(config,join(archiveRoot,'internal-reference.md')),'utf8'),'PINNED_REFERENCE_CONTENT\n');
   const full={...config,permission:'full',mode:'edit'};
   assert.equal(readFileSync(resolveTaskPath(full,fileLink),'utf8'),'external fixture','Full Access keeps OS-user access despite a skill binding');
+});
+
+test('home expansion is limited to unrestricted tasks, while literal tilde names stay local',t=>{
+  const {workspace,config}=fixture(t);
+  for(const patch of [{permission:'read-only'},{policyVersion:1},{managementReview:{}},{media:{}},{documentResearch:true}]){
+    for(const raw of ['~','~/report.md'])assert.throws(()=>resolveTaskPath({...config,...patch},raw),/outside_task_workspace/);
+    for(const raw of ['./~/report.md','~user/report.md'])assert.equal(resolveTaskPath({...config,...patch},raw),join(workspace,raw));
+  }
+  assert.equal(resolveTaskPath(config,'~',{directory:true}),homedir());
+  assert.equal(resolveTaskPath(config,'~/report.md'),join(homedir(),'report.md'));
+});
+
+test('physical parent traversal and symlinked Git metadata stay outside read-only scope',t=>{
+  const {config,workspace,root}=fixture(t),scoped={...config,permission:'read-only'};
+  writeFileSync(join(root,'input.md'),'external file');
+  symlinkSync(join(workspace,'.git'),join(workspace,'metadata'));
+  for(const raw of ['external-link/../input.md','external-link/../new/report.md','metadata/config']){
+    assert.throws(()=>resolveTaskPath(scoped,raw),/outside_task_workspace/,raw);
+  }
+  mkdirSync(join(workspace,'folder'));
+  assert.equal(resolveTaskPath(scoped,'folder/../input.md'),join(workspace,'input.md'));
 });
