@@ -1,6 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {recastRouteLabel} from '../recast-activity.mjs';
 import {sparkVeda} from '../aesthetic-video-models.mjs';
+import {uploadLabel} from '../spark-messages.mjs';
 import {errorText} from './api.mjs';
 import {VideoPreview,VideoFollowTimes} from './skills.jsx';
 import {videoStatusLabel} from './skill-view.mjs';
@@ -20,6 +21,8 @@ function shotStatus(shot){
   if(shot.kind==='local')return '使用本地素材';
   if(shot.status==='planned')return '待生成';
   if(shot.status==='succeeded')return '远端生成完成，本地文件待核对';
+  const upload=uploadLabel(shot);
+  if(upload)return upload;
   if(shot.status==='unknown')return '远端状态待核对';
   return videoStatusLabel(shot.status);
 }

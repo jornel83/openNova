@@ -2,6 +2,7 @@
 """openNova video tools: Ark and Spark generation with local FFmpeg editing."""
 import argparse
 import base64
+from contextlib import contextmanager, ExitStack
 import fcntl
 import hashlib
 from fractions import Fraction
@@ -13,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,6 +33,8 @@ from urllib.parse import urlparse
 API_BASE = 'https://ark.cn-beijing.volces.com/api/v3'
 TASKS = '/contents/generations/tasks'
 ASSET_FRAME = re.compile(r'asset://asset-[A-Za-z0-9_-]+\Z')
+VEDA_RESUME_ENV = 'OPENNOVA_VEDA_RESUME_UPLOAD'
+VEDA_RECOVERABLE = ('spark_submit_unconfirmed', 'spark_upload_interrupted')
 
 
 class VideoError(Exception):
@@ -716,6 +720,8 @@ def run(request, base_dir=None):
         raise VideoError('Request must be a JSON object.')
     directory = Path(base_dir or Path.cwd()).resolve()
     action = request.get('action')
+    if VEDA_RESUME_ENV in os.environ and action != 'generate':
+        raise _upload_conflict()
     if action == 'generate':
         return generate_video(request, directory)
     if action not in ('validate', 'submit', 'status', 'wait', 'download', 'edit'):
@@ -844,7 +850,8 @@ def run(request, base_dir=None):
         except SparkError as error:
             # The dispatch layer alone can certify that no request was
             # accepted. Unknown IDs must never be treated as a retry permit.
-            known = error.before_dispatch
+            interrupted_upload = spark is spark_veda and error.code in ('spark_upload_interrupted', 'spark_upload_conflict')
+            known = error.before_dispatch and not interrupted_upload
             record = {**origin, 'status': 'failed' if known else 'submission_not_confirmed',
                       'error': error.code, 'error_code': error.code, 'not_accepted': known}
             save_json(state, record)
@@ -852,7 +859,7 @@ def run(request, base_dir=None):
                 raise
             return {'task_id': origin['id'], 'output_dir': str(output), 'error': error.code,
                     'status': 'failed' if known else 'running', **veda_metrics(record),
-                    **({} if known else {'phase': 'polling'})}
+                    **({} if known else {'phase': 'uploading' if interrupted_upload else 'polling'})}
         except Exception as error:
             save_json(state, {**origin, 'status': 'submission_not_confirmed', 'error': safe_message(error, key)})
             raise
@@ -933,8 +940,12 @@ def generate_input(request, directory):
                 raise VideoError(f'Missing, empty or oversized reference file: {path.name}')
             hashes[str(path)] = digest_file(path)
         config[field] = str(paths[0]) if field == 'first_frame_path' else list(map(str, paths))
+    return config, generation_fingerprint(config, hashes)
+
+
+def generation_fingerprint(config, hashes):
     identity = json.dumps([config, hashes], sort_keys=True, ensure_ascii=False).encode()
-    return config, hashlib.sha256(identity).hexdigest()
+    return hashlib.sha256(identity).hexdigest()
 
 
 class VideoRecoveryError(VideoError):
@@ -943,6 +954,129 @@ class VideoRecoveryError(VideoError):
     def __init__(self, code, message):
         self.code = code
         super().__init__(message)
+
+
+def _upload_conflict():
+    return VideoRecoveryError('spark_upload_conflict', 'Spark upload could not be matched to the original take.')
+
+
+@contextmanager
+def _upload_file(path, limit):
+    """Only open the existing record itself, never a link or a device."""
+    if not path.is_file() or path.resolve(strict=True) != path:
+        raise _upload_conflict()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+            raise _upload_conflict()
+        yield stream
+
+
+def _upload_bytes(path, limit=512 * 1024):
+    with _upload_file(path, limit) as stream:
+        data = stream.read(limit + 1)
+    if not data or len(data) > limit:
+        raise _upload_conflict()
+    return data
+
+
+def _upload_inputs(output, task_id, filename, frame_sha256, config_sha256):
+    """Match a pre-dispatch receipt, including Build 42's incomplete tar uploads."""
+    spark_veda.job_directory(task_id)
+    state = json.loads(_upload_bytes(output / 'task.json'))
+    journal = json.loads(_upload_bytes(output / 'generate.json'))
+    request = json.loads(_upload_bytes(output / 'request.json'))
+    raw = _upload_bytes(output / 'config.json')
+    if hashlib.sha256(raw).hexdigest() != config_sha256:
+        raise _upload_conflict()
+    config = json.loads(raw)
+    if (not all(isinstance(v, dict) for v in (state, journal, config, request))
+            or state.get('id') != task_id or state.get('provider') != spark_veda.MODEL
+            or state.get('host') != spark_h3.host() or state.get('status') != 'submission_not_confirmed'
+            or state.get('not_accepted') is not False or state.get('error_code') not in VEDA_RECOVERABLE
+            or config.get('model') != spark_veda.MODEL or not config.get('first_frame_path')
+            or filename not in ('video.mp4', 'base.mp4')
+            or any(os.path.lexists(output / name) for name in ('video.mp4', 'base.mp4'))):
+        raise _upload_conflict()
+    path = config['first_frame_path']
+    frame = _upload_bytes(Path(path), 30 * 1024 * 1024)
+    if (hashlib.sha256(frame).hexdigest() != frame_sha256
+            or journal != {'task_id': task_id, 'filename': filename,
+                           'fingerprint': generation_fingerprint(config, {path: frame_sha256})}):
+        raise _upload_conflict()
+    original, fields = spark_veda.prepare(config, output)
+    if type(state.get('memory_limit_gib')) is not int or state['memory_limit_gib'] != request.get('memory_limit_gib'):
+        raise _upload_conflict()
+    if state['memory_limit_gib'] != fields['memory_limit_gib']:
+        raise VideoRecoveryError('spark_upload_memory_changed', 'Restore the original Spark Veda memory limit before resuming.')
+    expected = {**fields, 'input_reference': str(original)}
+    if json.dumps(request, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise _upload_conflict()
+    return state, frame, fields
+
+
+@contextmanager
+def _locked_upload(output, task_id, filename, frame_sha256, config_sha256):
+    # Do not create a journal, lock, output directory or new job on this path.
+    # Keep the approved pixels in memory across retries, independent of edits.
+    with ExitStack() as files:
+        try:
+            lock = files.enter_context(_upload_file(output / '.generate.lock', 0))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            inputs = _upload_inputs(output, task_id, filename, frame_sha256, config_sha256)
+        except (ValueError, OSError, KeyError, TypeError, RuntimeError):
+            raise _upload_conflict() from None
+        yield inputs
+
+
+def verify_veda_upload(output, task_id, *, frame_sha256, config_sha256, filename='video.mp4'):
+    """Offline validation. Neither contact Spark nor change local receipts."""
+    with _locked_upload(Path(output), task_id, filename, frame_sha256, config_sha256) as (_, frame, _):
+        return {'id': task_id, 'status': 'verified', 'size_bytes': len(frame)}
+
+
+def stage_veda_upload(output, task_id, *, frame_sha256, config_sha256, filename='video.mp4'):
+    """Repair only the existing remote upload. Never start the worker or mark it accepted."""
+    with _locked_upload(Path(output), task_id, filename, frame_sha256, config_sha256) as (state, frame, fields):
+        receipt = spark_veda.resume_upload(state['host'], task_id, frame, fields, stage_only=True)
+        if not isinstance(receipt, dict) or receipt.get('id') != task_id or receipt.get('status') != 'staged':
+            raise _upload_conflict()
+        return {'id': task_id, 'status': 'staged'}
+
+
+def _resume_veda_upload(output, task_id, filename):
+    """Only an explicit, host-bound resume can finish an interrupted first frame."""
+    if (os.environ.get('OPENNOVA_SPARK_BRIDGE') != '1' or not task_id
+            or task_id != os.environ[VEDA_RESUME_ENV]):
+        raise _upload_conflict()
+    frame_sha = os.environ.get('OPENNOVA_VEDA_RESUME_FRAME_SHA256')
+    config_sha = os.environ.get('OPENNOVA_VEDA_RESUME_CONFIG_SHA256')
+    result = {'task_id': task_id, 'output_dir': str(output)}
+    with _locked_upload(output, task_id, filename, frame_sha, config_sha) as (state, frame, fields):
+        try:
+            receipt = spark_veda.resume_upload(state['host'], task_id, frame, fields)
+            if (not isinstance(receipt, dict) or receipt.get('id') != task_id
+                    or 'status' in receipt and receipt['status'] not in spark_h3.STATES):
+                raise SparkError('spark_submit_unconfirmed')
+        except SparkError as error:
+            if error.code == 'spark_upload_conflict':
+                raise _upload_conflict() from None
+            return {**result, 'status': 'running', 'phase': 'uploading',
+                    'error': error.code, 'error_code': error.code}
+        # Even if the job finished while reconnecting, use the normal follower
+        # to obtain, trim and validate the clip under its own transport budget.
+        accepted = {k: state[k] for k in ('provider', 'host', 'id', 'memory_limit_gib')}
+        try:
+            # A long transfer must not overwrite a receipt updated by a separate status reader.
+            if json.loads(_upload_bytes(output / 'task.json')) != state:
+                raise _upload_conflict()
+            save_json(output / 'task.json', {**accepted, 'status': 'submitted'})
+        except OSError as error:
+            raise VideoRecoveryError('video_storage_unavailable', 'Could not save the Spark receipt.') from error
+        except ValueError:
+            raise _upload_conflict() from None
+        return {**result, 'status': 'submitted', **veda_metrics(accepted)}
 
 
 def replay_clip(record, destination, task_id):
@@ -967,6 +1101,8 @@ def generate_video(request, directory):
         raise VideoError('filename must be an MP4 basename.')
     timeout = number(request.get('timeout_seconds', 900), 0, 3600, 'timeout_seconds')
     poll = number(request.get('poll_seconds', 15), 1, 60, 'poll_seconds')
+    if VEDA_RESUME_ENV in os.environ:
+        return _resume_veda_upload(directory / request['output_dir'], request.get('task_id'), filename)
     config, fingerprint = (None, None) if 'task_id' in request else generate_input(request, directory)
     output = (directory / request['output_dir']).resolve()
     if 'task_id' in request and not output.is_dir():
@@ -1008,6 +1144,11 @@ def generate_video(request, directory):
                 if submitted.get('submission_rejection'):
                     return submitted
                 if submitted.get('status') in ('running', 'failed'):
+                    immediate = submitted
+                elif (not timeout and config.get('model') == spark_veda.MODEL and config.get('first_frame_path')
+                      and submitted.get('status') == 'submitted' and os.environ.get('OPENNOVA_SPARK_BRIDGE') == '1'):
+                    # The upload may outlive the ordinary CLI query budget.
+                    # Yield the verified ID to the host's independent follower.
                     immediate = submitted
             except (VideoError, OSError):
                 # Spark assigns the job ID before dispatch. Reconcile a lost SSH reply;

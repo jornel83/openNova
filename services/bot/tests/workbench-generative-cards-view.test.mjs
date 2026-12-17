@@ -2217,6 +2217,64 @@ test('recast retry explains the matching historical failure and resumes exactly 
   assert.match(card.textContent,/S04 生成中/);
 });
 
+test('an interrupted upload requires a matching receipt, explains automatic continuation and sends explicit consent only once',async t=>{
+  const common={projectId:'film-08',taskId:'film',groupId:'film',createdAt:10,version:'v8',capabilities:{}};
+  const shot={...common,id:'partial',status:'unknown',kind:'video',title:'S01 样片',
+    source:{type:'film',shotId:'S01',recordId:'failed-video',runId:'run-2'}};
+  const old={...shot,id:'old',source:{...shot.source,runId:'run-1'}};
+  const report={...common,id:'report',kind:'status',title:'医美换角色成片',status:'failed',summary:'此前查询失败。',
+    source:{type:'report',reportId:'report-2',runId:'run-2'}};
+  const {view,calls,refresh,failed,running,expectedProject}=failedRecastStream(t,{deliveries:[old,shot,report]});
+  await view.findByRole('region',{name:'本地制作分镜'});
+  const retry={...failed.retry,mode:'resume',uploadResume:true,remoteTaskId:'original',message:'S01 首帧上传尚未确认。'};
+  const target={id:'S01',kind:'generate',recordId:retry.recordId,remoteTaskId:retry.remoteTaskId,
+    recoveryCode:'spark_upload_interrupted',failureMessage:retry.message,status:'unknown'};
+  const board={...failed,retry,production:{...failed.production,taskStatus:'failed',shots:[target]}};
+  const card=view.getByRole('region',{name:'本地制作分镜'});
+  for(const stale of [{...board,retry:{...retry,remoteTaskId:'other'}},{...board,retry:{...retry,uploadResume:undefined}},
+    {...board,production:{...board.production,shots:[{...target,following:true}] }},
+    {...board,production:{...board.production,shots:[{...target,recoveryCode:'spark_upload_conflict'}]}}]){
+    await refresh(stale);
+    assert.equal(within(card).queryByRole('button',{name:/续传|继续取回|重试/}),null);
+  }
+  await refresh({...board,production:{...board.production,shots:[{...target,recoveryCode:'spark_upload_memory_changed'}]},
+    retry:{...retry,message:'请恢复 Veda 内存设置。',retake:true}});
+  assert.match(card.textContent,/请恢复 Veda 内存设置/);
+  assert.ok(within(card).getByRole('button',{name:'续传 S01 并重做本镜'}));
+  assert.doesNotMatch(card.textContent,/自动生成 S04/);
+  await refresh(board);
+  const button=view.getByRole('button',{name:'续传 S01 并继续出片'});
+  assert.match(card.textContent,/尚未启动且已上传部分与本地首帧一致.*原编号.*若 Spark 已接单，只取回原结果/);
+  assert.match(card.textContent,/自动生成 S04 并合成成片/);
+  assert.doesNotMatch(card.textContent,/不会重新生成/);
+  assert.match(document.getElementById('delivery-partial').textContent,/首帧上传待确认/);
+  assert.match(document.getElementById('delivery-old').textContent,/已发出，结果未知/);
+  assert.doesNotMatch(document.getElementById('delivery-report').textContent,/此前查询失败/);
+  fireEvent.click(view.getByRole('button',{name:'查看 S01 续传选项'}));
+  assert.equal(document.activeElement,button);
+  assert.equal(calls.length,0);
+  fireEvent.click(button);fireEvent.click(button);
+  assert.deepEqual(calls.map(({name,body})=>({name,body})),[{name:'recast-storyboard-retry',body:{
+    expectedProject,manifestSha256:failed.manifestSha256,taskId:'film',runId:'run-2',filmRevision:1,shotId:'S01',uploadResume:true}}]);
+  await act(async()=>calls[0].resolve(running));
+  await refresh({...running,production:{...running.production,taskStatus:'running',shots:[{id:'S01',kind:'generate',status:'unknown'}],
+    progress:{phase:'generating',shotId:'S01',upload:true,label:'S01 正在上传首帧 31%',summary:'已传 622.5 KiB / 1.97 MiB · 上段平均 7 KiB/s。'}}});
+  const progress=view.getByRole('region',{name:'制作进度'});
+  assert.match(progress.textContent,/上传首帧 31%.*0 \/ 1 镜已完成.*7 KiB\/s/);
+  assert.equal(within(progress).getByRole('progressbar').value,0);
+});
+
+test('ordinary receipt recovery retains its read-only language and sends no upload consent',async t=>{
+  const {view,calls,refresh,failed,running}=failedRecastStream(t);
+  await view.findByRole('region',{name:'本地制作分镜'});
+  await refresh({...failed,retry:{...failed.retry,mode:'resume',message:'暂时无法下载视频。'}});
+  assert.match(view.container.textContent,/继续取回 S01，不会重新生成/);
+  fireEvent.click(view.getByRole('button',{name:'继续取回 S01'}));
+  assert.equal(calls.length,1);
+  assert.equal('uploadResume' in calls[0].body,false);
+  await act(async()=>calls[0].resolve(running));
+});
+
 test('a stale recast retry cannot replace a newer run or another project, or offer retries without permission',async t=>{
   const {view,stream,calls,updates,refresh,failed,running}=failedRecastStream(t);
   fireEvent.click(await view.findByRole('button',{name:'重试 S01 并继续出片'}));

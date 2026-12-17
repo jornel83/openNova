@@ -11,9 +11,17 @@ import {Operations} from '../operations.mjs';
 import {VideoService} from '../skills/video.mjs';
 import {createTaskRuntimeBridge} from '../tasks/bridge.mjs';
 import {TaskManager} from '../tasks/manager.mjs';
+import {noteRecastFailure} from '../tasks/recast-recovery.mjs';
 import {recastStoryboard} from '../tasks/recast-storyboard.mjs';
 
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+test('a first upload conflict stays blocked even before a retry has run',()=>{
+  for(const code of ['spark_upload_conflict','spark_upload_memory_changed','spark_upload_interrupted']){
+    assert.equal(noteRecastFailure({},code,'uploading').resumeCode,code);
+    assert.equal(noteRecastFailure({},{resumeCode:code},'uploading').resumeCode,code);
+  }
+  assert.equal(noteRecastFailure({},'spark_network_lost','uploading').resumeCode,'spark_upload_interrupted');
+});
 const motions={
   S01:['自然眨眼','blinks gently'],
   S02:['轻轻呼吸','breathes softly'],
@@ -208,11 +216,86 @@ async function confirmed(t){
   const read=()=>recastStoryboard(tasks,projects,{expectedProject});
   const {manifestSha256}=await read();
   const {taskId}=await recastStoryboard(tasks,projects,{expectedProject,manifestSha256},{confirm:true});
-  function retry({runId,filmRevision,shotId}){
-    return recastStoryboard(tasks,projects,{taskId,manifestSha256,expectedProject,runId,filmRevision,shotId},{retry:true});
+  function retry({runId,filmRevision,shotId,uploadResume}){
+    return recastStoryboard(tasks,projects,{taskId,manifestSha256,expectedProject,runId,filmRevision,shotId,
+      ...(uploadResume!==undefined?{uploadResume}:{})},{retry:true});
   }
   return {...f,read,retry,taskId};
 }
+
+for(const legacy of [true,false])test('only an explicit same-ID repair may resume a Veda upload, legacy='+legacy,async t=>{
+  const {read,retry,tasks,video,taskId,update}=await confirmed(t);
+  const originalId='veda_'+'a'.repeat(32),calls=[];
+  let staged,receipt;
+  video.transport=async request=>{
+    const {config,task_id,output_dir}=request.args;
+    calls.push(request);
+    if(config){
+      assert.equal(calls.length,1);
+      staged=config;
+      mkdirSync(output_dir,{recursive:true});
+      const code=legacy?'spark_submit_unconfirmed':'spark_upload_interrupted';
+      receipt={id:originalId,status:'submission_not_confirmed',not_accepted:false,error_code:code,provider:config.model};
+      writeFileSync(join(output_dir,'task.json'),JSON.stringify(receipt));
+      writeFileSync(join(output_dir,'config.json'),JSON.stringify(config));
+      return {status:'running',task_id:originalId,error:code,error_code:code,phase:legacy?'polling':'uploading'};
+    }
+    assert.equal(task_id,originalId);
+    if(request.uploadResume)return {status:'submitted',task_id};
+    if(calls.some(call=>call.uploadResume))return {status:'failed',task_id,error:'synthetic worker failure'};
+    throw Error('spark_submit_unconfirmed');
+  };
+  tasks.runtimeBridge={hostTools:[]};
+  tasks.tick();
+  const failed=await terminal(tasks,taskId);
+  assert.equal(failed.taskStatus,'failed');
+  const board=await read();
+  assert.equal(board.production.shots[0].recoveryCode,'spark_upload_interrupted');
+  assert.equal(board.retry.uploadResume,true);
+  assert.equal(board.retry.remoteTaskId,originalId);
+  const previous=tasks.row('run',board.retry.runId);
+  assert.equal(calls.length,legacy?5:1);
+  assert.ok(!calls.some(call=>call.uploadResume));
+  await assert.rejects(retry({...board.retry,uploadResume:undefined}),/recast_retry_stale/);
+  await assert.rejects(retry({...board.retry,uploadResume:'true'}),/invalid_recast_storyboard/);
+  update();
+  await Promise.all([retry(board.retry),retry(board.retry)]);
+  const done=await terminal(tasks,taskId);
+  assert.equal(done.taskStatus,'failed');
+  assert.equal(calls.filter(call=>call.args.config).length,1);
+  const repairs=calls.filter(call=>call.uploadResume);
+  assert.equal(repairs.length,1);
+  assert.deepEqual(repairs[0].uploadResume,{taskId:originalId,frameSha256:sha(readFileSync(staged.first_frame_path)),
+    configSha256:sha(JSON.stringify(staged))});
+  assert.equal(calls.at(-1).uploadResume,undefined);
+  assert.equal(calls.at(-1).args.task_id,originalId);
+  assert.equal(previous.skills.find(s=>s.name==='video-production').version,'original');
+  const latest=tasks.row('run',done.runId);
+  assert.equal(latest.skills.find(s=>s.name==='video-production').version,'updated');
+  assert.equal(latest.skills.find(s=>s.name==='aesthetic-video-workflow').version,'original');
+});
+
+test('a changed frozen upload configuration cannot be sent to Spark',async t=>{
+  const {read,retry,tasks,video,taskId}=await confirmed(t);
+  let calls=0;
+  video.transport=async ({args:{config,output_dir}})=>{
+    calls++;
+    const task_id='veda_'+'b'.repeat(32);
+    mkdirSync(output_dir,{recursive:true});
+    writeFileSync(join(output_dir,'task.json'),JSON.stringify({id:task_id,status:'submission_not_confirmed',
+      error_code:'spark_upload_interrupted',not_accepted:false,provider:config.model}));
+    writeFileSync(join(output_dir,'config.json'),JSON.stringify({...config,prompt:'replaced'}));
+    return {status:'running',task_id,error:'spark_upload_interrupted',phase:'uploading'};
+  };
+  tasks.runtimeBridge={hostTools:[]};
+  tasks.tick();
+  await terminal(tasks,taskId);
+  await retry((await read()).retry);
+  const done=await terminal(tasks,taskId);
+  assert.equal(done.shots[0].recoveryCode,'spark_upload_conflict');
+  assert.equal((await read()).retry,undefined);
+  assert.equal(calls,1);
+});
 
 for(const fault of ['before','permanent','network','unknown'])test('native recovery retains dispatch evidence: '+fault,async t=>{
   const {read,retry,tasks,video,taskId,workspace,frameIds,planned}=await confirmed(t);

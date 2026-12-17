@@ -3,6 +3,8 @@
 A dispatch owns one immutable payload and, where supported, one job ID.
 Reconciliation only ever reads that ID. Plain reads can never start a job.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 import re
@@ -12,10 +14,22 @@ import time
 
 CONNECT_SECONDS = 30
 RETRY_DELAYS = (1, 2, 4)
-# The app runs one operation per CLI, with a separate 170s supervisor.
+# A Veda upload has a separate window. Other operations keep the 170s supervisor.
 # Leave time to flush a durable pending receipt even if the last read stalls.
 _BRIDGE = os.environ.get("OPENNOVA_SPARK_BRIDGE") == "1"
 _DEADLINE = time.monotonic() + 155 if _BRIDGE else None
+_UPLOAD_DEADLINE = ContextVar('spark_upload_deadline', default=None)
+
+
+@contextmanager
+def upload_window(deadline):
+    # Override only this upload packet. Polling, image and P2 calls retain
+    # their original bounds, including in other threads.
+    token = _UPLOAD_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        _UPLOAD_DEADLINE.reset(token)
 
 
 class SparkError(OSError):
@@ -26,17 +40,24 @@ class SparkError(OSError):
         self.before_dispatch = before_dispatch
 
 
-def _progress(phase, attempt=0, code=None):
+def _progress(phase, attempt=0, code=None, *, upload=None):
     if _BRIDGE:
         # Do not forward remote diagnostics, paths, commands or uploaded data.
         try:
-            print("OPENNOVA_SPARK " + json.dumps(dict(phase=phase, attempt=attempt, code=code)),
+            event = dict(phase=phase, attempt=attempt, code=code)
+            if upload is not None:
+                sent, total, rate = upload
+                event.update(uploadedBytes=int(sent), totalBytes=int(total), bytesPerSecond=int(rate))
+            print("OPENNOVA_SPARK " + json.dumps(event),
                   file=sys.stderr, flush=True)
         except OSError:
             pass
 
 
 def _remaining():
+    deadline = _UPLOAD_DEADLINE.get()
+    if deadline is not None:
+        return deadline - time.monotonic()
     return 105 if _DEADLINE is None else min(105, _DEADLINE - time.monotonic())
 
 

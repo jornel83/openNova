@@ -1,6 +1,6 @@
 // The executor's stdout remains a single durable result. Only accept small,
 // enumerated progress records from stderr. Never display other diagnostics.
-const phases=new Set(['connecting','retrying','submitting','checking']);
+const phases=new Set(['connecting','retrying','submitting','checking','uploading','verifying']);
 export function observeSpark(stream,onProgress){
   if(!onProgress){stream.on('data',()=>{});return;}
   let pending='';
@@ -15,8 +15,15 @@ export function observeSpark(stream,onProgress){
       if(!phases.has(value?.phase)||!Number.isInteger(value.attempt)||value.attempt<0||value.attempt>3)continue;
       const phase=value.phase==='retrying'||value.phase==='connecting'&&value.attempt
         ? 'reconnecting'+Math.max(1,value.attempt):value.phase;
+      let transfer;
+      if(phase==='uploading'||phase==='verifying'){
+        const {uploadedBytes,totalBytes,bytesPerSecond}=value;
+        if(![uploadedBytes,totalBytes,bytesPerSecond].every(Number.isSafeInteger)||
+            uploadedBytes<0||totalBytes<=0||uploadedBytes>totalBytes||bytesPerSecond<0)continue;
+        transfer={uploadedBytes,totalBytes,bytesPerSecond};
+      }
       // A pause or a switch can retire this observer while the last receipt is in flight.
-      try{onProgress(phase);}catch{}
+      try{onProgress(phase,transfer);}catch{}
     }
   });
 }
@@ -29,11 +36,13 @@ export async function withSparkVideo(db,record,send){
   if(!active.has(db))active.set(db,new Map());
   const current=active.get(db),entry={runId:record.runId};
   current.set(record.id,entry);
-  try{return await send({spark:true,onSparkProgress:phase=>{entry.phase=phase;}});}
+  try{return await send({spark:true,onSparkProgress:(phase,transfer)=>{
+    entry.connection=transfer?{phase,...transfer}:phase;
+  }});}
   finally{if(current.get(record.id)===entry)current.delete(record.id);}
 }
 
 export function videoConnection(db,record){
   const entry=active.get(db)?.get(record.id);
-  return entry?.runId===record.runId?entry?.phase:undefined;
+  return entry?.runId===record.runId?entry?.connection:undefined;
 }

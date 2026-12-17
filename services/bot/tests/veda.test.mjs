@@ -54,3 +54,26 @@ test('Veda transport reads the app limit on each new job and ignores it during p
   await assert.rejects(run({name:'video_generate',args:{task_id:'existing'}}),/video_process_unavailable/);
   assert.deepEqual(limits,['64','72',undefined]);
 });
+
+test('only an explicit verified resume can pass Veda upload credentials to the matching generation',async t=>{
+  const keys=['OPENNOVA_VEDA_RESUME_UPLOAD','OPENNOVA_VEDA_RESUME_FRAME_SHA256','OPENNOVA_VEDA_RESUME_CONFIG_SHA256'];
+  const saved={...process.env};
+  t.after(()=>{
+    for(const key of keys){
+      if(saved[key]===undefined)delete process.env[key];else process.env[key]=saved[key];
+    }
+  });
+  const taskId='veda_'+'1'.repeat(32),frameSha256='2'.repeat(64),configSha256='3'.repeat(64);
+  const uploadResume={taskId,frameSha256,configSha256};
+  const request={name:'video_generate',args:{task_id:taskId},spark:true};
+  const calls=[];
+  for(const key of keys)process.env[key]='inherited';
+  const run=createVideoTransport({spawn:(_,__,{env})=>{calls.push(keys.map(k=>env[k]));throw Error('stub');}});
+  await assert.rejects(run(request),/video_process_unavailable/);
+  await assert.rejects(run({...request,uploadResume}),/video_process_unavailable/);
+  for(const change of [{name:'video_status'},{spark:false},{args:{task_id:'veda_'+'4'.repeat(32)}},
+    {args:{...request.args,config:{}}},{uploadResume:{...uploadResume,frameSha256:''}}]){
+    await assert.rejects(run({...request,uploadResume,...change}),/invalid_video_arguments/);
+  }
+  assert.deepEqual(calls,[[undefined,undefined,undefined],[taskId,frameSha256,configSha256]]);
+});

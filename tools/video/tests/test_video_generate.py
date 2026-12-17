@@ -127,7 +127,7 @@ class VideoGenerateTest(unittest.TestCase):
             self.assertEqual(result['status'], 'failed')
             self.assertIn('Frame rejected', result['error'])
 
-    def test_veda_text_and_first_frame_archives_for_each_duration(self):
+    def test_veda_text_and_first_frame_payloads_for_each_duration(self):
         frame_path = self.root / 'drop.png'
         frame_path.write_bytes(b'\x89PNG\r\n\x1a\n' + b'water drop')
         aligned_frames = (107, 124, 158, 175, 192, 226, 243, 277, 294, 328, 345, 362)
@@ -140,20 +140,28 @@ class VideoGenerateTest(unittest.TestCase):
                     valid = tool.invoke('video_validate', {'config': config}, self.root)
                     self.assertEqual(valid['generation_mode'], mode)
                     frame, fields = spark_veda.prepare(config, self.root)
-                    with patch.object(spark_h3, 'run_ssh', return_value={}) as ssh:
+                    with patch.object(spark_h3, 'run_ssh', return_value={}) as ssh, \
+                            patch.object(spark_veda, '_transfer') as transfer:
                         spark_veda.submit('mock-host', 'veda_' + 'a'*32, frame, fields)
-                    with tarfile.open(fileobj=io.BytesIO(ssh.call_args.kwargs['body'])) as archive:
-                        graph = json.load(archive.extractfile('workflow.json'))
-                        job = json.load(archive.extractfile('job.json'))
-                        if mode == 'first_frame':
-                            self.assertEqual(archive.extractfile('input/frame.png').read(), frame_path.read_bytes())
-                            self.assertEqual(job['first_frame_sha256'], tool.digest_file(frame_path))
-                            self.assertEqual(graph['conditioning']['inputs']['first_frame'], ['first_frame', 0])
-                        else:
-                            self.assertFalse(any(name.startswith('input/') for name in archive.getnames()))
-                            self.assertNotIn('first_frame_sha256', job)
-                            self.assertNotIn('first_frame', graph)
-                            self.assertNotIn('first_frame', graph['conditioning']['inputs'])
+                    if mode == 'first_frame':
+                        transfer.assert_called_once()
+                        ssh.assert_not_called()
+                        files = dict(transfer.call_args.args[2])
+                    else:
+                        transfer.assert_not_called()
+                        with tarfile.open(fileobj=io.BytesIO(ssh.call_args.kwargs['body'])) as archive:
+                            files = {name: archive.extractfile(name).read() for name in archive.getnames()}
+                    graph = json.loads(files['workflow.json'])
+                    job = json.loads(files['job.json'])
+                    if mode == 'first_frame':
+                        self.assertEqual(files['input/frame.png'], frame_path.read_bytes())
+                        self.assertEqual(job['first_frame_sha256'], tool.digest_file(frame_path))
+                        self.assertEqual(graph['conditioning']['inputs']['first_frame'], ['first_frame', 0])
+                    else:
+                        self.assertFalse(any(name.startswith('input/') for name in files))
+                        self.assertNotIn('first_frame_sha256', job)
+                        self.assertNotIn('first_frame', graph)
+                        self.assertNotIn('first_frame', graph['conditioning']['inputs'])
                     self.assertEqual(graph['conditioning']['inputs']['length'], frames)
                     self.assertEqual(graph['summary']['inputs']['frames'], frames)
                     self.assertEqual(graph['guider']['inputs']['model'], ['veda', 0])

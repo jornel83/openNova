@@ -39,6 +39,7 @@ export function RecastProgress({value,info,disabled,onAction}){
       <span>{stageText}</span>
       {counted && <b>{completed} / {total} 镜已完成</b>}
     </div>
+    {busy && !image && p?.progress?.upload && !['pausing','cancelling'].includes(stage) && <small>{p.progress.summary}</small>}
     {counted && <progress aria-label={heading+'进度'} value={completed} max={total}/>}
     <div className="jr-recast-line">
       {model && <small>{model}{!info.route&&' · 本地 Spark'}</small>}
@@ -49,7 +50,7 @@ export function RecastProgress({value,info,disabled,onAction}){
     </div>
     {reasons[actions?.reason] && <small role="status">{reasons[actions.reason]}</small>}
     {confirming ? <div className="jr-recast-line">
-      <span>取消本轮本地跟进和后续安排？{!local&&'已提交的 Spark 任务可能继续运行，'}已有文件会保留。</span>
+      <span>取消本轮本地跟进和后续安排？{!local&&'正在上传的镜头仍可能启动生成，已提交的 Spark 任务可能继续运行。'}已有文件会保留。</span>
       <button type="button" className="wb-btn-secondary" disabled={disabled} onClick={()=>setCancelTarget(null)}>返回</button>
       <button type="button" className="wb-btn-secondary" disabled={disabled} onClick={()=>act('cancel')}>确认取消本轮</button>
     </div> : (canPause||canResume||canCancel||canRestart) ? <div className="jr-recast-line">
@@ -57,7 +58,7 @@ export function RecastProgress({value,info,disabled,onAction}){
       {canResume && <button type="button" className="wb-btn-primary" disabled={disabled} onClick={()=>act('resume')}>{cancelled?'重新开始准备':'继续制作'}</button>}
       {canRestart && <button type="button" className="wb-btn-primary" disabled={disabled} onClick={()=>act('restart')}>重新启动制作</button>}
       {canCancel && <button type="button" className="wb-btn-secondary" disabled={disabled} onClick={()=>setCancelTarget(target)}>{revision?'取消本次修改':'取消本轮制作'}</button>}
-      {canPause && !local && <small>暂停本地跟进，已提交的 Spark 任务可能继续运行。</small>}
+      {canPause && !local && <small>暂停本地跟进后，正在上传的镜头仍可能启动生成，已提交的 Spark 任务可能继续运行。</small>}
     </div> : null}
   </section>;
 }

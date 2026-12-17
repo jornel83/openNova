@@ -29,10 +29,11 @@ export const LEGACY_SPARK_IMAGE_EXECUTOR_RESOURCES=Object.freeze([
 export const IMAGE_EXECUTOR_RESOURCES=Object.freeze([
   ...LEGACY_SPARK_IMAGE_EXECUTOR_RESOURCES,SPARK_TRANSPORT_RESOURCE,
 ]);
+const VEDA_UPLOAD='tools/video/veda_upload.py';
 const VIDEO_EXECUTOR_RESOURCES=Object.freeze([
   'tools/video/tool.py','tools/video/spark_h3.py','tools/video/spark_veda.py',
   'tools/video/veda_worker.py','tools/video/veda_workflow.json','tools/video/aesthetic_edit.py',
-  'tools/video/aesthetic_timeline.ass','tools/video/tool-definitions.json',SPARK_TRANSPORT_RESOURCE,
+  'tools/video/aesthetic_timeline.ass','tools/video/tool-definitions.json',SPARK_TRANSPORT_RESOURCE,VEDA_UPLOAD,
 ]);
 
 // Read only already verified modules from the archived executor. Never infer an
@@ -153,7 +154,11 @@ export function verifySkillSnapshot(value){
   if(value.name==='video-production'){
     const files=new Set(value.resources.map(file=>file.path));
     const shared=usesSparkTransport(value,files,['tools/video/spark_h3.py','tools/video/spark_veda.py','tools/video/tool.py']);
-    if(shared?VIDEO_EXECUTOR_RESOURCES.some(path=>!files.has(path)):
+    // A previous Veda executor in a saved run never imported the upload module.
+    const veda='tools/video/spark_veda.py';
+    const resumable=files.has(veda)&&/\bveda_upload\b/.test(readFileSync(join(root,veda),'utf8'));
+    if(resumable&&!files.has(VEDA_UPLOAD))throw Error('skill_snapshot_changed');
+    if(shared?VIDEO_EXECUTOR_RESOURCES.some(path=>path!==VEDA_UPLOAD&&!files.has(path)):
         lstatSync(join(root,SPARK_TRANSPORT_RESOURCE),{throwIfNoEntry:false}))throw Error('skill_snapshot_changed');
   }
   const document=parseSkill(readFileSync(join(value.resourceBase.path,'SKILL.md')));
