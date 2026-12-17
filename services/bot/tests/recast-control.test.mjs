@@ -31,8 +31,12 @@ test('chat resumes an approved production even when the model adds a recap, with
   const f=await fixture(t),release=holdPoll(f);
   const active=await waitFor(f,s=>s.taskStatus==='waiting_event');
   await send(f,active,'pause');
+  // The pause acknowledgement can precede worker and video cleanup. Check
+  // the chat tool only once the same run is safe to resume.
+  await waitFor(f,s=>s.runId===active.runId&&s.taskStatus==='paused'&&s.controls.canResume);
   const tools=chat(f,'那帮我恢复原制作任务吧');
   const paused=tools.film_production_status({id:f.taskId});
+  assert.equal(paused.runId,active.runId);
   assert.equal(paused.controls.canResume,true);
   const args={id:paused.taskId,runId:paused.runId,text:'按原编号和原目录取回首镜，使用原首帧和原模型继续其余镜头，按原时间线自动合成。'};
   const next=tools.background_agent_continue(args);
