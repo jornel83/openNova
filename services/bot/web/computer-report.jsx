@@ -4,6 +4,12 @@ import {computerReport,requestFailure,requestStatusLabel} from './request-view.m
 
 const retryable=new Set(['ready','failed','interrupted']);
 const expectedErrors=new Set(['computer_summary_unavailable','computer_summary_model_changed','computer_summary_stale','bot_busy']);
+const retryErrors={
+  computer_disabled:'请先在顶部「电脑操作」中开启电脑操作，再重新发起请求。',
+  computer_retry_model_changed:'模型已切换，请选回原来的提供商和模型。',
+  computer_retry_unavailable:'请求或项目状态已变化，请核对原项目中的最新记录。',
+  bot_busy:labels.bot_busy,
+};
 
 // Both windows can observe the new attempt before this window receives the POST
 // response. A stale snapshot must not replace a later, completed summary.
@@ -39,6 +45,35 @@ function OpenPractice({api,disabled}){
     <button type="button" disabled={disabled||pending} onClick={open}>{pending?'正在打开…':'打开练习应用'}</button>
     {result?<small role={result.ok?'status':'alert'}>{result.text}</small>
       :<small>只打开 OpenNova Practice，不会自动重跑任务。</small>}
+  </div>;
+}
+
+function RetryComputerRequest({id,api,disabled,onRefresh}){
+  const sending=useRef(false);
+  const [pending,setPending]=useState(false),[started,setStarted]=useState(false),[error,setError]=useState('');
+  async function submit(){
+    if(disabled||started||sending.current)return;
+    sending.current=true;
+    setPending(true);setError('');
+    try{
+      // No retry on session refresh. Only the host can reconstruct the text.
+      const next=await api.call('computer-retry',{id},false);
+      if(!next?.id||next.id===id)throw Error('invalid_retry');
+      setStarted(true);
+    }catch(e){
+      const code=e?.code??e?.message;
+      setError(Object.hasOwn(retryErrors,code)?retryErrors[code]:'暂时无法确认是否已发起，请先查看最新对话。');
+    }finally{
+      try{await onRefresh?.();}catch{}
+      sending.current=false;setPending(false);
+    }
+  }
+  return <div className="cu-report-retry">
+    <small>将用原指令重新调用原模型，可能消耗模型额度。每一步电脑操作都需重新确认。</small>
+    <button type="button" disabled={disabled||pending||started} onClick={submit}>
+      {started?'已重新发起':pending?'正在发起…':'重新发起请求'}
+    </button>
+    {error&&<p role="alert">{error}</p>}
   </div>;
 }
 
@@ -84,6 +119,10 @@ export function ComputerReport({message,api,onRefresh,disabled,report=computerRe
     {practice&&typeof api?.call==='function'&&<OpenPractice api={api} disabled={disabled}/>}
     {failure&&!completed&&<p className="cu-report-notice">{lines.length?'模型回复中断。请先核对以上操作，避免重复执行。':'本轮模型回复未完成。'}</p>}
     {!failure&&message.status!=='completed'&&<p className="cu-report-notice">{requestStatusLabel(message)}</p>}
+    {message.computerRetryAvailable===true&&message.status==='cancelled'&&message.computerOnly===true&&
+      message.computerOutcome?.status==='not_executed'&&message.computerOutcome.reason==='timeout'&&
+      !lines.length&&typeof api?.call==='function'&&
+      <RetryComputerRequest id={message.id} api={api} disabled={disabled} onRefresh={onRefresh}/>}
     {failure&&<details>
       <summary>查看原回复错误详情</summary>
       <p>{failure.text}</p>

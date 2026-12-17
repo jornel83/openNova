@@ -79,6 +79,7 @@ import {MODEL_RETRY_POLICY} from '../agent/model-retry.mjs';
 import {MemoryApprovals} from './memory.mjs';
 import {createComputerUse} from './desktop/computer-use.mjs';
 import {createComputerSummary,restoreComputerSummaries} from './desktop/computer-summary.mjs';
+import {createComputerRetry} from './desktop/computer-retry.mjs';
 import {restoreRecastDiagnostics} from './recast-diagnostics.mjs';
 import {computerTool} from './desktop/computer-actions.mjs';
 import {createComputerNative} from './desktop/computer-native.mjs';
@@ -181,6 +182,7 @@ export async function apply(ctx,config) {
     assertRecastChatAllowed(tasks,projects,admitted.entryProject);
     const computerOnly=interactiveWeb&&!isFixedRecast(projects,admitted.entryProject)&&
       computerUse.admit(entry.source,admitted);
+    if(entry.computerRetryOf&&!computerOnly)throw Error('computer_disabled');
     return {...admitted,foregroundProvider:modelProviders.active().id,
       ...(computerOnly?{computerOnly:true,computerModelRef:modelProviders.activeRef()}:{})};
   },openDocuments,
@@ -277,17 +279,19 @@ export async function apply(ctx,config) {
   const scopedMemory=new ProjectMemory({ops,projects,getRequest:()=>requests.active});
   const computerUse=createComputerUse({
     db:ops.db,
+    logDirectory:join(process.env.OPENNOVA_PACKAGED==='1'&&process.env.OPENNOVA_APP_DATA||config.home,'logs'),
     native:config.desktop&&config.webAssets?createComputerNative(ctx,config.harnessRoot):{available:false},
     requests,project:()=>projectStore.state(),session:()=>rt.chatOf(bot.id),models:modelProviders,
   });
   resources.add(()=>computerUse.close());
-  let computerSummary;
+  let computerSummary,computerRetry;
   if(config.desktop&&config.webAssets){
     const lifetime=new AbortController();
     resources.add(()=>lifetime.abort());
     computerSummary=createComputerSummary({ops,requests,models:modelProviders,home:config.home,
       project:()=>projectStore.state(),hasReview:computerUse.hasReview,
       clientFactory:config.chatGPTClientFactory,signal:lifetime.signal});
+    computerRetry=createComputerRetry({ops,requests,projects,models:modelProviders,computerUse});
     const readHistory=async id=>{
       const session=ctx.sessions.get(id)??await ctx.get('sessionData').open(id,{mode:'read'});
       return session.readEvents();
@@ -579,7 +583,7 @@ export async function apply(ctx,config) {
   const server=createBridge({token:readFileSync(config.tokenPath,'utf8').trim(),events,taskRuntime,
     handle:(path,body,interactiveWeb)=>path.startsWith('/desktop/')&&desktop?
       ['/desktop/status','/desktop/context','/desktop/pair'].includes(path)?desktop.handle(path,body):taskHostTools.foreground(()=>desktop.handle(path,body)):handle(path,body,interactiveWeb),
-    extension:(req,res)=>desktop?.handleHttp(req,res),web:config.webAssets?{assets:config.webAssets,events,computerUse,computerSummary}:undefined});
+    extension:(req,res)=>desktop?.handleHttp(req,res),web:config.webAssets?{assets:config.webAssets,events,computerUse,computerSummary,computerRetry}:undefined});
   if(config.desktop){
     const {createDesktop}=await import('./desktop/controller.mjs');
     desktop=createDesktop({server,home:config.home,chatUrl:config.url+'/',context:{...context,

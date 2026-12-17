@@ -1,4 +1,4 @@
-import {ComputerUse} from './computer-use.jsx';
+import {ComputerControls} from './computer-inline.jsx';
 import React,{useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {Button,MarkdownDelegateProvider} from '@deepseek-ai/dsh-client-ui-primitives';
@@ -49,6 +49,7 @@ const WELCOME_STARTERS=[
 ];
 
 function App(){
+  const [approvalSlot,setApprovalSlot]=useState(null);
   const [theme,setTheme]=useState(savedTheme);
   const [snapshot,setSnapshot]=useState(null),[online,setOnline]=useState(false),[draft,setDraft]=useState(savedDraft),[error,setError]=useState(''),[sending,setSending]=useState(false),[limit,setLimit]=useState(50),[outbox,setOutbox]=useState(storage.get);
   const [openingWork,setOpeningWork]=useState(false),[workLink,setWorkLink]=useState(null);
@@ -241,7 +242,7 @@ function App(){
         <span className="cc-brand-dot" aria-hidden="true"/>
         <span className="cc-titlebar-label">OpenNova<span> · 伴随窗</span></span>
       </div>
-      <ComputerUse api={api}/>
+      <ComputerControls api={api} surface="chat" slot={approvalSlot}/>
       <a className="open-work" href="/workbench" target="opennova-workbench" onClick={openWork} title="打开 OpenNova 工作台">
         <Icon name="open" width="12.5" height="12.5"/>
         <span>{openingWork?'正在打开':'工作台'}</span>
@@ -279,6 +280,7 @@ function App(){
           <button type="button" className="cc-offline-retry" onClick={()=>void refresh().catch(()=>{})}>重试连接</button>
         </div>}
 
+        <div ref={setApprovalSlot} className="cu-slot"/>
         <div className="chat-scroll" ref={scroll} onClickCapture={e=>{if(e.target.closest('summary'))stick.current=false;}} onScroll={()=>{const s=scroll.current;stick.current=s.scrollHeight-s.scrollTop-s.clientHeight<100;}}>
           <div className="chat-content">
             {!!snapshot?.tasks?.unreadCount&&<TaskNotices tasks={snapshot.tasks.tasks} messages={messages} onOpenTask={openTask}/>}

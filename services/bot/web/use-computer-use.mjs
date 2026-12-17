@@ -1,11 +1,11 @@
-import {useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 
 function approvalDetails({question:q, app, provider, model, vision}) {
   return JSON.stringify([app, provider, model, vision, q.kind, q.app, q.summary, q.expiresAt, q.target]);
 }
 
 // Only a wake-up signal crosses windows. Each window fetches its own authenticated state.
-export function useComputerUse(api) {
+export function useComputerUse(api, surface) {
   const [status, setStatus] = useState(null);
   const [connection, setConnection] = useState('loading');
   const [pending, setPending] = useState('');
@@ -17,10 +17,24 @@ export function useComputerUse(api) {
     return () => clearTimeout(timer);
   }, [duplicate]);
   const commands = useRef(null);
+  const record = useCallback((event, observed) => commands.current?.record(event, observed), []);
 
   useEffect(() => {
     let disposed = false, reading = false, ready = false, readId = 0, commandId = 0, busy = '', channel, last;
     const current = () => !disposed && !document.hidden;
+    let lastEvent;
+    function record(event, observed) {
+      const questionId = observed?.question?.questionId;
+      if (!surface || disposed || !questionId || last?.question?.questionId !== questionId ||
+          last.runId !== observed.runId || last.instanceId !== observed.instanceId || lastEvent === event) return;
+      // Diagnostics are independent of decisions and polling. Never forward
+      // the prompt, app, window, URL or any of its contents.
+      lastEvent = event;
+      try {
+        void api.call('computer-use', {action:'diagnostic', surface, event, runId:last.runId, questionId}, false)
+          .catch(() => {});
+      } catch { /* A failed diagnostic must not block a decision. */ }
+    }
     function update(next) {
       if (typeof next?.enabled !== 'boolean' || typeof next.active !== 'boolean' ||
           !Number.isSafeInteger(next.revision)) throw Error('invalid_status');
@@ -40,7 +54,13 @@ export function useComputerUse(api) {
       }
       if (next.instanceId !== last?.instanceId || next.question || next.review || !next.enabled ||
           (next.active && next.runId !== last?.runId)) setDuplicate(null);
+      const changed = next.question?.questionId !== last?.question?.questionId || next.runId !== last?.runId ||
+          next.instanceId !== last?.instanceId;
       last = next;
+      if (changed) {
+        lastEvent = undefined;
+        if (next.question) record('received', next);
+      }
       ready = true;
       setStatus(next);
       setConnection('ready');
@@ -116,14 +136,18 @@ export function useComputerUse(api) {
         }
       }
     }
-    commands.current = {send, refresh};
+    function onVisibility() {
+      if (last?.question) record(document.hidden ? 'hidden' : 'visible', last);
+      resync();
+    }
+    commands.current = {send, refresh, record};
     try {
       if (window.BroadcastChannel) {
         channel = new window.BroadcastChannel('opennova.computer-use');
         channel.onmessage = event => { if (!disposed && event.data === 'refresh') resync(); };
       }
     } catch { /* Polling also works in a restricted web view. */ }
-    document.addEventListener('visibilitychange', resync);
+    document.addEventListener('visibilitychange', onVisibility);
     const timer = setInterval(refresh, 1500);
     void refresh();
     return () => {
@@ -131,11 +155,11 @@ export function useComputerUse(api) {
       commands.current = null;
       clearInterval(timer);
       channel?.close();
-      document.removeEventListener('visibilitychange', resync);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [api]);
+  }, [api, surface]);
 
-  return {status, connection, pending, error, duplicate,
+  return {status, connection, pending, error, duplicate, record,
     send:(...args) => commands.current?.send(...args),
     refresh:() => commands.current?.refresh()};
 }

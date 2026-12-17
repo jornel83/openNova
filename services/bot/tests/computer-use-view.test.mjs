@@ -21,14 +21,15 @@ const React = require('react');
 const {render, fireEvent, act, cleanup, within} = require('@testing-library/react');
 const dir = mkdtempSync(join(tmpdir(), 'nova-computer-use-'));
 const bundle = await build({
-  entryPoints:[join(root,'services/bot/web/computer-use.jsx')],
+  stdin:{contents:"export * from './computer-use.jsx';export * from './computer-inline.jsx';",
+    resolveDir:join(root,'services/bot/web'), loader:'jsx'},
   bundle:true, write:false, platform:'node', format:'cjs', jsx:'automatic', loader:{'.css':'empty'},
   plugins:[{name:'shared-react', setup(builder) {
     builder.onResolve({filter:/^react(?:-dom)?(?:\/.*)?$/}, args => ({path:require.resolve(args.path), external:true}));
   }}],
 });
 writeFileSync(join(dir, 'computer-use.cjs'), bundle.outputFiles[0].text);
-const {ComputerUse} = require(join(dir, 'computer-use.cjs'));
+const {ComputerUse, Approval, ComputerControls} = require(join(dir, 'computer-use.cjs'));
 afterEach(() => { cleanup(); delete document.hidden; delete window.BroadcastChannel; });
 after(() => { dom.window.close(); rmSync(dir, {recursive:true, force:true}); });
 
@@ -52,9 +53,16 @@ function fixture(t, initial = base) {
       calls.push(body);
       return f.reply ? f.reply(body, retry) : f.state;
     }},
-    async mount() {
+    async mount(surface) {
       let view;
-      await act(async () => { view = render(React.createElement(ComputerUse, {api:f.api})); });
+      const slot = surface && document.createElement('div');
+      if (slot) {
+        document.body.appendChild(slot);
+        t.after(() => slot.remove());
+      }
+      await act(async () => {
+        view = render(React.createElement(surface ? ComputerControls : ComputerUse, {api:f.api, surface, slot}));
+      });
       return view;
     },
     async poll() {
@@ -176,7 +184,8 @@ test('expired requests, missing input targets and screenshots without vision can
   const f = fixture(t,{...pending, question:{...request,expiresAt:Date.now()-1}});
   const view = await f.mount();
   assert.ok(button(view,'允许这一步').disabled);
-  assert.ok(view.getByText('已超时'));
+  assert.equal(view.getByRole('timer').textContent, '已超时');
+  assert.equal(button(view, '电脑操作 · 待确认').querySelector('.cu-count').textContent, '已超时');
   f.state = {...pending,question:{...request,questionId:'other',app:'其他应用'}};
   await f.poll();
   assert.ok(button(view,'允许这一步').disabled);
@@ -279,6 +288,114 @@ test('read approval shows the source path and current route, and does not grant 
   assert.deepEqual(f.calls.at(-1),{action:'answer',runId:'run-1',questionId:'q-1',decision:'allow'});
 });
 
+const chromeRead = {...pending, instanceId:'trial', app:'Google Chrome', question:{
+  ...request, app:'Google Chrome', kind:'read',
+  summary:'仅允许读取窗口标题。\n/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+}};
+function mountedToolbar(status = chromeRead) {
+  const records = [], displayed = [], sends = [];
+  const state = {connection:'ready', pending:'', error:'', send:(...args) => sends.push(args),
+    record:(event, current) => records.push([event, current.question.questionId])};
+  const props = {api:{call:assert.fail}, onDialogChange:open => displayed.push(open)};
+  const control = status => React.createElement(ComputerUse, {...props, state:{...state, status}});
+  const view = render(control(status));
+  return {view, records, displayed, sends, trigger:() => button(view, '电脑操作 · 待确认'),
+    update:next => view.rerender(control(next))};
+}
+
+test('an unexpected dialog close releases the page and the same pending read can be opened again', async () => {
+  const f = mountedToolbar();
+  const original = f.view.getByRole('dialog');
+  assert.ok(original.open);
+  await act(async () => { original.close(); });
+  assert.equal(f.view.queryByRole('dialog'), null);
+  assert.equal(f.trigger().getAttribute('aria-expanded'), 'false');
+  // Replay all the remaining polls of a 90-second approval. No focus loop.
+  for (let i=0; i<58; i++) f.update(structuredClone(chromeRead));
+  assert.deepEqual(f.displayed, [true, false]);
+  await click(f.trigger());
+  const current = f.view.getByRole('dialog');
+  assert.ok(current.open && current !== original);
+  assert.equal(button(f.view,'允许本次请求').disabled, false);
+  await act(async () => { original.dispatchEvent(new window.Event('close')); });
+  assert.equal(f.view.getByRole('dialog'), current);
+  f.update(base);
+  assert.equal(f.view.queryByRole('dialog'), null);
+  assert.deepEqual(f.displayed, [true, false, true, false]);
+  assert.deepEqual(f.records, [['shown','q-1'], ['closed','q-1'], ['reopened','q-1']]);
+  assert.deepEqual(f.sends, []);
+});
+
+test('the pending toolbar can restore a lost modal before the browser delivers its close event', async () => {
+  const f = mountedToolbar(), old = f.view.getByRole('dialog');
+  await act(async () => {
+    old.removeAttribute('open');
+    fireEvent.click(f.trigger());
+  });
+  const current = f.view.getByRole('dialog');
+  assert.ok(current.open && current !== old);
+  assert.equal(f.trigger().getAttribute('aria-expanded'), 'true');
+  assert.deepEqual(f.sends, []);
+});
+
+test('Escape and manual collapse are local to this prompt, never an answer or a permanent suppression', async () => {
+  const f = mountedToolbar();
+  await act(async () => { fireEvent(f.view.getByRole('dialog'), new window.Event('cancel',{cancelable:true})); });
+  f.update(structuredClone(chromeRead));
+  assert.equal(f.view.queryByRole('dialog'), null);
+  await click(f.trigger());
+  await click(button(f.view, '收起电脑操作'));
+  f.update(structuredClone(chromeRead));
+  assert.equal(f.view.queryByRole('dialog'), null);
+  f.update({...chromeRead, question:{...chromeRead.question, kind:'screenshot', questionId:'q-2'}});
+  assert.ok(f.view.getByRole('dialog').open);
+  assert.ok(button(f.view, '允许这次截图'));
+  assert.deepEqual(f.records, [['shown','q-1'], ['dismissed','q-1'], ['reopened','q-1'],
+    ['dismissed','q-1'], ['shown','q-2']]);
+  assert.deepEqual(f.sends, []);
+});
+
+for (const fault of ['throws','not open','not modal','empty bounds']) {
+  test('dialog failure (' + fault + ') falls back without stealing focus on every poll and retries on demand', async t => {
+    let attempts = 0;
+    if (fault === 'not modal') {
+      const previous = Object.getOwnPropertyDescriptor(window, 'CSS');
+      Object.defineProperty(window, 'CSS', {configurable:true, value:{supports:query => query === 'selector(:modal)'}});
+      t.after(() => { if (previous) Object.defineProperty(window,'CSS',previous); else delete window.CSS; });
+    }
+    if (fault === 'empty bounds') {
+      const root = document.documentElement;
+      Object.defineProperties(root, {clientWidth:{configurable:true,value:800}, clientHeight:{configurable:true,value:600}});
+      t.after(() => { delete root.clientWidth; delete root.clientHeight; });
+    }
+    t.mock.method(window.HTMLDialogElement.prototype, 'showModal', function() {
+      attempts++;
+      if (attempts === 1 && fault === 'throws') throw Error('modal unavailable');
+      if (attempts === 1 && fault === 'not open') return;
+      this.open = true;
+      if (fault === 'not modal') {
+        const matches = this.matches.bind(this);
+        this.matches = selector => selector === ':modal' ? attempts > 1 : matches(selector);
+      }
+      if (fault === 'empty bounds' && attempts > 1) {
+        this.getBoundingClientRect = () => ({left:10, top:10, right:410, bottom:310, width:400, height:300});
+      }
+    });
+    const f = mountedToolbar();
+    for (let i=0; i<4; i++) f.update(structuredClone(chromeRead));
+    assert.equal(attempts, 1);
+    assert.equal(document.querySelector('.cu-dialog'), null);
+    assert.equal(f.trigger().getAttribute('aria-expanded'), 'false');
+    assert.equal(f.displayed.at(-1), false);
+    await click(f.trigger());
+    assert.ok(f.view.getByRole('dialog').open);
+    assert.equal(f.displayed.at(-1), true);
+    assert.equal(attempts, 2);
+    assert.deepEqual(f.records, [['show_failed','q-1'], ['reopened','q-1']]);
+    assert.deepEqual(f.sends, []);
+  });
+}
+
 const appPath = '/Applications/Example.app/Contents/MacOS/Example';
 const fillTarget = {action:'fill', windowId:'42', title:'计划草稿', role:'AXTextField', label:'备注',
   text:'  计划  <b>🍏</b>  ', previousLength:8};
@@ -287,6 +404,29 @@ function ordinary(target, overrides={}) {
   return {...pending, app:'Example', permission:'本轮可读',
     question:{...request, app:'Example', summary:'只操作指定控件\n' + appPath, target, ...overrides}};
 }
+
+test('inline and modal decisions share one controller with distinct accessible names and exact previews', async () => {
+  const sends = [], state = {status:ordinary(fillTarget), connection:'ready', pending:'', send:(...args) => sends.push(args)};
+  const view = render(React.createElement(React.Fragment, null,
+    React.createElement(ComputerUse, {state, api:{call:assert.fail}}),
+    React.createElement('article', null, React.createElement(Approval, {...state, inline:true, ready:true}))));
+  const ids = new Set();
+  for (const item of [view.getByRole('dialog'), view.getByRole('article')]) {
+    const scope = within(item), allow = button(scope, '允许覆盖');
+    const refs = [scope.getByRole('region').getAttribute('aria-labelledby'),
+      ...allow.getAttribute('aria-describedby').split(' ')];
+    assert.equal(refs.length, 3);
+    for (const ref of refs) {
+      assert.ok(!ids.has(ref) && item.contains(document.getElementById(ref)));
+      ids.add(ref);
+    }
+    assert.equal(scope.getByLabelText('将填入的完整文本').textContent, fillTarget.text);
+  }
+  await click(button(view, '收起电脑操作'));
+  assert.equal(view.queryByRole('dialog'), null);
+  await click(button(view, '允许覆盖'));
+  assert.deepEqual(sends, [['answer', {runId:'run-1', questionId:'q-1', decision:'allow'}]]);
+});
 
 test('ordinary fill shows the exact replacement and app identity, then submits only the decision IDs', async t => {
   const f = fixture(t, ordinary(fillTarget));
@@ -547,4 +687,70 @@ test('reconnection only fetches status after an uncertain approval and does not 
     body:{action:'answer', runId:'run-1', questionId:'q-1', decision:'allow'}, retry:false,
   }]);
   assert.ok(f.calls.slice(2).every(c => c.action === 'status'));
+});
+
+const readPending = () => ({...pending,instanceId:'instance',app:'Google Chrome',
+  question:{...request,app:'Google Chrome',kind:'read',expiresAt:Date.now()+14000,
+    summary:'仅查看窗口标题。\n/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'}});
+
+for (const surface of ['workbench','chat']) test(surface+' keeps an actionable approval when showModal fails', async t => {
+  const f = fixture(t, readPending());
+  t.mock.method(window.HTMLDialogElement.prototype, 'showModal', () => { throw Error('unavailable'); });
+  t.mock.method(window.HTMLElement.prototype,'getBoundingClientRect',()=>({width:310,height:190}));
+  const frames = new Set();
+  t.mock.method(window,'requestAnimationFrame',callback=>{ frames.add(callback);return callback; });
+  t.mock.method(window,'cancelAnimationFrame',callback=>frames.delete(callback));
+  const view = await f.mount(surface);
+  for (const callback of [...frames]) callback();
+  const card = within(view.getByRole('region',{name:'对话中的电脑操作确认'}));
+  assert.equal(view.queryByRole('dialog'),null);
+  assert.ok(card.getByText('Google Chrome'));
+  assert.ok(card.getByText(/仅查看窗口标题/));
+  assert.ok(card.getByText(/即将超时/));
+  assert.equal(card.getByRole('timer').dataset.urgent,'true');
+  assert.equal(document.querySelector('.cu-count').dataset.urgent,'true');
+  assert.equal(f.calls.filter(c=>c.action==='status').length,1);
+  await f.poll();
+  const reports = f.calls.filter(c=>c.action==='diagnostic');
+  assert.deepEqual(reports.map(c=>c.event),['received','show_failed','inline_shown']);
+  for(const c of reports)assert.deepEqual(c,{action:'diagnostic',event:c.event,surface,runId:'run-1',questionId:'q-1'});
+  const answer = surface==='chat'?'deny':'allow';
+  f.reply = () => ({...base,instanceId:'instance',revision:2});
+  await click(button(card,answer==='deny'?'拒绝':'允许本次请求'));
+  assert.deepEqual(f.calls.filter(c=>c.action==='answer'),[
+    {action:'answer',runId:'run-1',questionId:'q-1',decision:answer}]);
+  assert.equal(view.queryByRole('region',{name:'对话中的电脑操作确认'}),null);
+});
+
+test('a closed modal switches to the same inline question, stays in sync and never implicitly answers', async t=>{
+  const f = fixture(t,readPending());
+  f.reply = (body,retry) => {
+    if(body.action==='diagnostic'){
+      assert.equal(retry,false);
+      throw Error('lost diagnostics');
+    }
+    return f.state;
+  };
+  const view=await f.mount('workbench');
+  assert.equal(view.getAllByRole('button',{name:'允许本次请求'}).length,1);
+  const original=view.getByRole('dialog');
+  await act(async()=>{original.close();});
+  assert.equal(view.queryByRole('dialog'),null);
+  const card=within(view.getByRole('region',{name:'对话中的电脑操作确认'}));
+  assert.ok(!button(card,'允许本次请求').disabled);
+  await click(button(view,'电脑操作 · 待确认'));
+  assert.notEqual(view.getByRole('dialog'),original);
+  await click(button(view,'收起电脑操作'));
+  await f.hidden(true);
+  assert.ok(button(card,'允许本次请求').disabled);
+  await f.hidden(false);
+  f.state={...f.state,question:{...f.state.question,summary:'changed'}};
+  await f.poll();
+  assert.ok(button(card,'允许本次请求').disabled);
+  assert.equal(f.calls.some(c=>c.action==='answer'),false);
+  f.state={...f.state,active:false,question:null,revision:8};
+  await f.poll();
+  assert.equal(view.queryByText('电脑操作待确认'),null);
+  assert.deepEqual(f.calls.filter(c=>c.action==='diagnostic').map(c=>c.event)
+    .filter(e=>e!=='inline_shown'),['received','shown','closed','reopened','dismissed','hidden','visible']);
 });

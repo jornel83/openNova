@@ -20,6 +20,18 @@ const prompts = {
 };
 const practice = 'OpenNova Practice';
 
+function ApprovalCountdown({question}) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, []);
+  const seconds = Math.ceil((question.expiresAt - now) / 1000);
+  return <span aria-hidden="true" className="cu-count" data-urgent={seconds <= 15}>
+    {seconds > 0 ? seconds+'s' : '已超时'}
+  </span>;
+}
+
 function Preview({api, runId, previewId}) {
   const [url, setUrl] = useState('');
   const [loading, setLoading] = useState(false);
@@ -74,9 +86,9 @@ function validTarget(target) {
     text === undefined && previousLength === undefined;
 }
 
-function Target({target}) {
+function Target({target, id}) {
   const {title, windowId, role, label, text, previousLength} = target;
-  return <div className="cu-target" id="cu-target">
+  return <div className="cu-target" id={id}>
     <dl>
       <dt>目标窗口</dt><dd><bdi>{title || '无标题窗口'}</bdi></dd>
       <dt>窗口编号</dt><dd><bdi>{windowId}</bdi></dd>
@@ -90,7 +102,9 @@ function Target({target}) {
   </div>;
 }
 
-function Approval({status, pending, send, ready}) {
+export function Approval({status, pending, send, ready, inline = false}) {
+  // The dialog and the conversation can show the same request simultaneously.
+  const id = React.useId();
   const {question:q, runId} = status;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -126,21 +140,22 @@ function Approval({status, pending, send, ready}) {
       void send('answer', {runId, questionId:q.questionId, decision});
   }
   return <>
-    <section className="cu-request" aria-labelledby="cu-operation">
-      <div className="cu-row"><strong id="cu-operation">{prompt.title}</strong>
-        <span role="timer">{remaining > 0 ? '剩余 '+remaining+' 秒' : '已超时'}</span></div>
+    <section className="cu-request" data-inline={inline || undefined} aria-labelledby={id+'-operation'}>
+      <div className="cu-row"><strong id={id+'-operation'}>{prompt.title}</strong>
+        <span role="timer" data-urgent={remaining <= 15}>{remaining > 0 ? '剩余 '+remaining+' 秒' : '已超时'}</span></div>
+      {remaining > 0 && remaining <= 15 && <div className="cu-deadline" role="alert">即将超时。到时未确认，本次操作会停止。</div>}
       <h3>{singleLine(q.app) ? q.app : '未知应用'}</h3>
       <p>{description}</p>
       {path && <code>{path}</code>}
-      {target && <Target target={target}/>}
+      {target && <Target target={target} id={id+'-target'}/>}
     </section>
-    <p className="cu-explain" id="cu-impact">{prompt.impact}</p>
+    <p className="cu-explain" id={id+'-impact'}>{prompt.impact}</p>
     <Model status={status}/>
     {status.questionChanged ? <p className="cu-warning" role="alert">本次确认的操作详情已变化。请拒绝后重新发起请求。</p> :
       ready && !eligible && step !== 'blocked' && <p className="cu-warning">当前条件不允许这项操作。</p>}
     <div className="cu-decisions">
       <button type="button" disabled={!valid} onClick={() => answer('deny')}>拒绝</button>
-      <button type="button" className="cu-primary" aria-describedby={target ? 'cu-target cu-impact' : 'cu-impact'}
+      <button type="button" className="cu-primary" aria-describedby={target ? id+'-target '+id+'-impact' : id+'-impact'}
         disabled={!valid || !eligible} onClick={event => { if (event.detail < 2) answer('allow'); }}>
         {step === 'fill' && target.previousLength > 0 ? '允许覆盖' : prompt.allow}
       </button>
@@ -211,19 +226,64 @@ function Controls({status:s, ready, pending, send}) {
   </>;
 }
 
-function Panel({api, state, stop, close}) {
+function dialogVisible(node) {
+  if (!node.isConnected || !node.open) return false;
+  if (window.CSS?.supports?.('selector(:modal)') && !node.matches(':modal')) return false;
+  // Only trust layout checks when the page has a measured viewport.
+  const {clientWidth, clientHeight} = document.documentElement;
+  if (!clientWidth || !clientHeight) return true;
+  const box = node.getBoundingClientRect();
+  return box.width > 0 && box.height > 0 && box.left < clientWidth && box.top < clientHeight &&
+    box.right > 0 && box.bottom > 0 && window.getComputedStyle(node).visibility === 'visible';
+}
+
+function Panel({api, state, stop, close, reopened, onDialogChange}) {
   const dialog = useRef(null);
+  const titleId = React.useId();
   const {status:s, connection, error, refresh} = state;
   const ready = connection === 'ready';
   const title = s?.review ? '核对上次操作' : s?.question ? '确认电脑操作' : '电脑操作';
   useLayoutEffect(() => {
     const node = dialog.current;
-    node.showModal();
-    node.querySelector('h2').focus();
-    return () => { if (node.open) node.close(); };
+    const release = () => {
+      onDialogChange?.(false);
+      if (node.open) node.close();
+    };
+    // Try only once per new question or explicit opening. A failed modal must
+    // leave the inline controls accessible, even while status polls continue.
+    let visible = false;
+    try {
+      node.showModal();
+      visible = dialogVisible(node);
+    } catch { /* Leave the page usable when the native dialog is unavailable. */ }
+    if (!visible) {
+      close('show_failed');
+      return release;
+    }
+    // A native close or removal of [open] can bypass React's cancel handler.
+    // Drop the stale open state without closing a later question.
+    let active = true;
+    const lost = () => {
+      if (active && !dialogVisible(node)) {
+        active = false;
+        close('closed');
+      }
+    };
+    const observer = new window.MutationObserver(lost);
+    observer.observe(node, {attributeFilter:['open', 'hidden', 'style']});
+    node.addEventListener('close', lost);
+    node.querySelector('h2').focus({preventScroll:true});
+    onDialogChange?.(true);
+    if (s?.question) state.record?.(reopened ? 'reopened' : 'shown', s);
+    return () => {
+      active = false;
+      observer.disconnect();
+      node.removeEventListener('close', lost);
+      release();
+    };
   }, []);
   return createPortal(
-    <dialog ref={dialog} className="cu-dialog" aria-labelledby="cu-title"
+    <dialog ref={dialog} className="cu-dialog" aria-labelledby={titleId}
       onCancel={e => { e.preventDefault(); close(); }}
       onKeyDown={e => e.stopPropagation()}
       onMouseDown={e => e.stopPropagation()} onDoubleClick={e => e.stopPropagation()}
@@ -231,9 +291,9 @@ function Panel({api, state, stop, close}) {
       <div className="cu-sheet">
         <div className="cu-heading">
           <span className="cu-emblem" data-ask={!!(s?.question || s?.review)}><Icon name={s?.question || s?.review ? 'shield' : 'computer'} width={19} height={19}/></span>
-          <h2 tabIndex={-1} id="cu-title">{title}</h2>
+          <h2 tabIndex={-1} id={titleId}>{title}</h2>
           {stop}
-          <button className="cu-close" type="button" aria-label="收起电脑操作" onClick={close}><Icon name="close"/></button>
+          <button className="cu-close" type="button" aria-label="收起电脑操作" onClick={() => close()}><Icon name="close"/></button>
         </div>
         <div className="cu-body">
           {connection === 'lost' && <div className="cu-warning" role="alert">
@@ -251,41 +311,53 @@ function Panel({api, state, stop, close}) {
     </dialog>, document.body);
 }
 
-export function ComputerUse({api}) {
+export function ComputerUse({api, state, onDialogChange}) {
+  return state ? <ComputerToolbar api={api} state={state} onDialogChange={onDialogChange}/> :
+    <StandaloneComputerUse api={api} onDialogChange={onDialogChange}/>;
+}
+
+function StandaloneComputerUse({api, onDialogChange}) {
   const state = useComputerUse(api);
+  return <ComputerToolbar api={api} state={state} onDialogChange={onDialogChange}/>;
+}
+
+function ComputerToolbar({api, state, onDialogChange}) {
   const {status:s, connection, pending, send} = state;
-  const [settings, setSettings] = useState(false);
-  const [dismissed, setDismissed] = useState('');
+  const [panel, setPanel] = useState({settings:false, dismissed:'', manual:'', attempt:0});
   const lost = connection === 'lost';
   const running = !!(s?.active || s?.question);
-  useEffect(() => { if (state.error) setSettings(true); }, [state.error]);
+  function showSettings() { setPanel(current => ({...current, settings:true})); }
+  useEffect(() => { if (state.error) showSettings(); }, [state.error]);
   const noticeKey = s?.review ? JSON.stringify(['review', s.instanceId, s.review.id]) :
     s?.question ? JSON.stringify(['question', s.instanceId, s.runId, s.question.questionId]) : '';
   // Dismissal is local. Only a fresh server status can clear a review or approval.
-  const open = settings || !!(noticeKey && noticeKey !== dismissed);
+  const open = panel.settings || !!(noticeKey && noticeKey !== panel.dismissed);
   function show() {
-    setDismissed('');
-    if (!noticeKey) setSettings(true);
+    // Force a fresh element even if the trigger beats the browser's close event.
+    setPanel(current => ({settings:!noticeKey, dismissed:'', manual:noticeKey, attempt:current.attempt + 1}));
   }
-  function close() {
-    setDismissed(noticeKey);
-    setSettings(false);
+  function close(event = 'dismissed') {
+    setPanel(current => current.attempt === panel.attempt
+      ? {...current, settings:false, dismissed:noticeKey} : current);
+    if (s?.question) state.record?.(event, s);
   }
   const tone = s?.review ? 'review' : lost ? 'lost' : s?.question ? 'ask' : s?.active ? 'active' : s?.enabled ? 'enabled' : 'off';
   const label = {review:'待核对', lost:'连接中断', ask:'待确认', active:'操作中', enabled:'电脑操作', off:'电脑操作'}[tone];
   const title = tone === 'off' ? '电脑操作' : tone === 'enabled' ? '电脑操作 · 已开启' : '电脑操作 · '+label;
   const stop = (running || lost || (s?.enabled && !!pending)) && <button type="button" className="cu-stop" aria-label="停止电脑操作"
-    disabled={pending === 'stop'} onClick={() => { if (lost) setSettings(true); void send('stop'); }}><Icon name="stop" width={13} height={13}/>停止</button>;
+    disabled={pending === 'stop'} onClick={() => { if (lost) showSettings(); void send('stop'); }}><Icon name="stop" width={13} height={13}/>停止</button>;
   return <div className="cu-toolbar">
     <button type="button" className="cu-trigger" data-tone={tone} onClick={show}
       aria-haspopup="dialog" aria-expanded={open} aria-label={title} title={title}>
       <Icon name="computer" width={15} height={15}/><span>{label}</span>
+      {s?.question && <ApprovalCountdown question={s.question}/>}
     </button>
     {stop}
     {state.duplicate && connection === 'ready' && !open && !noticeKey && createPortal(
       <div className="cu-confirmed" role="status">
         {state.duplicate.decision === 'allow' ? '这一步已获允许，无需重复确认。' : '这一步已被拒绝，无需重复确认。'}
       </div>, document.body)}
-    {open && <Panel key={noticeKey} api={api} state={state} stop={stop} close={close}/>}
+    {open && <Panel key={noticeKey+':'+panel.attempt} reopened={noticeKey === panel.manual}
+      api={api} state={state} stop={stop} close={close} onDialogChange={onDialogChange}/>}
   </div>;
 }

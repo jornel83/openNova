@@ -5,6 +5,7 @@ import {computerReason,computerReasonText} from '../../agent/computer-errors.mjs
 import {supportsComputerVision} from '../../agent/computer-vision.mjs';
 import {performComputerAction} from './computer-actions.mjs';
 import {computerReview} from './computer-review.mjs';
+import {computerApprovalLog} from './computer-approval-log.mjs';
 
 const digest=text=>createHash('sha256').update(text).digest('hex');
 const heartbeatMs=6500;
@@ -14,9 +15,10 @@ const contextKey=({projectId,focus,revision})=>JSON.stringify([projectId,focus,r
 const routeKey=({id,model,baseUrl})=>JSON.stringify([id,model,baseUrl||'']);
 const publicReason=error=>computerReasonText(computerReason(error));
 
-export function createComputerUse({db,native,requests,project,session,models,now=Date.now,
+export function createComputerUse({db,native,requests,project,session,models,now=Date.now,logDirectory,
   waitForPoll=(ms,signal)=>sleep(ms,undefined,{signal})}){
   const journal=computerReview(db),instanceId=randomUUID();
+  const diagnostics=computerApprovalLog(logDirectory,now);
   let review=journal.pending(),dispatching=null;
   // Only identify a racing answer. Never retain the prompt, target or a reusable grant.
   let lastAnswer=null,failure=null;
@@ -72,6 +74,7 @@ export function createComputerUse({db,native,requests,project,session,models,now
     ++revision;notice=text;
     r.owner.signal.removeEventListener('abort',r.onAbort);
     clearImage(r);
+    r.pending?.trace.host(reason==='computer_timeout'?'timeout':'stopped');
     r.pending?.reject(Error(reason));
     r.pending=null;
     if(r.reservation){
@@ -121,7 +124,7 @@ export function createComputerUse({db,native,requests,project,session,models,now
     const {promise,resolve,reject}=Promise.withResolvers();
     const question={questionId:randomUUID(),kind,app:r.app.name,...(target?{target}:{}),
       summary:summary+'\n'+r.app.authorization.executablePath,expiresAt:now()+questionMs};
-    r.pending={question,resolve,reject};
+    r.pending={question,resolve,reject,trace:diagnostics.begin(question.questionId,kind)};
     ++revision;
     return promise;
   }
@@ -258,6 +261,14 @@ export function createComputerUse({db,native,requests,project,session,models,now
   async function control(body){
     if(disposed)throw Error('computer_closed');
     const {action}=body;
+    // A UI report cannot renew a grant, trigger expiry, or change state.
+    if(action==='diagnostic'){
+      const prompt=run?.pending;
+      if(!prompt||run.id!==body.runId||prompt.question.questionId!==body.questionId||
+          prompt.question.expiresAt<=now()||!valid(run))throw Error('computer_expired');
+      prompt.trace.report(body);
+      return {ok:true};
+    }
     expire();
     if(action==='status'){lastSeen=now();return status();}
     if(action==='acknowledge'){
@@ -304,6 +315,7 @@ export function createComputerUse({db,native,requests,project,session,models,now
       if(!prompt||prompt.question.questionId!==body.questionId||!['allow','deny'].includes(body.decision))throw Error('computer_expired');
       lastAnswer={runId:r.id,questionId:prompt.question.questionId,decision:body.decision,expiresAt:prompt.question.expiresAt};
       r.pending=null;++revision;
+      prompt.trace.host(body.decision);
       if(body.decision==='allow')prompt.resolve();
       else{prompt.reject(Error('computer_denied'));finish(r,computerReasonText('denied'));}
       return status();
@@ -341,8 +353,10 @@ export function createComputerUse({db,native,requests,project,session,models,now
     },
     async close(){
       disposed=true;enabled=false;armed=null;failure=null;clearInterval(timer);
-      finish(run);dismissGuide();
+      // Mark the owning request cancelled before yielding for native teardown
+      // or the log flush. A rejected pending prompt must not start a reply.
+      finish(run,'',true);dismissGuide();
       if(setup){disposeClient(setup);setup=null;}
-      await Promise.allSettled([...closing]);
+      await Promise.allSettled([...closing,diagnostics.flush()]);
     }};
 }

@@ -1,5 +1,6 @@
 /** One command path for voice, terminal and browser clients. */
 import {isFixedRecast} from './fixed-recast-policy.mjs';
+import {computerRetryOffer} from './desktop/computer-retry.mjs';
 import {createDeliveryInbox} from './projects/delivery-inbox.mjs';
 import {listProjectDeliveries} from './projects/deliveries.mjs';
 import {validDesktopDestination} from './projects/delivery-destination.mjs';
@@ -242,13 +243,18 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
       }):null;
       const conversation=notifications?.conversation(limit,{projectId:body.projectId,unclassified:body.unclassified===true,includeProjectEntries:body.includeProjectEntries===true})??{messages:filteredRecords.slice(0,limit).reverse(),hasMore:filteredRecords.length>limit};
       const workContext=context?.capture()??{kind:'none'};
+      const retryId=computerRetryOffer(conversation.messages,projects);
       const binding=requests.active?.networkResume&&(requests.active.binding??requests.active.savedBinding);
       const activeRecoveryProject=binding?.projectId?{id:binding.projectId,name:binding.projectContext?.project?.name??null}:null;
       const stream=replyStream?.snapshot();
       const scoped=body.projectId!==undefined||body.unclassified===true;
       return {activeRecoveryProject,projects:projects?.view()??null,team:team?.view()??null,tasks:tasks?.list({limit:50,...(projects?{projectId:projects.state().projectId}:{})})??null,replyStream:stream&&(!scoped||conversation.messages.some(m=>m.id===stream.requestId))?stream:null,workContext,desktop:{context:workContext,browser:browserState(),voice:voice?.snapshot()??voiceState()},health:health(),busy:!!(requests.active||requests.mutation),activeId:requests.active?.id??null,
         ...(body.includeDeliveries===true&&typeof body.projectId==='string'?{deliveries:listProjectDeliveries({ops,tasks,projects},{projectId:body.projectId})}:{}),
-        messages:conversation.messages.map(r=>r.kind==='request'?(research?.refresh(r)??r):r),hasMore:conversation.hasMore,
+        messages:conversation.messages.map(r=>{
+          if(r.kind!=='request')return r;
+          const row=research?.refresh(r)??r;
+          return retryId&&row.id===retryId?{...row,computerRetryAvailable:true}:row;
+        }),hasMore:conversation.hasMore,
         approvals:approvals.filter((r,i)=>i<30||conversation.messages.some(m=>m.id===r.requestId)||recentDecisions.has(r.proposal?.id)||['pending','conflict'].includes(r.proposal?.status)||['pending','applying','running'].includes(r.status)).map(r=>
           r.operation==='document_generate'&&r.proposal?.status==='applied'?{...r,proposal:{...r.proposal,undoAvailable:undoable.has(r.proposal.id)}}:approvalPreview(r))};};
       if(!events)return readState();

@@ -383,6 +383,11 @@ test('web Computer Use gates native reads, stops a pending run and transmits one
     assert.ok(!calls().includes('listWindows'));
     const prior = {action:'answer', runId:pending.runId, questionId:pending.question.questionId, decision:'allow'};
     assert.equal((await host.api('/computer-use', prior, 400)).error, 'unknown_route');
+    const report = {action:'diagnostic', runId:pending.runId, questionId:pending.question.questionId,
+      surface:'workbench', event:'inline_shown'};
+    assert.equal((await host.api('/computer-use', report, 400)).error, 'unknown_route');
+    assert.deepEqual(await web('computer-use', report), {ok:true});
+    assert.deepEqual(await command('status'), pending);
     await command('stop');
     assert.equal((await done('stop')).status, 'cancelled');
     const stopped = await command('status');
@@ -393,6 +398,7 @@ test('web Computer Use gates native reads, stops a pending run and transmits one
     await ask('deny');
     const denied = await question('deny');
     assert.equal((await web('computer-use', prior, 400)).error, 'computer_expired');
+    assert.equal((await web('computer-use', report, 400)).error, 'computer_expired');
     assert.equal((await command('status')).question.questionId, denied.question.questionId);
     await answer(denied, 'deny');
     const refusal = await done('deny');
@@ -441,6 +447,10 @@ test('web Computer Use gates native reads, stops a pending run and transmits one
     assert.doesNotMatch(JSON.stringify(model.requests.at(-1).messages), /data:image\//);
     assert.ok(!JSON.stringify(model.requests.at(-1).messages).includes(tree),'old controls were hidden from the next model request');
     await host.stop();
+    const trace = readFileSync(join(host.home,'logs','computer-approvals.log'),'utf8');
+    assert.match(trace, /"surface":"workbench","event":"inline_shown"/);
+    assert.ok(!trace.includes(pending.question.questionId) && !trace.includes(pending.runId) && !trace.includes(tree));
+    assert.ok(!JSON.stringify(model.requests).includes('inline_shown'));
     const ref = JSON.parse(receipt.content).imageRef;
     assert.ok(ref);
     let savedReceipt = false;
@@ -539,4 +549,72 @@ test('ordinary app targets require separate approvals, refresh after input and d
     assert.equal((await done('disabled')).status, 'completed');
     const later = JSON.stringify(model.requests.at(-1).messages);
     for (const value of protectedValues) assert.ok(!later.includes(value), 'previous UI state or input reached a later turn');
+  });
+
+test('only an explicit web retry of a first approval timeout can start a new computer-only request',
+  {timeout:60000}, async t => {
+    const {host, project, model, command, ask, question, done, calls} = await computerRuntime(t);
+    await command('enable');
+    const id = 'first-read-timeout';
+    const original = await ask(id);
+    const pending = await question(id);
+    await command('stop');
+    const stopped = await done(id);
+    assert.equal(stopped.status, 'cancelled');
+    await host.stop();
+    // Reproduce a Build 43 timeout in the stopped fixture, without waiting
+    // for the production deadline or adding a clock override to the host.
+    const outcome = {status:'not_executed',reason:'timeout'};
+    const db = new DatabaseSync(join(host.home,'bridge.sqlite'));
+    try {
+      const changed = db.prepare("UPDATE records SET body=json_set(body,'$.computerOutcome',json(?)) WHERE id=?")
+        .run(JSON.stringify(outcome),id);
+      assert.equal(changed.changes,1);
+    } finally { db.close(); }
+    const {webUrl} = await host.start();
+    const first = await webSession(webUrl), peer = await webSession(webUrl);
+    const card = async (session, scope) => (await session('snapshot',scope)).messages.find(m => m.id === id);
+    const work = await card(first,{projectId:project.id});
+    assert.equal(work.computerRetryAvailable,true);
+    assert.equal((await card(peer,{})).computerRetryAvailable,true);
+    assert.equal((await host.api('/computer-retry',{id},400)).error,'unknown_route');
+    const refused = async (code, body={id}) => assert.equal((await first('computer-retry',body,400)).error,code);
+    await refused('computer_disabled');
+    await refused('computer_retry_unavailable',{id, text:'different'});
+    await refused('computer_retry_unavailable',{id, decision:'allow'});
+    const select = name => host.api('/model-provider-save',{id:'compatible',active:true,model:name,baseUrl:model.baseUrl,apiKey:'fixture'});
+    await select('changed');
+    await refused('computer_retry_model_changed');
+    await select('offline-vision');
+    await first('computer-use',{action:'enable'});
+    assert.equal(model.requests.length,1);
+    model.begin('new-approval');
+    const next = await first('computer-retry',{id});
+    assert.notEqual(next.id,id);
+    assert.equal((await peer('computer-retry',{id},400)).error,'bot_busy');
+    const again = await host.until(async () => {
+      const status = await peer('computer-use',{action:'status'});
+      return status.question && status;
+    });
+    assert.notEqual(again.runId,pending.runId);
+    assert.notEqual(again.question.questionId,pending.question.questionId);
+    assert.equal(again.question.kind,'read');
+    const stale = await peer('computer-use',{action:'answer',questionId:pending.question.questionId,runId:pending.runId,decision:'allow'},400);
+    assert.equal(stale.error,'computer_expired');
+    assert.equal((await first('computer-use',{action:'status'})).question.questionId,again.question.questionId);
+    assert.equal(model.requests.length,2);
+    assert.ok(!calls().includes('listWindows')&&!calls().includes('getState')&&!calls().includes('screenshot'));
+    await first('computer-use',{action:'stop'});
+    const retried = await done(next.id);
+    assert.equal(retried.input,original.text);
+    assert.equal(retried.sessionId,work.sessionId);
+    assert.equal(retried.projectId,project.id);
+    assert.equal(retried.projectScoped,true);
+    assert.equal(retried.computerOnly,true);
+    assert.deepEqual(retried.computerModelRef,work.computerModelRef);
+    const previous = await card(first,{projectId:project.id});
+    assert.equal(previous.computerRetryAvailable,undefined);
+    assert.deepEqual(previous.computerOutcome,outcome);
+    await refused('computer_retry_unavailable');
+    assert.equal(model.requests.length,2);
   });

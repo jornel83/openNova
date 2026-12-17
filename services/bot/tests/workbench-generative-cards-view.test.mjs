@@ -336,6 +336,36 @@ test('workbench keeps the practice failure and reply distinct, handles disabled,
   assert.doesNotMatch(view.container.textContent,/本轮已完成|仅重试总结/);
 });
 
+test('workbench offers retry only for a safe timeout and discloses the model call before submitting',async t=>{
+  const row={id:'timeout',kind:'request',projectId:'p',input:'查看示例窗口',status:'cancelled',computerOnly:true,
+    computerOutcome:{status:'not_executed',reason:'timeout'},computerRetryAvailable:true};
+  const replies=['computer_disabled','computer_retry_model_changed','computer_retry_unavailable','private detail'];
+  t.mock.method(api,'call',async()=>{throw Error(replies.shift());});
+  const show=(message,extra={})=>React.createElement(ProjectConversationStream,{project:{id:'p'},messages:[message],online:true,...extra});
+  const view=render(show(row));
+  const panel=()=>view.getByRole('region',{name:'电脑操作记录'});
+  const action=()=>view.queryByRole('button',{name:'重新发起请求'});
+  assert.match(panel().textContent,/确认超时.*重新调用原模型.*模型额度.*重新确认/);
+  for(const options of [{online:false},{busy:true},{project:{id:'other'}}]){
+    view.rerender(show(row,options));
+    assert.ok(action().disabled);
+  }
+  for(const patch of [{computerRetryAvailable:undefined},{computerOnly:false},{status:'completed'},
+    {computerReceipts:['read']},{computerOutcome:{status:'not_executed',reason:'denied'}},{computerOutcome:{status:'uncertain'}}]){
+    view.rerender(show({...row,...patch}));
+    assert.equal(action(),null);
+  }
+  view.rerender(show(row));
+  assert.equal(api.call.mock.calls.length,0);
+  for(const notice of [/开启电脑操作/,/选回原来的提供商和模型/,/最新记录/,/无法确认是否已发起/]){
+    await act(async()=>fireEvent.click(action()));
+    assert.match(view.getByRole('alert').textContent,notice);
+    assert.doesNotMatch(panel().textContent,/private detail/);
+  }
+  assert.equal(api.call.mock.calls.length,4);
+  for(const call of api.call.mock.calls)assert.deepEqual(call.arguments,['computer-retry',{id:row.id},false]);
+});
+
 test('workbench uses only the computer summary endpoint and renders durable results as inert text',async t=>{
   const project={id:'p'},state={projectId:project.id,focus:'work',revision:2};
   const failed={id:'failed',kind:'request',input:'填写并预览',projectId:project.id,binding:state,status:'failed',computerOnly:true,

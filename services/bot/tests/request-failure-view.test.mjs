@@ -87,6 +87,30 @@ test('companion distinguishes a missed practice window from a completed model re
   assert.deepEqual(calls,[['computer-use',{action:'practice'},false]]);
 });
 
+test('companion retries only the timeout offered by the host, once and on explicit click',async()=>{
+  const retry=Promise.withResolvers(),calls=[];
+  const api={call:(...args)=>{calls.push(args);return retry.promise;}};
+  const message={...request,projectId:'p',status:'cancelled',text:'',computerOnly:true,computerRetryAvailable:true,
+    computerOutcome:{status:'not_executed',reason:'timeout'}};
+  const show=extra=>React.createElement(ConversationMessage,{...props,api,message,project:{projectId:'p'},online:true,...extra});
+  const view=render(show());
+  const panel=view.getByRole('region',{name:'电脑操作记录'});
+  assert.match(panel.textContent,/确认超时.*重新调用原模型.*模型额度.*重新确认/);
+  const button=view.getByRole('button',{name:'重新发起请求'});
+  for(const options of [{busy:true},{online:false},{project:{projectId:'other'}}]){
+    view.rerender(show(options));
+    assert.ok(button.disabled);
+    fireEvent.click(button);
+  }
+  assert.deepEqual(calls,[]);
+  view.rerender(show());
+  await act(async()=>{fireEvent.click(button);fireEvent.click(button);});
+  assert.ok(button.disabled);
+  await act(async()=>retry.resolve({id:'new-request'}));
+  assert.ok(view.getByRole('button',{name:'已重新发起'}).disabled);
+  assert.deepEqual(calls,[['computer-retry',{id:message.id},false]]);
+});
+
 test('companion keeps completed actions, partial failures, uncertain clicks and cancellations separate from model errors',()=>{
   const show=(status,computerReceipts,extra={})=>React.createElement(ConversationMessage,{...props,api:{call:assert.fail},online:true,
     message:{...request,text:'',computerOnly:true,computerReceipts,computerOutcome:{status,reason:'secret text'},...extra}});

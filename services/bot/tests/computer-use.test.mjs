@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,statSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
@@ -64,7 +64,7 @@ function fixture(t,opts={}){
     },
   };
   const native={available:true,isPractice:()=>!opts.ordinary&&opts.practice!==false,async connect(){calls.push('connect');return client;}};
-  const service=createComputerUse({db,native,requests,project:()=>project,models,session:()=>'main',now:()=>time,
+  const service=createComputerUse({db,native,requests,project:()=>project,models,session:()=>'main',now:()=>time,logDirectory:opts.logDirectory,
     waitForPoll:opts.waitForPoll??(async()=>{})});
   t.after(()=>service.close());
   const exec={agent:{session:{id:'main'}},signal:owner.signal};
@@ -138,6 +138,108 @@ test('a stopped app, unclear process identity, ambiguous target and missing wind
     await f.control('disable');
     assert.equal(f.service.readFailure(scope),undefined);
     assert.deepEqual(f.mutations,[]);
+  }
+});
+
+function loggedFixture(t){
+  const logDirectory=mkdtempSync(join(tmpdir(),'nova-approval-'));
+  const f=fixture(t,{logDirectory});
+  t.after(()=>rmSync(logDirectory,{recursive:true,force:true}));
+  const file=join(logDirectory,'computer-approvals.log');
+  const events=()=>readFileSync(file,'utf8').trim().split('\n').map(line=>JSON.parse(line));
+  return {...f,file,events};
+}
+
+test('local approval events correlate the two views without recording grants, targets, or content',async t=>{
+  const f=loggedFixture(t);
+  await f.setup();
+  const reading=f.execute('read',{app:f.app.name});
+  const before=await f.question('read'),initial=await f.control('status');
+  const report=(event,fields)=>f.control('diagnostic',{runId:before.runId,questionId:before.questionId,
+    surface:'workbench',event,...fields});
+  for(const bad of [{surface:'host'},{event:'allow'},{event:['shown']},{decision:'allow'},{details:'private'}])
+    await assert.rejects(report('received',bad),/computer_invalid_request/);
+  for(const bad of [{questionId:'other'},{runId:'old'}])
+    await assert.rejects(report('shown',bad),/computer_expired/);
+  for(const event of ['received','received','shown','dismissed','reopened','closed','show_failed','inline_shown','hidden','visible'])
+    assert.deepEqual(await report(event),{ok:true});
+  await report('received',{surface:'chat'});
+  assert.deepEqual(await f.control('status'),initial);
+  assert.ok(!f.calls.includes('listWindows'));
+  await f.control('answer',before);
+  const {observation}=JSON.parse(await reading);
+  const writing=assert.rejects(f.execute('fill',{observation,text:'private-payload'}));
+  const after=await f.question('input');
+  await assert.rejects(report('shown'),/computer_expired/);
+  await f.control('answer',{...after,decision:'deny'});
+  await writing;
+  await f.service.close();
+  const entries=f.events(),first=entries.slice(0,-2),last=entries.slice(-2);
+  for(const row of entries){
+    assert.deepEqual(Object.keys(row).sort(),['at','event','kind','prompt','surface']);
+    assert.match(row.prompt,/^[0-9a-f]{16}$/);
+    assert.ok(Number.isFinite(Date.parse(row.at)));
+  }
+  assert.deepEqual(first.map(r=>r.surface+'/'+r.event),['host/created','workbench/received','workbench/shown',
+    'workbench/dismissed','workbench/reopened','workbench/closed','workbench/show_failed','workbench/inline_shown',
+    'workbench/hidden','workbench/visible','chat/received','host/allow']);
+  assert.ok(first.every(r=>r.prompt===first[0].prompt&&r.kind==='read'));
+  assert.ok(last.every(r=>r.prompt===last[0].prompt&&r.kind==='input'));
+  assert.notEqual(first[0].prompt,last[0].prompt);
+  assert.deepEqual(last.map(r=>r.event),['created','deny']);
+  for(const value of [f.app.name,f.app.authorization.executablePath,before.runId,before.questionId,after.questionId,
+    initial.instanceId,'private-payload',f.input.identifier])assert.ok(!JSON.stringify(entries).includes(value));
+  assert.deepEqual(f.mutations,[]);
+});
+
+for(const expired of ['heartbeat','timeout'])test('diagnostics cannot refresh or expire a '+expired+' deadline',async t=>{
+  const f=loggedFixture(t);
+  await f.setup();
+  const reading=assert.rejects(f.execute('windows',{app:f.app.name}));
+  const {runId,questionId}=await f.question('read');
+  const report=event=>f.control('diagnostic',{runId,questionId,surface:'chat',event});
+  for(let i=0;i<35;i++)await report(i%2?'hidden':'visible');
+  if(expired==='timeout')for(let i=0;i<17;i++){f.advance(5000);await f.control('status');}
+  f.advance(4000);await report('received');
+  f.advance(expired==='timeout'?1000:3000);
+  await assert.rejects(report('shown'),/computer_expired/);
+  assert.equal(f.owner.cancelled,undefined);
+  await f.control('status');
+  await reading;
+  await f.service.close();
+  assert.equal(f.owner.cancelled,true);
+  assert.ok(!f.calls.includes('listWindows'));
+  const entries=f.events();
+  assert.equal(entries.length,26);
+  assert.equal(entries.at(-1).event,expired==='timeout'?'timeout':'stopped');
+});
+
+test('shutdown cancels a pending turn before yielding to the diagnostic flush',async t=>{
+  const f=loggedFixture(t);
+  await f.setup();
+  const reading=assert.rejects(f.execute('windows',{app:f.app.name}));
+  await f.question('read');
+  const shutdown=f.service.close();
+  assert.equal(f.owner.cancelled,true);
+  await Promise.all([reading,shutdown]);
+  assert.ok(!f.calls.includes('listWindows'));
+  assert.deepEqual(f.events().map(r=>r.event),['created','stopped']);
+});
+
+test('approval log rotates privately and an unavailable log cannot change a decision',async t=>{
+  for(const mode of ['rotate','redirect']){
+    const f=loggedFixture(t);
+    const data='x'.repeat(128*1024);
+    const prior=mode==='rotate'?f.file+'.1':f.file+'.private';
+    writeFileSync(mode==='rotate'?f.file:prior,data,{mode:0o600});
+    if(mode==='redirect')symlinkSync(prior,f.file);
+    await f.setup();await f.read();
+    await f.service.close();
+    assert.equal(readFileSync(prior,'utf8'),data);
+    if(mode==='rotate'){
+      assert.equal(statSync(f.file).mode&0o777,0o600);
+      assert.deepEqual(f.events().map(r=>r.event),['created','allow']);
+    }
   }
 });
 
