@@ -7,6 +7,20 @@ import {isRecastTaskBusy} from '../recast-activity.mjs';
 const stageOf=run=>run.filmEditPlan?'compose':run.recastGeneration?(run.recastRetake?'retake':'generation'):undefined;
 const stopped=task=>['paused','cancelled'].includes(task.status);
 
+// A recap written by the model is disposable only for an unambiguous resume
+// in the user's own words. The saved edition supplies all production inputs.
+const plainResume=/^(?:那就?|好[的啊]?，?)?(?:请|麻烦)?(?:帮我)?(?:按原计划)?(?:恢复|继续)(?:一下)?(?:原(?:来)?的?|之前的|暂停的)?(?:视频)?(?:制作(?:任务)?|任务)(?:吧|啊)?[。！!]?$/;
+export function recastChatArgs(tasks,task,request,args,actionId){
+  if(request.projectChanged)throw Error('project_request_mismatch');
+  if(typeof args.text!=='string'||args.text.length>4000||Object.keys(args).some(k=>!['id','runId','text'].includes(k))||
+      typeof request.inputText!=='string'||!plainResume.test(request.inputText.trim()))return args;
+  // Replays carry the same fingerprint even after the original run has advanced.
+  const {id,runId}=args;
+  if(task.lastContinueAction===actionId)return task.lastContinueText===''?{id,runId}:args;
+  if(task.status!=='paused'||task.runId!==runId||!tasks.filmStatus(id).controls?.canResume)return args;
+  return {id,runId};
+}
+
 export function rememberRecastStop(task,run){
   if(!task.recastStoryboard||!stageOf(run)||task.recastStop?.runId===run.id)return;
   task.recastStop={runId:run.id,revision:task.filmRevision,

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
+import {taskTools} from '../tasks/manager.mjs';
 import {fixture,digest} from './fixtures/recast-retake.mjs';
 
 async function waitFor(f,accept){
@@ -21,6 +22,81 @@ function holdPoll(f){
   f.video.tick=async()=>{};
   return ()=>{f.video.tick=poll;};
 }
+function chat(f,inputText,id='resume-chat'){
+  const tools=taskTools(f.tasks,()=>({id,inputText,binding:f.expectedProject}));
+  return Object.fromEntries(tools.map(([name,,,invoke])=>[name,invoke]));
+}
+
+test('chat resumes an approved production even when the model adds a recap, without resubmitting the first shot',async t=>{
+  const f=await fixture(t),release=holdPoll(f);
+  const active=await waitFor(f,s=>s.taskStatus==='waiting_event');
+  await send(f,active,'pause');
+  const tools=chat(f,'那帮我恢复原制作任务吧');
+  const paused=tools.film_production_status({id:f.taskId});
+  assert.equal(paused.controls.canResume,true);
+  const args={id:paused.taskId,runId:paused.runId,text:'按原编号和原目录取回首镜，使用原首帧和原模型继续其余镜头，按原时间线自动合成。'};
+  const next=tools.background_agent_continue(args);
+  assert.notEqual(next.runId,paused.runId);
+  assert.equal(next.revision,paused.revision);
+  assert.deepEqual(next.scope,paused.scope);
+  assert.equal(tools.background_agent_continue(args).runId,next.runId);
+  assert.throws(()=>chat(f,'继续制作','later').background_agent_continue(args),/task_run_changed/);
+  const run=f.tasks.row('run',next.runId);
+  assert.equal(run.recastResume.remoteTaskId,paused.shots[0].remoteTaskId);
+  assert.equal(run.recastResume.recordId,paused.shots[0].recordId);
+  assert.equal(run.instruction,'从已确认的镜头回执继续制作。');
+  assert.equal(f.tasks.row('task',f.taskId).lastContinueText,'');
+  release();
+  const final=await f.settled();
+  assert.equal(final.outputStatus,'available');
+  assert.equal(final.shots[0].remoteTaskId,paused.shots[0].remoteTaskId);
+  assert.equal(f.submitted.length,2);
+  assert.equal(f.exports.length,1);
+});
+
+test('the documented two-field chat call resumes only the matching project and run',async t=>{
+  const f=await fixture(t),release=holdPoll(f);
+  const active=await waitFor(f,s=>s.taskStatus==='waiting_event');
+  await send(f,active,'pause');
+  const paused=await waitFor(f,s=>s.controls.canResume);
+  const args={id:f.taskId,runId:paused.runId};
+  const resume=chat(f,'沿用之前确认的方案接着做完这版视频').background_agent_continue;
+  const binding=f.tasks.projects.taskBinding;
+  f.tasks.projects.taskBinding=()=>({projectId:'other'});
+  assert.throws(()=>resume(args),/film_project_mismatch/);
+  f.tasks.projects.taskBinding=binding;
+  assert.throws(()=>resume({...args,runId:'stale'}),/task_run_changed/);
+  const next=resume(args);
+  assert.equal(next.taskId,f.taskId);
+  assert.equal(f.tasks.row('run',next.runId).recastResume.recordId,paused.shots[0].recordId);
+  release();
+  assert.equal((await f.settled()).outputStatus,'available');
+  assert.equal(f.submitted.length,2);
+});
+
+test('chat never treats a scope change, user edit, unrelated message or cancelled production as a plain resume',async t=>{
+  const f=await fixture(t),release=holdPoll(f);
+  const active=await waitFor(f,s=>s.taskStatus==='waiting_event');
+  await send(f,active,'pause');
+  const paused=await waitFor(f,s=>s.controls.canResume);
+  const args={id:f.taskId,runId:paused.runId},recap={...args,text:'继续制作'};
+  for(const input of ['不要恢复原制作任务','只查进度','恢复原制作任务，但先换模型','只取回第一镜','继续制作？']){
+    assert.throws(()=>chat(f,input).background_agent_continue(recap),/recast_control_unavailable/);
+  }
+  const resume=chat(f,'按原计划继续制作').background_agent_continue;
+  assert.throws(()=>resume({...args,filmRevision:paused.revision,filmScope:{generateShots:[],allowEdit:false}}),/recast_control_unavailable/);
+  assert.throws(()=>resume({...args,summaryOnly:true}),/recast_control_unavailable/);
+  assert.throws(()=>f.tasks.continue({...recap,actionId:'workbench'}),/recast_control_unavailable/);
+  assert.equal(f.tasks.filmStatus(f.taskId).runId,paused.runId);
+  assert.equal(f.tasks.filmStatus(f.taskId).revision,paused.revision);
+  await send(f,paused,'cancel');
+  const stopped=await waitFor(f,s=>s.controls.canRestart);
+  assert.throws(()=>resume({id:f.taskId,runId:stopped.runId}),/recast_control_unavailable/);
+  assert.throws(()=>resume({...recap,runId:stopped.runId}),/recast_control_unavailable/);
+  release();
+  assert.equal(f.tasks.filmStatus(f.taskId).taskStatus,'cancelled');
+  assert.equal(f.submitted.length,1);
+});
 
 test('pause a waiting shot and continue by its original ID, then submit the next shot once and automatically edit',async t=>{
   const f=await fixture(t),release=holdPoll(f);
@@ -102,6 +178,7 @@ test('an already dispatched CLI is allowed to return its ID after pause; no resu
     assert.equal(paused.controls.canResume,false);
     assert.equal(paused.controls.reason,'cleanup_pending');
     assert.equal(signal.aborted,false);
+    assert.throws(()=>chat(f,'继续制作').background_agent_continue({id:f.taskId,runId:paused.runId,text:'沿用原计划'}),/recast_control_unavailable/);
     await assert.rejects(send(f,paused,'resume'),/recast_control_unavailable/);
   }finally{release.resolve();}
   const paused=await waitFor(f,s=>s.controls.canResume);

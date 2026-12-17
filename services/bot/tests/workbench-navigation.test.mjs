@@ -99,6 +99,13 @@ test('custom recasts choose a portrait and edit purpose per shot across the kick
   assert.match(FIXED_RECAST_INSTRUCTIONS, /S02 用前状态原照、S06 用后状态原照/);
 });
 
+test('both film prompts distinguish resuming a paused recast from changing its scope', () => {
+  for (const prompt of [FIXED_RECAST_INSTRUCTIONS, FILM_SCENE_INSTRUCTIONS]) {
+    assert.match(prompt, /film_production_status[^\n]+controls\.canResume 为 true[^。]+background_agent_continue，仅传 id（取自 taskId）和最新 runId/);
+  }
+  assert.match(FILM_SCENE_INSTRUCTIONS, /没有 controls[^。]+background_agent_continue[^。]+filmRevision 和 filmScope/);
+});
+
 test('medical storyboards carry the edition used to authorize the film', () => {
   assert.match(FILM_SCENE_INSTRUCTIONS, /minimax-h3-veda/);
   assert.match(FILM_SCENE_INSTRUCTIONS, /compose_first_frame\.py/);

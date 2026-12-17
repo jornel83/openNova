@@ -18,6 +18,8 @@ export const UI_CARD_INSTRUCTIONS = [
   '真实性红线：严禁编造工作区中不存在的文件 path、未实测的视频秒数或虚构的生成结果；path 必须取自 project_context_reference 的资料列表或本轮真实工具产出（相对于项目 cwd 的子路径，不要写绝对路径）。',
 ].join('\n');
 
+const RECAST_RESUME_INSTRUCTIONS = '恢复制作前，先用 film_production_status 查询本项目所指版本的最新状态。用户明确要求按原计划恢复且 controls.canResume 为 true 时，调用 background_agent_continue，仅传 id（取自 taskId）和最新 runId，省略 text、filmScope、filmRevision 等其他字段。由宿主沿用原镜头回执。不得忽略用户的变更要求直接恢复，也不得将已取消的任务当作暂停任务恢复。';
+
 // The fixed workflow has a single host-rendered storyboard. Keep the general
 // film and generative-form protocols for other projects and historical tasks.
 export const FIXED_RECAST_INSTRUCTIONS = [
@@ -30,6 +32,7 @@ export const FIXED_RECAST_INSTRUCTIONS = [
   '新模板有标记动效的单人镜按动态镜处理，设 independent:true。即使人物静止也不要用 still:true，在 motion 中说明人物定帧、仅图形变化。后期图形不写入首帧。',
   '每镜仅用一张本版完成图，核对后按医美技能的工作台整片确认格式保存可执行时间线与 analysis/recast-storyboard.json。工作台读清单展示每镜预览及唯一的整片确认按钮。跳过路线表单、选版卡、历史选项和通用图片生成工具。遇到素材损坏、缺失或无法对齐时，说明具体需要更换的文件或镜头。',
   '旧对话中的选角、场景选择、候选图回执或确认文案只作为历史资料。首次提交制作由当前原生分镜按钮授权及派工。首次和重做均由主模型按模板时序、已确认首帧和本镜意见选择制作方式。只改可编辑图形时复用干净底片，在本地跟踪人脸并叠加标记。人物动态由 '+sparkVeda.label+' 生成，需图形时再本地叠加。无需用户选路线。仅整片确认后自动合成。用户查询进度只读 film_production_status。',
+  RECAST_RESUME_INSTRUCTIONS,
 ].join('\n');
 
 export const FILM_SCENE_INSTRUCTIONS = [
@@ -48,7 +51,8 @@ export const FILM_SCENE_INSTRUCTIONS = [
   '保存本版可执行时间线，其中 firstFrames 按每个生成镜号登记 {path,sha256}，path 与本次展示的 composedPath 一致，sha256 取该 PNG 的实际摘要；再读取时间线文件的 SHA-256。新建换角色项目通过固定清单确认。接续既有对话确认卡时，InteractiveFormCard 的 filmEdition 填 {version,generateShots,timelineSha256}，镜号列全本版动态镜头，摘要为本版 film_edit_v1 文件的实际 64 位 SHA-256。fields 可为空。工作台显示“确认分镜，生成镜头并自动合成成片”。缺失关键素材或用户仅要求试样时展示相应范围的普通卡；图像或布局变更使用原有改图复核流程。',
   '3. 进度、恢复或制作请求先用 film_production_status 查询本项目的制作版本，按本轮指代选择同一份交付物。查进度只读短回执，分别报告动态素材、画面认可、整片导出和剩余工作。有两版确实无法区分时只问版本。普通进度查询无需抽帧、读取完整任务日志或启动模型验收。',
   '首次获准制作完整小样时，用 project_record 据用户原话登记决定，background_agent_start 携带 filmProduction。version 标识同一交付版本，复用原值；shots 按已确认时间线列出每镜 id、label、kind，生成镜另填 model、项目相对 outputDir 及 firstFrame={path,sha256}，绑定本镜已经展示的本地 PNG 路径与文件实际 SHA-256。本地复用或合成镜使用 local。保存 target 的 duration、width、height、fps 以及项目相对 timelinePath、exportPath。任务 goal 写最终交付要求，使用整片确认卡时 scope.generateShots 等于卡上全部动态镜号，scope.allowEdit=true，沿用卡片版本与时间线。仅获准单镜或分镜复核时按实际范围填写。完整样片任务绑定 aesthetic-video-workflow、video-production。独立、参数已定稿的单镜任务使用 video-production。返回真实任务编号。另做独立新版时建立新的版本和输出路径。',
-  '已有这一版主任务时，用户明确继续或调整范围，用 background_agent_continue 带原任务 id、最新 runId、filmRevision 和 filmScope；引用已下载镜头，保持同一远端任务的后台跟踪。跟踪中只问进度直接回答。只补某镜时保留整片目标并收窄本轮操作；明确允许合成再开放 allowEdit。已有文件但汇报失败时直接说明文件和待验项。用户明确认可镜头或整片时，通过 film_production_review 记录所指文件哈希及本轮原话。',
+  RECAST_RESUME_INSTRUCTIONS,
+  '本版主任务的详情没有 controls 时，用户明确继续或调整范围，用 background_agent_continue 带原任务 id、最新 runId、filmRevision 和 filmScope。引用已下载镜头，保持同一远端任务的后台跟踪。跟踪中只问进度直接回答。只补某镜时保留整片目标并收窄本轮操作。明确允许合成再开放 allowEdit。已有文件但汇报失败时直接说明文件和待验项。用户明确认可镜头或整片时，通过 film_production_review 记录所指文件哈希及本轮原话。',
   '支持换模的历史任务首次提交前，用户指定了待生成镜头的新模型时，用 film_production_set_planned_model 一次保存指定镜号，回查模型。依据已给出的生成授权，以返回的 revision 及当前 runId 用 background_agent_continue 接续同一主任务；只要求修改模型时完成保存即可。',
   '用户只说“不满意”“动作太大”或“先给修改方案”时，对照当前样片给出具体改法，停在方案。通用的“要求返工”用于工作汇报，单独点击不授权再次生成。明确要求重新生成所指镜头后，查 film_production_status 的最新镜号、runId、revision 和远端状态。原尝试已结束时，用 background_agent_continue 的 text 传入该镜具体修改要求，filmScope.generateShots 只列获准镜号，filmScope.retries 为每镜写 shotId 和项目内尚不存在的 outputDir；已启用模型选择的历史版本换模时，先按版本和 shotId 查询 film_production_status 的 modelSwitchOptions，向用户展示对应 confirmation 原句或引导在工作台该镜点击换模。只有本轮用户发送该原句，才按选项的模型和 outputDir 继续，仅该镜且 allowEdit=false。正在生成或接单状态未知的尝试继续跟踪原回执。保留旧片与其他镜头的认可记录，新片按自己的文件哈希审阅。',
   '展示整片确认卡前，把该版可执行的 film_edit_v1 JSON 保存到主任务的 timelinePath。version 与主任务一致，segments 逐一对应已确认的 shots，镜数和布局随本版方案确定。各段 shot、inFrame、outFrame 按 target.fps 从第 0 帧连续排列，左闭右开。source.path 填已核实的项目根目录相对素材路径，生成镜用 source.shotId 绑定本镜回执，startFrame 是输入素材在目标帧率下的取用起点。source.sha256 选填，填写时须为实测文件摘要。用户要求沿用参考片全段声音时，audio 写 {path,sha256}，填实际音轨来源的项目相对路径与文件摘要，并在整片确认卡写明声音来源。上下分屏、音轨和旧计划的补充文件格式见 aesthetic-video-workflow/references/opennova.md。缺来源、布局或复核证据时指出镜号及缺项，呈请确认。',

@@ -29,7 +29,7 @@ import {hasRemoteMediaJob} from '../images/providers.mjs';
 import {recoveryPlan} from './research-recovery.mjs';
 import {bindFilmEditionConfirmation,readyForAutomaticEdit} from './film-compose.mjs';
 import {attachRetakes} from './recast-retake.mjs';
-import {controlRecastProduction,continueRecastProduction,recastControlState,rememberRecastStop} from './recast-control.mjs';
+import {controlRecastProduction,continueRecastProduction,recastChatArgs,recastControlState,rememberRecastStop} from './recast-control.mjs';
 import {filmWorkerBoot,bootCleanupReceipt} from './film-boot.mjs';
 import {isFilmEditionConfirmation} from '../film-edition-confirmation.mjs';
 import {effectiveFilmScope,initFilmProduction,normalizeFilmPlan,filmByVersion,filmMastersForSource,filmPlanFingerprint,filmPlanParameter,filmScopeParameter,
@@ -522,7 +522,7 @@ export class TaskManager {
     if(task.lastContinueAction===actionId){if(task.lastContinueText!==text||task.lastSummaryReport!==recoveryKey)throw Error('task_id_conflict');return this.detail(id);}
     if(task.runId!==runId)throw Error('task_run_changed');
     if(task.recastStoryboard&&['paused','cancelled'].includes(task.status)&&this.filmStatus(id).controls){
-      if(summaryOnly||filmScope||text.trim())throw Error('recast_control_unavailable');
+      if(summaryOnly||filmScope||text.trim()||(foreground&&task.status==='cancelled'))throw Error('recast_control_unavailable');
       task.lastContinueAction=actionId;task.lastContinueText=text;delete task.lastSummaryReport;
       continueRecastProduction(this,task,actionId);
       return this.detail(id);
@@ -983,10 +983,12 @@ export function taskTools(tasks,getRequest){
     },a=>{const r=request(),input={...a,kind:'agent'},root=tasks.projects?.taskBinding(r.id)?.cwd??tasks.workspace;const detail=tasks.create({...input,id:hash(r.id+'\0'+JSON.stringify(tasks.spec(input,root)))},{requestId:r.id,source:'assistant',inputVersions:r.objectReads,fileReferences:r.fileReferences,filmConfirmation:r.inputText});return detail.filmProduction??detail;}],
     ['background_agent_message','向指定后台 Agent 任务补充要求。只表示消息已保存，不能声称正在执行的操作已经按新要求修改。',{id:{type:'string',required:true},text:{type:'string',required:true}},a=>tasks.message({...a,messageId:hash(request().id+'\0'+a.id+'\0'+a.text)})],
     ['background_agent_pause','暂停后台 Agent，停止模型和工具，保留工作区和会话供继续。先查询当前 runId。',{id:{type:'string',required:true},runId:{type:'string',required:true}},a=>{request();return tasks.pause(a);}],
-    ['background_agent_continue','用户要求继续、回答任务问题或接着修改时，沿用同一任务会话和工作目录创建新 Run。明确要求仅补汇总时设summaryOnly=true并填写当前reportId，此时所有工具禁用，不重新执行命令。',{id:{type:'string',required:true},runId:{type:'string',required:true},text:{type:'string'},summaryOnly:{type:'boolean'},reportId:{type:'string'},filmScope:filmScopeParameter,filmRevision:{type:'integer',description:'修改制作授权时必传，取自最新 film_production_status.revision。'}},a=>{
+    ['background_agent_continue','用户要求继续、回答任务问题或接着修改时，沿用同一任务会话和工作目录创建新 Run。按原计划恢复暂停的制作时，先查 film_production_status，确认 controls.canResume 为 true 后仅传 id（taskId）和最新 runId。明确要求仅补汇总时设summaryOnly=true并填写当前reportId，此时所有工具禁用，不重新执行命令。',{id:{type:'string',required:true},runId:{type:'string',required:true},text:{type:'string',description:'补充要求或修改内容。按原计划恢复制作时省略，勿复述原计划。'},summaryOnly:{type:'boolean'},reportId:{type:'string'},filmScope:filmScopeParameter,filmRevision:{type:'integer',description:'修改制作授权时必传，取自最新 film_production_status.revision。'}},a=>{
       const r=request(),task=tasks.row('task',a.id),project=task.filmProduction?tasks.projects?.taskBinding(r.id)?.projectId:undefined;
       if(task.filmProduction&&!project)throw Error('film_project_required');
-      const detail=tasks.continue({...a,expectedProjectId:project,sourceRequestId:r.id,actionId:hash(r.id+'\0continue\0'+JSON.stringify(a))},{foreground:r});
+      const actionId=hash(r.id+'\0continue\0'+JSON.stringify(a));
+      const args=task.recastStoryboard&&task.projectId===project?recastChatArgs(tasks,task,r,a,actionId):a;
+      const detail=tasks.continue({...args,expectedProjectId:project,sourceRequestId:r.id,actionId},{foreground:r});
       return detail.filmProduction??detail;
     }],
     ['film_production_status','只读查询当前项目的制作版本、逐镜回执、审阅及导出状态。省略参数列出版次；按 version 或 id 查询一版，附 shotId 查看该镜换模选项。',{id:{type:'string'},version:{type:'string'},shotId:{type:'string'}},(a={})=>tasks.filmSummary({...a,projectId:tasks.projects?.taskBinding(request().id)?.projectId})],
