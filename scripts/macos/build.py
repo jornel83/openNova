@@ -6,6 +6,8 @@ include uncommitted source changes. Runtime tools are staged independently of
 the developer's Homebrew installation; target machines do not run installers.
 """
 import argparse
+from contextlib import contextmanager
+import fcntl
 import fnmatch
 import hashlib
 import json
@@ -23,7 +25,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 CUA_NATIVE = Path('engine/harness/packages/computer-use/cua-macos/native')
-CUA_OUTPUT = ROOT / 'output/macos/computer-use'
+CUA_OUTPUT = ROOT / 'output/macos/computer-use/bundles.noindex'
 CUA_PLATFORM = 'darwin-arm64'
 PRACTICE = 'OpenNova Practice.app'
 PRACTICE_ID = 'local.opennova.computer-practice'
@@ -31,6 +33,23 @@ INTERNAL = 'internal'
 CANDIDATE = 'workbench-candidate'
 TRIAL = 'workbench-trial'
 WORKBENCH_BUILD = '45'
+STAGE = Path('stage.noindex/OpenNova.payload')
+
+
+@contextmanager
+def exclusive(directory):
+    """Lock the directory itself. No stale lock file after a killed build."""
+    if directory.resolve() != directory:
+        raise ValueError(f'目录不能经过符号链接 {directory}')
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f'已有打包或安装任务正在使用 {directory}') from None
+        yield
+    finally:
+        os.close(fd)
 
 
 def configure_output(channel=INTERNAL):
@@ -38,7 +57,8 @@ def configure_output(channel=INTERNAL):
     OUT = ROOT / 'output/macos'
     if channel != INTERNAL:
         OUT = OUT / channel
-    APP = OUT / 'stage/OpenNova.app'
+    # A signed bundle doesn't need the .app extension until installation.
+    APP = OUT / STAGE
     RESOURCES = APP / 'Contents/Resources'
     CODE = RESOURCES / 'app'
     RUNTIME = RESOURCES / 'runtime'
@@ -571,15 +591,16 @@ def disk_image():
     version = json.loads((CODE / 'package.json').read_text())['version']
     release = OUT / 'release'
     release.mkdir(parents=True, exist_ok=True)
-    stage = APP.parent
-    applications = stage / 'Applications'
-    if not applications.exists():
-        applications.symlink_to('/Applications')
     readme = ROOT / 'packaging/macos/安装说明.txt'
-    copy(readme, stage / readme.name)
     target = release / f'OpenNova-{version}-internal-mac-arm64.dmg'
-    run(['/usr/bin/hdiutil', 'create', '-volname', 'OpenNova 内部测试版', '-srcfolder', stage,
-         '-ov', '-format', 'UDZO', target])
+    # The legacy internal DMG alone needs a Finder-launchable app in its image.
+    with tempfile.TemporaryDirectory(suffix='.noindex') as temporary:
+        stage = Path(temporary)
+        run(['/bin/cp', '-cR', APP, stage / 'OpenNova.app'])
+        (stage / 'Applications').symlink_to('/Applications')
+        copy(readme, stage / readme.name)
+        run(['/usr/bin/hdiutil', 'create', '-volname', 'OpenNova 内部测试版', '-srcfolder', stage,
+             '-ov', '-format', 'UDZO', target])
     run(['/usr/bin/hdiutil', 'verify', target])
     (release / 'SHA256SUMS.txt').write_text(sha(target) + '  ' + target.name + '\n')
     copy(readme, release / readme.name)
@@ -601,16 +622,23 @@ def main():
     if args.channel != INTERNAL and args.phase == 'dmg':
         parser.error('Local workbench editions are delivered as separate .app bundles.')
     configure_output(args.channel)
-    if args.phase == 'computer-use':
-        build_computer_use()
-        return
     OUT.mkdir(parents=True, exist_ok=True)
     phases = {'runtime': runtime, 'assemble': lambda: assemble(args.channel), 'finalize': lambda: finalize(args.channel)}
     if args.channel == INTERNAL:
         phases['dmg'] = disk_image
-    for name, callback in phases.items():
-        if args.phase in (name, 'all'):
-            callback()
+    with exclusive(ROOT / 'output/macos'):
+        if APP.resolve() != APP or CUA_OUTPUT.resolve() != CUA_OUTPUT:
+            parser.error('打包目录不能经过符号链接')
+        if args.phase == 'computer-use':
+            build_computer_use()
+            return
+        legacy = OUT / 'stage/OpenNova.app'
+        if legacy.exists() or legacy.is_symlink():
+            parser.error(f'请核对旧构建并将其移到 .noindex 目录内改为 .payload 后再打包。{legacy}')
+        for name, callback in phases.items():
+            if args.phase in (name, 'all'):
+                callback()
+        print(f'构建目录 {APP}')
 
 
 if __name__ == '__main__':

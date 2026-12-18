@@ -16,7 +16,7 @@ const methods=new Set(['getCapabilities','getApp','listWindows','getState','scre
 export function nativeLayout(harnessRoot,packaged=process.env.OPENNOVA_PACKAGED==='1'){
   const root=resolve(harnessRoot,'../..');
   const pkg=join(harnessRoot,'packages/computer-use');
-  const dev=join(root,'output/macos/computer-use');
+  const dev=join(root,'output/macos/computer-use/bundles.noindex');
   const directory=join(packaged?join(pkg,'cua-macos/native/bin'):dev,'darwin-'+process.arch);
   const practice=join(packaged?resolve(root,'../../Helpers'):dev,APP);
   return {pkg,directory,practice,executable:join(practice,'Contents/MacOS/OpenNovaPractice')};

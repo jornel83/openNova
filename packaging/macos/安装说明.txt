@@ -1,6 +1,7 @@
 OpenNova 0.1.0 · macOS 内部测试版
 
 适用设备：Apple Silicon（M 系列），macOS 15 或更高版本。
+此 DMG 仅用于旧版内部控制面板。已安装 OpenNova 工作台正式版或试用版的 Mac 请勿用它升级、覆盖或另存副本。
 本包未提供 Intel 版本。基础运行环境已内置，无需安装 Homebrew、Node、Python、uv 或 Xcode。
 需要联网、可用的模型账号。浏览器协作需要 Google Chrome。
 

@@ -1,8 +1,30 @@
-# macOS 候选版日常试用与发布检查
+# macOS 工作台本机升级、日常试用与发布检查
+
+## 本机安装与升级
+
+从工程根目录运行 `python3.11 -I -B scripts/macos/install.py --audit` 可以只读检查两个安装入口。无需先构建，也无需指定通道。日常只从下表的固定路径打开应用。
+
+| 本机版本 | 打包和安装参数 | 固定安装路径 | 构建产物 |
+| --- | --- | --- | --- |
+| 正式版 | `--candidate` | `/Applications/OpenNova.app` | `output/macos/workbench-candidate/stage.noindex/OpenNova.payload` |
+| 试用版 | `--trial` | `~/Applications/OpenNova 试用版.app` | `output/macos/workbench-trial/stage.noindex/OpenNova.payload` |
+
+1. 选择一个通道，按下方[本机验证命令](#本机验证命令)完成打包和离线验证。`build.py` 只生成产物。无通道参数时构建旧内部版，DMG 仅供归档，不用于本机升级。
+2. 确认目标版本的任务已完成或暂停，按 ⌘Q 完全退出。只关窗口可能保留后台服务。另一版可以继续运行。涉及数据迁移时，先按[停机备份规程](../research/opennova-team-recovery.md)备份该通道数据，并单独备份工作区、配置和外部项目。
+3. 预演正式版升级用 `python3.11 -I -B scripts/macos/install.py --candidate --dry-run`，试用版用 `python3.11 -I -B scripts/macos/install.py --trial --dry-run`。核对通道、构建号和目标路径。如存在同名冲突，先核对应用标识，避免按名称删除。
+4. 检查通过后，仅对所选通道执行安装。正式版用 `python3.11 -I -B scripts/macos/install.py --candidate`，试用版用 `python3.11 -I -B scripts/macos/install.py --trial`。再运行一次 `--audit` 核对两个入口。
+
+安装器会核对两个固定位置、macOS 应用注册记录和 Spotlight 搜索结果。发现额外副本时会列出路径并停止，避免误删用户保留的文件。重复安装完全相同的签名版本会跳过替换。构建号相同但签名内容变化时，仍按升级处理。安装器会拒绝降级。
+
+升级使用同一磁盘卷内的原子交换，旧程序保存在 `~/Library/Application Support/OpenNova Upgrades.noindex/<通道>/<独立目录>/OpenNova.payload`。构建产物和备份都保留 `.payload` 后缀。不要改名为 `.app`，也不要手动复制、运行旧打包目录中的应用，以免出现额外图标。
+
+替换后验证失败时，安装器会尝试恢复旧程序。如果应用已重新启动，或目标、备份被其他程序改动，安装器会停止回退并提示需要核对的路径。此时请先保留备份，完全退出该通道，运行 `--audit` 核对版本和路径。安装器不会迁移或备份用户数据。
+
+若首次打包提示旧 `stage` 目录仍有应用，先核实提示中的路径、通道、构建号和运行状态。只将确认停用的旧构建移到单独的 `.noindex` 归档目录，改名为 `OpenNova.payload` 后重试。不要覆盖当前构建产物或移动已安装版本。
 
 ## Build 45 本机主应用
 
-本机主应用 `/Applications/OpenNova.app` 沿用 Build 31 的 `workbench-candidate` 通道。使用 `--candidate` 构建，保留原应用标识、端口和数据目录。更新前退出主应用，备份应用及下表中的候选版数据，并检查是否有未完成的任务。独立试用版可以继续保留。两个通道的对话、任务和账号配置各自保存，升级不会将试用版记录导入主应用。
+本机正式版沿用 Build 31 的 `workbench-candidate` 通道，保留原应用标识、端口和数据目录。两个通道的对话、任务和账号配置各自保存，升级不会将试用版记录导入主应用。
 
 主应用包含 Build 44 的电脑操作确认与超时重试功能，并保留原工作台对暂停制作任务的恢复检查。需要按原计划继续时，可在原项目明确说「恢复原制作任务」。确认可恢复后，系统沿用已确认的制作方案和原任务回执。已取消的任务不会通过该指令恢复。继续制作可能使用模型额度。
 
@@ -14,8 +36,8 @@
 
 | 本机通道 | 应用标识 | ~/Library/Application Support 下的目录 | Bot / Web 端口 |
 | --- | --- | --- | --- |
-| 旧内部版 | `local.opennova.internal` | `OpenNova` | 19560 / 19561 |
-| 候选版 | `local.opennova.workbench-candidate` | `OpenNova Workbench Candidate` | 19760 / 19761 |
+| 旧内部版（归档） | `local.opennova.internal` | `OpenNova` | 19560 / 19561 |
+| 本机正式版 | `local.opennova.workbench-candidate` | `OpenNova Workbench Candidate` | 19760 / 19761 |
 | 独立试用版 | `local.opennova.workbench-trial` | `OpenNova Workbench Trial` | 19860 / 19861 |
 
 同一通道的副本共享数据，移动或改名无法隔离。两版可能共用系统钥匙串中的加密服务和同一个 DSH Computer Use 辅助程序的系统授权。不要通过重置钥匙串或撤销系统权限来切换版本。手动选取的外部项目、网页和第三方应用仍会产生真实改动。先用副本试用，避免两个版本同时编辑同一项目。
@@ -80,15 +102,15 @@
 
 **遇到越权、重复执行、意外调用模型、历史丢失或状态不明，立即暂停试用。** 结果不明的输入或点击先人工检查目标，避免重发。记录构建号、时间、操作、预期与实际结果，不附账号、密钥、未脱敏日志或真实截图。观察期由实际覆盖情况决定，未做的项目保留待验。
 
-## 切回原版
+## 从试用版切回本机正式版
 
 1. 确认试用任务已结束或暂停。用 ⌘Q 退出，关掉窗口仍可能保留服务。
-2. 从原位置打开之前的应用，例如 `/Applications/OpenNova.app`。核实它的通道和项目。保留试用目录，试用期间产生的记录不会自动合并到原版。
+2. 打开 `/Applications/OpenNova.app`，核实通道和项目。切换版本无需恢复程序备份。保留试用目录，试用期间产生的记录不会自动合并到正式版。
 3. 如需迁移真实历史，先清点待恢复请求、排队任务、自动化和待核对电脑操作。停写后核对应用锁、两个端口和相关进程。按[停机备份规程](../research/opennova-team-recovery.md)显式传入原通道 Bot 目录和端口，独立备份同级 Workspace、配置和外部项目，保护账号材料。验证备份、恢复路径和原版可读性后再切换。勿直接用旧程序打开已升级的数据。
 
 ## 本机验证命令
 
-使用已构建的干净独立工作区，按 [macOS 打包说明](../../packaging/macos/README.md)准备依赖。以下命令适用于 Apple Silicon、macOS 15 或更高版本。旧版参数须指向可信且 Harness 修订不同的包。
+使用已构建的干净独立工作区，按 [macOS 打包说明](../../packaging/macos/README.md)准备依赖。以下命令适用于 Apple Silicon、macOS 15 或更高版本。以试用版为例，正式版请同时改用 `--candidate` 和上表对应的构建产物路径。以下检查不安装应用，也不需要付费模型。
 
 ```sh
 node scripts/project.mjs doctor
@@ -96,21 +118,26 @@ node scripts/source-audit.mjs
 node scripts/test.mjs
 node scripts/project.mjs test:bot
 node --test packaging/macos/tests/*.test.mjs
-python3.11 -B -m unittest discover -s scripts/macos/tests
-python3.11 -B scripts/macos/build.py --trial
-app="output/macos/workbench-trial/stage/OpenNova.app"
-python3.11 -B scripts/macos/check_release.py "$app"
-python3.11 -B scripts/macos/smoke.py "$app"
-node scripts/verify-harness-migration.mjs \
-  "/Applications/OpenNova.app/Contents/Resources/app" "$app/Contents/Resources/app"
+python3.11 -I -B -m unittest discover -s scripts/macos/tests
+python3.11 -I -B scripts/macos/build.py --trial
+payload="output/macos/workbench-trial/stage.noindex/OpenNova.payload"
+python3.11 -I -B scripts/macos/check_release.py "$payload"
+python3.11 -I -B scripts/macos/smoke.py "$payload"
 ```
 
-预检依赖本工作区保留的对应签名产物。整包冒烟使用临时目录和模拟账号。迁移脚本在临时目录创建非空历史并分别恢复 Bot 和 Workspace。三者均不能证明用户的实际历史已经迁移。
+预检依赖本工作区保留的对应签名产物。整包冒烟使用临时目录和模拟账号。仅在升级 Harness 时追加以下迁移验证，将第一个参数替换为可信且 Harness 修订不同的旧版工程目录。
+
+```sh
+node scripts/verify-harness-migration.mjs \
+  /absolute/path/to/previous/openNova "$payload/Contents/Resources/app"
+```
+
+迁移脚本在临时目录创建非空历史并分别恢复 Bot 和 Workspace。这些检查均不能证明用户的实际历史已经迁移。
 
 ## 正式发布前
 
 - [ ] 记录试用反馈，复测修复，确认无未解决的越权、丢数据、重复执行或启动阻塞问题。
 - [ ] 复核原工程试用期间的变动，选定正式应用标识、版本号、数据迁移及回退策略。在干净提交上重建并保存构建清单。
-- [ ] 建立包含双窗、Computer Use 与正确运行时的正式分发流程。当前默认 DMG 仍是旧内部版。两个工作台通道只生成本机应用，`check_release.py "$app" --release` 应拒绝本地包。
+- [ ] 建立包含双窗、Computer Use 与正确运行时的正式分发流程。当前默认 DMG 仍是旧内部版。两个工作台通道只供本机使用，`python3.11 -I -B scripts/macos/check_release.py "$payload" --release` 应拒绝本地包。
 - [ ] 完成应用和嵌套组件的正式签名、辅助程序摘要及授权复核、公证和票据验证。为正式通道增加可独立验证的发布检查，不能通过修改清单或跳过拦截放行。
 - [ ] 在干净机器及实际升级副本上验证首次启动、登录、权限引导、升级和回退。记录构建、摘要、已知限制与回滚入口，再决定是否分发。

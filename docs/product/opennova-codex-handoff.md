@@ -6,6 +6,8 @@
 >
 > 适用对象：接手 OpenNova 继续迭代开发的 Codex / 研发工程师
 
+> **2026-12-18 打包说明更新**　以下验收和待办保留交接时的记录。旧候选包路径、从构建目录启动和用内部 DMG 升级的做法均已停用。当前请按[本机工作台升级流程](macos-workbench-trial.md#本机安装与升级)操作。
+
 ---
 
 ## 1. 交接速览（先读这里）
@@ -17,7 +19,7 @@ OpenNova 是一款面向持续协同与专业内容生产的 macOS 双窗口 AI 
 1. **工作台（Workbench）与原型同步**：完成「工作台 / 员工 / 任务」三栏内嵌圆角画布、浅色/深空双主题切换、`film`（医美影像）/ `social`（自媒体）/ `general`（通用）三场景入口与本地目录原生选择（`NSOpenPanel`）。
 2. **伴随对话窗（Companion Chat）重构**：统一升级为 Luminous Optical Studio 浅色/深空双主题（与工作台实时跨窗同步），配备自动折叠光学声波环、顶部项目切换胶囊、一体式圆角输入坞与弹窗式音频设备面板。
 3. **移除前端假状态机，打通真 LLM + `@json-render` 动态卡片管线**：彻底删除原先基于 `localStorage` 硬编码的 `RecastWorkflowCard` 与 `ProductionWorkflowCard`；保留新建项目初始表单，提交后流式上传真实素材至 `<project.workspace>/inputs/` 并触发首轮 `gpt-6.1-sol` 推理，在对话流内动态生成 `MediaGallery`、`InteractiveFormCard`、`VideoReviewCard` 卡片。
-4. **验证与候选包就绪**：后端、前端与 macOS 打包共 **16 个测试套件 / 119 项断言全部通过**；最新候选安装包已构建并通过本地签名校验，位于 `output/macos/workbench-candidate/stage/OpenNova.app`。
+4. **验证与候选包就绪**　后端、前端与 macOS 打包共 **16 个测试套件 / 119 项断言全部通过**。当时构建的候选包已通过本地签名校验。
 
 > **基线已保存。** 原有 28 个已修改文件以及 14 个新增文件（含本文）已分四次提交，从 `f7b283e913` 到 `9024ec0e82`，排除了 `.DS_Store` 和构建产物。后续从当前分支 HEAD 继续，先检查工作树，保留本地改动。
 
@@ -126,7 +128,7 @@ OpenNova 是一款面向持续协同与专业内容生产的 macOS 双窗口 AI 
 | 确认与派工 | 点击确认后，`project_record` 保存了一个 4 秒 Seedance 2.0 Fast 小样的决定。后台任务绑定了 `aesthetic-video-workflow` 和 `video-production`。 |
 | 云端生成与审片 | 候选版缺少方舟凭据。员工完成本地预检，将缺项写入项目的 `analysis/round-01-blockers.md`。云端提交次数为零，尚待生成样片及验收 `VideoReviewCard`。 |
 
-最终候选包位于 `output/macos/workbench-candidate/stage/OpenNova.app`。修复版通过严格签名校验和 7 项 macOS 冒烟。Node 24 下全量离线产品测试通过 1,402 项 Node 和 518 项 Python 用例，含图片 SDK 契约，零跳过。上游 Bot 回归通过 521 项。
+当时使用旧 `stage` 目录中的候选包验收。修复版通过严格签名校验和 7 项 macOS 冒烟。Node 24 下全量离线产品测试通过 1,402 项 Node 和 518 项 Python 用例，含图片 SDK 契约，零跳过。上游 Bot 回归通过 521 项。
 
 #### 后续 P0 验收
 
@@ -145,7 +147,7 @@ OpenNova 是一款面向持续协同与专业内容生产的 macOS 双窗口 AI 
 ### P2：长会话体验、多屏适配与正式版打包合入
 1. **长对话与富媒体性能**：验证包含数十张高分图与多段视频预览卡片的长项目对话滚动流畅度及 `useWorkspaceMediaUrl` Blob URL 释放策略。
 2. **多屏与重连恢复**：验证外接显示器插拔、休眠唤醒及 Bot 重启后双窗口位置记忆与 SSE 自动重连。
-3. **合入正式版与 DMG 交付**：候选版验收稳定后，运行正式版构建（`scripts/macos/build.py` 无 `--candidate`）并通过 `scripts/macos/smoke.py` 与 `--phase dmg` 冒烟验收。
+3. **原 DMG 交付计划已停用**　无通道参数的构建仅供归档旧内部版。本机正式版沿用 `--candidate`，对外分发须另做签名和公证验收。
 
 ---
 
@@ -196,21 +198,21 @@ pnpm test
 pnpm run test:bot
 ```
 
-### 6.4 macOS 候选版打包与启动
-候选版（`local.opennova.workbench-candidate`）使用独立端口 `19760 / 19761` 与独立数据目录 `~/Library/Application Support/OpenNova Workbench Candidate/`，可与正式版（端口 `19560 / 19561`，数据目录 `~/Library/Application Support/OpenNova/`）并存：
+### 6.4 macOS 本机打包与安装
+
+本机正式版使用 `local.opennova.workbench-candidate`、端口 `19760 / 19761` 和原数据目录 `~/Library/Application Support/OpenNova Workbench Candidate/`。试用版使用 `local.opennova.workbench-trial`、端口 `19860 / 19861` 和 `~/Library/Application Support/OpenNova Workbench Trial/`。旧内部版的 `19560 / 19561` 已不用于这两个入口。
+
+先按[打包说明](../../packaging/macos/README.md#native-workbench-candidate)准备依赖。下面以正式版为例，仅构建和离线验证。
 
 ```sh
-# 完整打候选包（或分阶段排障 --phase runtime | assemble | finalize）：
-~/.local/bin/python3.11 scripts/macos/build.py --candidate
-
-# 若 runtime 已就绪，仅更新代码重新组装并签名（速度更快）：
-~/.local/bin/python3.11 scripts/macos/build.py --candidate --phase assemble
-~/.local/bin/python3.11 scripts/macos/build.py --candidate --phase finalize
-
-# 重启候选版 App：
-pkill -x OpenNova || true
-open output/macos/workbench-candidate/stage/OpenNova.app
+python3.11 -I -B scripts/macos/install.py --audit
+python3.11 -I -B scripts/macos/build.py --candidate
+payload="output/macos/workbench-candidate/stage.noindex/OpenNova.payload"
+python3.11 -I -B scripts/macos/check_release.py "$payload"
+python3.11 -I -B scripts/macos/smoke.py "$payload"
 ```
+
+只对要升级的应用按 ⌘Q 完全退出。涉及数据迁移时先另做数据备份。预演用 `python3.11 -I -B scripts/macos/install.py --candidate --dry-run`。确认后运行 `python3.11 -I -B scripts/macos/install.py --candidate` 原位升级，复查 `--audit`，从 `/Applications/OpenNova.app` 打开。更新试用版时改用 `--trial` 和 `workbench-trial` 产物，只从 `~/Applications/OpenNova 试用版.app` 打开。不要按进程名终止应用或把构建产物改名为 `.app`。
 
 ---
 

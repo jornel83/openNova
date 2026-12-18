@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 spec = importlib.util.spec_from_file_location('macos_builder', Path(__file__).parents[1] / 'build.py')
@@ -22,6 +23,8 @@ class EditionTests(unittest.TestCase):
         for channel in [builder.INTERNAL, builder.CANDIDATE, builder.TRIAL]:
             builder.configure_output(channel)
             info = builder.bundle_info(channel)
+            self.assertEqual(builder.APP.relative_to(builder.OUT), Path('stage.noindex/OpenNova.payload'))
+            self.assertIn('bundles.noindex', builder.CUA_OUTPUT.parts)
             paths.add(builder.APP)
             ids.add(info['CFBundleIdentifier'])
             self.assertEqual(info.get('OpenNovaNativeWindows', False), channel != builder.INTERNAL)
@@ -33,6 +36,34 @@ class EditionTests(unittest.TestCase):
         self.assertEqual(len(ids), 3)
         with self.assertRaises(ValueError):
             builder.bundle_info('typo')
+
+    def test_internal_dmg_has_one_app_only_while_creating_image(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.addCleanup(builder.configure_output)
+        self.enterContext(patch.object(builder, 'OUT', root))
+        app = root / builder.STAGE
+        self.enterContext(patch.object(builder, 'APP', app))
+        self.enterContext(patch.object(builder, 'CODE', app))
+        app.mkdir(parents=True)
+        (app / 'package.json').write_text('{"version":"1.0"}')
+        images = []
+
+        def simulate(args):
+            if args[0] == '/bin/cp':
+                shutil.copytree(args[-2], args[-1])
+            elif args[1] == 'create':
+                folder = args[args.index('-srcfolder') + 1]
+                images.append(folder)
+                self.assertEqual(folder.suffix, '.noindex')
+                self.assertTrue((folder / 'Applications').is_symlink())
+                self.assertEqual(list(folder.glob('*.app')), [folder / 'OpenNova.app'])
+                args[-1].touch()
+        with patch.object(builder, 'run', simulate):
+            builder.disk_image()
+        self.assertEqual(len(images), 1)
+        self.assertFalse(images[0].exists())
+        self.assertEqual(list(root.rglob('*.app')), [])
+        self.assertTrue(app.is_dir())
 
 
 class SystemArtifactTests(unittest.TestCase):

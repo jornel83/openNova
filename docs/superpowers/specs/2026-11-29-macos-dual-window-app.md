@@ -1,6 +1,6 @@
 # OpenNova 独立 macOS 双窗口应用技术方案
 
-本方案供下一阶段开发使用。目标平台沿用现有安装包的 Apple Silicon、macOS 15 及以上。
+本方案记录 2026-11-29 的设计和验收，目标平台为 Apple Silicon、macOS 15 及以上。文中的内部 DMG 交付方案和候选版安装路径已由[工作台本机升级流程](../../product/macos-workbench-trial.md#本机安装与升级)取代。
 
 ## 打开应用时的体验
 

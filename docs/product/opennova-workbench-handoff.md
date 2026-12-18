@@ -76,9 +76,11 @@ export OPENNOVA_SIWC_STORAGE="$HOME/.local/share/opennova/workbench-dev/auth"
 
 服务就绪后在 Chrome 打开 `http://127.0.0.1:18760/workbench` 和 `http://127.0.0.1:18760/`。只改 React/CSS 时，可用 `node services/bot/web/build.mjs` 重建网页并刷新。改动 Bot/API 后重新构建并重启服务。需要真实模型回复时，在同一环境按[项目授权说明](../development.md#chatgpt-授权与语音依赖)登录。
 
-### 在 macOS 候选版核对
+### 在 macOS 工作台核对
 
-安装包候选验证用 Apple Silicon、macOS 15 或以上。依赖和打包步骤见[macOS 打包说明](../../packaging/macos/README.md#native-workbench-candidate)。完成常规构建后，用打包要求的 standalone Python 3.11.15 运行 `python3.11 scripts/macos/build.py --candidate`，然后双击 `output/macos/workbench-candidate/stage/OpenNova.app`。候选版独立数据位于 `~/Library/Application Support/OpenNova Workbench Candidate/`，使用端口 19760 与 19761。首次测试真实回复从菜单「OpenNova → 设置与诊断… → 登录 ChatGPT」完成授权。
+安装验证使用 Apple Silicon、macOS 15 或以上。依赖和打包步骤见[macOS 打包说明](../../packaging/macos/README.md#native-workbench-candidate)。本机正式版沿用 `--candidate` 的数据和端口。开发验证优先用独立的 `--trial`，按[工作台升级流程](macos-workbench-trial.md#本机安装与升级)对签名产物做离线检查，退出试用版后预演并安装。只从 `~/Applications/OpenNova 试用版.app` 启动试用版。原先从打包目录直接启动的流程已停用。
+
+打包和安装验证无需登录模型。以下涉及真实对话的功能手测另行进行，使用账号前先确认额度和授权。
 
 ### 回归清单
 
@@ -86,7 +88,7 @@ export OPENNOVA_SIWC_STORAGE="$HOME/.local/share/opennova/workbench-dev/auth"
 - 点击顶部「新项目」和每个场景的「＋」。核对通用入口为空白对话，两个专业场景的快捷入口为卡片页。功能接通后，验收换场景保留草稿、首条消息进入正确项目、刷新可接着聊。
 - 打开一个项目概览后返回，核对全局选中项目。切换项目期间，已有任务和交付继续归入任务启动时的项目。
 - 从右窗发一条真实文字消息，再点击任务汇报「查看任务」。核对右窗停在对话，左窗打开正确任务，重复操作复用同一个工作台窗口。
-- 改动对应模块后运行项目、网页、任务通知和窗口的回归用例，再用真实候选版做上述手测。
+- 改动对应模块后运行项目、网页、任务通知和窗口的回归用例，再用已安装的试用版做上述手测。
 
 本次交接在 Node 24 实跑以下两组用例，分别通过 40 项和 72 项。
 
@@ -100,4 +102,4 @@ node --test packaging/macos/tests/*.test.mjs extensions/browser/tests/*.test.mjs
 1. **先做新项目首屏。** 用当前三栏壳实现空白对话，补齐 `general` 枚举和默认归类规则。先确认蓝灰配色下的原布局、三项场景选择和输入体验。
 2. **打通一个通用项目的完整路径。** 支持创建、发送首条真实消息、收到回复、刷新重开和侧栏接续。用稳定的操作 ID、项目绑定和已有会话接口处理失败重试，验收重复提交只创建一个项目。
 3. **接专业场景。** 先以「参考片换角色」接素材确认、分镜、小样和成片审阅，再复用项目对话和卡片框架接自媒体。卡片动作落到既有任务、结果和验收接口。工作台显示实际任务阶段与交付版本。
-4. **用真数据收尾视觉。** 取真实长对话、长文件名、多轮交付和图像/视频预览核对大小窗口。继续使用候选版做验证，合入日用版单独验收。
+4. **用真数据收尾视觉。** 取真实长对话、长文件名、多轮交付和图像/视频预览核对大小窗口。使用试用版做验证，合入本机正式版后单独验收。

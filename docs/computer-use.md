@@ -78,10 +78,10 @@ Build 44 在两个窗口顶部显示「待确认」和倒计时，剩余 15 秒�
 按[开发指南](development.md)构建后，用以下命令准备签名组件并执行离线测试。macOS 候选打包流程已包含组件构建。专用测试使用内存图片、模拟桌面和本机回环模型服务，无需系统权限或在线模型。
 
 ```sh
-python3.11 -B scripts/macos/build.py --phase computer-use
+python3.11 -I -B scripts/macos/build.py --phase computer-use
 swift test --package-path engine/harness/packages/computer-use/cua-macos/native --scratch-path output/macos/computer-use/guard-tests -Xswiftc -swift-version -Xswiftc 5 --filter OpenNova
 node --test services/agent/tests/computer-vision.test.mjs services/bot/tests/computer-*.test.mjs
-python3.11 -m unittest discover -s scripts/macos/tests
+python3.11 -I -B -m unittest discover -s scripts/macos/tests
 ```
 
 [打包说明](../packaging/macos/README.md)记录了辅助应用的位置、签名和构建限制。内置 Harness 的通用电脑操作插件保持关闭。OpenNova 单独注册受限的 `computer_use` 工具，只在符合条件的本轮主会话可见，逐步核对授权后通过 Harness 原生通道调用 macOS 辅助程序。

@@ -1,33 +1,63 @@
-# OpenNova macOS internal package
+# OpenNova macOS packaging
 
-The internal distribution is a locally signed arm64 application in a DMG. It is not Developer ID signed or notarized. The native AppKit control panel starts the existing OpenNova services and Chrome integration. It has a separate account store, Bot home, workspace and default ports (19560/19561).
-
-Build on Apple Silicon macOS with the repository dependencies and engines already built, standalone uv-managed Python 3.11.15, uv, FFmpeg/ffprobe, Xcode tools, and Git. Build tools are not required on the destination machine.
-
-```sh
-pnpm run build
-python3.11 scripts/macos/build.py
-```
-
-`python3.11` must refer to the uv-managed standalone interpreter, not a Homebrew framework interpreter. The builder supports `--phase runtime|assemble|finalize|dmg` for diagnosis. It stages Git-visible source from the current working tree, including uncommitted source changes, plus an explicit engine build-output allowlist. Local configuration, credentials, workspaces, user output, caches and tests are excluded. The engine artifacts must correspond to the current source before staging. Product web assets are rebuilt with the build machine's toolchain and copied into staging.
-
-The application is assembled under `output/macos/stage/OpenNova.app`; distributables go to `output/macos/release`. Run `python3.11 -B scripts/macos/smoke.py output/macos/stage/OpenNova.app` before the `dmg` phase. The runtime contains checksum-verified Node 24.24.0, standalone Python with a hashed dependency lock, native Swift helpers, the Silero model, FFmpeg and its relocated dynamic libraries, Git, and ripgrep. The runtime phase prepares pinned macOS 15 Homebrew bottles from `compat-bottles.json` without changing global installations. Finalization rejects native dependencies requiring macOS newer than 15.0 or absolute non-system library paths. Build source records stay outside the application. No Developer ID or signing account is required.
-
-`stage-node.mjs` traverses the installed production workspace dependency graph, including peer and optional dependencies. It preserves internal relative links and rejects external or broken links. It does not run dependency installers on the destination machine. The app retains the source resources used by runtime package exports and executor hashes.
-
-All runtime writes belong in `~/Library/Application Support/OpenNova/`. `OPENNOVA_APP_DATA` and both port variables can be overridden for isolated tests. The controller defaults to text mode, never starts authorization automatically, and only stops the Bot process it started. Configured secrets are stored in private files and are not sent over its UI event stream.
-
-Use the included Chinese installation guide for first launch, Chrome extension pairing and optional service configuration. The package does not include a Chrome browser, personal project assets, account tokens, or local TTS model weights.
+**For a local upgrade, choose one workbench channel below.** Only the installer writes the installed application. The builder leaves a signed `OpenNova.payload` in a `stage.noindex` directory. Never rename it to `.app`, open a staging copy, or keep an old `.app` beside an installation. Such copies can appear as extra launch targets and share the same profile.
 
 ## Native workbench candidate
 
-Run `python3.11 scripts/macos/build.py --candidate` with the same build prerequisites. The locally signed app is written to `output/macos/workbench-candidate/stage/OpenNova.app`. **All copies of a channel share the same user profile**, including copies renamed or moved to /Applications. Check the installed bundle ID before launch. An existing candidate can contain accounts, pending work and scheduled jobs.
+The local main application keeps its historical `workbench-candidate` identity. The trial is independent. Both use local signatures and have no Developer ID signature or notarization. Neither workbench channel produces a DMG.
 
-For a separate daily trial, run `python3.11 -B scripts/macos/build.py --trial`. The app at `output/macos/workbench-trial/stage/OpenNova.app` uses `local.opennova.workbench-trial`, `~/Library/Application Support/OpenNova Workbench Trial/` and ports 19860/19861. Verify it with `python3.11 -B scripts/macos/check_release.py output/macos/workbench-trial/stage/OpenNova.app` and the full smoke suite before copying it to `~/Applications/OpenNova 试用版.app`. The preflight matches the signed launcher against this checkout's staging copy. Keep that copy for later checks. Neither workbench channel produces a DMG. See the [daily trial, rollback and release checklist](../../docs/product/macos-workbench-trial.md).
+| Channel | Build and install flag | Installed application | Bundle identifier | Profile under `~/Library/Application Support` | Ports |
+| --- | --- | --- | --- | --- | --- |
+| Main | `--candidate` | `/Applications/OpenNova.app` | `local.opennova.workbench-candidate` | `OpenNova Workbench Candidate` | 19760/19761 |
+| Trial | `--trial` | `~/Applications/OpenNova 试用版.app` | `local.opennova.workbench-trial` | `OpenNova Workbench Trial` | 19860/19861 |
 
-The candidate opens two AppKit windows containing the workbench and chat in WebKit. Its bundle identifier is `local.opennova.workbench-candidate`. The Bot, workspace, account and logs live under `~/Library/Application Support/OpenNova Workbench Candidate/`, with local ports 19760 and 19761. The app starts in text mode. Use **OpenNova → 设置与诊断… → 登录 ChatGPT** for the first account authorization. **窗口 → 显示工作台** and **窗口 → 显示对话** bring either window back.
+Build from the repository root on Apple Silicon macOS 15 or later with the repository dependencies and engines prepared, Node 24, pnpm, uv, standalone uv-managed Python 3.11.15, FFmpeg/ffprobe, Xcode tools and Git. Ensure `python3.11` selects the standalone interpreter. Homebrew framework Python is unsuitable for bundling.
 
-### Computer Use in candidate 36
+### Build and validate offline
+
+Run `python3.11 -I -B scripts/macos/install.py --audit` at any time to check both installation entries. This read-only check requires no channel flag or build. To prepare the main application, run the following checks. For the trial, replace `--candidate` with `--trial` and set `payload=output/macos/workbench-trial/stage.noindex/OpenNova.payload`.
+
+```sh
+pnpm run build
+python3.11 -I -B -m unittest discover -s scripts/macos/tests
+node --test packaging/macos/tests/*.test.mjs
+python3.11 -I -B scripts/macos/build.py --candidate
+payload=output/macos/workbench-candidate/stage.noindex/OpenNova.payload
+python3.11 -I -B scripts/macos/check_release.py "$payload"
+python3.11 -I -B scripts/macos/smoke.py "$payload"
+```
+
+Keep the signed payload in this checkout for preflight checks against installed copies. The smoke suite uses temporary test data and simulated providers. Neither check requires a paid model. See the [trial and recovery guide](../../docs/product/macos-workbench-trial.md) for the separate data migration test.
+
+If the builder reports an old `.app` in a legacy `stage` directory, verify the path, channel and build before moving that specific inactive build into a separate `.noindex` archive directory as `OpenNova.payload`. Keep it separate from the current staging payload. Retry the build after resolving the conflict.
+
+### Install or upgrade one channel
+
+Finish or pause jobs in the selected application, then use ⌘Q to quit it completely. Closing its windows can leave services running. The other channel may stay open. If the update changes stored data, take a separate [offline data backup](../../docs/research/opennova-team-recovery.md) first. Preview the target and check the channel and build number before installing.
+
+```sh
+python3.11 -I -B scripts/macos/install.py --candidate --dry-run
+```
+
+After the checks pass, run the command for **one** channel. Use `python3.11 -I -B scripts/macos/install.py --candidate` for the main application or `python3.11 -I -B scripts/macos/install.py --trial` for the trial. Recheck with `python3.11 -I -B scripts/macos/install.py --audit` and launch only the installed path in the table. If a different application occupies the target, inspect it before proceeding. Do not delete apps by name.
+
+An upgrade saves the previous program at `~/Library/Application Support/OpenNova Upgrades.noindex/<channel>/<unique directory>/OpenNova.payload`. If installation fails after replacement, the installer attempts to restore the old program. Check its report and the audit before reopening. It leaves user profiles in place and does not back up or migrate accounts, jobs, projects or settings. For a later downgrade, verify data compatibility and preserve matching program and data backups before opening the older build.
+
+The workbench opens two AppKit windows containing the workbench and chat in WebKit. It starts in text mode. **窗口 → 显示工作台** and **窗口 → 显示对话** bring either window back. Use **OpenNova → 设置与诊断… → 登录 ChatGPT** only when an account is needed.
+
+## Build details and legacy internal DMG
+
+The builder supports `--phase runtime|assemble|finalize` for diagnosis. It stages Git-visible source from the current working tree, including uncommitted source changes, plus an explicit engine build-output allowlist. Local configuration, credentials, workspaces, user output, caches and tests are excluded. The engine artifacts must correspond to the current source before staging. Product web assets are rebuilt with the build machine's toolchain and copied into staging.
+
+The runtime contains checksum-verified Node 24.24.0, standalone Python with a hashed dependency lock, native Swift helpers, the Silero model, FFmpeg and its relocated dynamic libraries, Git, and ripgrep. The runtime phase prepares pinned macOS 15 Homebrew bottles from `compat-bottles.json` without changing global installations. Finalization rejects native dependencies requiring macOS newer than 15.0 or absolute non-system library paths. Build source records stay outside the application. No Developer ID or signing account is required.
+
+`stage-node.mjs` traverses the installed production workspace dependency graph, including peer and optional dependencies. It preserves internal relative links and rejects external or broken links. It does not run dependency installers on the destination machine. The app retains the source resources used by runtime package exports and executor hashes.
+
+Running the builder without a channel flag targets the legacy `local.opennova.internal` control panel. This path is for DMG archival only. Never use this DMG to upgrade either installed workbench. Its staging payload is `output/macos/stage.noindex/OpenNova.payload`. For a phased legacy build, run `python3.11 -I -B scripts/macos/smoke.py output/macos/stage.noindex/OpenNova.payload` before `--phase dmg`. The archive goes to `output/macos/release`.
+
+The legacy controller uses `~/Library/Application Support/OpenNova/` and ports 19560/19561. `OPENNOVA_APP_DATA` and both port variables can be overridden for isolated legacy tests. The controller defaults to text mode, never starts authorization automatically, and only stops the Bot process it started. Configured secrets are stored in private files and are not sent over its UI event stream. The Chinese guide inside the DMG applies only to this legacy package. The package excludes Chrome, personal project assets, account tokens and local TTS model weights.
+
+## Computer Use in the workbench
 
 The OpenNova host requests a guarded macOS accessibility snapshot. The helper retains native references only for that client. Each ordinary application action requires a new confirmation. The helper checks the process, window, original control, role, state and geometry again before setting a text value or performing AXPress. Candidate 34 changed the embedded helper's build identity from candidate 33. Use the Finder shortcut in the Computer Use panel to locate the running copy if macOS needs new permission.
 
@@ -42,11 +72,11 @@ Build 38 keeps Computer Use off at startup. The companion and workbench share on
 The candidate assembly builds the arm64 Harness helper, its capture companion and a separate local practice app. To prepare just these components for a source checkout, use the following commands from the repository root with Node 24 and a Swift 6 compiler available.
 
 ```sh
-python3.11 -B scripts/macos/build.py --phase computer-use
-python3.11 -B -m unittest discover -s scripts/macos/tests -v
+python3.11 -I -B scripts/macos/build.py --phase computer-use
+python3.11 -I -B -m unittest discover -s scripts/macos/tests -v
 ```
 
-Development uses `output/macos/computer-use/darwin-arm64/current.json` and `output/macos/computer-use/OpenNova Practice.app`. A candidate carries only the selected generation under `Contents/Resources/app/engine/harness/packages/computer-use/cua-macos/native/bin/darwin-arm64/`. The helper executable is `<bundle>/DSH Computer Use.app/Contents/MacOS/dsh-cua-native`, where `<bundle>` is the content digest from `current.json`. The builder checks the digest, architecture, executable bits and nested signatures before and after signing OpenNova. The native smoke check resolves the installed path through the packaged provider without launching either application.
+Development uses `output/macos/computer-use/bundles.noindex/darwin-arm64/current.json` and `output/macos/computer-use/bundles.noindex/OpenNova Practice.app`. This staging change leaves the installed helpers and the system permission paths unchanged. The workbench carries only the selected generation under `Contents/Resources/app/engine/harness/packages/computer-use/cua-macos/native/bin/darwin-arm64/`. The helper executable is `<bundle>/DSH Computer Use.app/Contents/MacOS/dsh-cua-native`, where `<bundle>` is the content digest from `current.json`. The builder checks the digest, architecture, executable bits and nested signatures before and after signing OpenNova. The native smoke check resolves the installed path through the packaged provider without launching either application.
 
 `Contents/Helpers/OpenNova Practice.app` has bundle identifier `local.opennova.computer-practice`. Its single window exposes `practice.window`, a 64-character field `practice.input`, the local preview button `practice.preview` and the result label `practice.result`. The preview stays in memory until the window closes.
 

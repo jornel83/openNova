@@ -26,7 +26,7 @@ class PreflightTests(unittest.TestCase):
         self.verify = self.enterContext(patch.dict(preflight.BUILD, verify_application=lambda *args: None))
         self.probe = self.enterContext(patch.object(preflight, 'computer_use_probe'))
         self.run = self.enterContext(patch.object(subprocess, 'run'))
-        self.bundle = root / 'workbench-trial/stage/OpenNova.app'
+        self.bundle = root / 'workbench-trial' / preflight.BUILD['STAGE']
         self.launcher = self.bundle / 'Contents/MacOS/OpenNova'
         self.launcher.parent.mkdir(parents=True)
         self.launcher.write_bytes(b'inert signed fixture')
@@ -45,7 +45,7 @@ class PreflightTests(unittest.TestCase):
         (self.code / 'output/build/manifest.json').write_text(json.dumps({'artifacts': artifacts}))
         (self.code / 'package.json').write_text('{"version":"0.1.0"}')
         self.info = dict(CFBundleIdentifier='local.opennova.workbench-trial', CFBundleVersion='39',
-                         CFBundlePackageType='APPL', OpenNovaNativeWindows=True,
+                         CFBundlePackageType='APPL', CFBundleExecutable='OpenNova', OpenNovaNativeWindows=True,
                          CFBundleShortVersionString='0.1.0', LSMinimumSystemVersion='15.0')
         self.manifest = dict(product='OpenNova', version='0.1.0', build='39', channel='workbench-trial',
                              bundleIdentifier=self.info['CFBundleIdentifier'], minimumMacOS='15.0', architecture='arm64',
@@ -82,7 +82,7 @@ class PreflightTests(unittest.TestCase):
         self.report['data'] = self.report['data'].replace('Trial', 'Candidate')
         del self.report['port'], self.report['webPort']
         self.save()
-        preflight.check(shutil.copytree(self.bundle, preflight.STAGING / 'workbench-candidate/stage/OpenNova.app'))
+        preflight.check(shutil.copytree(self.bundle, preflight.STAGING / 'workbench-candidate' / preflight.BUILD['STAGE']))
 
     def test_reject_foreign_copy_or_invalid_signatures_before_diagnosis(self):
         copy = shutil.copytree(self.bundle, preflight.STAGING / 'Untrusted.app')
@@ -93,6 +93,14 @@ class PreflightTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             preflight.check(self.bundle)
         self.probe.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_old_app_staging_cannot_replace_trusted_payload(self):
+        legacy = self.bundle.parent.parent / 'stage/OpenNova.app'
+        legacy.parent.mkdir()
+        self.bundle.rename(legacy)
+        with self.assertRaisesRegex(ValueError, '拒绝执行'):
+            preflight.check(legacy)
         self.run.assert_not_called()
 
     def test_reject_redirected_runtime_before_diagnosis(self):

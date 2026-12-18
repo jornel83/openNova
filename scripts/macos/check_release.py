@@ -43,22 +43,25 @@ def diagnose(launcher, folder, port, build):
     return f'端口 {port}/{port + 1}'
 
 
-def check(bundle, release=False):
-    require(bundle.suffix == '.app' and not bundle.is_symlink(), '请指定本工程构建的 .app')
+def metadata(bundle, expected_channel=None):
+    """Read channel identity without running any code from an existing installation."""
+    require((bundle.suffix == '.app' or bundle.name == BUILD['STAGE'].name) and not bundle.is_symlink(),
+            '请指定本工程构建的 OpenNova.payload 或已安装的 .app')
     bundle = bundle.resolve(strict=True)
     resources = bundle / 'Contents/Resources'
     code = resources / 'app'
-    for path in (bundle / 'Contents/Info.plist', resources / 'release.json', code / 'package.json',
-                 code / 'output/build/manifest.json', code / 'packaging/macos/runner.mjs', resources / 'runtime/bin/node'):
+    for path in (bundle / 'Contents/Info.plist', resources / 'release.json', code / 'package.json'):
         require(path.resolve() == path and path.is_file(), f'资源路径缺失或异常 {path.relative_to(bundle)}')
     info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
     manifest = json.loads((resources / 'release.json').read_text())
     channel, build = manifest['channel'], info['CFBundleVersion']
-    require(channel in CHANNELS, '未识别的发布通道或旧版内部包')
-    folder, port, minimum = CHANNELS[channel]
+    require(channel in CHANNELS and (expected_channel is None or channel == expected_channel),
+            f'未识别的发布通道、通道不匹配或旧版内部包 {bundle}')
+    minimum = CHANNELS[channel][2]
     identifier = f'local.opennova.{channel}'
     require(info['CFBundleIdentifier'] == identifier and info['CFBundlePackageType'] == 'APPL'
-            and manifest['product'] == 'OpenNova' and info['OpenNovaNativeWindows'] is True,
+            and info['CFBundleExecutable'] == 'OpenNova' and manifest['product'] == 'OpenNova'
+            and info['OpenNovaNativeWindows'] is True,
             '应用标识、通道或双窗配置不符')
     require(manifest['architecture'] == 'arm64' and manifest['minimumMacOS'] == info['LSMinimumSystemVersion'] == '15.0',
             '目标架构或最低系统版本不符')
@@ -67,11 +70,24 @@ def check(bundle, release=False):
             '应用版本或构建号不符')
     for field, expected in [('build', build), ('bundleIdentifier', identifier)]:
         require(manifest.get(field, expected if build == '38' else None) == expected, f'发布清单 {field} 不符')
+    return manifest, build
+
+
+def check(bundle, release=False):
+    manifest, build = metadata(bundle)
+    bundle = bundle.resolve(strict=True)
+    channel = manifest['channel']
+    folder, port, _ = CHANNELS[channel]
+    identifier = f'local.opennova.{channel}'
+    resources = bundle / 'Contents/Resources'
+    code = resources / 'app'
+    for path in (code / 'output/build/manifest.json', code / 'packaging/macos/runner.mjs', resources / 'runtime/bin/node'):
+        require(path.resolve() == path and path.is_file(), f'资源路径缺失或异常 {path.relative_to(bundle)}')
 
     # An ad hoc signature proves integrity, not origin. Pin the signed executable
     # to the trusted staging tree, including when checking a separately installed copy.
     launcher = bundle / 'Contents/MacOS/OpenNova'
-    trusted = STAGING / channel / 'stage/OpenNova.app/Contents/MacOS/OpenNova'
+    trusted = STAGING / channel / BUILD['STAGE'] / 'Contents/MacOS/OpenNova'
     require(trusted.is_file() and trusted.resolve() == trusted and launcher.resolve() == launcher
             and BUILD['sha'](trusted) == BUILD['sha'](launcher), '无法匹配本工程的签名启动器，拒绝执行诊断')
     BUILD['verify_application'](bundle, identifier, 'OpenNova')

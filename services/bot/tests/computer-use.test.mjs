@@ -451,7 +451,7 @@ test('bundled and developer lookup use separate, fixed application locations',()
   const pkg=nativeLayout('/Applications/OpenNova.app/Contents/Resources/app/engine/harness',true);
   assert.equal(pkg.practice,'/Applications/OpenNova.app/Contents/Helpers/OpenNova Practice.app');
   assert.match(pkg.directory,/cua-macos\/native\/bin\/darwin-/);
-  assert.match(nativeLayout('/nova/engine/harness',false).practice,/^\/nova\/output\/macos\/computer-use\//);
+  assert.equal(nativeLayout('/nova/engine/harness',false).practice,'/nova/output/macos/computer-use/bundles.noindex/OpenNova Practice.app');
 });
 
 test('Finder targets the verified running helper, including a standalone copy outside the package',t=>{
