@@ -91,3 +91,16 @@ test('the current shot determines the method displayed to both chat and workbenc
   assert.match(current('c').model,/Veda/);
   assert.equal(current('legacy').model,'MiniMax H3 Veda');
 });
+
+test('the assistant points to the available revision action without exposing draft notes',async t=>{
+  const {tasks,projects}=fixture(t);
+  const board={projectId:'p',stage:'started',canCreateEdition:true,production:{taskStatus:'completed',shots:[]}};
+  const current=async fields=>recastContext(tasks,projects,'p',async()=>({...board,...fields}));
+  assert.equal((await current({})).edition.action,'创建修订版');
+  assert.equal((await current({stage:'ready',production:undefined,previews:[],generateShots:[]})).edition.action,'调整修订版');
+  const failed=await current({editionRequest:{stage:'failed',feedback:'private'}});
+  assert.equal(failed.edition.action,'继续修订');
+  assert.doesNotMatch(JSON.stringify(failed),/private/);
+  assert.equal((await current({editionRequest:{stage:'revising'}})).edition,undefined);
+  assert.equal((await current({canCreateEdition:false})).edition,undefined);
+});

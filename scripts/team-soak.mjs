@@ -104,7 +104,10 @@ export async function runTeamSoak(options){
     child=spawn(process.execPath,[join(sources.harnessRoot,'apps/cli/lib/bin.js'),'--profile','web','--patch',join(home,'patch.json'),'--host','127.0.0.1','--port',String(b.webPort),'--no-open'],{
       cwd:b.workspace,stdio:['ignore','pipe','pipe'],env:{...env,DSH_HOME:join(home,'harness'),OPENNOVA_BOT_HOME:home,OPENNOVA_CONFIG:join(home,'offline-config.json'),OPENNOVA_SECRETS_FILE:join(home,'unused-secrets.json'),OPENNOVA_SIWC_STORAGE:join(home,'unused-auth'),OPENNOVA_BOT_PLUGIN:sources.botRoot,OPENNOVA_HARNESS_ROOT:sources.harnessRoot,NODE_OPTIONS:'--import='+JSON.stringify(join(ROOT,'services/bot/resolve.mjs')),PATH:dirname(process.execPath)+':'+process.env.PATH}});
     child.once('error',error=>abort.abort(error));
-    child.once('exit',()=>{if(!stoppingHost){unexpectedHostExit=true;abort.abort(Error('soak_host_exited'));}});
+    child.once('exit',(code,signal)=>{
+      state.hostExit={pid:child.pid,code,signal,expected:stoppingHost};
+      if(!stoppingHost){unexpectedHostExit=true;abort.abort(Error('soak_host_exited'));}
+    });
     const log=data=>{if(stdoutBytes<4*1024*1024){const chunk=data.subarray(0,4*1024*1024-stdoutBytes);appendFileSync(join(home,'host.log'),chunk);stdoutBytes+=chunk.length;}};
     child.stdout.on('data',log);child.stderr.on('data',log);
     await waitFor(async()=>{if(!childLive())throw Error('soak_host_exited');try{return (await api('/health')).ready;}catch(error){if(abort.signal.aborted)throw error;return false;}});
@@ -142,6 +145,7 @@ export async function runTeamSoak(options){
   }
   try{
     mkdirSync(dirname(home),{recursive:true,mode:0o700});mkdirSync(home,{mode:0o700});ownsHome=true;
+    saveJson(join(home,'owner.json'),unlock.owner);
     mkdirSync(join(home,'workspace'));writeFileSync(join(home,'client.token'),'offline-soak-token',{mode:0o600});saveJson(join(home,'offline-config.json'),{});publish();
     const port=await freePort();let webPort=await freePort();while(webPort===port)webPort=await freePort();
     b={...botSettings({OPENNOVA_BOT_HOME:home,OPENNOVA_BOT_PORT:String(port),OPENNOVA_BOT_WEB_PORT:String(webPort)}),workspace:join(home,'workspace'),githubTokenPath:join(home,'unused-github.token')};
@@ -175,6 +179,14 @@ export async function runTeamSoak(options){
 }
 if(process.argv[1]===import.meta.filename){
   if(process.argv.includes('--help'))console.log('node scripts/team-soak.mjs --home /absolute/new/external/path [--duration-ms 28800000] [--interval-ms 60000] [--restart-every 60] [--sample-ms 5000] [--rss-limit-mb 2048]\nUse caffeinate -i on macOS. Stop with SIGTERM to the pid in status.json. Do not build while output/team-soak.lock exists.');
-  else try{const result=await runTeamSoak(parseSoakArgs(process.argv.slice(2)));console.log(JSON.stringify({status:result.status,cycles:result.cycles,elapsedMs:result.elapsedMs,eightHourComplete:result.eightHourComplete,home:result.home,failures:result.failures}));if(result.status!=='passed')process.exitCode=1;}
+  else try{
+    const result=await runTeamSoak(parseSoakArgs(process.argv.slice(2)));
+    console.log(JSON.stringify({runId:result.runId,status:result.status,cycles:result.cycles,elapsedMs:result.elapsedMs,eightHourComplete:result.eightHourComplete,home:result.home,cleanupConfirmed:result.cleanupConfirmed,hostExit:result.hostExit,failures:result.failures}));
+    if(result.status!=='passed'){
+      process.exitCode=1;
+      console.error('See owner.json, status.json, result.json and host.log in '+JSON.stringify(result.home));
+      if(!result.cleanupConfirmed)console.error('Cleanup unconfirmed. Keep the lock and inspect with node scripts/team-soak-lock.mjs --inspect');
+    }
+  }
   catch(error){console.error(error.message);process.exitCode=1;}
 }

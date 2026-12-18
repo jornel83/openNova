@@ -9,6 +9,18 @@ import {randomUUID,createHash} from 'node:crypto';
 
 const hash=x=>createHash('sha256').update(x).digest('hex');
 const copy=x=>JSON.parse(JSON.stringify(x));
+const operationKinds="kind IN ('approval','tool')";
+const outstanding=`(json_extract(body,'$.proposal.status') IN ('pending','conflict')
+  OR json_extract(body,'$.status') IN ('pending','applying','running'))`;
+// NULL is the shared history. A project-only receipt without a project must
+// never join that history. Keep this expression aligned with operationRecords.
+const operationScope=`CASE WHEN json_extract(body,'$.proposal') NOT IN (0,'')
+  OR json_extract(body,'$.sourceEdition') NOT IN (0,'') OR json_extract(body,'$.artifact.sourceEdition') NOT IN (0,'')
+  OR json_extract(body,'$.operation') IN ('document_proposal_decide','project_handoff','project_edition','project_experiment')
+  THEN coalesce(json_extract(body,'$.projectId'),0) END`;
+const operationTime="CAST(json_extract(body,'$.createdAt') AS NUMERIC)";
+const routingRequest=`kind='request' AND json_extract(body,'$.source') IS NOT 'project-panel'
+  AND json_extract(body,'$.status')='completed'`;
 export function isProjectResult(record){
   return !!(record.sourceEdition||record.artifact?.sourceEdition||
     ['project_handoff','project_edition','project_experiment'].includes(record.operation));
@@ -19,6 +31,15 @@ export class Operations {
     this.workspace=realpathSync(workspace);this.events=events;this.getRequestId=getRequestId;
     this.db=new DatabaseSync(join(home,'bridge.sqlite'));
     this.db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, kind TEXT NOT NULL, body TEXT NOT NULL)');
+    // Expression indexes also cover records written before this version.
+    this.db.exec(`CREATE INDEX IF NOT EXISTS records_routing_requests ON records(kind) WHERE ${routingRequest};
+      CREATE INDEX IF NOT EXISTS operation_recent ON records(${operationScope},${operationTime},kind DESC) WHERE ${operationKinds};
+      CREATE INDEX IF NOT EXISTS operation_outstanding ON records(${operationScope}) WHERE ${operationKinds} AND ${outstanding};
+      CREATE INDEX IF NOT EXISTS operation_request ON records(json_extract(body,'$.requestId')) WHERE ${operationKinds};
+      CREATE INDEX IF NOT EXISTS operation_proposal ON records(json_extract(body,'$.proposal.id'))
+        WHERE ${operationKinds} AND json_extract(body,'$.proposal.id') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS project_document_proposals ON records(json_extract(body,'$.projectId')) WHERE kind='document_proposal';
+      CREATE INDEX IF NOT EXISTS project_document_artifacts ON records(json_extract(body,'$.projectId')) WHERE kind='document_artifact'`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS project_delivery_operations ON records(json_extract(body,'$.projectId'),coalesce(json_extract(body,'$.finishedAt'),json_extract(body,'$.deliveredAt'),json_extract(body,'$.createdAt'),0))
       WHERE kind IN ('tool','task_media') AND json_extract(body,'$.operation') IN ('image_generate','gif_generate','media_export','document_generate');
       CREATE INDEX IF NOT EXISTS project_delivery_editions ON records(json_extract(body,'$.projectId'),json_extract(body,'$.createdAt'))
@@ -50,6 +71,48 @@ export class Operations {
     return copy(record);}
   get(id){const row=this.db.prepare('SELECT body FROM records WHERE id=?').get(id);if(!row)throw Error('unknown_id');return JSON.parse(row.body);}
   list(kind){return this.db.prepare('SELECT body FROM records WHERE kind=? ORDER BY rowid DESC').all(kind).map(r=>JSON.parse(r.body));}
+  *requestHistory(){
+    for(const row of this.db.prepare("SELECT body FROM records WHERE kind='request' ORDER BY rowid DESC").iterate())yield JSON.parse(row.body);
+  }
+  *routingRequests(){
+    const page=this.db.prepare(`SELECT rowid,body FROM records WHERE ${routingRequest} AND rowid<? ORDER BY rowid DESC LIMIT 8`);
+    let before=Infinity;
+    for(;;){
+      const rows=page.all(before);
+      for(const row of rows)yield JSON.parse(row.body);
+      if(rows.length<8)return;
+      before=rows.at(-1).rowid;
+    }
+  }
+  snapshotOperations(state,messages){
+    const projectId=state?.focus==='work'&&typeof state.projectId==='string'?state.projectId:null;
+    // A missing timestamp made the old JS comparator return NaN, so there is
+    // no corresponding SQL order. Probe the two index ranges before paging.
+    const undated=this.db.prepare(`SELECT 1 FROM records WHERE ${operationKinds}
+      AND ${operationScope} IS ? AND ${operationTime} IS NULL LIMIT 1`);
+    if(undated.get(null)||(projectId!==null&&undated.get(projectId)))return null;
+    // Merge the two ordered index ranges before applying the cutoff. The old
+    // stable sort placed approvals before tools, then newest rowid first.
+    const recent=`SELECT rowid rid,kind,${operationTime} created FROM records WHERE ${operationKinds} AND ${operationScope}`;
+    const rows=this.db.prepare(`WITH recent AS MATERIALIZED (
+      ${recent} IS NULL
+      ${projectId===null?'':`UNION ALL ${recent} = $project`}
+      ORDER BY created DESC,kind ASC,rid DESC LIMIT 30
+    ), selected AS (
+      SELECT rid FROM recent
+      UNION SELECT rowid FROM records INDEXED BY operation_outstanding WHERE ${operationKinds} AND ${outstanding} AND ${operationScope} IS NULL
+      UNION SELECT rowid FROM records INDEXED BY operation_outstanding WHERE ${operationKinds} AND ${outstanding} AND ${operationScope}=$project
+      UNION SELECT rowid FROM records INDEXED BY operation_request WHERE ${operationKinds}
+        AND json_extract(body,'$.requestId') IN (SELECT value FROM json_each($messages))
+      UNION SELECT rowid FROM records INDEXED BY operation_proposal WHERE ${operationKinds}
+        AND json_extract(body,'$.proposal.id') IN (
+          SELECT json_extract(body,'$.proposalId') FROM recent JOIN records ON records.rowid=recent.rid
+          WHERE json_extract(body,'$.operation')='document_proposal_decide')
+    )
+    SELECT body FROM records WHERE rowid IN selected AND (${operationScope} IS NULL OR ${operationScope}=$project)
+      ORDER BY ${operationTime} DESC,kind ASC,rowid DESC`).all({$project:projectId,$messages:JSON.stringify(messages.map(m=>m.id))});
+    return rows.map(row=>JSON.parse(row.body));
+  }
   isDocumentArtifactPath(path){return !!this.documentArtifactAtPath.get(path);}
   filePath(name) {
     if(typeof name!=='string'||!name||isAbsolute(name)||name.split(/[\\/]/).some(p=>p==='..'||p==='.'||!p)||name.includes('\0'))throw Error('invalid_workspace_path');

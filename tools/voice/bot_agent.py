@@ -103,6 +103,12 @@ class BotAgent:
 
     @staticmethod
     def _progress(result, ident, state):
+        if result.get('status')=='waiting_network':
+            if state.get('waiting'): return []
+            state['waiting']=True
+            return [{'type':'status','id':ident,'phase':'waiting_network'}]
+        if state.pop('waiting',False):
+            return [{'type':'status','id':ident,'phase':'network_resumed'}]
         retry=result.get('modelRetry') or {}
         if retry.get('status') in ('waiting','requesting'):
             key=(retry.get('retryId'),retry.get('retry'))
@@ -122,15 +128,22 @@ class BotAgent:
     async def _live(self,ident):
         """Snapshots are recovery; only append an unseen, canonical speech prefix."""
         attempt=None;revision=None;text='';speech='';state={};failures=0;epoch=None
+        settle_only=False;resume_count=0
+
         def projection(snapshot):
             nonlocal attempt,revision,text,speech
-            if not snapshot: return []
+            if not snapshot or state.get('waiting') or settle_only: return []
             if snapshot.get('requestId')!=ident: raise ValueError('reply_stream_request_mismatch')
             events=[]
             current=snapshot.get('attemptId');current_revision=snapshot.get('revision')
             if type(current_revision) is not int: raise ValueError('invalid_reply_revision')
             if revision is not None and current_revision<=revision: return []
             if snapshot.get('status')=='abandoned':
+                # Interruption can precede the durable waiting_network update.
+                # Keep the spoken prefix until the host decides the outcome.
+                if speech and snapshot.get('reason') in ('request_failed','response_interrupted'):
+                    revision=current_revision
+                    return []
                 if speech: raise ValueError('模型重新生成了本轮回复，已停止旧播报，请重新说话。')
                 text='';attempt=current;revision=current_revision
                 return [{'type':'draft','id':ident,'text':'','attemptId':current}]
@@ -152,6 +165,26 @@ class BotAgent:
                 events.append({'type':'speech-delta','id':ident,'text':delta,'attemptId':current})
             return events
 
+        def update(result,draft=None):
+            nonlocal settle_only,text,resume_count
+            status=result.get('status')
+            if status not in ('queued','running','waiting_network','completed'):
+                raise self._failure(result)
+            # A resumed model can start a fresh attempt, with different markup
+            # or a shorter draft. Only its settled speech can extend prior audio.
+            resumed=result.get('networkResumeCount',resume_count)
+            if status=='waiting_network' or resumed!=resume_count:
+                resume_count=resumed
+                if speech: settle_only=True
+                if text:
+                    text=''
+                    yield {'type':'draft','id':ident,'text':'','attemptId':attempt}
+            if status!='completed':
+                yield from self._progress(result,ident,state)
+            yield from projection(draft)
+            if status=='completed':
+                yield {**result,'type':'reply','id':ident,'streamedSpeech':speech}
+
         while True:
             try:
                 snapshot=await self.api('/stream-snapshot',{'id':ident})
@@ -165,15 +198,8 @@ class BotAgent:
                 raise ValueError('Bot 已重启，已停止本轮播报；请核对结果。')
             epoch=cursor['hostEpoch']
             result=snapshot['result']
-            if result.get('status') not in ('queued','running','completed'): raise self._failure(result)
-            for event in projection(snapshot.get('stream')): yield event
-            if result.get('status')=='completed':
-                final=result.get('speechText','')
-                if not isinstance(final,str) or not final.startswith(speech):
-                    raise ValueError('流式播报与最终结果不一致，已停止剩余播报。')
-                yield {**result,'type':'reply','id':ident,'streamedSpeech':speech}
-                return
-            for event in self._progress(result,ident,state): yield event
+            for item in update(result,snapshot.get('stream')): yield item
+            if result['status']=='completed': return
             try:
                 async with aclosing(self.events(cursor)) as events:
                     async for event in events:
@@ -187,14 +213,8 @@ class BotAgent:
                             for item in projection(event.get('payload')): yield item
                         elif event['type']=='request.updated':
                             result=await self.api('/result',{'id':ident})
-                            if result['status']=='completed':
-                                final=result.get('speechText','')
-                                if not isinstance(final,str) or not final.startswith(speech):
-                                    raise ValueError('流式播报与最终结果不一致，已停止剩余播报。')
-                                yield {**result,'type':'reply','id':ident,'streamedSpeech':speech}
-                                return
-                            if result['status'] not in ('queued','running'): raise self._failure(result)
-                            for item in self._progress(result,ident,state): yield item
+                            for item in update(result): yield item
+                            if result['status']=='completed': return
                 raise ConnectionError('event_stream_closed')
             except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError):
                 failures+=1
@@ -218,39 +238,39 @@ class BotAgent:
                     raise ValueError(PROJECT_ERRORS[str(error)]) from None
                 raise
             if self.output_mode=='hybrid-stream':
-                async with asyncio.timeout(650):
+                # The host's active execution budget excludes parked time.
+                loop=asyncio.get_running_loop()
+                async with asyncio.timeout(650) as deadline:
                     async with aclosing(self._live(ident)) as stream:
                         async for event in stream:
-                            if event['type']=='reply': terminal=True
+                            if event['type']=='reply':
+                                terminal=True
+                                final=event.get('speechText','')
+                                if not isinstance(final,str) or not final.startswith(event['streamedSpeech']):
+                                    raise ValueError('流式播报与最终结果不一致，已停止剩余播报。')
+                            elif event.get('phase')=='waiting_network':
+                                remaining=deadline.when()-loop.time()
+                                deadline.reschedule(None)
+                            elif event.get('phase')=='network_resumed':
+                                deadline.reschedule(loop.time()+remaining)
                             yield event
                 return
-            tool=None; retry_seen=None
-            for _ in range(2100):
+            state={};remaining=2100
+            while remaining:
                 result=await self.api('/result',{'id':ident})
                 status=result['status']
                 if status=='completed':
                     terminal=True
                     yield {**result,'type':'reply','id':ident}
                     return
-                if status not in ('queued','running'):
-                    terminal=True
+                if status not in ('queued','running','waiting_network'):
                     raise self._failure(result)
-                retry=result.get('modelRetry') or {}
-                if retry.get('status') in ('waiting','requesting'):
-                    key=(retry.get('retryId'),retry.get('retry'))
-                    if key!=retry_seen:
-                        retry_seen=key
-                        yield {'type':'status','id':ident,'phase':'retrying','retry':retry.get('retry'),'maxRetries':retry.get('maxRetries')}
+                for event in self._progress(result,ident,state): yield event
+                if status=='waiting_network':
+                    await asyncio.sleep(1)
+                else:
+                    remaining-=1
                     await asyncio.sleep(.3)
-                    continue
-                research=result.get('research') or {}
-                key=(result.get('tool'),research.get('phase'),research.get('callId'))
-                if result.get('tool') and key!=tool:
-                    tool=key
-                    phase={'searching':'searching','reading':'reading','summarizing':'answering','requesting':'requesting','processing':'processing','verifying':'verifying'}.get(research.get('phase'),'working')
-                    if result.get('tool') not in ('web_search','web_fetch','research_sources','web_request','research_exec','research_derive'): phase='working'
-                    yield {'type':'status','id':ident,'phase':phase,'tool':result['tool'],'callId':research.get('callId')}
-                await asyncio.sleep(.3)
             raise ValueError('Bot 等待超时；可用 /result 查询已提交请求。')
         except (BotRequestFailure,BotRequestCancelled):
             # Both polling and SSE observed a terminal host result. Cancelling

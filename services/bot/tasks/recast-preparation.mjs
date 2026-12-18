@@ -48,7 +48,9 @@ export function frameConstraints(tasks,project,version,feedback) {
   const byShot=new Map();
   if (!home || !receipt?.inputKey || (receipt.version && receipt.version!==version)) return byShot;
   const selection={projectId:project.id,key:receipt.inputKey};
-  for (const [id,{shot,geometry}] of revisionShots(project,version)) {
+  const specs=receipt.edition?(receipt.framePromptKeys??[]).filter(item=>item.shot)
+    .map(({shot})=>[shot.shotId,{shot,geometry:'video'}]):revisionShots(project,version);
+  for (const [id,{shot,geometry}] of specs) {
     const key=receipt.framePromptKeys?.find(row=>row.shotId===id)?.key;
     const constraints=savedFrameConstraints(home,selection,shot,geometry,key,feedback);
     if (constraints.length) byShot.set(id,constraints);

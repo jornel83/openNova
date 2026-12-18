@@ -39,6 +39,12 @@ async function fixture(t) {
     const channel=tts?null:require(${JSON.stringify(fileURLToPath(new URL('../../../services/bot/desktop/voice.mjs',import.meta.url)))}).createVoiceChannel({pollMs:40});
     const server=http.createServer(async(req,res)=>{
       res.setHeader('Content-Type','application/json');
+      if(tts&&req.url==='/fixture-disconnect')return res.end('{}',()=>process.exit(1));
+      if(tts&&req.url==='/v1/audio/speech'){
+        let text='';for await(const part of req)text+=part;
+        fs.appendFileSync(root+'/spoken',text+'\\n');
+        return res.end(JSON.stringify({host:process.argv.at(-1)}));
+      }
       if(!tts && req.headers.authorization!=='Bearer fixture-token'){res.writeHead(401);return res.end('{}');}
       if(!tts){
         fs.appendFileSync(root+'/requests',req.url+'\\n');
@@ -54,7 +60,9 @@ async function fixture(t) {
           const body=JSON.parse(text||'{}');
           try{
             const methods={'/voice/publish':()=>channel.publish(body),'/voice/poll':()=>channel.poll(body.voiceInstanceId),'/voice/ack':()=>channel.ack(body),'/voice/control':()=>channel.enqueue(body)};
-            return res.end(JSON.stringify(await methods[req.url]()));
+            const result=await methods[req.url]();
+            if(req.url==='/voice/publish'&&body.connected&&process.env.HOLD_PUBLISH==='1')return;
+            return res.end(JSON.stringify(result));
           }catch(e){res.statusCode=409;return res.end(JSON.stringify({error:e.message}));}
         }
       }
@@ -62,7 +70,12 @@ async function fixture(t) {
         {ready:true,runtimeId:'fixture-boot',workspace:process.env.FIXTURE_WORKSPACE,model:'opennova-chatgpt/gpt-6.2-sol'};
       res.end(JSON.stringify(data));
     });
-    server.listen(Number(tts?process.env.FIXTURE_TTS_PORT:process.env.OPENNOVA_BOT_PORT),'127.0.0.1');
+    const forward=tts&&process.argv[process.argv.indexOf('-L')+1];
+    if(forward&&forward.startsWith('/')){
+      const socket=forward.split(':')[0];
+      fs.writeFileSync(root+'/socket',socket);
+      server.listen(socket);
+    }else server.listen(Number(tts?process.env.FIXTURE_TTS_PORT:process.env.OPENNOVA_BOT_PORT),'127.0.0.1');
   `;
   script('tools/bot/run.command',serverCode);
   script('bin/ssh',`
@@ -119,7 +132,7 @@ test('cloud TTS skips Studio and an occupied local TTS port, and forwards voice 
   assert.deepEqual(args,['--bot','--tts-provider','doubao','--tts-voice','female-test','--check']);
 });
 
-test('packaged launch writes logs outside the application and checks the configured workspace',async t=>{
+async function packagedFixture(t){
   const f=await fixture(t),data=mkdtempSync(join(tmpdir(),'nova packaged data '));
   t.after(()=>rmSync(data,{recursive:true,force:true}));
   const workspace=join(data,'workspace');mkdirSync(workspace);
@@ -128,9 +141,120 @@ test('packaged launch writes logs outside the application and checks the configu
   f.env.OPENNOVA_BOT_HOME=home;
   writeFileSync(join(home,'client.token'),'fixture-token');
   Object.assign(f.env,{OPENNOVA_PACKAGED:'1',OPENNOVA_APP_DATA:data,OPENNOVA_WORKSPACE:workspace,FIXTURE_WORKSPACE:workspace});
+  return {...f,data};
+}
+test('packaged launch writes logs outside the application and checks the configured workspace',async t=>{
+  const f=await packagedFixture(t),{data}=f;
   assert.equal(await launch({...f.options,ttsProvider:'doubao',check:true},f.runtime),0);
   assert.equal(existsSync(join(data,'logs/voice/bot.log')),true);
   assert.equal(existsSync(join(f.root,'output')),false);
+});
+
+test('packaged Studio never probes or adopts another listener even if its speech API is healthy',async t=>{
+  const f=await packagedFixture(t);let calls=0;
+  const server=httpServer((req,res)=>{calls++;res.end(JSON.stringify({paths:{'/v1/audio/speech':{post:{}}}}));});
+  await new Promise(resolve=>server.listen(f.options.ttsPort,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  await assert.rejects(launch({...f.options,check:true},f.runtime),/端口.*占用/);
+  assert.equal(calls,0);assert.ok(server.listening);
+  assert.ok(!existsSync(join(f.root,'remote'))&&!existsSync(join(f.root,'voice.json')));
+});
+
+test('packaged Studio forwards stay with the selected host across concurrent use, shutdown and reconnect',async t=>{
+  const stops=[];
+  t.after(()=>Promise.all(stops.map(stop=>stop())));
+  const a=await packagedFixture(t),b=await packagedFixture(t);
+  async function start(f,studioHost){
+    f.env.WAIT_VOICE='1';
+    const controller=new AbortController(),reason=Error('test_cancel');
+    const done=assert.rejects(launch({...f.options,studioHost},{...f.runtime,signal:controller.signal}),e=>e===reason);
+    const stop=async()=>{controller.abort(reason);await done;};
+    stops.push(stop);
+    const url=await until(()=>{
+      const args=JSON.parse(readFileSync(join(f.root,'voice.json'),'utf8')).args;
+      return args[args.indexOf('--tts-url')+1];
+    });
+    assert.equal(url,'http://127.0.0.1:'+f.options.ttsPort);
+    const socket=readFileSync(join(f.root,'socket'),'utf8');
+    return {stop,socket,async say(text){
+      const res=await fetch(url+'/v1/audio/speech',{method:'POST',body:text});
+      assert.equal((await res.json()).host,studioHost);
+    }};
+  }
+  const first=await start(a,'studio-a'),second=await start(b,'studio-b');
+  assert.notEqual(first.socket,second.socket);
+  await Promise.all([first.say('first'),second.say('second')]);
+  await first.stop();assert.equal(existsSync(first.socket),false);
+  await second.say('still b');
+  rmSync(join(a.root,'voice.json'));
+  const next=await start(a,'studio-c');assert.notEqual(next.socket,first.socket);
+  await second.stop();await next.say('new selection');await next.stop();
+  assert.equal(readFileSync(join(a.root,'spoken'),'utf8'),'first\nnew selection\n');
+  assert.equal(readFileSync(join(b.root,'spoken'),'utf8'),'second\nstill b\n');
+});
+
+test('an interrupted packaged Studio tunnel stops its client and releases the port before retry',async t=>{
+  const f=await packagedFixture(t),c=new AbortController();
+  f.env.WAIT_VOICE='1';
+  const done=assert.rejects(launch(f.options,{...f.runtime,signal:c.signal}),/test_cancel/);
+  try{
+    const url='http://127.0.0.1:'+f.options.ttsPort;
+    await until(()=>existsSync(join(f.root,'voice.json')));
+    const socket=readFileSync(join(f.root,'socket'),'utf8');
+    await fetch(url+'/fixture-disconnect').catch(()=>{});
+    await waitForStandby(f,v=>v.problem?.includes('转发已断开'));
+    assert.equal(existsSync(socket),false);
+    assert.equal(existsSync(join(f.root,'voice-closed')),true);
+    assert.equal(await probeTts(url),false);
+    await control(f,'start');
+    await until(()=>readFileSync(join(f.root,'voice-starts'),'utf8')==='start\nstart\n');
+    assert.equal(await probeTts(url),true);
+    assert.notEqual(readFileSync(join(f.root,'socket'),'utf8'),socket);
+  }finally{c.abort(Error('test_cancel'));await done;}
+});
+
+test('desktop commands stay on the controller pipe while CLI commands reach the voice client',async t=>{
+  const f=await fixture(t);
+  // Let the voice reader go first, so a shared descriptor fails deterministically
+  // instead of depending on which process wins a race for the next command.
+  writeFileSync(join(f.root,'tools/voice/run-continuous.command'),`#!${process.execPath}
+    const fs=require('node:fs');
+    let input='';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data',chunk=>input+=chunk);
+    process.stdin.on('end',()=>finish(true));
+    setTimeout(()=>finish(false),250);
+    function finish(eof){
+      fs.writeFileSync(process.env.FIXTURE_ROOT+'/voice-input.json',JSON.stringify({input,eof}));
+      process.exit(0);
+    }
+  `);
+  const controller=`
+    import {launch} from ${JSON.stringify(new URL('../start.mjs',import.meta.url).href)};
+    const runtime={root:process.env.FIXTURE_ROOT,log:()=>{},signal:AbortSignal.timeout(10000)};
+    if(process.argv[1]==='desktop')runtime.input=null;
+    await launch({ttsProvider:'doubao',ui:false,ttsPort:18000},runtime);
+    for await(const chunk of process.stdin)process.stdout.write(chunk);
+  `;
+  const actions=['save-settings','stop','start','quit'].map(action=>JSON.stringify({action})+'\n').join('');
+  for(const [mode,input] of [['desktop',actions],['cli','/stop\n/quit\n']]){
+    const child=spawnSync(process.execPath,['--input-type=module','-e',controller,mode],
+      {env:f.env,input,encoding:'utf8',timeout:15000});
+    assert.equal(child.status,0,child.error?.message||child.stderr);
+    const voice=JSON.parse(readFileSync(join(f.root,'voice-input.json'),'utf8'));
+    assert.deepEqual(voice,mode==='desktop'?{input:'',eof:false}:{input,eof:true});
+    assert.equal(child.stdout,mode==='desktop'?actions:'');
+    assert.equal(existsSync(join(f.env.OPENNOVA_BOT_HOME,'voice-launch.lock')),false);
+  }
+});
+
+test('desktop stop during an outstanding standby request preserves the cancellation reason',async t=>{
+  const f=await fixture(t),controller=new AbortController(),reason=Error('controller_shutdown');
+  f.env.HOLD_PUBLISH='1';
+  const done=assert.rejects(launch({...f.options,voice:false},{...f.runtime,signal:controller.signal}),error=>error===reason);
+  try{await until(async()=>(await fixtureApi(f,'/snapshot')).desktop.voice.connected);}
+  finally{controller.abort(reason);await done;}
+  assert.equal(existsSync(join(f.env.OPENNOVA_BOT_HOME,'voice-launch.lock')),false);
 });
 
 test('packaged voice command runs the supplied Python directly without uv',async t=>{
@@ -291,7 +415,7 @@ test('UI startup opens only Nova before TTS and voice, enables desktop on a cold
  const f=await fixture(t);f.env.SSH_FAIL='255';const logs=[];
  const c=new AbortController();
  const done=assert.rejects(launch({...f.options,ui:true},{...f.runtime,signal:c.signal,log:s=>logs.push(s)}),/test_cancel/);
- try{await until(async()=>{const v=await fixtureApi(f,'/snapshot');return v.desktop.voice.phase==='standby';});}
+ try{await waitForStandby(f);}
  finally{c.abort(Error('test_cancel'));await done;}
  assert.deepEqual(JSON.parse(readFileSync(join(f.root,'bot-args'),'utf8')),['--no-ui']);
  assert.equal(readFileSync(join(f.root,'window-ensures'),'utf8'),'ensure\n');
@@ -357,11 +481,11 @@ test('microphone failure stays in text mode and retries without another Bot',asy
  const running=launch({...f.options,ui:true,ttsProvider:'doubao'},{...f.runtime,signal:c.signal,log:s=>logs.push(s)});
  const done=assert.rejects(running,/test_cancel/);
  try{
-  await until(async()=>{const {desktop:{voice:v}}=await fixtureApi(f,'/snapshot');return v.phase==='standby'&&v.problem;});
+  await waitForStandby(f,v=>v.problem);
   assert.equal(existsSync(join(f.env.OPENNOVA_BOT_HOME,'voice-launch.lock')),true);
   await control(f,'start');
   await until(()=>readFileSync(join(f.root,'voice-starts'),'utf8').trim().split('\n').length===2);
-  await until(async()=>{const v=(await fixtureApi(f,'/snapshot')).desktop.voice;return v.phase==='standby';});
+  await waitForStandby(f);
   assert.equal(readFileSync(join(f.root,'starts'),'utf8'),'bot\n');
   assert.ok(logs.some(s=>s.includes('文字对话仍可使用')));
   assert.ok(logs.every(s=>!s.includes('连接设备后')&&!s.includes('请连接音频设备')));
@@ -397,6 +521,13 @@ async function until(check){
  for(let i=0;i<150;i++){try{const v=await check();if(v)return v;}catch{}await new Promise(r=>setTimeout(r,40));}
  assert.fail('fixture state did not arrive');
 }
+function waitForStandby(f,check=()=>true){
+ // The previous voice client can also report standby while releasing its lease.
+ return until(async()=>{
+  const v=(await fixtureApi(f,'/snapshot')).desktop.voice;
+  return v.connected&&v.phase==='standby'&&check(v)&&v;
+ });
+}
 async function control(f,action){
  const v=(await fixtureApi(f,'/snapshot')).desktop.voice;
  return fixtureApi(f,'/voice/control',{id:crypto.randomUUID(),action,voiceInstanceId:v.voiceInstanceId,generation:v.generation,requestId:v.requestId});
@@ -404,7 +535,7 @@ async function control(f,action){
 test('text-only starts no speech dependencies until explicitly enabled',async t=>{
  const f=await fixture(t);
  const running=launch({...f.options,voice:false,ui:true},f.runtime);
- await until(async()=>{const v=(await fixtureApi(f,'/snapshot')).desktop.voice;return v.phase==='standby';});
+ await waitForStandby(f);
  assert.equal(existsSync(join(f.root,'voice.json')),false);
  assert.equal(existsSync(join(f.root,'remote')),false);
  assert.equal(readFileSync(join(f.root,'starts'),'utf8'),'bot\n');
@@ -423,7 +554,7 @@ test('disable exit releases owned speech tunnel and returns to reusable standby'
  const f=await fixture(t);f.env.VOICE_EXIT='20';const c=new AbortController();
  const done=assert.rejects(launch(f.options,{...f.runtime,signal:c.signal}),/test_cancel/);
  try{
-  await until(async()=>{const v=(await fixtureApi(f,'/snapshot')).desktop.voice;return v.phase==='standby';});
+  await waitForStandby(f);
   assert.equal(await probeTts('http://127.0.0.1:'+f.options.ttsPort),false);
   assert.equal(readFileSync(join(f.root,'voice-starts'),'utf8'),'start\n');
   await control(f,'start');
@@ -450,13 +581,13 @@ test('standby UI selections override CLI, including defaults, and survive disabl
  const done=assert.rejects(launch({...f.options,voice:false,ttsProvider:'doubao',device:'CLI microphone'},
    {...f.runtime,signal:c.signal}),/test_cancel/);
  try{
-   const initial=await until(async()=>{const v=(await fixtureApi(f,'/snapshot')).desktop.voice;return v.phase==='standby'&&v;});
+   const initial=await waitForStandby(f);
    assert.equal(initial.devices.input,'CLI microphone');
    assert.equal(existsSync(join(f.root,'voice.json')),false);
    writeFileSync(join(f.root,'device-settings.json'),JSON.stringify({revision:5,selection:{input:null,output:'uid:bluetooth-speaker'}}));
    await until(async()=>{const v=(await fixtureApi(f,'/snapshot')).desktop.voice;return v.deviceRevision===5&&v.devices.input===null;});
    await control(f,'start');
-   await until(async()=>{const v=(await fixtureApi(f,'/snapshot')).desktop.voice;return v.phase==='standby'&&existsSync(join(f.root,'voice.json'));});
+   await waitForStandby(f,()=>existsSync(join(f.root,'voice.json')));
    const expected=['--bot','--tts-provider','doubao','--output-device','uid:bluetooth-speaker'];
    assert.deepEqual(JSON.parse(readFileSync(join(f.root,'voice.json'),'utf8')).args,expected);
    await control(f,'start');

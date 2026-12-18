@@ -1,21 +1,14 @@
 import {spawn} from 'node:child_process';
-import {mkdirSync,existsSync,writeFileSync,readFileSync} from 'node:fs';
-import {randomBytes} from 'node:crypto';
-import {join,dirname} from 'node:path';
-import {loadSettings} from '../agent/settings.mjs';
 import {botSettings,ROOT} from './settings.mjs';
-import {setup} from './setup.mjs';
 import {api} from '../../tools/bot/client.mjs';
-import {checkBuild} from '../../scripts/build-record.mjs';
+import {requireStartupBuild} from '../../scripts/project.mjs';
+import {hostCommand} from './host-command.mjs';
 import {parseStartArgs} from './start-options.mjs';
 import {prepareDesktop} from '../../tools/desktop/start.mjs';
-import {loadResearchConfig} from './research/config.mjs';
-import {runtimePatch} from './configuration.mjs';
 import {assertRestoreLocation} from '../../tools/bot/state-backup.mjs';
-import {launchEnvironment} from './launch-environment.mjs';
 
 process.umask(0o077);
-const b=botSettings(),s=loadSettings(),research=loadResearchConfig();
+const b=botSettings();
 const options=parseStartArgs(process.argv.slice(2));
 if(options.help){console.log('OpenNova Bot: pnpm start [-- --no-ui | --check | --stop] (desktop UI opens by default)');process.exit(0);}
 async function showUI(health,signal) {
@@ -33,28 +26,18 @@ if(options.stop){
   process.exit(process.exitCode||0);
 }
 assertRestoreLocation(b.home);
-let existing;
-try{existing=await api('/health');}catch{}
-if(existing?.ready){await showUI(existing);console.log(`Bot 已在运行：${b.url}；复用现有会话。`);process.exit(0);}
-
-
-setup();mkdirSync(b.home,{recursive:true,mode:0o700});mkdirSync(b.workspace,{recursive:true,mode:0o700});
-const webAssets=join(ROOT,'output/bot/web');
-if(!checkBuild().ready)throw Error('build_missing_or_stale: run pnpm run build');
-if(!existsSync(b.tokenPath))writeFileSync(b.tokenPath,randomBytes(32).toString('hex'),{mode:0o600,flag:'wx'});
-// The web profile hosts the runtime; experimental interaction is bridge-only.
-const patch=runtimePatch({bot:{...b,trackOpenDocuments:process.platform==='darwin'},agent:s,webAssets,desktop:true,research});
-// JSON is valid YAML; no shell interpolation or generated executable expressions.
-const patchPath=join(b.home,'experiment.patch.yml');writeFileSync(patchPath,JSON.stringify(patch,null,2));
-const env=launchEnvironment();
-Object.assign(env,research.childEnv,{DSH_HOME:join(b.home,'harness'),OPENNOVA_BOT_PLUGIN:b.plugin,OPENNOVA_HARNESS_ROOT:s.harnessRoot,
-  PATH:dirname(process.execPath)+':'+(env.PATH||'/usr/bin:/bin'),
-  OPENNOVA_SIWC_ROOT:s.siwcRoot,OPENNOVA_SIWC_STORAGE:s.storageDir,OPENNOVA_KEYCHAIN_HELPER:s.keychainPath,
-  NODE_OPTIONS:`--import=${JSON.stringify(join(ROOT,'services/bot/resolve.mjs'))}`});
-if(env.OPENNOVA_PROXY){env.HTTPS_PROXY=env.OPENNOVA_PROXY;env.HTTP_PROXY=env.OPENNOVA_PROXY;}
-if(env.HTTPS_PROXY||env.HTTP_PROXY){env.NODE_USE_ENV_PROXY='1';env.NO_PROXY='localhost,127.0.0.1'+(env.NO_PROXY?','+env.NO_PROXY:'');}
+async function reuseExisting(){
+  let existing;
+  try{existing=await api('/health');}catch{}
+  if(existing?.ready){await showUI(existing);console.log(`Bot 已在运行：${b.url}；复用现有会话。`);process.exit(0);}
+}
+await reuseExisting();
+const generation=await requireStartupBuild();
+// Another launcher may have started the host while we waited for the build.
+await reuseExisting();
+const {command,args,cwd,env}=hostCommand(process.env,generation);
 console.log(`OpenNova 网页聊天：${b.url}/；内部 Harness 宿主端口：${b.webPort}；Ctrl+C 停止宿主。`);
-const child=spawn(process.execPath,[join(s.harnessRoot,'apps/cli/lib/bin.js'),'--profile','web','--patch',patchPath,'--host','127.0.0.1','--port',String(b.webPort),'--no-open'],{cwd:b.workspace,env,stdio:'inherit'});
+const child=spawn(command,args,{cwd,env,stdio:'inherit'});
 const controller=new AbortController();
 for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>{controller.abort(Error('startup_cancelled'));child.kill(sig);});
 child.once('error',e=>{console.error(e.message);process.exitCode=1;});

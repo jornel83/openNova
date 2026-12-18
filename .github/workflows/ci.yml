@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   offline:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 40
     env:
       CI: 'true'
@@ -34,17 +34,28 @@ jobs:
       - name: Install locked dependencies
         working-directory: ${{ runner.temp }}/opennova source
         run: pnpm run setup
+      - name: Prepare isolated legacy image SDK contracts
+        working-directory: ${{ runner.temp }}/opennova source
+        run: |
+          uv --no-config venv --python "$(command -v python3.11)" "$RUNNER_TEMP/legacy-sdk"
+          uv --no-config pip install --python "$RUNNER_TEMP/legacy-sdk/bin/python" --no-deps --only-binary :all: -r tools/image/requirements-openai-legacy.lock.txt
+      - name: Build local helpers for macOS nested signing tests
+        working-directory: ${{ runner.temp }}/opennova source
+        run: python3.11 -I -B scripts/macos/build.py --phase computer-use
       - name: Build and diagnose
         working-directory: ${{ runner.temp }}/opennova source
         run: |
           pnpm run build
           pnpm run doctor
           pnpm run audit:sources
-      - name: Offline product and upstream Bot regression
+      - name: Offline product, macOS packaging and legacy SDK regression
         working-directory: ${{ runner.temp }}/opennova source
-        run: |
-          pnpm test
-          pnpm run test:bot
+        env:
+          OPENNOVA_LEGACY_SDK_PYTHON: ${{ runner.temp }}/legacy-sdk/bin/python
+        run: pnpm test
+      - name: Upstream Bot regression
+        working-directory: ${{ runner.temp }}/opennova source
+        run: pnpm run test:bot
       - name: Bundled SDK and helper contracts (no authorization)
         working-directory: ${{ runner.temp }}/opennova source
         env:

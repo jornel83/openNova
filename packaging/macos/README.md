@@ -6,10 +6,14 @@
 
 The local main application keeps its historical `workbench-candidate` identity. The trial is independent. Both use local signatures and have no Developer ID signature or notarization. Neither workbench channel produces a DMG.
 
-| Channel | Build and install flag | Installed application | Bundle identifier | Profile under `~/Library/Application Support` | Ports |
+| Channel | Build and install flag | Installed application | Bundle identifier | Profile under `~/Library/Application Support` | Bot / Web / Studio TTS ports |
 | --- | --- | --- | --- | --- | --- |
-| Main | `--candidate` | `/Applications/OpenNova.app` | `local.opennova.workbench-candidate` | `OpenNova Workbench Candidate` | 19760/19761 |
-| Trial | `--trial` | `~/Applications/OpenNova 试用版.app` | `local.opennova.workbench-trial` | `OpenNova Workbench Trial` | 19860/19861 |
+| Main | `--candidate` | `/Applications/OpenNova.app` | `local.opennova.workbench-candidate` | `OpenNova Workbench Candidate` | 19760/19761/19762 |
+| Trial | `--trial` | `~/Applications/OpenNova 试用版.app` | `local.opennova.workbench-trial` | `OpenNova Workbench Trial` | 19860/19861/19862 |
+
+During installation, the controller and installer coordinate on the channel directory under `~/Library/Application Support/OpenNova Upgrades.noindex`. A launch during the final checks, exchange or rollback exits before initializing the profile. Reopen that channel after installation finishes.
+
+Studio TTS requires the deployment path `tts.studio_tts_dir` in the profile. The desktop controller reserves its own loopback port only while using Studio and connects it to a private SSH forward. If the port is busy, close the conflicting listener before retrying. The default Doubao provider does not use this port.
 
 Build from the repository root on Apple Silicon macOS 15 or later with the repository dependencies and engines prepared, Node 24, pnpm, uv, standalone uv-managed Python 3.11.15, FFmpeg/ffprobe, Xcode tools and Git. Ensure `python3.11` selects the standalone interpreter. Homebrew framework Python is unsuitable for bundling.
 

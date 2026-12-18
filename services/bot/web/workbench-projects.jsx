@@ -1111,19 +1111,27 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
     }
   }
 
-  async function sendProjectMessage(text, fromComposer = false, continuationOf) {
+  async function sendProjectMessage(text, fromComposer = false, continuationOf, card) {
     const clean = String(text || '').trim();
     const files=fromComposer?images:[];
-    if ((!clean && !files.length) || sendingRequest.current || !canSendMessage()) return;
+    if (!clean && !files.length) return {status:'rejected', error:errorText(Error('invalid_request'))};
+    if (sendingRequest.current || !canSendMessage()) {
+      if (card?.retry) return {status:'unknown', entry:card.retry};
+      return {status:'rejected', error:errorText(Error(sendingRequest.current ? 'bot_busy' : 'recast_production_busy'))};
+    }
     const target = fromComposer ? activeShot : null;
     const deliveryRef = fromComposer && deliveryTarget ? {id:deliveryTarget.id,version:deliveryTarget.version} : null;
-    const key = fromComposer ? draftKey : JSON.stringify(continuationOf ? [id, 'continue', continuationOf] : [id, 'card', clean]);
-    const previous = drafts.get(key) ?? (fromComposer ? draftEntry : {});
+    const key = card?.key ?? (fromComposer ? draftKey : JSON.stringify(continuationOf ? [id, 'continue', continuationOf] : [id, 'card', clean]));
+    // An explicit retry after a missing receipt must carry the exact request
+    // even if a late response has already cleared the draft.
+    const previous = card?.retry ?? drafts.get(key) ?? (fromComposer ? draftEntry : {});
     const entry = {...previous, uploaded:previous.uploaded ?? new WeakMap(), requestId:previous.requestId || crypto.randomUUID()};
+    if (card) entry.draft = card.draft;
     drafts.set(key, entry);
     sendingRequest.current = true;
     setSending(true);
     setError('');
+    let submitting = false;
     try {
       if (!entry.submission) {
         let state = conv.value?.projects?.state ?? catalogState;
@@ -1132,7 +1140,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
         } catch (error) {
           if (target || deliveryRef || continuationOf || files.length) throw error;
         }
-        if (!canSendMessage()) return;
+        if (!canSendMessage()) throw Error('recast_production_busy');
         if ((target || deliveryRef) && (state?.projectId !== id || state.focus !== 'work')) throw Error('project_state_changed');
         const expectedProject = await selectProjectForMessage(id, state, onChange);
         const imageIds = [];
@@ -1153,8 +1161,10 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
           ...(target ? {filmShot:{taskId:target.taskId, version:target.version, shotId:target.shotId, sha256:target.sha256}} : {}),
         };
       }
-      if (!canSendMessage()) return;
-      await api.call('ask', entry.submission);
+      if (!canSendMessage()) throw Error('recast_production_busy');
+      submitting = true;
+      const receipt = await api.call('ask', entry.submission);
+      if (card && receipt?.id !== entry.requestId) return {status:'unknown', entry};
       if (drafts.get(key)?.requestId === entry.requestId) {
         drafts.delete(key);
         if (fromComposer && mounted.current) {
@@ -1165,7 +1175,13 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
       }
       stickBottom.current = true;
       conv.reload();
+      return {status:'accepted'};
     } catch (e) {
+      if (card) {
+        if (submitting && (!e.code || e.code === 'network' || e.code === 'request_conflict')) return {status:'unknown', entry};
+        if (drafts.get(key) === entry) drafts.delete(key);
+        return {status:'rejected', error:errorText(e)};
+      }
       if (e.code && e.code !== 'network') delete entry.submission;
       if (e.code === 'chat_image_not_found') {
         for (const file of files) entry.uploaded.delete(file);
@@ -1408,7 +1424,8 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
               onUpdate:() => { conv.reload(); detail.reload(); },
             }}
             onOpenTask={onTask}
-            onSendPrompt={(text) => void sendProjectMessage(text)}
+            cardDrafts={drafts}
+            onSendPrompt={(text, card) => sendProjectMessage(text, false, undefined, card)}
             onFillDraft={(text) => {
               if (productionLock.current) return;
               if (shot || deliveryTarget) {

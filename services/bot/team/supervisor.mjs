@@ -36,7 +36,14 @@ export class TeamSupervisor {
     return value;
   }
   history(taskId){return this.db.prepare("SELECT body FROM team_review WHERE json_extract(body,'$.taskId')=? ORDER BY rowid DESC").all(taskId).map(row=>JSON.parse(row.body));}
-  hasReview(task,reportId){return !!this.db.prepare("SELECT id FROM team_review WHERE json_extract(body,'$.taskId')=? AND json_extract(body,'$.reportId')=? AND json_extract(body,'$.runId')=? AND json_extract(body,'$.assignmentVersion')=? LIMIT 1").get(task.id,reportId,task.runId,task.assignmentVersion??1);}
+  // The last recorded decision can gate scheduling. Using its artifacts still requires assertCurrent.
+  recordedReview(task,reportId){
+    return this.db.prepare(`SELECT json_extract(body,'$.status') AS status FROM team_review
+      WHERE json_extract(body,'$.taskId')=? AND json_extract(body,'$.reportId')=?
+      AND json_extract(body,'$.runId')=? AND json_extract(body,'$.assignmentVersion')=?
+      ORDER BY rowid DESC LIMIT 1`).get(task.id,reportId,task.runId,task.assignmentVersion??1);
+  }
+  hasReview(task,reportId){return !!this.recordedReview(task,reportId);}
   management(task){return {...MANAGEMENT_DEFAULTS,enabled:false,...task.management};}
   usage(task){
     const ids=new Set([task.id,...(this.tasks.queries?.related({managementTargetId:task.id,parentTaskId:task.id})??this.tasks.all().filter(item=>item.managementReview?.targetTaskId===task.id||item.parentTaskId===task.id)).map(item=>item.id)]);let usedTokens=0,usedDurationMs=0;

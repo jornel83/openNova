@@ -397,7 +397,7 @@ class LockedSDKContractTests(unittest.TestCase):
             import openai
             import httpx2
         except ImportError:
-            raise unittest.SkipTest("locked SDK contracts require tools/image/requirements.txt (openai + httpx2)") from None
+            raise unittest.SkipTest("locked SDK contracts require tools/image/requirements-openai-legacy.lock.txt (openai + httpx2)") from None
         cls.sdk = openai
         cls.httpx = httpx2
         cls.http_client_type = openai.DefaultHttpxClient

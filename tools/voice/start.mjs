@@ -2,8 +2,8 @@ import {prepareDesktop} from '../desktop/start.mjs';
 import {voiceStandby} from './standby.mjs';
 import {spawn} from 'node:child_process';
 import {request} from 'node:http';
-import {createConnection} from 'node:net';
-import {readFileSync, writeFileSync, mkdirSync, openSync, closeSync, rmSync, statSync} from 'node:fs';
+import {createConnection,createServer} from 'node:net';
+import {readFileSync, writeFileSync, mkdirSync, mkdtempSync, openSync, closeSync, rmSync, statSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {homedir} from 'node:os';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -141,6 +141,38 @@ async function portOpen(port) {
   });
 }
 
+// The app holds its loopback port for the entire life of the voice client.
+// Only this launch's SSH process forwards the private Unix socket. A healthy
+// listener left by another profile is never evidence of the selected host.
+async function reserveStudioPort(port){
+  // macOS limits Unix socket path length, so avoid the long per-user TMPDIR.
+  const directory=mkdtempSync('/tmp/opennova-tts-'),socket=join(directory,'forward');
+  const connections=new Set();
+  const server=createServer(client=>{
+    const upstream=createConnection(socket);
+    const close=()=>{client.destroy();upstream.destroy();connections.delete(close);};
+    connections.add(close);
+    for(const stream of [client,upstream])stream.on('error',close).once('close',close);
+    client.pipe(upstream).pipe(client);
+  });
+  try{
+    await new Promise((resolve,reject)=>{
+      server.once('error',reject);
+      server.listen({host:'127.0.0.1',port,exclusive:true},resolve);
+    });
+  }catch(error){
+    rmSync(directory,{recursive:true,force:true});
+    if(error.code==='EADDRINUSE')throw Error(`Studio TTS 端口 ${port} 已被占用，请先关闭占用此端口的程序。`);
+    throw error;
+  }
+  return {socket,async close(){
+    const closed=new Promise(resolve=>server.close(resolve));
+    for(const close of connections)close();
+    await closed;
+    rmSync(directory,{recursive:true,force:true});
+  }};
+}
+
 function acquireLock(path) {
   mkdirSync(resolve(path,'..'),{recursive:true,mode:0o700});
   try {mkdirSync(path,{mode:0o700});}
@@ -202,11 +234,14 @@ async function commandExit(child,{signal,timeout=120000}={}) {
   });
 }
 
-export async function launch(options,{root=ROOT,env=process.env,waitMs=120000,pollMs=500,signal,log=console.log,openBrowser,uiWaitMs=8000,input=process.stdin,onBotStarted=()=>{}}={}) {
+export async function launch(options,{root=ROOT,env=process.env,waitMs=120000,pollMs=500,signal,log=console.log,openBrowser,uiWaitMs=8000,input=process.stdin,onBotStarted=()=>{},botCommand}={}) {
   const runEnv={...env};if(options.proxy)runEnv.OPENNOVA_PROXY=options.proxy;
   const voice=join(root,'tools/voice/run-continuous.command');
+  // The desktop controller owns stdin for Swift's JSON commands. Keep a private
+  // pipe open for Python instead: EOF means /quit to its terminal reader.
+  const voiceStdio=input===null?['pipe','inherit','inherit']:'inherit';
   if(options.listDevices) {
-    const child=spawn(voice,['--list-devices'],{env:runEnv,cwd:root,stdio:'inherit'});
+    const child=spawn(voice,['--list-devices'],{env:runEnv,cwd:root,stdio:voiceStdio});
     try{return await commandExit(child,{signal});}finally{await stop(child);}
   }
   const b=botSettings(runEnv),ttsUrl=`http://127.0.0.1:${options.ttsPort}`;
@@ -258,7 +293,10 @@ export async function launch(options,{root=ROOT,env=process.env,waitMs=120000,po
     else {
       if(await portOpen(b.port)||await portOpen(b.webPort))throw Error('Bot 端口已占用但宿主未就绪；请检查现有进程，未自动终止。');
       log(`正在后台启动 Bot，日志：${join(logDir,'bot.log')}`);
-      bot=spawnLogged(join(root,'tools/bot/run.command'),['--no-ui'],{env:runEnv,cwd:root,logPath:join(logDir,'bot.log'),detached:true});
+      signal?.throwIfAborted();
+      const host=botCommand?await botCommand(runEnv):{command:join(root,'tools/bot/run.command'),args:['--no-ui'],cwd:root,env:runEnv};
+      signal?.throwIfAborted();
+      bot=spawnLogged(host.command,host.args,{env:host.env,cwd:host.cwd,logPath:join(logDir,'bot.log'),detached:true});
       await waitReady(botHealth,bot,timing,`Bot 启动失败或超时，请查看 ${join(logDir,'bot.log')}。`);
       botReady=true;onBotStarted({child:bot,health,settings:b});bot.unref();log(`Bot 已就绪：${b.url}/`);
     }
@@ -272,6 +310,7 @@ export async function launch(options,{root=ROOT,env=process.env,waitMs=120000,po
       }
     }
     const attempt=async()=>{
+      let forward;
       await refreshDevices();
       if(deviceRevision!==null)runEnv.OPENNOVA_VOICE_DEVICE_REVISION=String(deviceRevision);
       const provider=ttsProvider(options,runEnv,root);
@@ -283,12 +322,13 @@ export async function launch(options,{root=ROOT,env=process.env,waitMs=120000,po
           log('使用豆包云端 TTS，跳过 Studio / SSH；语音入口将验证云端权限。');
         } else {
         log('检查 Studio TTS 与连接……');
-        if(await probeTts(ttsUrl,signal))log('复用现有 TTS 连接。');
+        if(!paths.packaged&&await probeTts(ttsUrl,signal))log('复用现有 TTS 连接。');
         else {
           if(!studio.studioTtsDir)throw Error('请通过 tts.studio_tts_dir、OPENNOVA_STUDIO_TTS_DIR 或 --studio-tts-dir 指定 Studio 上部署的 services/tts 绝对路径。');
           // A live but unhealthy tunnel may point at a stopped remote service. Allow it
           // only when lsof identifies an SSH listener; never replace unrelated listeners.
-          const occupied=await portOpen(options.ttsPort);
+          if(paths.packaged)forward=await reserveStudioPort(options.ttsPort);
+          const occupied=!forward&&await portOpen(options.ttsPort);
           if(occupied) {
             const {execFileSync}=await import('node:child_process');
             let names='';
@@ -308,7 +348,7 @@ export async function launch(options,{root=ROOT,env=process.env,waitMs=120000,po
           if(await commandExit(remote,{signal,timeout:waitMs})!==0)throw Error(`Studio SSH / TTS 启动失败；请确认主机在线、SSH 免密连接和已安装的 TTS，详见 ${join(logDir,'studio.log')}。`);
           if(!occupied) {
             tunnel=spawnLogged('ssh',[...ssh,'-N','-o','ExitOnForwardFailure=yes','-L',
-              `127.0.0.1:${options.ttsPort}:127.0.0.1:8000`,studio.studioHost],
+              `${forward?.socket??'127.0.0.1:'+options.ttsPort}:127.0.0.1:8000`,studio.studioHost],
               {env:runEnv,cwd:root,logPath:join(logDir,'tunnel.log')});
           }
           await waitReady(()=>probeTts(ttsUrl,signal),tunnel,timing,
@@ -328,13 +368,18 @@ export async function launch(options,{root=ROOT,env=process.env,waitMs=120000,po
         // Isolate terminal signals, forwarding one SIGINT so Python can run its
         // async microphone/playback cleanup instead of receiving duplicate interrupts.
         handoff=standby;await standby?.close({handoff:true});standby=null;
-        client=spawn(voice,args,{env:runEnv,cwd:root,stdio:'inherit',detached:true});
-        const code=await commandExit(client,{signal,timeout:0});
-        return code;
+        if(forward&&(tunnel.exitCode!==null||tunnel.signalCode!==null))throw Error('Studio TTS 转发已断开，请重新开启语音。');
+        client=spawn(voice,args,{env:runEnv,cwd:root,stdio:voiceStdio,detached:true});
+        const done=commandExit(client,{signal,timeout:0});
+        if(!forward)return await done;
+        return await Promise.race([done,commandExit(tunnel,{signal,timeout:0}).then(()=>{
+          throw Error('Studio TTS 转发已断开，请重新开启语音。');
+        })]);
       }finally{
         await stop(client,{signal:'SIGINT',graceMs:20000,group:true});client=null;
         await handoff?.finish();handoff=null;
         await stop(remote);remote=null;await stop(tunnel);tunnel=null;
+        await forward?.close();
       }
     };
     if(options.check)return await attempt();
@@ -361,6 +406,8 @@ export async function launch(options,{root=ROOT,env=process.env,waitMs=120000,po
       waiting=true;
     }
   }catch(error){
+    // Node wraps the controller's reason during HTTP requests and timers.
+    if(error?.code==='ABORT_ERR')signal?.throwIfAborted();
     if(health?.ready&&options.ui&&!options.check&&!signal?.aborted)log(`语音启动未完成，文字对话仍可使用：${b.url}/。Studio 不在线时可改用 --tts-provider doubao。`);
     throw error;
   }finally {
@@ -371,14 +418,13 @@ export async function launch(options,{root=ROOT,env=process.env,waitMs=120000,po
   }
 }
 
-async function main() {
+export async function main(options=parseArgs(process.argv.slice(2)),{env=process.env,botCommand}={}) {
   process.umask(0o077);
-  const options=parseArgs(process.argv.slice(2));
   if(options.help){console.log(HELP);return;}
   const controller=new AbortController();
   const interrupt=()=>controller.abort(Error('启动或对话已取消。'));
   process.on('SIGINT',interrupt);process.on('SIGTERM',interrupt);
-  try {process.exitCode=await launch(options,{signal:controller.signal});}
+  try {process.exitCode=await launch(options,{signal:controller.signal,env,botCommand});}
   catch(error) {
     console.error(controller.signal.aborted?'OpenNova 已停止。':`启动失败：${error.message}`);
     process.exitCode=controller.signal.aborted?130:1;

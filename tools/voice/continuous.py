@@ -316,7 +316,7 @@ class Conversation:
         async def delayed_notice():
             await asyncio.sleep(self.notice_delay)
             if generation == self.generation and not answer_ready.is_set():
-                await queue.put((0,'我查一下，请稍等。',True))
+                await queue.put((0,'我查一下，请稍等。',answer_ready))
         async def produce():
             buffer = SentenceBuffer()
             if record.get('kind') == 'task_notification':
@@ -329,6 +329,7 @@ class Conversation:
             attempt = None
             seq = 0
             notice_task = None
+            network_notice = None
             async with self.agent_lock:
                 if generation != self.generation: return
                 record['admitted'] = True
@@ -345,6 +346,18 @@ class Conversation:
                         elif event['type'] == 'status':
                             phase = event.get('phase')
                             record['tool_events'].append({'phase':phase,'step':event.get('step'),'at':time.monotonic()})
+                            if phase == 'waiting_network':
+                                # Supersede the search notice even if part of the
+                                # answer was already spoken before disconnection.
+                                answer_ready.set()
+                                network_notice = asyncio.Event()
+                                message = '网络暂时不可用，已保留本轮请求，恢复后会自动继续。'
+                                self.log(message+'输入 /stop 可取消等待。')
+                                seq += 1
+                                await queue.put((seq,message,network_notice))
+                            if phase == 'network_resumed' and network_notice:
+                                network_notice.set()
+                                self.log('正在继续本轮请求。')
                             if phase == 'retrying':
                                 self.log(f"正在自动重试当前模型步骤（{event['retry']}/{event['maxRetries']}）……")
                             if phase in ('searching','reading','requesting','processing','verifying'):
@@ -395,6 +408,7 @@ class Conversation:
                         elif event['type'] == 'reply':
                             record['agent_complete_at'] = time.monotonic()
                             record['agent'] = event
+                            if network_notice: network_notice.set()
                             answer_ready.set()
                             if hybrid:
                                 speech=event.get('speechText')
@@ -448,12 +462,22 @@ class Conversation:
             self.notify()
             return segment
 
+        async def prepare_notice(stream):
+            # The cloud voice can be offline as well. A missing status
+            # announcement must not cancel the host's saved request.
+            try:
+                async with aclosing(stream):
+                    async for pcm in stream: yield pcm
+            except Exception:
+                self.log('暂时无法播报提示，继续等待。')
+
         def prepare(part,segment):
-            return self.synthesize(part,self.tts_url,speed=self.tts_speed,metrics=segment)
+            stream = self.synthesize(part,self.tts_url,speed=self.tts_speed,metrics=segment)
+            return prepare_notice(stream) if segment['kind']=='status' else stream
 
         async def play_segment(job):
             seq,notice,segment=job.seq,job.notice,job.metrics
-            if generation != self.generation or (notice and answer_ready.is_set()): return
+            if generation != self.generation or (notice and notice.is_set()): return
             async with aclosing(job.pcm()) as stream:
                 async for pcm in stream:
                     if generation != self.generation: return
@@ -467,7 +491,7 @@ class Conversation:
                         self.generation += 1
                         await self.audio.clear(self.generation)
                         raise NotificationInterrupted()
-                    if notice and answer_ready.is_set() and 'notice_first_pcm_at' not in record: return
+                    if notice and notice.is_set() and 'first_enqueue_at' not in segment: return
                     if notice: record.setdefault('notice_first_pcm_at',segment['first_pcm_at'])
                     else:
                         record.setdefault('first_pcm_at',segment['first_pcm_at'])
@@ -482,15 +506,15 @@ class Conversation:
                     if not job.notice:
                         await play_segment(job)
                         continue
-                    if answer_ready.is_set(): continue
+                    if job.notice.is_set(): continue
                     playing=asyncio.create_task(play_segment(job))
-                    ready=asyncio.create_task(answer_ready.wait())
+                    ready=asyncio.create_task(job.notice.wait())
                     try:
                         await asyncio.wait((playing,ready),return_when=asyncio.FIRST_COMPLETED)
-                        if ready.done() and 'notice_first_pcm_at' not in record: playing.cancel()
+                        if ready.done() and 'first_enqueue_at' not in job.metrics: playing.cancel()
                         try: await playing
                         except asyncio.CancelledError:
-                            if not answer_ready.is_set(): raise
+                            if not job.notice.is_set(): raise
                     finally:
                         ready.cancel()
                         if not playing.done(): playing.cancel()

@@ -21,6 +21,7 @@ import { filmEditionButton, filmEditionConfirmation } from '../film-edition-conf
 import {RecastStoryboardContext, RecastStoryboardSession, matchesRecastEdition} from './recast-storyboard.jsx';
 
 const CardVisibility = createContext(null);
+const CardSubmissionContext = createContext(null);
 const ComputerReportContext = createContext(null);
 
 // The embedded card allowlist excludes this host node. Keep the model's summary
@@ -501,6 +502,7 @@ export const conversationCatalog = defineCatalog(schema, {
         filmEdition: z.object({version:z.string(),generateShots:z.array(z.string()),timelineSha256:z.string()}).optional(),
         submitLabel: z.string().optional(),
         submitPrefix: z.string().optional(),
+        _cardId: z.string().optional(),
         _projectId: z.string().optional(),
         _settled: z.boolean().optional(),
         _disabled: z.boolean().optional(),
@@ -527,6 +529,7 @@ export const conversationCatalog = defineCatalog(schema, {
           .optional(),
         approveLabel: z.string().optional(),
         approvePrompt: z.string().optional(),
+        _cardId: z.string().optional(),
         _projectId: z.string().optional(),
         _settled: z.boolean().optional(),
         _disabled: z.boolean().optional(),
@@ -545,8 +548,6 @@ export const conversationCatalog = defineCatalog(schema, {
     rejectOperation: { params: z.object({ approvalId: z.string() }), description: 'Reject a pending operation' },
   },
 });
-
-let sendPromptBridge = null;
 
 const storyboardFraming = new Map([
   ['取景偏上', { objectFit: 'cover', transform: 'scale(1.12)', transformOrigin: '50% 15%' }],
@@ -623,8 +624,96 @@ function requestsStoryboardRevision(field, value, previous) {
   return !(isChoice && ['待确认', '待审阅'].includes(previous) && legacyStoryboardApprovals.has(value));
 }
 
-function InteractiveFormCardView({ props, children }) {
+// Remount only the editor whose inputs or submission target changed. Ignore
+// transient flags and object property order when a snapshot is refreshed.
+function cardVersion(inputs) {
+  return JSON.stringify(inputs, (_, value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+  });
+}
+
+function matchesSubmission(record, submission) {
+  return record?.id === submission.id && record.source === 'web' && record.input === submission.text &&
+    (record.projectId == null || record.projectId === submission.expectedProject.projectId) &&
+    (record.entryProject?.projectId ?? record.projectId) === submission.expectedProject.projectId &&
+    (record.entryProject?.revision == null || record.entryProject.revision === submission.expectedProject.revision);
+}
+
+// A later turn retires a card but does not prove that this submission was accepted.
+// Keep an uncertain request frozen, including the edited fields, across navigation.
+function useCardSubmission(props, version) {
+  const { onSendPrompt, drafts, messages, onRefresh } = useContext(CardSubmissionContext);
+  const key = JSON.stringify([props._projectId, 'interactive', props._cardId, version]);
+  const [saved] = useState(() => drafts?.get(key));
+  const [state, setState] = useState(() => saved?.submission ? {status:'checking', entry:saved} : {});
+  const sending = useRef(false);
+  const {status, entry} = state;
+  const accepted = status === 'accepted';
+  const uncertain = Boolean(entry);
+  const pending = status === 'submitting';
+  const locked = accepted || (props._settled && !uncertain && !pending);
+  const disabled = props._disabled || locked || uncertain || pending;
+
+  useEffect(() => {
+    if (status !== 'checking') return;
+    let stopped = false;
+    api.call('result', {id:entry.requestId}).then(record => {
+      if (stopped) return;
+      if (!matchesSubmission(record, entry.submission)) {
+        setState({status:'unknown', entry, error:'回执与本次提交不符，请核对项目记录。'});
+        return;
+      }
+      if (drafts?.get(key) === entry) drafts.delete(key);
+      setState({status:'accepted'});
+      onRefresh?.();
+    }, error => {
+      if (stopped) return;
+      setState({status:error.code === 'unknown_id' ? 'missing' : 'unknown', entry});
+    });
+    return () => { stopped = true; };
+  }, [status, entry, key, drafts, onRefresh]);
+
+  useEffect(() => {
+    if (!entry || !messages?.some(message => matchesSubmission(message, entry.submission))) return;
+    if (drafts?.get(key) === entry) drafts.delete(key);
+    setState({status:'accepted'});
+  }, [messages, entry, key, drafts]);
+
+  async function submit(text, draft, retry) {
+    if (sending.current || props._disabled || props._settled || (disabled && !retry)) return;
+    sending.current = true;
+    setState({status:'submitting'});
+    try {
+      const response = onSendPrompt?.(text, {key, draft, retry});
+      const result = response?.then ? await response : response;
+      if (result?.status === 'unknown' && result.entry?.submission) setState({status:'checking', entry:result.entry});
+      else if (result?.status === 'accepted') setState(result);
+      else setState({status:'rejected', error:result?.error || '未能提交，请重试。'});
+    } catch (error) {
+      setState({status:'rejected', error:errorText(error)});
+    } finally {
+      sending.current = false;
+    }
+  }
+
+  const badge = pending ? '提交中…' : uncertain ? '提交结果待核对' :
+    status === 'rejected' ? '提交失败' : props._settled && !accepted ? '已结束' : null;
+  const notice = (retryBlocked = false) => uncertain ? <div role="status" className="wb-card-actions">
+    {status === 'checking' ? '正在查询回执…' : <>
+      <span>{state.error || (status === 'missing' ? '暂未找到回执。' : '暂时无法确认是否已受理。')}</span>
+      <button type="button" className="wb-btn-secondary" onClick={() => setState({status:'checking', entry})}>查询回执</button>
+      {status === 'missing' && !props._settled &&
+        <button type="button" className="wb-btn-secondary" disabled={props._disabled || retryBlocked}
+          onClick={() => submit(entry.submission.text, entry.draft, entry)}>重试原请求</button>}
+    </>}
+  </div> : state.error && <p role="alert" className="wb-error">{state.error}</p>;
+  return {submit, disabled, locked, accepted, badge, notice, draft:saved?.draft};
+}
+
+function InteractiveFormCardView({ props, children, version }) {
   const recast = useContext(RecastStoryboardContext);
+  const card = useCardSubmission(props, version);
   const originalFields = Array.isArray(props.fields) ? props.fields : [];
   const fields = originalFields.map((field) => resolveAestheticVideoModelField(field, { settled: props._settled }));
   const [initialValues] = useState(() => {
@@ -637,8 +726,7 @@ function InteractiveFormCardView({ props, children }) {
     }
     return init;
   });
-  const [values, setValues] = useState(initialValues);
-  const [submitted, setSubmitted] = useState(false);
+  const [values, setValues] = useState(card.draft ?? initialValues);
   const previewItems = props.previewItems || [];
   const editionConfirmation = filmEditionConfirmation(props.filmEdition);
   const orderChanged = afterImageOnTop(values.order) !== afterImageOnTop(initialValues.order);
@@ -650,10 +738,11 @@ function InteractiveFormCardView({ props, children }) {
   const pictureFieldChanged = (field) => requestsStoryboardRevision(field, values[field.key], initialValues[field.key]);
   const needsReview = previewItems.some((item) => item.composedPath) && (previewItems.some(layoutChanged) || fields.some(pictureFieldChanged));
   const localEdition = matchesRecastEdition(recast?.board, props.filmEdition);
-  const locked = Boolean(props._settled || submitted);
-  const disabled = Boolean(props._disabled || locked || (props.filmEdition && !editionConfirmation));
-  const tone = needsReview ? 'amber' : locked ? 'emerald' : props.badgeTone || 'amber';
-  const badgeText = needsReview ? (locked ? '已提交复核' : '待重新复核') : locked ? '已提交确认' : props.badge || '待确认';
+  const editionBlocked = Boolean(props.filmEdition && !needsReview && (localEdition || recast?.checking));
+  const locked = card.locked;
+  const disabled = Boolean(card.disabled || (props.filmEdition && !editionConfirmation));
+  const tone = needsReview || card.badge ? 'amber' : card.accepted ? 'emerald' : props.badgeTone || 'amber';
+  const badgeText = card.badge || (needsReview ? (locked ? '已提交复核' : '待重新复核') : locked ? '已提交确认' : props.badge || '待确认');
 
   function updateField(key, val) {
     setValues((prev) => ({ ...prev, [key]: val }));
@@ -661,7 +750,7 @@ function InteractiveFormCardView({ props, children }) {
 
   function handleSubmit(e) {
     e.preventDefault();
-    if (disabled || (props.filmEdition && !needsReview && (localEdition || recast?.checking))) return;
+    if (disabled || editionBlocked) return;
     const prefix = needsReview
       ? `请按以下设置更新「${props.title}」的分镜图，重新看图复核后交给我确认制作`
       : (editionConfirmation || props.submitPrefix || `已确认「${props.title}」参数`).trim();
@@ -675,8 +764,7 @@ function InteractiveFormCardView({ props, children }) {
       .filter(Boolean);
     const separator = /[:：]$/.test(prefix) ? '' : '：';
     const prompt = lines.length ? `${prefix}${separator}\n${lines.join('\n')}` : prefix;
-    setSubmitted(true);
-    sendPromptBridge?.(prompt);
+    void card.submit(prompt, values);
   }
 
   if (localEdition && !props._settled && !fields.length) return null;
@@ -770,9 +858,10 @@ function InteractiveFormCardView({ props, children }) {
           })}
         </div>
         {children}
+        {card.notice(editionBlocked)}
         {!locked && (!localEdition || needsReview) && (
           <div className="wb-card-actions">
-            <button type="submit" className="wb-btn-primary" disabled={disabled || Boolean(props.filmEdition && !needsReview && recast?.checking)}>
+            <button type="submit" className="wb-btn-primary" disabled={disabled || editionBlocked}>
               {needsReview ? '提交变更并复核' : props.filmEdition ? filmEditionButton : props.submitLabel || '确认参数并继续'}
             </button>
           </div>
@@ -782,16 +871,15 @@ function InteractiveFormCardView({ props, children }) {
   );
 }
 
-function VideoReviewCardView({ props, children }) {
+function VideoReviewCardView({ props, children, version }) {
+  const card = useCardSubmission(props, version);
   const videoRef = useRef(null);
   const segments = Array.isArray(props.segments) ? props.segments : [];
-  const [selectedIdx, setSelectedIdx] = useState(0);
-  const [noteInput, setNoteInput] = useState('');
-  const [notes, setNotes] = useState([]);
-  const [submitted, setSubmitted] = useState(false);
-  const locked = Boolean(props._settled || submitted);
-  const disabled = Boolean(props._disabled || locked);
-  const tone = locked ? 'emerald' : props.badgeTone || 'cyan';
+  const [selectedIdx, setSelectedIdx] = useState(card.draft?.selectedIdx ?? 0);
+  const [noteInput, setNoteInput] = useState(card.draft?.noteInput ?? '');
+  const [notes, setNotes] = useState(card.draft?.notes ?? []);
+  const {locked, disabled} = card;
+  const tone = card.badge ? 'amber' : card.accepted ? 'emerald' : props.badgeTone || 'cyan';
 
   function selectSegment(idx) {
     setSelectedIdx(idx);
@@ -821,14 +909,13 @@ function VideoReviewCardView({ props, children }) {
       allNotes.push(`${prefix}：${noteInput.trim()}`);
     }
     if (!allNotes.length) return;
-    setSubmitted(true);
-    sendPromptBridge?.(`针对「${props.title}」的修改意见：\n${allNotes.map((n) => `- ${n}`).join('\n')}`);
+    void card.submit(`针对「${props.title}」的修改意见：\n${allNotes.map((n) => `- ${n}`).join('\n')}`,
+      {selectedIdx, noteInput, notes});
   }
 
   function approveVideo() {
     if (disabled) return;
-    setSubmitted(true);
-    sendPromptBridge?.(`「${props.title}」：${props.approveLabel || '认可这版样片'}`);
+    void card.submit(`「${props.title}」：${props.approveLabel || '认可这版样片'}`, {selectedIdx, noteInput, notes});
   }
 
   return (
@@ -839,7 +926,7 @@ function VideoReviewCardView({ props, children }) {
           <span>{props.title}</span>
         </div>
         <span className={`wb-badge wb-badge-${tone}`}>
-          {locked ? '已审阅' : props.badge || props.providerLabel || '待审阅'}
+          {card.badge || (locked ? '已审阅' : props.badge || props.providerLabel || '待审阅')}
         </span>
       </div>
       <div className="wb-gen-body">
@@ -860,6 +947,7 @@ function VideoReviewCardView({ props, children }) {
                 key={`${seg.label}-${idx}`}
                 type="button"
                 className="rc-seg-pill"
+                disabled={disabled && !locked}
                 aria-pressed={selectedIdx === idx}
                 onClick={() => selectSegment(idx)}
               >
@@ -894,11 +982,12 @@ function VideoReviewCardView({ props, children }) {
                 {notes.map((n, i) => (
                   <div key={i} className="jr-note-item">
                     <span>{n}</span>
-                    <button type="button" onClick={() => setNotes((prev) => prev.filter((_, idx) => idx !== i))} aria-label="删除批注">×</button>
+                    <button type="button" disabled={disabled} onClick={() => setNotes((prev) => prev.filter((_, idx) => idx !== i))} aria-label="删除批注">×</button>
                   </div>
                 ))}
               </div>
             )}
+            {card.notice()}
             <div className="wb-card-actions">
               <button type="button" className="wb-btn-primary" disabled={disabled} onClick={approveVideo}>
                 {props.approveLabel || '认可这版样片'}
@@ -1141,8 +1230,14 @@ const { registry } = defineRegistry(conversationCatalog, {
         </div>
       );
     },
-    InteractiveFormCard: InteractiveFormCardView,
-    VideoReviewCard: VideoReviewCardView,
+    InteractiveFormCard: ({ props, children }) => {
+      const version = cardVersion([props.title, props.fields, props.previewItems, props.filmEdition, props.submitPrefix]);
+      return <InteractiveFormCardView props={props} key={version} version={version}>{children}</InteractiveFormCardView>;
+    },
+    VideoReviewCard: ({ props, children }) => {
+      const version = cardVersion([props.title, props.videoPath, props.segments, props.approveLabel]);
+      return <VideoReviewCardView props={props} key={version} version={version}>{children}</VideoReviewCardView>;
+    },
   },
 });
 
@@ -1178,6 +1273,7 @@ export function ProjectConversationStream({
   onFocusDelivery,
   onOpenTask,
   onSendPrompt,
+  cardDrafts,
   onFillDraft,
   onCancelRequest,
   onActivateProject,
@@ -1197,10 +1293,6 @@ export function ProjectConversationStream({
       onContinueRequest,
       onApproveOperation,
       onRejectOperation,
-    };
-    sendPromptBridge = (text) => callbacksRef.current.onSendPrompt?.(text);
-    return () => {
-      if (sendPromptBridge) sendPromptBridge = null;
     };
   }, [onOpenTask, onSendPrompt, onFillDraft, onCancelRequest, onActivateProject, onContinueRequest, onApproveOperation, onRejectOperation]);
 
@@ -1241,11 +1333,13 @@ export function ProjectConversationStream({
       <FilmReviewContext.Provider value={{...filmReview,busy,online}}>
         <DeliveryContext.Provider value={{byId,records,proposalIds,feedback:onDeliveryFeedback,focus:onFocusDelivery,onOpenTask,feedbackVersions}}>
         <ComputerReportContext.Provider value={{messages,onRefresh}}>
+        <CardSubmissionContext.Provider value={{onSendPrompt,drafts:cardDrafts,messages,onRefresh}}>
         <JSONUIProvider handlers={handlers}>
           <ConversationRenderer project={project} sceneLabel={sceneLabel} messages={messages} tasks={tasks}
             approvals={approvals} deliveries={deliveries} replyStream={replyStream} busy={busy}
             messageLocked={messageLocked} stopping={stopping} online={online} loading={loading}/>
         </JSONUIProvider>
+        </CardSubmissionContext.Provider>
         </ComputerReportContext.Provider>
         </DeliveryContext.Provider>
       </FilmReviewContext.Provider>

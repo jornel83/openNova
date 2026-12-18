@@ -125,6 +125,11 @@ Object.assign(labels,{
   recast_control_stale:'本轮制作进度已变化，请核对最新状态后重试。',
   recast_control_unavailable:'当前阶段暂时无法执行此操作，请查看最新制作进度。',
   recast_revision_busy:'正在修改分镜，请等待新预览。',
+  invalid_recast_edition:'请检查修订镜号、时长、字幕和所选素材。',
+  recast_edition_failed:'未能完成修订。原版已保留，请检查素材后重试。',
+  recast_edition_interrupted:'修订因工作台退出而中断。再次提交相同修改会先核对已有首帧。',
+  recast_edition_frame_invalid:'参考帧不在该镜的模板时间范围内，请重新选择或使用默认帧。',
+  recast_edition_audio_invalid:'请选择项目目录内有效的音频文件，并检查文件路径。',
   invalid_recast_revision:'请核对镜号并填写 1 至 1000 字的修改意见。',
   recast_revision_unavailable:'当前分镜无法单独重绘，请核对最新预览。',
   recast_revision_failed:'未能更新首帧，请重试。',
@@ -176,6 +181,10 @@ export function errorText(error){
 }
 Object.assign(labels,{invalid_task_closure:'任务关闭信息不完整，请刷新后重试。',task_closed:'任务正在关闭或已关闭；请先恢复到任务列表，再决定是否执行。',task_reopen_unavailable:'任务尚未完成关闭，请等待清理完成后再恢复。',task_assignment_changed:'任务负责人已变化，请刷新后核对。'});
 Object.assign(labels,{task_dependency_closed:'前置任务已关闭，请先恢复该任务，或重新选择前置成果。',event_source_closed:'事件来源任务已关闭，请选择仍开放的来源。'});
+Object.assign(labels,{
+  event_workspace_unavailable:'无法核对任务的原项目目录。请检查原目录，再启用文件监听规则。',
+  event_workspace_mismatch:'文件事件与任务的原项目目录不符，已隔离该事件。'
+});
 Object.assign(labels,{invalid_team_overview:'团队查询条件无效，请刷新后重试。',invalid_watch_page:'值守提醒查询条件无效。',invalid_watch_policy:'值守设置无效；时间须为 0（停用）或 1 秒至 7 天。',watch_policy_changed:'值守设置已被更新，请刷新后重新修改。',watch_action_conflict:'这次操作编号已被使用，请刷新后重新操作。',watch_alert_stale:'提醒对应的任务或执行轮已变化，请查看最新状态。',unknown_watch_alert:'未找到这条值守提醒，请刷新。',invalid_watch_ack:'提醒信息不完整，请刷新后重试。'});
 Object.assign(labels,{unknown_skill:'未找到这项技能，请刷新技能库。',unknown_skill_version:'未找到这个技能版本，请刷新版本记录。',skill_changed:'技能已被更新，已重新读取，请核对后再操作。',skill_assignment_changed:'员工技能配置已变化，请刷新后重新选择。',skill_policy_changed:'经验沉淀设置已变化，请刷新后重新保存。',skill_action_conflict:'这次操作与已保存请求不一致，请刷新后重试。',invalid_skill_name:'技能名称须为小写字母、数字及短横线，最多 32 个字符。',invalid_skill:'请填写有效的技能名称、适用场景和工作方法。',invalid_skill_selection:'技能选择无效，请重新选择。',skill_not_available:'这项技能未启用或尚未分配给当前负责人，请检查员工技能配置。',skill_content_unavailable:'技能正文暂不可读取，请刷新版本记录。',skill_source_not_accepted:'来源成果尚未验收通过，请查看当前成果。',skill_source_changed:'来源成果或验收已变化，请核对最新版本后重新整理。',skill_candidate_already_promoted:'这份经验已保存为技能，请刷新查看。',unknown_skill_candidate:'未找到这份经验候选，请刷新后重试。',skill_candidate_not_ready:'工作方法仍在整理中，完成后才能保存为技能。',skill_extraction_failed:'工作方法未能整理完成，可以重新整理。',skill_snapshot_changed:'本轮技能文件已有变化，请核对技能版本后再接续。',video_credentials_unavailable:'尚未配置视频服务凭据，请在本机配置后重试。',video_skill_required:'当前任务尚未使用视频制作技能。',video_submission_not_confirmed:'视频提交结果尚未确认，请先核对原远端任务，避免重复提交。',video_actor_stale:'任务执行轮已变化，请查看最新进度。',video_permission_denied:'当前任务的执行权限不允许这项视频操作。'});
 // browserHandler rejects these credentials before dispatching any operation. A
@@ -244,7 +253,7 @@ export class WebApi {
     let response;
     if(name==='computer-use'&&body.action==='status'&&globalThis.document?.hidden)return null;
     const timeout=name==='computer-use'&&['status','stop'].includes(body.action)?3000:['recast-storyboard-prepare','recast-storyboard-confirm'].includes(name)?330000:
-      name==='recast-storyboard-regenerate'?120000:name==='computer-summary'?60000:30000;
+      ['recast-storyboard-regenerate','recast-edition-discard','recast-edition-options'].includes(name)?120000:name==='computer-summary'?60000:30000;
     try{response=await fetch(this.base+'/web/api/'+name,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-OpenNova-Web':'1','X-OpenNova-CSRF':this.csrf},body:JSON.stringify(body),signal:AbortSignal.timeout(timeout)});}
     catch{throw Object.assign(Error('连接中断，请检查 Bot 服务；重新连接后可以继续查看结果。'),{code:'network'});}
     if(response.ok&&['delivery-preview','background-video-preview','background-film-production-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview','project-chat-image-preview'].includes(name))return response.blob();

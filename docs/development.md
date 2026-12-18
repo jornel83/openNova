@@ -29,13 +29,29 @@ pnpm test
 pnpm run test:bot
 ```
 
-默认回归包括产品 Node 测试和 ASR、语音、TTS、安装器、视频工具的 Python 测试。运行时冒烟测试会在临时目录启动真实 Harness/Bot，使用本地模拟模型验证请求、取消和重启后历史，不使用用户的 Bot 状态、模型凭据或麦克风。`test:bot` 运行被导入 Bot 的完整测试集，通过相同的包解析规则加载 Harness。
+默认回归包括产品 Node 测试和 ASR、语音、TTS、安装器、视频、文档、图片的 Python 测试。运行时冒烟测试会在临时目录启动真实 Harness/Bot，使用本地模拟模型验证请求、取消和重启后历史，不使用用户的 Bot 状态、模型凭据或麦克风。`test:bot` 运行被导入 Bot 的完整测试集，通过相同的包解析规则加载 Harness。
 
 构建完成后写入 `output/build/manifest.json`，记录源文件内容摘要、上游版本、Node 主版本与运行时产物摘要。启动时拒绝缺失或陈旧构建；源码、锁文件或适配层变化后重新 `pnpm run build`，依赖变化先 `pnpm run setup`。诊断不会把 OpenNova 的 HEAD 当成 Harness 的来源版本。
 
 源码 ZIP 无需 `.git` 也可安装和构建：Harness 的展示用构建标识由编排器传入，有 Git 时使用 OpenNova 提交，无 Git 时使用内容摘要；上游来源始终以 `upstream.lock.json` 为准。源码包内不能包含机器配置、`node_modules`、缓存和构建产物。
 
-macOS CI 从 `git archive` 导出的临时源码运行同一套 setup/build/test/test:bot 命令，验证无 Git 元数据的安装路径，并故意提供无效的旧 Harness 路径。所有构建依赖来自锁文件对应的软件包源；首次安装需要联网和数 GB 空间。
+macOS CI 从 `git archive` 导出的临时源码运行同一套 setup/build/test/test:bot 命令，验证无 Git 元数据的安装路径，并故意提供无效的旧 Harness 路径。首次安装需要联网和数 GB 空间。工作流使用 GitHub [运行器镜像列表](https://github.com/actions/runner-images#available-images) 中的 `macos-15` arm64 环境。
+
+### 测试分组与跳过项
+
+在 macOS 上，`pnpm test` 自动运行桌面控制器、原生打包、安装回退和诊断脱敏测试。单独复测可运行 `pnpm run test:macos`。真实嵌套签名测试需要 Apple Silicon 构建产物，CI 已在测试前执行 `python3.11 -I -B scripts/macos/build.py --phase computer-use`。本地缺少该产物时会列出跳过原因。这个构建步骤只在工程输出目录准备辅助程序，无需安装应用或开启电脑操作权限。
+
+视频测试优先使用 `OPENNOVA_PORTRAIT_PYTHON`，图片组优先使用 `OPENNOVA_IMAGE_PYTHON`。默认分别选用首帧技能锁和图片锁对应的 Python 3.11 环境。可用 `pnpm run setup -- --image-only` 准备这两套环境。缺少对应环境时会退回 `OPENNOVA_PYTHON` 或 `python3.11`，测试过程不会自行下载依赖。
+
+旧版图片 SDK 的兼容性用例在独立进程中运行。参见[隔离安装与离线检查](../tools/image/README-openai-legacy.md#独立运行环境)。`pnpm test` 在设置了 `OPENNOVA_LEGACY_SDK_PYTHON` 或已存在 `output/image/runtime/py311-sdk354/bin/python` 时运行这一组。两个位置都不可用时会单独列出该组和补测方法。CI 显式准备并指定解释器。专用命令 `pnpm run test:legacy-sdk` 要求解释器及锁定版本匹配，空组、跳过或失败均返回非零退出码。
+
+命令结束时，`OpenNova skipped tests or groups` 逐项列出用例或整组跳过原因，包括 Python 在类初始化时产生的跳过。CI 中视频、图片和 macOS 打包 Python 组有跳过时会失败。每组的原始测试输出仍实时显示。
+
+### 短时稳定性测试失败后
+
+短测与正式构建共用 `output/team-soak.lock`。短测成功后清理临时目录。失败时，测试输出中的 `Retained` 指向保留的私有目录。先查看 `exit.json`、`runner.log` 和 `run/` 下已有的 `owner.json`、`status.json`、`result.json`、`host.log`。手动运行 `scripts/team-soak.mjs` 时，`--home` 指向运行目录本身。日志和数据库留在本地。
+
+运行 `node scripts/team-soak-lock.mjs --inspect` 只读检查当前锁。只有 `recoverable` 为 `true` 且已核对运行编号时，才可使用 `node scripts/team-soak-lock.mjs --recover <runId>`，将占位符替换为本次编号。恢复时会再次检查原进程身份、结果归属和清理状态。构建锁、活动进程、缺失报告或清理未确认的情况均需保留现场，核查原运行进程和日志。不要删除未知锁来重试。
 
 ## ChatGPT 授权与语音依赖
 

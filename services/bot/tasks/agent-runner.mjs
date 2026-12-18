@@ -29,7 +29,7 @@ async function close(){stopping=true;await harness?.close();}
 for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>{void close().finally(()=>process.exit(130));});
 try{
   console.log('正在准备独立工作目录。');
-  const workspace=spec.managementReview?prepareReviewWorkspace({home:spec.agentHome,managementReview:spec.managementReview}):await (plainWorkspace(spec)?prepareDocuments:prepareWorkspace)({source:spec.source,home:spec.agentHome,taskId:spec.taskId,mode:spec.mode,inputFiles:spec.inputFiles,inputSnapshot:spec.inputSnapshot,workspaceMode:spec.workspaceMode});
+  const workspace=spec.managementReview?prepareReviewWorkspace({home:spec.agentHome,managementReview:spec.managementReview}):await (plainWorkspace(spec)?prepareDocuments:prepareWorkspace)({source:spec.source,home:spec.agentHome,taskId:spec.taskId,assignmentVersion:spec.assignmentVersion,mode:spec.mode,inputFiles:spec.inputFiles,inputSnapshot:spec.inputSnapshot,workspaceMode:spec.workspaceMode});
   if(!spec.managementReview)stageTaskInputs({workspace,inputs:spec.transferInputs});
   if(stopping)throw Error('task_cancelled');
   const settings=loadSettings(),runDir=spec.runDir;

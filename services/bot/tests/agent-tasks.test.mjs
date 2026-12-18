@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,writeFileSync,readFileSync,existsSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {mkdirSync,mkdtempSync,rmSync,writeFileSync,readFileSync,existsSync,realpathSync,statSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
@@ -8,6 +9,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {Operations} from '../operations.mjs';
 import {TaskManager} from '../tasks/manager.mjs';
 import {git,prepareWorkspace,workspaceDiff,applyWorkspace} from '../tasks/workspace.mjs';
+import {saveJson} from '../tasks/agent-files.mjs';
 const provider=fileURLToPath(new URL('./fixtures/task-provider.mjs',import.meta.url));
 async function until(fn,ms=40000){const end=Date.now()+ms;while(Date.now()<end){const value=await fn();if(value)return value;await delay(50);}throw Error('condition timed out');}
 async function fixture(t){
@@ -41,6 +43,45 @@ test('dirty snapshot, repeat apply and conflicts preserve source index and ignor
   writeFileSync(join(w.path,'new.bin'),Buffer.from([0,1,2,255]));writeFileSync(join(w.path,'sample.txt'),'second\n');diff=await workspaceDiff(home);await applyWorkspace(home,{revision:diff.revision,actionId:'second'});
   assert.equal(readFileSync(join(workspace,'sample.txt'),'utf8'),'second\n');assert.deepEqual(readFileSync(join(workspace,'new.bin')),Buffer.from([0,1,2,255]));assert.equal(await git(workspace,['diff','--cached']),index);
   writeFileSync(join(workspace,'sample.txt'),'user edit\n');writeFileSync(join(w.path,'sample.txt'),'third\n');diff=await workspaceDiff(home);await assert.rejects(applyWorkspace(home,{revision:diff.revision,actionId:'conflict'}),/task_apply_conflict/);
+});
+test('reviewed patch bytes survive new GBK files and added lines, including the revision and replay receipt',async t=>{
+  const {tasks,workspace}=await fixture(t),home=tasks.agentHome({id:'gbk'});
+  const w=await prepareWorkspace({source:workspace,home,taskId:'gbk',mode:'edit'});
+  const gbk=Buffer.from('c4e3bac30a','hex'),added=Buffer.concat([Buffer.from('original\n'),gbk]);
+  writeFileSync(join(w.path,'gbk.txt'),gbk);writeFileSync(join(w.path,'sample.txt'),added);
+  const diff=await workspaceDiff(home),request={revision:diff.revision,actionId:'gbk'};
+  const patch=await git(w.path,['diff','--cached','--binary','--no-renames','--no-ext-diff','--no-textconv',w.base],{encoding:'buffer'});
+  assert.equal(typeof diff.patch,'string');assert.ok(patch.includes(gbk));
+  const receipt=await applyWorkspace(home,request);
+  assert.equal(receipt.status,'applied');
+  assert.deepEqual(readFileSync(join(workspace,'gbk.txt')),gbk);
+  assert.deepEqual(readFileSync(join(workspace,'sample.txt')),added);
+  assert.equal(diff.revision,createHash('sha256').update(diff.base+'\0'+diff.tree+'\0').update(patch).digest('hex'));
+  assert.equal(receipt.patchSha256,createHash('sha256').update(patch).digest('hex'));
+  assert.equal(diff.patchSha256,receipt.patchSha256);
+  assert.deepEqual(await applyWorkspace(home,request),receipt);assert.equal((await workspaceDiff(home)).empty,true);
+});
+test('Git output conversion cannot advance the applied baseline or silently retry an uncertain write',async t=>{
+  const {tasks,workspace}=await fixture(t),home=tasks.agentHome({id:'conversion'});
+  const w=await prepareWorkspace({source:workspace,home,taskId:'conversion',mode:'edit'});
+  await git(workspace,['config','core.autocrlf','true']);
+  writeFileSync(join(w.path,'new.txt'),'LF\n');
+  const diff=await workspaceDiff(home),request={revision:diff.revision,actionId:'conversion'};
+  await assert.rejects(applyWorkspace(home,request),/task_apply_unknown/);
+  assert.equal((await applyWorkspace(home,request)).status,'unknown');
+  assert.equal((await workspaceDiff(home)).base,w.base);
+  await assert.rejects(applyWorkspace(home,{...request,actionId:'retry'}),/task_apply_unknown/);
+});
+test('Git-normalized CRLF files apply when task and source bytes agree, including executable and deleted files',async t=>{
+  const {tasks,workspace}=await fixture(t),home=tasks.agentHome({id:'crlf'});
+  const w=await prepareWorkspace({source:workspace,home,taskId:'crlf',mode:'edit'});
+  await git(workspace,['config','core.autocrlf','true']);
+  const script=Buffer.from('echo tested\r\n');
+  writeFileSync(join(w.path,'run.sh'),script,{mode:0o755});rmSync(join(w.path,'sample.txt'));
+  const {revision}=await workspaceDiff(home);
+  assert.equal((await applyWorkspace(home,{revision,actionId:'crlf'})).status,'applied');
+  assert.deepEqual(readFileSync(join(workspace,'run.sh')),script);assert.ok(statSync(join(workspace,'run.sh')).mode&0o111);
+  assert.equal(existsSync(join(workspace,'sample.txt')),false);
 });
 test('pause terminates nested commands, preserves files, and resume after host restart keeps the session',async t=>{
   const {tasks,ops,home,workspace,managers}=await fixture(t);start(tasks,'FIXTURE_COMMAND REMEMBER_ALPHA');
@@ -79,6 +120,26 @@ test('requirements saved during an active turn are delivered at its boundary wit
   tasks.message(message);tasks.message(message);assert.throws(()=>tasks.message({...message,text:'conflict'}),/task_id_conflict/);
   const d=await done(tasks,'agent');assert.equal(d.task.status,'completed');assert.equal(d.messages.length,1);assert.equal(d.messages[0].delivery.status,'delivered');assert.match(d.runs[0].result.text,/remembered=true/);assert.equal(d.runs[0].progress.steps,2);
 });
+test('a pre-upgrade reassignment interrupted by the original branch can resume its pinned snapshot once',async t=>{
+  const {tasks,workspace}=await fixture(t),taskId='transfer';
+  const first=await prepareWorkspace({source:workspace,home:tasks.agentHome({id:taskId}),taskId,mode:'edit'});
+  const home=tasks.agentHome({id:taskId,assignmentVersion:2});
+  const input={source:workspace,home,taskId,mode:'edit',assignmentVersion:2};
+  mkdirSync(home);
+  const legacy={...first,path:join(realpathSync(home),'workspace')};delete legacy.assignmentVersion;
+  saveJson(join(home,'workspace-intent.json'),legacy);
+  writeFileSync(join(workspace,'sample.txt'),'later edit\n');
+  const second=await prepareWorkspace(input);
+  assert.notEqual(second.branch,first.branch);
+  assert.equal(readFileSync(join(second.path,'sample.txt'),'utf8'),'original\n');
+  rmSync(join(home,'workspace.json'));
+  assert.deepEqual(await prepareWorkspace(input),second);
+  writeFileSync(join(second.path,'sample.txt'),'private draft');
+  assert.deepEqual(await prepareWorkspace(input),second);
+  assert.equal(readFileSync(join(second.path,'sample.txt'),'utf8'),'private draft');
+  assert.equal(readFileSync(join(first.path,'sample.txt'),'utf8'),'original\n');
+});
+
 test('workspace creation recovery only accepts a completed clean worktree; new diff invalidates review',async t=>{
   const {tasks,workspace}=await fixture(t),home=tasks.agentHome({id:'recover'});
   const w=await prepareWorkspace({source:workspace,home,taskId:'recover',mode:'edit'});

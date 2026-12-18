@@ -11,15 +11,16 @@
 在仓库根目录执行：
 
 ```sh
-python3.11 -m venv output/image/runtime/production
-output/image/runtime/production/bin/python -m pip install -r tools/image/requirements.lock.txt
-output/image/runtime/production/bin/python -m tools.image.probe --check
-output/image/runtime/production/bin/python -m unittest discover -s tools/image/tests -v
+sdk_dir="$(mktemp -d)/legacy-sdk"
+uv --no-config venv --python "$(command -v python3.11)" "$sdk_dir"
+export OPENNOVA_LEGACY_SDK_PYTHON="$sdk_dir/bin/python"
+uv --no-config pip install --python "$OPENNOVA_LEGACY_SDK_PYTHON" --no-deps --only-binary :all: -r tools/image/requirements-openai-legacy.lock.txt
+pnpm run test:legacy-sdk
 ```
 
-`requirements.txt` 固定直接依赖；`requirements.lock.txt` 固定本次验证的完整依赖集，安装时使用后者。OpenAI SDK 3.54.0、Pillow 13.0.0 均安装到独立虚拟环境，不依赖 Codex 内置生图工具。缺少 SDK 的本地测试会明确跳过 SDK 序列化测试；发布验收须在锁定环境中实际执行。
+安装阶段使用 `requirements-openai-legacy.lock.txt` 的完整依赖集。专用测试命令在 Python 3.11 下逐项检查版本，使用模拟传输验证真实 SDK 的序列化、错误处理和重定向行为，全程不需要密钥或网络。缺依赖、版本不符或跳过测试都会失败。
 
-默认 `pnpm test` 包含 `tools/image/tests`。使用 `OPENNOVA_IMAGE_PYTHON=/absolute/path/to/venv/bin/python` 指定该组独立解释器，其他 Python 测试仍使用 `OPENNOVA_PYTHON`。仓库的 Node 命令需要 Node 24。
+默认 `pnpm test` 将 `LockedSDKContractTests` 与普通图片组分开运行。旧版组优先使用 `OPENNOVA_LEGACY_SDK_PYTHON`，也能复用已有的 `output/image/runtime/py311-sdk354/bin/python`。普通图片组继续使用 `OPENNOVA_IMAGE_PYTHON` 或项目的图片运行时。仓库的 Node 命令需要 Node 24。
 
 ## M0 凭据与探针
 

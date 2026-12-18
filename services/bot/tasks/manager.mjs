@@ -13,7 +13,7 @@ import {nativeFileMime} from '../desktop/file-types.mjs';
 import {executionSpec,plainWorkspace} from './execution.mjs';
 import {documentDeliveries} from './document-tools.mjs';
 import {resolveTaskPath} from './filesystem.mjs';
-import {workspaceDiff,applyWorkspace} from './workspace.mjs';
+import {workspaceDiff,applyWorkspace,assignmentWorkspaceId} from './workspace.mjs';
 import {taskCandidateProfile} from '../../../scripts/candidate/install.mjs';
 import {TeamReports} from '../team/reports.mjs';
 import {sparkVeda} from '../aesthetic-video-models.mjs';
@@ -360,6 +360,7 @@ export class TaskManager {
     }
     return {task:this.summary(task,{includeProjectContext:true,production}),...filmMasters.length?{filmMasters}:{},...production?{filmProduction:production}:{},skills:runs.find(run=>run.id===task.runId)?.skills??[],skillCandidates:this.skills?.candidates({taskId:id})??[],video:this.video?.view(id)??[],media:this.media?.view(id)??[],runs:runs.map(run=>{
       const job=this.row('job',run.jobId),directory=this.directory(job);
+      if(run.eventContext)run.eventContext=this.automation.eventForView(task,run.eventContext);
       return {...run,activity:this.activity(task,run,job),job:{...job,logPath:join(directory,'output.log')},...(task.kind==='agent'?{
         jobs:readSteps(directory),progress:readJson(join(directory,'progress.json')),result:job.agentResult??readJson(join(directory,'agent-result.json')),
       }:{})};
@@ -391,7 +392,7 @@ export class TaskManager {
     return this.create({id,assignedBotId:task.assignedBotId,title:title||'任务验证',command,workdir,timeoutMs},{source:'agent-check',check:{taskId,runId,workspace:workspace.path}});
   }
   stopChecks(task){for(const child of this.queries.related({parentTaskId:task.id}).filter(t=>live.has(t.status)))this.cancel(child.id,child.runId);}
-  agentHome(task){return join(this.root,'agents',hash(task.id+(task.assignmentVersion>1?'\0assignment:'+task.assignmentVersion:'')));}
+  agentHome(task){return join(this.root,'agents',assignmentWorkspaceId(task.id,task.assignmentVersion));}
   messages(task){
     const acks=readJson(join(this.agentHome(task),'delivered.json'),{});
     return this.db.prepare("SELECT body FROM background_message WHERE json_extract(body,'$.taskId')=? ORDER BY rowid").all(task.id).map(r=>JSON.parse(r.body)).map(m=>({...m,delivery:acks[m.id]?.status==='sending'&&(!live.has(task.status)||acks[m.id].runId!==task.runId)?{...acks[m.id],status:'unknown'}:acks[m.id]??{status:'pending'}}));
@@ -811,7 +812,13 @@ export class TaskManager {
     const current=this.row('task',task.id);if(current.runId!==task.runId)return;this.assertOpen(current);task=current;
     const run=this.row('run',task.runId),job=this.row('job',run.jobId),startedAt=Date.now();
     try{if(this.team)this.team.assignment(task);}catch(error){this.finish(task,run,job,{status:'failed',cleanupConfirmed:true,error:error.message});return;}
-    if(run.trigger){const rule=this.automation.find('rule',run.trigger.ruleId);if(task.automationPaused||!rule?.enabled||rule.expiresAt<=this.automation.now()){task.automationPaused=true;this.finish(task,run,job,{status:'paused',cleanupConfirmed:true});return;}}
+    if(run.trigger){
+      const rule=this.automation.find('rule',run.trigger.ruleId);
+      const error=this.automation.fileEventError(task,rule,run.eventContext);
+      if(error||task.automationPaused||!rule?.enabled||rule.expiresAt<=this.automation.now()){
+        task.automationPaused=true;this.finish(task,run,job,{status:'paused',cleanupConfirmed:true,error});return;
+      }
+    }
     try{mkdirSync(this.directory(job),{mode:0o700});}catch{this.finish(task,run,job,{status:'failed',error:'task_directory_failed',cleanupConfirmed:true});return;}
     task={...task,status:'running',updatedAt:startedAt};run.status='running';run.startedAt=startedAt;job.status='running';job.cleanupConfirmed=false;
     if(run.recastGeneration||run.filmEditPlan){

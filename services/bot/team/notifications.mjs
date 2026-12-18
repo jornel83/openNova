@@ -6,6 +6,8 @@ export {filmReportNotice};
 
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const terminalReview=new Set(['needs_user','budget_exhausted','failed']);
+const conversationKinds="kind IN ('request','task_notification')";
+const projectEntry=`kind='request' AND json_extract(body,'$.projectId') IS NULL AND json_extract(body,'$.entryProject.focus')='work'`;
 const ident=value=>typeof value==='string'&&/^[\w-]{1,128}$/.test(value);
 const captureAllowsSpeech=value=>['listening','muted'].includes(value);
 const interruptsSpeech=control=>control.status==='queued'&&!['mute','unmute'].includes(control.action);
@@ -25,7 +27,9 @@ export class TaskNotifications {
   constructor({ops,tasks,events,voice,projects,foregroundBusy=()=>false,now=Date.now,voiceTtlMs=120000}){
     Object.assign(this,{ops,tasks,events,voice,projects,foregroundBusy,now,voiceTtlMs,db:ops.db,pending:new Set()});
     this.db.exec(`CREATE TABLE IF NOT EXISTS task_notification_state (id TEXT PRIMARY KEY,body TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS records_conversation_created ON records(json_extract(body,'$.createdAt') DESC) WHERE kind IN ('request','task_notification')`);
+      CREATE INDEX IF NOT EXISTS records_conversation_created ON records(json_extract(body,'$.createdAt') DESC) WHERE ${conversationKinds};
+      CREATE INDEX IF NOT EXISTS records_conversation_project ON records(json_extract(body,'$.projectId'),json_extract(body,'$.createdAt')) WHERE ${conversationKinds};
+      CREATE INDEX IF NOT EXISTS records_conversation_entry ON records(json_extract(body,'$.entryProject.projectId'),json_extract(body,'$.createdAt')) WHERE ${projectEntry}`);
     // Voice leases are process-local. Text remains durable, but a restarted host
     // must never replay audio whose actual playback is unknowable.
     for(const record of ops.list('task_notification'))if(record.voiceStatus==='pending')this.save({...record,voiceStatus:'skipped',voiceReason:'host_restarted'});
@@ -124,22 +128,25 @@ export class TaskNotifications {
     }catch{return {...record,notificationObsolete:true};}
   }
   conversation(limit=50,{projectId,unclassified=false,includeProjectEntries=false}={}){
-    let clause='',params=[];
-    if(unclassified){
-      clause=" AND json_type(body,'$.projectId') IS NULL";
-    }else if(projectId===null){
-      clause=" AND json_type(body,'$.projectId')='null'";
+    const select="SELECT body,json_extract(body,'$.createdAt') created,rowid FROM records WHERE ";
+    let sql=select+conversationKinds;
+    const params=[];
+    if(unclassified||projectId===null){
+      sql+=" AND json_extract(body,'$.projectId') IS NULL AND json_type(body,'$.projectId') IS ?";
+      params.push(unclassified?null:'null');
     }else if(projectId!==undefined){
+      sql+=" AND json_extract(body,'$.projectId')=?";
+      params.push(projectId);
       if(includeProjectEntries){
-        clause=" AND (json_extract(body,'$.projectId')=? OR (kind='request' AND (json_type(body,'$.projectId') IS NULL OR json_type(body,'$.projectId')='null') AND json_extract(body,'$.entryProject.focus')='work' AND json_extract(body,'$.entryProject.projectId')=?))";
-        params=[projectId,projectId];
-      }else{
-        clause=" AND json_extract(body,'$.projectId')=?";
-        params=[projectId];
+        // The two disjoint ranges can be merged in time order without
+        // walking unrelated projects to fill a sparse conversation.
+        sql+=` UNION ALL ${select}${projectEntry} AND json_extract(body,'$.entryProject.projectId')=?`;
+        params.push(projectId);
       }
     }
-    const rows=this.db.prepare("SELECT body FROM records WHERE kind IN ('request','task_notification')"+clause+" ORDER BY json_extract(body,'$.createdAt') DESC,rowid DESC LIMIT ?").all(...params,limit+1).map(r=>JSON.parse(r.body));
-    return {messages:rows.slice(0,limit).reverse().map(r=>r.kind==='task_notification'?this.present(r):r),hasMore:rows.length>limit};
+    const rows=this.db.prepare(sql+' ORDER BY created DESC,rowid DESC LIMIT ?').all(...params,limit+1);
+    const messages=rows.slice(0,limit).reverse().map(({body})=>{const r=JSON.parse(body);return r.kind==='task_notification'?this.present(r):r;});
+    return {messages,hasMore:rows.length>limit};
   }
   context(before=this.now(),projectId){
     if(this.projects&&projectId==null)return [];

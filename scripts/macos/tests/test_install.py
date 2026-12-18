@@ -1,5 +1,6 @@
 """Use private, inert fixtures. Never register an app or access the real installation."""
 import contextlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -147,6 +148,72 @@ class InstallTests(unittest.TestCase):
             self.update(MAIN, 46)
         self.assertEqual(installer.installed(MAIN), 45)
         self.assertEqual(self.register.call_count, 3)
+
+    def test_launch_during_registration_cannot_write_before_rollback(self):
+        self.update(MAIN, 45)
+        self.update(TRIAL, 44)
+        marker = self.root / 'profile-version'
+        marker.write_text('45')
+        attempts = []
+
+        def launch(channel):
+            fd = os.open(self.backups / channel, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                if channel == MAIN and installer.installed(MAIN) == 46:
+                    marker.write_text('46')
+                return True
+            finally:
+                os.close(fd)
+
+        publish = installer.publish
+
+        def exchange(*args):
+            attempts.append(('exchange', installer.installed(MAIN), launch(MAIN), launch(TRIAL)))
+            publish(*args)
+
+        def register(path):
+            attempts.append(('register', installer.installed(MAIN), launch(MAIN), launch(TRIAL)))
+            if installer.installed(MAIN) == 46:
+                raise RuntimeError('register failed')
+            self.change_registration(path)
+
+        self.register.side_effect = register
+        with patch.object(installer, 'publish', exchange):
+            with self.assertRaisesRegex(RuntimeError, 'register failed'):
+                self.update(MAIN, 46)
+        self.assertEqual(installer.installed(MAIN), 45)
+        self.assertEqual(marker.read_text(), '45')
+        self.assertEqual(attempts, [
+            ('exchange', 45, False, True), ('register', 46, False, True),
+            ('exchange', 46, False, True), ('register', 45, False, True),
+        ])
+        self.assertTrue(launch(MAIN))
+
+    def test_controller_starting_during_copy_blocks_only_its_own_channel(self):
+        self.update(MAIN, 45)
+        archive = self.backups / MAIN
+        fd = os.open(archive, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            def launch(path):
+                if path.is_relative_to(archive):
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+            self.check.side_effect = launch
+            with self.assertRaisesRegex(ValueError, '完全退出'):
+                self.update(MAIN, 46)
+            self.assertEqual(installer.installed(MAIN), 45)
+            self.assertFalse(list(archive.iterdir()))
+            self.update(TRIAL, 44)
+            self.assertEqual(installer.installed(TRIAL), 44)
+        finally:
+            os.close(fd)
+        self.check.side_effect = None
+        installer.install(MAIN)
+        self.assertEqual(installer.installed(MAIN), 46)
 
     def test_foreign_or_misplaced_target_and_downgrade_are_never_replaced(self):
         self.update(TRIAL, 46)

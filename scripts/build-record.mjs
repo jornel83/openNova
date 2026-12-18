@@ -1,6 +1,6 @@
 /** Content-based build freshness also works in a source archive without .git. */
 import {createHash} from 'node:crypto';
-import {readFileSync,readdirSync,lstatSync,readlinkSync,realpathSync,existsSync,mkdirSync,writeFileSync,globSync} from 'node:fs';
+import {readFileSync,readdirSync,lstatSync,readlinkSync,realpathSync,existsSync,mkdirSync,writeFileSync,globSync,rmSync} from 'node:fs';
 import {join,relative,dirname,sep} from 'node:path';
 import {ROOT,runtimeSources} from '../services/runtime/sources.mjs';
 
@@ -8,6 +8,19 @@ const roots=['engine/harness','engine/bot/ds-bot','engine/siwc','services','scri
 const ignored=new Set(['node_modules','.git','lib','dist','output','target','coverage','.superpowers','__pycache__','.pytest_cache','.dsh-build','.cache']);
 const recordPath=root=>join(root,'output/build/manifest.json');
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
+
+// The build owner invalidates its previous receipt before running any compiler.
+export function invalidateBuild(root=ROOT){
+  rmSync(recordPath(root),{force:true});
+}
+
+// Only detects a concurrent replacement of a manifest already checked by hash.
+export function buildGeneration(root=ROOT){
+  try{
+    const stat=lstatSync(recordPath(root),{bigint:true});
+    return stat.ino+'-'+stat.ctimeNs;
+  }catch{return null;}
+}
 
 export function sourceDigest(root=ROOT) {
   const digest=createHash('sha256'),realRoot=realpathSync(root);
@@ -55,11 +68,13 @@ export function recordBuild(root=ROOT,artifacts=buildArtifacts(root)) {
   return record;
 }
 
-export function checkBuild(root=ROOT) {
+export function checkBuild(root=ROOT,{includeGeneration=false}={}) {
   try {
+    const before=buildGeneration(root);
     const record=JSON.parse(readFileSync(recordPath(root),'utf8'));
     if(record.schemaVersion!==1||record.nodeMajor!==Number(process.versions.node.split('.')[0])||record.sourceDigest!==sourceDigest(root))return {ready:false,reason:'source_or_runtime_changed'};
     if(!Object.keys(record.artifacts).length||Object.entries(record.artifacts).some(([path,digest])=>hash(readFileSync(join(root,path)))!==digest))return {ready:false,reason:'artifacts_changed'};
-    return {ready:true,sourceDigest:record.sourceDigest,upstream:record.upstream};
+    if(!before||before!==buildGeneration(root))return {ready:false,reason:'build_changed_during_check'};
+    return {ready:true,sourceDigest:record.sourceDigest,upstream:record.upstream,...(includeGeneration?{generation:before}:{})};
   }catch{return {ready:false,reason:'build_missing_or_incomplete'};}
 }

@@ -3,8 +3,8 @@ import {spawn,spawnSync} from 'node:child_process';
 import {join,dirname} from 'node:path';
 import {globSync,existsSync,readFileSync} from 'node:fs';
 import {ROOT,checkEngineSources,runtimeSources} from '../services/runtime/sources.mjs';
-import {recordBuild,checkBuild,sourceDigest} from './build-record.mjs';
-import {acquireBuild,buildGroupAlive,teamSoakLock,waitForBuild} from './team-soak-lock.mjs';
+import {recordBuild,checkBuild,sourceDigest,invalidateBuild} from './build-record.mjs';
+import {acquireBuild,assertNoTeamSoak,buildGroupAlive,teamSoakLock,waitForBuild} from './team-soak-lock.mjs';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {imageLockName,installedImagePython} from '../services/bot/images/runtime-path.mjs';
@@ -66,9 +66,13 @@ function sourceIdentity(root) {
   return git.status===0?git.stdout.trim():sourceDigest(root).slice(0,40);
 }
 
+function stepEnvironment(step){
+  return {...process.env,...step.env,OPENNOVA_NODE:process.execPath,PATH:dirname(process.execPath)+(process.platform==='win32'?';':':')+(process.env.PATH||'')};
+}
+
 export async function executeSteps(steps,{root=ROOT,processGroups=false,beforeSpawn=()=>{},onChild=()=>{},onChildExit=()=>{}}={}) {
   for(const step of steps) {
-    const env={...process.env,...step.env,OPENNOVA_NODE:process.execPath,PATH:dirname(process.execPath)+(process.platform==='win32'?';':':')+(process.env.PATH||'')};
+    const env=stepEnvironment(step);
     if(step.command==='pnpm'&&step.args.includes('build'))env.DSH_CLIENT_COMMIT_HASH=sourceIdentity(root);
     let command=step.command,args=step.args;
     if(command==='pnpm'&&process.env.npm_execpath?.includes('pnpm')){command=process.execPath;args=[process.env.npm_execpath,...args];}
@@ -92,7 +96,7 @@ export async function executeSteps(steps,{root=ROOT,processGroups=false,beforeSp
 
 export async function executeBuild(steps,{root=ROOT,record=()=>recordBuild(root),ifNeeded=false}={}){
   const owner={runId:randomUUID(),pid:process.pid,startedAt:Date.now()},unlock=acquireBuild(root,owner),children=[];
-  let error,complete=false;
+  let error,complete=false,verified;
   async function cleanGroups(){
     for(const child of children)if(!child.cleanupConfirmed){
       // The direct child may exit just before its process group disappears.
@@ -108,7 +112,9 @@ export async function executeBuild(steps,{root=ROOT,record=()=>recordBuild(root)
   }
   try{
     // A previous launcher may have finished between our check and acquiring the lock.
-    if(!ifNeeded||!checkBuild(root).ready){
+    if(ifNeeded)verified=checkBuild(root,{includeGeneration:true});
+    if(!verified?.ready){
+      invalidateBuild(root);
       if(ifNeeded)console.log('构建缺失或已过期，正在自动构建 OpenNova……');
       await executeSteps(steps,{root,processGroups:true,beforeSpawn:()=>unlock.update({spawning:true}),onChild:child=>{
         if(child.pid)children.push({pid:child.pid});unlock.update({children,spawning:false});
@@ -118,7 +124,10 @@ export async function executeBuild(steps,{root=ROOT,record=()=>recordBuild(root)
       }});
       await cleanGroups();
       await record();
-      if(ifNeeded&&!checkBuild(root).ready)throw Error('构建校验未通过，请检查上方的构建输出。');
+      if(ifNeeded){
+        verified=checkBuild(root,{includeGeneration:true});
+        if(!verified.ready)throw Error('构建校验未通过，请检查上方的构建输出。');
+      }
     }
     complete=true;
   }catch(value){error=value;}
@@ -129,20 +138,33 @@ export async function executeBuild(steps,{root=ROOT,record=()=>recordBuild(root)
     }catch(value){error??=value;try{unlock.update({finishedAt:Date.now(),cleanupConfirmed:false,status:'cleanup_unconfirmed'});}catch{}}
   }
   if(error)throw error;
+  return verified?.generation;
 }
 
-async function ensureStartupBuild(){
-  if(checkBuild().ready&&!existsSync(teamSoakLock(ROOT)))return;
+// Readers must also work in a read-only app bundle. Never take a snapshot
+// during a build, or hand an in-progress build to the host.
+export async function requireStartupBuild({autoBuild=false,root=ROOT}={}){
+  let waited=false;
+  for(;;){
+    if(existsSync(teamSoakLock(root))){
+      if(await waitForBuild(root))waited=true;
+      assertNoTeamSoak(root);
+    }
+    const result=checkBuild(root,{includeGeneration:true});
+    if(existsSync(teamSoakLock(root)))continue;
+    if(result.ready)return result.generation;
+    break;
+  }
+  if(waited)throw Error('并行构建结束后校验未通过，请查看执行构建的终端输出。');
+  if(!autoBuild)throw Error('build_missing_or_stale: run pnpm run build');
   try{
-    await executeBuild(commandPlan('build'),{ifNeeded:true});
+    const generation=await executeBuild(commandPlan('build',[],root),{root,ifNeeded:true});
+    console.log('构建已就绪，继续启动 OpenNova。');
+    return generation;
   }catch(error){
     if(error.code!=='BUILD_LOCKED')throw error;
-    const waited=await waitForBuild(ROOT);
-    if(checkBuild().ready)return;
-    if(waited)throw Error('并行构建结束后校验未通过，请查看执行构建的终端输出。');
-    throw error;
+    return requireStartupBuild({root});
   }
-  console.log('构建已就绪，继续启动 OpenNova。');
 }
 
 export async function main(args=process.argv.slice(2)) {
@@ -157,12 +179,17 @@ export async function main(args=process.argv.slice(2)) {
     return;
   }
   const steps=commandPlan(command,options);checkEngineSources();
-  if(requiresBuild(command,options)){
-    if(command==='start:voice'){
-      const {parseArgs}=await import('../tools/voice/start.mjs');
-      parseArgs(options.filter(arg=>arg!=='--'));
-      await ensureStartupBuild();
-    }else if(!checkBuild().ready)throw Error('build_missing_or_stale: run pnpm run build');
+  // Text launches validate in launch.mjs, including direct invocations.
+  // For one-command voice, keep validation and host creation in one process.
+  if(command==='start:voice'&&requiresBuild(command,options)){
+    const {parseArgs,main:voiceMain}=await import('../tools/voice/start.mjs');
+    const parsed=parseArgs(steps[0].args.slice(1));
+    // A build can take longer than the voice lock and health probe timeouts.
+    const generation=await requireStartupBuild({autoBuild:true});
+    return voiceMain(parsed,{env:stepEnvironment(steps[0]),botCommand:async env=>{
+      const {hostCommand}=await import('../services/bot/host-command.mjs');
+      return hostCommand(env,generation);
+    }});
   }
   if(command==='build'){await executeBuild(steps);console.log('OpenNova build ready.');}
   else await executeSteps(steps);

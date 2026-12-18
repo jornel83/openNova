@@ -5,6 +5,7 @@ const types={check:'本任务测试／构建完成',task:'指定后台命令完�
 const states={enabled:'已启用',disabled:'未启用',expired:'已过期',exhausted:'额度已用尽',attention:'来源需要处理'};
 const deliveries={pending:'待接续',dispatched:'已创建执行',cancelled:'已取消',ignored:'未接续'};
 const reasons={automation_paused:'自动接续已暂停',task_busy:'等待当前执行结束',manual_continuation_required:'任务需要手动接续',cleanup_unconfirmed:'等待确认旧作业已退出',queue_full:'队列已满',rule_exhausted:'规则已过期或额度已用尽',rule_disabled:'规则已关闭',source_run_superseded:'原执行已被手动接续',superseded:'已合并到后一次文件变化'};
+for(const code of ['event_workspace_unavailable','event_workspace_mismatch'])reasons[code]=errorText({code});
 const fresh={type:'file',instruction:'',paths:'',repository:'',number:'',authors:'',taskId:'',runId:'',maxRuns:2,ttlHours:24,enabled:false};
 export function EventRules({detail,currentRun,action,disabled,readOnly=false,onSelect}){
   const {task,automation}=detail,[form,setForm]=useState(fresh),submission=useRef(null);

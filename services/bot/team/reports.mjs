@@ -1,12 +1,12 @@
 /** Immutable deliverables and their event/outbox records share task completion. */
 import {createHash} from 'node:crypto';
-import {spawnSync} from 'node:child_process';
 import {mkdirSync,readFileSync,writeFileSync,renameSync,realpathSync,lstatSync,existsSync,openSync,readSync,fstatSync,closeSync,copyFileSync,chmodSync,rmSync,constants} from 'node:fs';
 import {join,resolve,relative,isAbsolute,basename,extname} from 'node:path';
 import {readJson,saveJson,readSteps} from '../tasks/agent-files.mjs';
+import {workspaceBase} from '../tasks/workspace.mjs';
 import {enqueueTeamEvent,ensureDeliveryTables} from './outbox.mjs';
 import {builtinChecks} from './candidate-profile.mjs';
-import {candidateIndexClean,candidatePatch} from './candidate-patch.mjs';
+import {candidateIndexClean,candidatePatch,reportPatch} from './candidate-patch.mjs';
 import {captureCandidateEvidence} from './candidate-evidence.mjs';
 import {captureTaskContext} from './task-context.mjs';
 import {effectiveFilmScope} from '../tasks/film-production.mjs';
@@ -44,6 +44,20 @@ export class TeamReports {
     const key=path+'\0'+sha256,cached=this.fileCache.get(key);
     if(!fresh&&cached?.signature===currentSignature)return cached.status;
     const status=fileStatus(path,sha256);this.fileCache.set(key,{signature:currentSignature,status,at:this.now()});return status;
+  }
+  // Metadata can keep an already failed admission blocked. It can never authorize one.
+  stillUnavailable(reportId){
+    const report=this.raw(reportId);
+    const unavailable=(path,sha256)=>{
+      const cached=this.fileCache.get(path+'\0'+sha256);
+      try{
+        const stat=lstatSync(path);
+        return !stat.isFile()||cached?.status==='changed'&&cached.signature===signature(stat);
+      }catch{return true;}
+    };
+    return report.evidence.captureIncomplete||report.artifacts.some(a=>a.status!=='available'||
+      unavailable(a.path,a.sha256)||a.sourcePath&&unavailable(a.sourcePath,a.sha256))||
+      report.evidence.codeChanges?.some(c=>c.deleted&&existsSync(c.path));
   }
   get(id,{fresh=false}={}){const report=this.raw(id),delivery=this.db.prepare('SELECT body FROM team_outbox WHERE id=?').get(report.eventId);
     return {...report,delivery:delivery?JSON.parse(delivery.body).status:'pending',artifacts:report.artifacts.map(a=>({...a,
@@ -146,13 +160,12 @@ export class TeamReports {
       const candidates=new Map((mediaOnly?[]:(job.artifacts??[])).map(a=>[a.name,a.path]));
       const codeChanges=[];let codeError,patchArtifact,candidateReview;
       if(!mediaOnly&&task.kind==='agent'&&workspace?.base&&workspace.path){
-        const git=args=>{const r=spawnSync('git',['-c','core.hooksPath=/dev/null',...args],{cwd:workspace.path,encoding:'utf8',timeout:5000,maxBuffer:8*1024*1024,env:{...process.env,GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0'}});if(r.status!==0)throw Error('report_git_unavailable');return r.stdout;};
         try{
-          const candidate=task.candidateReview?candidatePatch(workspace):undefined;
-          const names=candidate?.names??new Set([...git(['diff','--name-only','-z','--no-ext-diff',workspace.base,'--','.']).split('\0'),...git(['ls-files','--others','--exclude-standard','-z']).split('\0')].filter(Boolean));
+          // Candidate evidence stays bound to the assignment. Ordinary delivery tracks the pending diff.
+          const {names,bytes,error}=task.candidateReview?candidatePatch(workspace):reportPatch({...workspace,base:workspaceBase(this.tasks.agentHome(task),workspace)});
+          codeError=error;
           for(const name of names){const path=resolve(workspace.path,name);if(!inside(workspace.path,path))continue;const deleted=!existsSync(path);codeChanges.push({name,path,deleted});if(!deleted)candidates.set(name,path);}
-          const patch=candidate?.bytes??git(['diff','--binary','--no-ext-diff',workspace.base,'--','.']);
-          if(patch?.length){let name='changes.patch',index=2;while(candidates.has(name))name='changes-'+(index++)+'.patch';patchArtifact=snapshot(name,undefined,Buffer.from(patch));}
+          if(bytes?.length){let name='changes.patch',index=2;while(candidates.has(name))name='changes-'+(index++)+'.patch';patchArtifact=snapshot(name,undefined,bytes);}
         }catch(error){codeError=error.message;}
       }
       for(const [path,file] of media){

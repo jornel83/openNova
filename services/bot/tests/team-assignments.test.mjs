@@ -21,10 +21,11 @@ function fixture(t){
   t.after(async()=>{await tasks.close();ops.close();rmSync(home,{recursive:true,force:true});});return {tasks,home,workspace};
 }
 const create=(tasks,id,extra={})=>tasks.create({id,kind:'agent',assignedBotId:'a',title:id,goal:'整理资料',managementEnabled:false,...extra});
-async function completed(tasks,id){
+async function completed(tasks,id,files=['report.md']){
   const t=tasks.row('task',id),run=tasks.row('run',t.runId),job=tasks.row('job',run.jobId);
   const workspace=await prepareDocuments({source:tasks.workspace,home:tasks.agentHome(t),mode:'edit',workspaceMode:'general'});
-  writeFileSync(join(workspace.path,'report.md'),'固定版本成果');mkdirSync(tasks.directory(job),{recursive:true});
+  for(const name of files)writeFileSync(join(workspace.path,name),'固定版本成果');
+  mkdirSync(tasks.directory(job),{recursive:true});
   saveJson(join(tasks.directory(job),'agent-result.json'),{runId:run.id,taskId:id,status:'completed',text:'已整理资料，report.md 已生成。'});
   tasks.finish(t,run,job,{status:'completed',cleanupConfirmed:true,exitCode:0});return tasks.reports.current(tasks.row('task',id));
 }
@@ -72,6 +73,87 @@ test('dependency cycles, stale form submissions and mutation after launch are re
   const run=tasks.row('run',b.task.runId);tasks.put('run',{...run,startedAt:Date.now()});
   assert.throws(()=>tasks.setDependencies({id:'b-task',runId:run.id,dependsOn:[]}),/locked/);
 });
+test('a diamond and shared ancestors are visited once per validation while back edges still fail',t=>{
+  const {tasks}=fixture(t);
+  const node=(id,dependsOn)=>tasks.put('task',{id,dependsOn,status:'completed',kind:'agent'});
+  node('base',[]);node('left',['base']);node('right',['base']);node('diamond',['left','right']);
+  const ids=['base','left','right','diamond'];
+  for(let i=4;i<20;i++){node('child-'+i,ids.slice(-2));ids.push('child-'+i);}
+  const row=t.mock.method(tasks,'row');
+  tasks.assignments.validate('next',['diamond','child-19','child-18']);
+  assert.deepEqual(row.mock.calls.map(call=>call.arguments[1]).sort(),ids.toSorted());
+  node('right',['base','diamond']);
+  assert.throws(()=>tasks.assignments.validate('next',['child-19']),/task_dependency_cycle/);
+  node('right',['base']);node('base',['next']);
+  assert.throws(()=>tasks.assignments.validate('next',['child-19']),/task_dependency_cycle/);
+});
+test('cold dependency polling skips files until every decision matches, then checks each original and copy once',async t=>{
+  const {tasks}=fixture(t);
+  tasks.projects={taskBinding:()=>({projectId:'project',cwd:tasks.workspace}),store:{get:()=>({name:'Project'})}};
+  create(tasks,'first');create(tasks,'second');
+  const first=await completed(tasks,'first',['report.md','notes.md','appendix.txt']),second=await completed(tasks,'second');
+  assert.equal(first.artifacts.length,3);accept(tasks,'first',first);
+  create(tasks,'consumer',{dependsOn:['first','second']});
+  const decision={taskId:second.taskId,runId:second.runId,assignmentVersion:second.assignmentVersion,reportId:second.id,source:'user',status:'accepted'};
+  for(const mismatch of [{runId:'old-run'},{assignmentVersion:0},{taskId:'foreign'},{reportId:'old-report'}]){
+    tasks.supervisor.put({...decision,...mismatch,id:'wrong-'+Object.keys(mismatch)[0]});
+  }
+  tasks.reports.fileCache.clear();
+  const files=t.mock.method(tasks.reports,'fileStatus'),changed=t.mock.method(tasks,'changed');
+  for(let i=0;i<3;i++)tasks.assignments.tick();
+  assert.equal(tasks.row('task','consumer').blockedReason,'dependency_waiting_acceptance:second');
+  assert.equal(changed.mock.callCount(),1,'unchanged waits are not republished');
+  tasks.supervisor.put({...decision,id:'older'});tasks.supervisor.put({...decision,id:'latest',status:'needs_user'});
+  tasks.assignments.tick();assert.equal(tasks.row('task','consumer').status,'blocked');
+  assert.equal(files.mock.callCount(),0);
+  tasks.supervisor.put({...decision,id:'latest'});
+  tasks.assignments.tick();
+  const consumer=tasks.row('task','consumer'),reports=[first,second];
+  assert.equal(consumer.status,'queued');
+  assert.deepEqual(files.mock.calls.map(call=>call.arguments),reports.flatMap(r=>r.artifacts.flatMap(a=>[
+    [a.path,a.sha256,true],[a.sourcePath,a.sha256,true],
+  ])));
+  assert.deepEqual(consumer.dependencyInputs.map(input=>input.reportId),reports.map(r=>r.id));
+  assert.deepEqual(consumer.transferInputs,reports.flatMap(r=>r.artifacts.map(a=>({
+    taskId:r.taskId,projectId:r.projectId,reportId:r.id,artifactId:a.id,path:a.path,sha256:a.sha256,name:'dependencies/'+r.taskId+'/'+r.id+'/'+a.name,
+  }))));
+});
+test('tampering with a later dependency never pins a partial set and earlier checks do not carry across ticks',async t=>{
+  const {tasks}=fixture(t);create(tasks,'one');create(tasks,'two');
+  const first=await completed(tasks,'one'),second=await completed(tasks,'two');
+  accept(tasks,'one',first);accept(tasks,'two',second);
+  create(tasks,'consumer',{dependsOn:['one','two']});
+  const checks=t.mock.method(tasks.reports,'assertCurrent');
+  for(const [report,field] of [[second,'sourcePath'],[first,'path']]){
+    const path=report.artifacts[0][field],original=readFileSync(path);
+    writeFileSync(path,Buffer.alloc(original.length,65));
+    tasks.assignments.tick();
+    const consumer=tasks.row('task','consumer');
+    assert.equal(consumer.status,'blocked');assert.equal(consumer.blockedReason,'dependency_artifact_changed:'+report.taskId);
+    assert.deepEqual(consumer.dependencyInputs??[],[]);assert.deepEqual(consumer.transferInputs??[],[]);
+    checks.mock.resetCalls();tasks.assignments.tick();
+    assert.equal(checks.mock.callCount(),0,'unchanged corruption does not force repeated reads');
+    writeFileSync(path,original);
+  }
+  tasks.assignments.tick();const pinned=tasks.row('task','consumer');
+  assert.equal(pinned.status,'queued');assert.equal(pinned.transferInputs.length,2);
+  writeFileSync(first.artifacts[0].sourcePath,'上游修改');tasks.assignments.tick();
+  const stale=tasks.row('task','consumer');assert.deepEqual(stale.inputsStale,['one']);
+  assert.deepEqual(stale.transferInputs,pinned.transferInputs);assert.deepEqual(stale.dependencyInputs,pinned.dependencyInputs);
+});
+test('consumers sharing a report in one tick independently verify its contents before admission',async t=>{
+  const {tasks}=fixture(t);create(tasks,'source');const report=await completed(tasks,'source');accept(tasks,'source',report);
+  const consumers=['left','right'];
+  for(const id of consumers)create(tasks,id,{dependsOn:['source']});
+  let admitted;
+  t.mock.method(tasks,'changed',task=>{
+    if(!admitted&&task.dependencyInputs?.length){admitted=task.id;writeFileSync(report.artifacts[0].path,'changed between admissions');}
+  });
+  tasks.assignments.tick();
+  assert.ok(consumers.includes(admitted));assert.equal(tasks.row('task',admitted).status,'queued');
+  const other=tasks.row('task',consumers.find(id=>id!==admitted));
+  assert.equal(other.blockedReason,'dependency_artifact_changed:source');assert.deepEqual(other.transferInputs??[],[]);
+});
 test('completed dependency histories recheck file drift when viewed without background polling',async t=>{
   const {tasks}=fixture(t);create(tasks,'source');const report=await completed(tasks,'source');accept(tasks,'source',report);
   create(tasks,'consumer',{dependsOn:['source']});tasks.assignments.tick();await completed(tasks,'consumer');
@@ -88,7 +170,11 @@ test('reassignment waits for confirmed process cleanup and gives the next owner 
   tasks.put('job',{...oldJob,cleanupConfirmed:false});
   const input={id:old.id,runId:old.runId,assignmentVersion:1,assignedBotId:'b',actionId:'handoff-1',summary:'保留已整理内容，继续校对',reportId:report.id};
   tasks.reassign(input);assert.equal(tasks.row('task',old.id).assignedBotId,'a');assert.equal(tasks.row('task',old.id).handoff.status,'stopping');
-  tasks.put('job',{...oldJob,cleanupConfirmed:true});tasks.assignments.tick();const next=tasks.row('task',old.id);
+  const path=report.artifacts[0].path,original=readFileSync(path);writeFileSync(path,'damaged during cleanup');
+  tasks.put('job',{...oldJob,cleanupConfirmed:true});tasks.assignments.tick();
+  assert.equal(tasks.row('task',old.id).blockedReason,'team_report_artifact_changed');
+  assert.equal(tasks.row('task',old.id).assignedBotId,'a');
+  writeFileSync(path,original);tasks.assignments.tick();const next=tasks.row('task',old.id);
   assert.equal(next.assignedBotId,'b');assert.equal(next.assignmentVersion,2);assert.notEqual(next.sessionId,old.sessionId);assert.notEqual(tasks.agentHome(next),oldHome);
   assert.equal(next.handoff.status,'completed');assert.equal(next.transferInputs[0].reportId,report.id);
   assert.equal(tasks.detail(old.id).runs.length,2);assert.equal(tasks.reassign(input).task.runId,next.runId);

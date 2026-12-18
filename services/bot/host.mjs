@@ -520,7 +520,7 @@ export async function apply(ctx,config) {
         const film=tasks.filmStatus(taskId,{forReview:true});
         content.push({type:'text',text:JSON.stringify({kind:'film_shot_feedback_reference',shotId,stage:film.progress.label,
           usage:feedbackRetake(film,record)
-            ?'本条样片反馈已保存，尚未重新生成。请提示用户点击本条回复下方的「带入意见重做 '+shotId+'」，可先核对和编辑意见，确认后才会生成。工作台会自动显示按钮，不要输出模拟按钮或引导用户翻找历史卡片。'
+            ?'本条样片反馈已保存，尚未重新生成。仅调整这条样片的动态时，请提示用户点击本条回复下方的「带入意见重做 '+shotId+'」，可先核对和编辑意见，确认后才会生成。涉及首帧、其他镜头或整片剪辑时参考当前分镜的 edition 入口。工作台会自动显示按钮，不要输出模拟按钮。'
             :'本轮无法确认该样片有可用的重做入口。说明当前进度，禁止引导点击未确认的按钮。'})});
       }
       if(record.deliveryRef&&record.binding.focus==='work'&&record.entryProject.projectId===record.projectId)

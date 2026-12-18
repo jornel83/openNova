@@ -171,7 +171,13 @@ export class ProjectService {
     return this.store.mutateRecord({...input,projectId,sourceRequestId:sourceId,source:{kind:'user',quote:text.slice(0,2000)}});
   }
   recent(){
-    return this.ops.list('request').filter(r=>r.source!=='project-panel'&&r.status==='completed'&&!projectRoutingFailure(r.routing)).slice(0,4).reverse().flatMap(r=>[
+    const recent=[];
+    for(const record of this.ops.routingRequests?.()??this.ops.list('request')){
+      if(record.source==='project-panel'||record.status!=='completed'||projectRoutingFailure(record.routing))continue;
+      recent.push(record);
+      if(recent.length===4)break;
+    }
+    return recent.reverse().flatMap(r=>[
       {role:'user',text:r.input.slice(0,600)},...(r.binding?.focus==='clarify'?[{role:'assistant',text:(r.text??r.reply??'').slice(0,600)}]:[])]);
   }
   routingTasks(){

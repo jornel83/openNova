@@ -13,7 +13,15 @@ export function createBrowserBridge({server,home,onContext=()=>{},now=Date.now,a
  let credential=read(credentialPath,null),pair=null,active=null,closed=false;
  const journal=new Map(read(journalPath,[]).map(([key,value])=>[key,{...value,result:{id:key,status:'unknown',error:'host_restarted'}}]));
  const pending=new Map(),sockets=new Set();
- const persist=()=>write(journalPath,[...journal].map(([key,v])=>[key,{fingerprint:v.fingerprint,deadlineAt:v.deadlineAt,confirmed:v.confirmed}]));
+ const persist=()=>{
+   const entries=[...journal].map(([key,v])=>[key,{fingerprint:v.fingerprint,deadlineAt:v.deadlineAt,confirmed:v.confirmed}]);
+   try{write(journalPath,entries);}catch(error){
+     // The temporary file can disappear between write and rename. Retry only
+     // the same journal snapshot once, never the WebSocket command.
+     if(error.code!=='ENOENT'||error.syscall!=='rename')throw error;
+     write(journalPath,entries);
+   }
+ };
  const wss=new WebSocketServer({noServer:true,maxPayload:MAX_PACKET,perMessageDeflate:false});
  function settle(key,value){
    const p=pending.get(key);if(!p)return;
@@ -82,7 +90,9 @@ export function createBrowserBridge({server,home,onContext=()=>{},now=Date.now,a
    // deliveries (including old-format records) remain tombstones, never replayed.
    for(const [key,entry] of journal)if(entry.confirmed&&entry.deadlineAt<now()&&!pending.has(key))journal.delete(key);
    if(journal.size>=2048)return fail('command_journal_full');
-   let resolve;const promise=new Promise(r=>resolve=r);journal.set(command.id,{fingerprint,promise,deadlineAt,confirmed:false});persist();
+   let resolve;const promise=new Promise(r=>resolve=r);journal.set(command.id,{fingerprint,promise,deadlineAt,confirmed:false});
+   // Nothing was sent. Do not strand subsequent attempts on an unresolved promise.
+   try{persist();}catch(error){journal.delete(command.id);throw error;}
    const abort=()=>{if(active?.readyState===WebSocket.OPEN)active.send(JSON.stringify({type:'cancel',id:command.id}));settle(command.id,{id:command.id,status:'unknown',error:'cancelled_after_send'});};
    const timer=setTimeout(()=>{if(active?.readyState===WebSocket.OPEN)active.send(JSON.stringify({type:'cancel',id:command.id}));settle(command.id,{id:command.id,status:'unknown',error:'deadline_exceeded_after_send'});},Math.min(deadlineAt-now(),30000));
    pending.set(command.id,{resolve,timer,abort,signal});signal?.addEventListener('abort',abort,{once:true});

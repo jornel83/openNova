@@ -11,6 +11,7 @@ import {TaskManager} from '../tasks/manager.mjs';
 import {TeamRegistry} from '../team/registry.mjs';
 import {TeamSupervisor} from '../team/supervisor.mjs';
 import {readJson} from '../tasks/agent-files.mjs';
+import {git} from '../tasks/workspace.mjs';
 
 const provider=fileURLToPath(new URL('./fixtures/task-provider.mjs',import.meta.url));
 const alive=pid=>{try{process.kill(pid,0);return true;}catch(error){if(error.code==='ESRCH')return false;throw error;}};
@@ -51,6 +52,30 @@ function fixture(t){
 }
 const create=(tasks,goal,extra={})=>tasks.create({id:'handoff',kind:'agent',title:'真实改派',goal,assignedBotId:'a',workspaceMode:'general',managementEnabled:false,timeoutMs:60000,...extra});
 const reassign=(tasks,task)=>tasks.reassign({id:task.id,runId:task.runId,assignmentVersion:task.assignmentVersion,assignedBotId:'b',actionId:'reassign-once',summary:'RESUME_ONLY 检查交接说明，然后报告状态。'});
+
+test('a code handoff opens a fresh Git branch after restart and leaves the old edits intact', {timeout:45000},async t=>{
+  const {tasks,reopen}=fixture(t),source=tasks.workspace;
+  await git(source,['init','-q']);
+  writeFileSync(join(source,'sample.txt'),'source\n');await git(source,['add','.']);
+  await git(source,['-c','user.name=Test','-c','user.email=test@localhost','commit','-qm','fixture']);
+  create(tasks,'FIXTURE_EDIT',{workspaceMode:'code',permission:'full'});
+  const finished=manager=>until(()=>{
+    const d=manager.detail('handoff');return ['completed','failed'].includes(d.task.status)&&d.task.cleanupConfirmed&&d;
+  });
+  const old=await finished(tasks);assert.equal(old.task.status,'completed');
+  tasks.foregroundBusy=()=>true;reassign(tasks,old.task);await tasks.close();
+  const next=reopen();next.foregroundBusy=()=>false;next.tick();
+  const detail=await finished(next);
+  assert.equal(detail.task.status,'completed',next.log({id:'handoff'}).text);
+  assert.equal(detail.task.assignmentVersion,2);
+  assert.notEqual(detail.workspace.branch,old.workspace.branch);
+  for(const [w,text] of [[old.workspace,'updated\n'],[detail.workspace,'source\n']]){
+    assert.equal((await git(w.path,['branch','--show-current'])).trim(),w.branch);
+    assert.equal(readFileSync(join(w.path,'sample.txt'),'utf8'),text);
+  }
+  assert.equal(reassign(next,old.task).task.runId,detail.task.runId);
+  assert.equal(readFileSync(join(source,'sample.txt'),'utf8'),'source\n');
+});
 
 test('real Harness handoff kills the old nested command before launching a fresh employee session', {timeout:45000},async t=>{
   const {tasks,launches,setOldPid}=fixture(t);create(tasks,'FIXTURE_COMMAND',{permission:'full'});

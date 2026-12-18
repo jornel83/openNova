@@ -45,7 +45,8 @@ test('group sorting keeps chronological anchors and does not cross a user turn',
   const messages = [{id:'next', createdAt:30, input:'再导出', status:'completed'}];
   const later = {...movie, id:'d', createdAt:40};
   const {elements} = buildConversationSpec({project, messages, deliveries:[later, report, movie, recipe]});
-  assert.deepEqual(elements.stream.children, ['delivery-turn-a', 'turn-0-user', 'turn-0-nova', 'delivery-turn-d']);
+  assert.deepEqual(elements.stream.children.map(id => id.startsWith('turn-') ? elements[id].type : id),
+    ['delivery-turn-a', 'UserTurn', 'NovaTurn', 'delivery-turn-d']);
   assert.deepEqual(elements['delivery-turn-a-card'].props, {ids:['c', 'b', 'a'], technicalCount:1});
   assert.deepEqual(elements['delivery-turn-d-card'].props, {ids:['d']});
 });

@@ -24,6 +24,7 @@ import {assertRecastChatAllowed,trackDispatch} from './tasks/recast-session.mjs'
 import {controlRecastPreparation} from './tasks/recast-preparation.mjs';
 import {recastStoryboard} from './tasks/recast-storyboard.mjs';
 import {reviseRecastStoryboard} from './tasks/recast-revision.mjs';
+import {createEdition,discardEdition,editionOptions} from './tasks/recast-edition.mjs';
 import {PROJECT_CONTINUATION_TEXT} from './projects/continuation.mjs';
 
 function approvalPreview(record) {
@@ -37,10 +38,28 @@ function approvalPreview(record) {
   return {...record,beforeContent:record.beforeHash===null?null:valid?text:null,previewValid:valid};
 }
 
-function operationRecords(ops,state){
-  return [...ops.list('approval'),...ops.list('tool')]
-    .filter(r=>!(r.proposal||r.operation==='document_proposal_decide'||isProjectResult(r))||(state?.focus==='work'&&r.projectId===state.projectId))
-    .sort((a,b)=>b.createdAt-a.createdAt);
+function operationRecords(ops,state,messages){
+  const visible=r=>!(r.proposal||r.operation==='document_proposal_decide'||isProjectResult(r))||(state?.focus==='work'&&r.projectId===state.projectId);
+  const selected=messages&&ops.snapshotOperations?.(state,messages);
+  if(selected)return selected.filter(visible);
+  const records=[...ops.list('approval'),...ops.list('tool')].filter(visible).sort((a,b)=>b.createdAt-a.createdAt);
+  if(!messages)return records;
+  const recentDecisions=new Set(records.slice(0,30).filter(r=>r.operation==='document_proposal_decide').map(r=>r.proposalId));
+  const ids=new Set(messages.map(m=>m.id));
+  return records.filter((r,i)=>i<30||ids.has(r.requestId)||recentDecisions.has(r.proposal?.id)||
+    ['pending','conflict'].includes(r.proposal?.status)||['pending','applying','running'].includes(r.status));
+}
+
+function requestConversation(ops,limit,{projectId,unclassified,includeProjectEntries}){
+  const messages=[];
+  for(const record of ops.requestHistory?.()??ops.list('request')){
+    const visible=unclassified?record.projectId===undefined:projectId===undefined||record.projectId===projectId||
+      (projectId!==null&&includeProjectEntries&&record.projectId==null&&record.entryProject?.focus==='work'&&record.entryProject.projectId===projectId);
+    if(!visible)continue;
+    if(messages.length===limit)return {messages:messages.reverse(),hasMore:true};
+    messages.push(record);
+  }
+  return {messages:messages.reverse(),hasMore:false};
 }
 
 export function createControls({ops,requests,tasks,team,skills,notifications,memory,projects,health,memoryView,shutdown,desktopOpen,pickDirectory,context,documents,documentGenerator,events,voice,voiceDevices,research,replyStream,modelSettings,activeModelProvider,validateChatImage,browserState=()=>({connected:false}),voiceState=()=>({connected:false})}) {
@@ -99,6 +118,9 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
     if(path==='/background-film-production-compose')return trackDispatch(tasks,body?.expectedProject?.projectId,'compose',
       ()=>composeFilm(tasks,projects,body));
     if(path==='/recast-storyboard')return recastStoryboard(tasks,projects,body);
+    if(path==='/recast-edition-options')return editionOptions(tasks,projects,body);
+    if(path==='/recast-edition-create')return createEdition(tasks,projects,body);
+    if(path==='/recast-edition-discard')return discardEdition(tasks,projects,body);
     if(path==='/recast-preparation-control')return controlRecastPreparation(tasks,projects,body,recastStoryboard);
     if(path==='/recast-production-control'){
       if(!body?.expectedProject)throw Error('project_state_changed');
@@ -229,19 +251,12 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
     }
     if(path==='/snapshot'){
       const limit=Number.isInteger(body.limit)?Math.max(20,Math.min(500,body.limit)):50;
-      const readState=()=>{const records=notifications?null:ops.list('request'),approvals=operationRecords(ops,projects?.state());
-      const recentDecisions=new Set(approvals.slice(0,30).filter(r=>r.operation==='document_proposal_decide').map(r=>r.proposalId));
-      const undoable=new Set(documentUndoChoices(ops,projects?.state()).map(row=>row.id));
-      const filteredRecords=records?records.filter(r=>{
-        if(body.unclassified===true)return r.projectId===undefined;
-        if(body.projectId===null)return r.projectId===null;
-        if(body.projectId!==undefined){
-          if(r.projectId===body.projectId)return true;
-          return body.includeProjectEntries===true&&r.projectId==null&&r.entryProject?.focus==='work'&&r.entryProject?.projectId===body.projectId;
-        }
-        return true;
-      }):null;
-      const conversation=notifications?.conversation(limit,{projectId:body.projectId,unclassified:body.unclassified===true,includeProjectEntries:body.includeProjectEntries===true})??{messages:filteredRecords.slice(0,limit).reverse(),hasMore:filteredRecords.length>limit};
+      const readState=()=>{
+      const scope={projectId:body.projectId,unclassified:body.unclassified===true,includeProjectEntries:body.includeProjectEntries===true};
+      const conversation=notifications?.conversation(limit,scope)??requestConversation(ops,limit,scope);
+      const state=projects?.state(),approvals=operationRecords(ops,state,conversation.messages);
+      const undoable=new Set(approvals.some(r=>r.operation==='document_generate'&&r.proposal?.status==='applied')?
+        documentUndoChoices(ops,state).map(row=>row.id):[]);
       const workContext=context?.capture()??{kind:'none'};
       const retryId=computerRetryOffer(conversation.messages,projects);
       const binding=requests.active?.networkResume&&(requests.active.binding??requests.active.savedBinding);
@@ -255,7 +270,7 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
           const row=research?.refresh(r)??r;
           return retryId&&row.id===retryId?{...row,computerRetryAvailable:true}:row;
         }),hasMore:conversation.hasMore,
-        approvals:approvals.filter((r,i)=>i<30||conversation.messages.some(m=>m.id===r.requestId)||recentDecisions.has(r.proposal?.id)||['pending','conflict'].includes(r.proposal?.status)||['pending','applying','running'].includes(r.status)).map(r=>
+        approvals:approvals.map(r=>
           r.operation==='document_generate'&&r.proposal?.status==='applied'?{...r,proposal:{...r.proposal,undoAvailable:undoable.has(r.proposal.id)}}:approvalPreview(r))};};
       if(!events)return readState();
       const {state,cursor}=events.snapshot(readState);return {...state,cursor};

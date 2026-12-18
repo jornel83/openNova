@@ -123,7 +123,10 @@ function templateSource(tasks,task){
 async function templateSheet(source,task,shot,timeline,signal){
   const {fps,height,width}=task.filmProduction.target;
   const segment=timeline?.segments?.find(s=>s.shot===shot.id);
-  const start=segment?.inFrame,frames=segment?.outFrame-start;
+  // Reordered shots still refer to their original interval in the uploaded template.
+  const origin=task.recastStoryboard?.templateRanges?.find(item=>item.id===shot.id);
+  const start=origin?.startFrame??segment?.inFrame;
+  const frames=Math.min(origin?.frames??Infinity,segment?.outFrame-segment?.inFrame);
   if(!Number.isSafeInteger(start)||start<0||!Number.isSafeInteger(frames)||frames<1||
       !Number.isFinite(fps)||fps<=0)throw Error(templateUnavailable);
   const handle=await open(source.path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);

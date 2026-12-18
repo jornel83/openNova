@@ -8,6 +8,7 @@ import {api, useWorkbenchRead} from './workbench-data.mjs';
 import {errorText} from './api.mjs';
 import {Icon} from './icons.jsx';
 import {useRecastRetakes,FrameReviewOption} from './recast-retake.jsx';
+import {RecastEdition} from './recast-edition.jsx';
 
 export const RecastStoryboardContext = createContext(null);
 
@@ -171,6 +172,7 @@ export function RecastStoryboardSession({project, state, online, messages, refre
   const [editor,setEditor] = useState(null);
   const [submitting,setSubmitting] = useState(null);
   const [submitted,setSubmitted] = useState(null);
+  const [editionSubmitted,setEditionSubmitted] = useState(null);
   const updatedShot = useRef(null);
   const retryButton = useRef(null);
   // Keep the successful receipt visible until polling catches up with this dispatch.
@@ -192,10 +194,12 @@ export function RecastStoryboardSession({project, state, online, messages, refre
   const remaining = canRetry ? (retry.remainingShots ?? []).filter(id => id !== retry.shotId) : [];
   const failureMessage = ['paused','cancelled'].includes(production?.taskStatus) ? null : canRetry ? retry.message || retry.shotId+' 生成中断。' : started?.failureMessage;
   const revision = submitted?.board === board ? {stage:'revising',shotId:submitted.shotId} : board?.revisionRequest;
+  const editionRequest = board && editionSubmitted === board ? {stage:'revising'} : board?.editionRequest;
+  const creatingEdition = editionRequest?.stage === 'revising';
   const canRecoverImage=revision?.stage==='failed' && !!revision.feedback &&
     ['recast_image_pending','recast_image_disconnected','recast_image_status_unknown',
       'recast_image_delivery_failed','recast_image_download_failed'].includes(revision.reason);
-  const disabled = !board || Boolean(started) || pending === key || submitting === key ||
+  const disabled = !board || Boolean(started) || pending === key || submitting === key || creatingEdition ||
     ['revising','paused'].includes(revision?.stage) || !!board?.dispatching || !!board?.planning?.running ||
     controlling || Boolean(read.error) || online === false;
   const editing = board && !started && revision?.stage !== 'revising' && editor?.key === key &&
@@ -203,7 +207,7 @@ export function RecastStoryboardSession({project, state, online, messages, refre
   const history = board && !started ? recentFeedback(board,messages) : null;
   const redoOverlay = canRetry && retryShot?.recoveryCode?.startsWith('recast_overlay_');
   // A fresh view can see a request on the host before a new run exists.
-  const dispatchBlocked = online === false || pending === key || controlling || !!read.error || !!board?.dispatching;
+  const dispatchBlocked = online === false || pending === key || controlling || !!read.error || !!board?.dispatching || creatingEdition;
   const retakes = useRecastRetakes({api,expectedProject,disabled:dispatchBlocked,
     production:production && production.taskId === started.taskId && production.version === started.version &&
       production.manifestSha256 === started.manifestSha256 ? production : null,
@@ -213,6 +217,33 @@ export function RecastStoryboardSession({project, state, online, messages, refre
       read.reload();
     }});
   const shotActionBlocked = dispatchBlocked || !!retakes.pendingShot;
+  async function submitEdition(changes) {
+    if (!board.canCreateEdition || active.current!==key || working || shotActionBlocked || flight.current===key)
+      throw Error('recast_storyboard_changed');
+    flight.current=key;
+    setPending(key);
+    setFailure(null);
+    try {
+      const channel=changes?'recast-edition-create':'recast-edition-discard';
+      const result=await api.call(channel,{expectedProject,manifestSha256:board.manifestSha256,...changes});
+      if (active.current!==key) return;
+      if (changes) {
+        if (result?.stage!=='revising') throw Error('recast_storyboard_changed');
+        setEditionSubmitted(board);
+      } else {
+        if (result?.stage!=='started' || result.projectId!==project.id ||
+            result.taskId!==board.edition.parentTaskId || result.version!==board.edition.parentVersion)
+          throw Error('recast_storyboard_changed');
+        setControlResult({scope,previous:read.value,next:result});
+        setReceipt(null);
+      }
+      refreshProgress?.();
+    } finally {
+      if (flight.current===key) flight.current=null;
+      setPending(current=>current===key?null:current);
+      if (active.current===key) read.reload();
+    }
+  }
   async function usePrevious() {
     if (!production?.restore || active.current !== key || shotActionBlocked || flight.current === key) return;
     const {shotId,recordId,sha256} = production.restore;
@@ -347,7 +378,7 @@ export function RecastStoryboardSession({project, state, online, messages, refre
   const visible=started??value;
   const current=visible?.projectId===project?.id && bound;
   const working=Boolean(preparing||retakes.pendingShot||controlling||(key&&(pending===key||submitting===key))||
-    revision?.stage==='revising'||isRecastProductionBusy(visible));
+    revision?.stage==='revising'||creatingEdition||isRecastProductionBusy(visible));
   useLayoutEffect(()=>{
     if(!bound||!onProductionBusyChange||(!working&&(!current||read.error)))return;
     onProductionBusyChange(working);
@@ -395,7 +426,7 @@ export function RecastStoryboardSession({project, state, online, messages, refre
 
   // First-frame work precedes review. Planning, rendering and assembly follow it,
   // even when the confirmation receipt arrives before the next storyboard read.
-  const info = current && !preparing && (fixed || board) ? recastProgress(visible) : null;
+  const info = current && !preparing && !creatingEdition && (fixed || board) ? recastProgress(visible) : null;
   const beforeReview = info?.kind === 'frames' || info?.kind === 'revision';
   const progress = <>
     {info && <RecastProgress value={visible} info={info} onAction={controlProduction}
@@ -418,6 +449,9 @@ export function RecastStoryboardSession({project, state, online, messages, refre
         {started && <span className="wb-badge wb-badge-emerald">已确认</span>}
       </div>
       <div className="wb-gen-body">
+        {(board.canCreateEdition || board.edition || editionRequest) &&
+          <RecastEdition key={key} api={api} board={board} expectedProject={expectedProject} Preview={Preview}
+            disabled={working || shotActionBlocked || !!editing} request={editionRequest} onSubmit={submitEdition}/>}
         {latest && <div className="jr-recast-line">
           <span>{latest.shotId} 最近的修改意见「{latest.feedback.length > 52 ? latest.feedback.slice(0,52)+'…' : latest.feedback}」</span>
           {retakes.button(latest.shotId,{label:'带入意见重做 '+latest.shotId})}
@@ -495,7 +529,8 @@ export function RecastStoryboardSession({project, state, online, messages, refre
           {!failureMessage && !production?.restoredShot && !working && !['paused','cancelled'].includes(production?.taskStatus) && <span role="status">{started.production?.progress?.label||'制作已提交'}</span>}
           {openTask && <button type="button" className="wb-btn-secondary" onClick={() => openTask(started.taskId)}>查看制作进度</button>}
         </div> : <div className="wb-card-actions"><button type="button" className="wb-btn-primary" disabled={disabled || !!editing}
-          onClick={() => void startProduction()}>{pending === key ? (board.generateShots.length ? '正在核对首帧并整理动作…' : '正在提交制作…') : filmEditionButton}</button></div>}
+          onClick={() => void startProduction()}>{pending === key ? (board.generateShots.length ? '正在核对首帧并整理动作…' : '正在提交制作…') :
+            board.edition && !board.generateShots.length ? '确认分镜，用现有素材合成新版' : filmEditionButton}</button></div>}
         {!editing && failure?.key === key && <p role="alert" className="wb-error">{failure.message}</p>}
         {editing && <RevisionDialog key={key} board={board} Preview={Preview} shot={editing} initial={editor}
           history={history?.shotId === editing.id ? history : null} busy={disabled}

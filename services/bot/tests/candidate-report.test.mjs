@@ -24,8 +24,10 @@ test('candidate patch includes untracked binary files, modes and deletions while
   const workspace={path,base:git('rev-parse','HEAD')};
   writeFileSync(join(path,'old.txt'),'user staging\n');git('add','old.txt');rmSync(join(path,'old.txt'));
   writeFileSync(join(path,'new.bin'),Buffer.from([0,127,17,0,255]));chmodSync(join(path,'new.bin'),0o755);
+  const gbk=Buffer.from('c4e3bac30a','hex');writeFileSync(join(path,'gbk.txt'),gbk);
   const index=readFileSync(join(path,'.git','index')),result=candidatePatch(workspace,{keepIndex:true});
-  assert.deepEqual(result.names,['new.bin','old.txt']);assert.match(result.bytes.toString(),/GIT binary patch/);assert.match(result.bytes.toString(),/new file mode 100755/);
+  assert.deepEqual(result.names,['gbk.txt','new.bin','old.txt']);assert.ok(result.bytes.includes(gbk));
+  assert.match(result.bytes.toString(),/GIT binary patch/);assert.match(result.bytes.toString(),/new file mode 100755/);
   assert.equal(candidatePatchDigest(workspace),result.sha256);
   assert.equal(candidateIndexClean(workspace,result.index),true);assert.deepEqual(readFileSync(join(path,'.git','index')),index);
   chmodSync(join(path,'new.bin'),0o644);assert.equal(candidateIndexClean(workspace,result.index),false);assert.notEqual(candidatePatchDigest(workspace),result.sha256);

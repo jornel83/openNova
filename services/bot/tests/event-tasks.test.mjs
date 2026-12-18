@@ -33,6 +33,47 @@ function complete(tasks,id='agent',status='completed'){
   tasks.atomic(()=>{tasks.put('task',{...task,status});tasks.put('run',{...run,status});tasks.put('job',{...job,status,cleanupConfirmed:true});});
 }
 const rule=(tasks,extra={})=>tasks.ruleCreate({id:'rule',taskId:'agent',type:'file',source:{paths:['sample.txt']},instruction:'RESUME_ONLY',enabled:true,maxRuns:2,...extra});
+test('only live rules occupy the ten task slots and unique check slot on add or enable',async t=>{
+  let now=Date.now();const {tasks}=await fixture(t,{manual:true,eventOptions:{now:()=>now}});
+  agent(tasks);complete(tasks);
+  rule(tasks,{id:'old',type:'check',ttlHours:1});
+  for(let i=1;i<=9;i++)rule(tasks,{id:'file'+i});
+  rule(tasks,{id:'standby',type:'check',enabled:false});
+  const enable=()=>tasks.ruleToggle({id:'standby',enabled:true,revision:1});
+  assert.throws(enable,/event_rule_limit/);
+  assert.throws(()=>rule(tasks),/event_rule_limit/);
+  now+=3600000;
+  enable();
+  const used=tasks.row('rule','standby');
+  tasks.put('rule',{...used,usedRuns:used.maxRuns});
+  rule(tasks,{id:'replacement',type:'check'});
+  assert.throws(()=>rule(tasks),/event_rule_limit/);
+  tasks.ruleToggle({id:'file1',enabled:false,revision:1});
+  assert.throws(()=>rule(tasks,{type:'check'}),/event_check_rule_exists/);
+  const rules=tasks.detail('agent').automation.rules;
+  assert.equal(rules.find(r=>r.id==='old').state,'expired');
+  assert.equal(rules.find(r=>r.id==='standby').state,'exhausted');
+  assert.equal(rules.filter(r=>r.state==='enabled').length,9);
+});
+test('global rule capacity releases expired and spent slots without deleting history or bypassing admission',async t=>{
+  let now=Date.now();const {tasks,reopen}=await fixture(t,{manual:true,eventOptions:{now:()=>now}});
+  for(let i=0;i<10;i++){
+    const taskId='task'+i;agent(tasks,{id:taskId});complete(tasks,taskId);
+    for(let j=0;j<10;j++)rule(tasks,{taskId,id:taskId+'-'+j,ttlHours:i===0&&j===0?1:24});
+  }
+  agent(tasks);complete(tasks);rule(tasks,{enabled:false});
+  const enable=manager=>manager.ruleToggle({id:'rule',revision:1,enabled:true});
+  assert.throws(()=>enable(tasks),/event_rule_limit/);
+  assert.throws(()=>agent(tasks,{id:'auto',autoContinue:1}),/event_rule_limit/);
+  await tasks.close();now+=3600000;
+  const next=reopen();enable(next);
+  assert.throws(()=>rule(next,{id:'overflow'}),/event_rule_limit/);
+  const used=next.row('rule','task1-1');next.put('rule',{...used,usedRuns:used.maxRuns});
+  agent(next,{id:'auto',autoContinue:1});
+  assert.throws(()=>rule(next,{id:'overflow'}),/event_rule_limit/);
+  assert.equal(next.automation.rows('rule').length,102);
+  assert.equal(next.automation.rows('rule').filter(r=>next.automation.usable(r)).length,100);
+});
 test('closure cancels pending event delivery and blocks source polling or automatic reactivation',async t=>{
   let now=Date.now();const {tasks,workspace}=await fixture(t,{manual:true,eventOptions:{now:()=>now}});
   agent(tasks);complete(tasks);rule(tasks);

@@ -13,6 +13,8 @@
     "setup": "node scripts/project.mjs setup",
     "build": "node scripts/project.mjs build",
     "test": "node scripts/test.mjs",
+    "test:macos": "node scripts/test.mjs --macos",
+    "test:legacy-sdk": "node scripts/test.mjs --legacy-sdk",
     "test:bot": "node scripts/project.mjs test:bot",
     "test:chatgpt": "node --test services/agent/tests/siwc-items.test.mjs",
     "start": "node scripts/project.mjs start",

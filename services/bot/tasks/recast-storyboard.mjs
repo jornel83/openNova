@@ -9,6 +9,7 @@ import {validateRetake,regenerateRecastShot,restoreRecastShot} from './recast-re
 import {pendingDispatch} from './recast-session.mjs';
 import {preflightRecast} from './recast-quality.mjs';
 import {planInitialMotions,motionProgress} from './recast-motion.mjs';
+import {editionAvailable,editionConstraints} from './recast-edition-records.mjs';
 import {confirmedFilmTimelineSha,prepareFilmEdit} from './film-edit-plan.mjs';
 import {confirmedLayout} from './recast-layouts.mjs';
 import {frameConstraints,preparedInputStatus,retryDetails,revisionFlights,revisionShots} from './recast-preparation.mjs';
@@ -70,6 +71,7 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
   }
   // Internal preflight only. A confirmation always resolves the single published manifest.
   if(draftVersion!==undefined && (confirm||!(
+      (revisionProjectId&&revisionFlights(projects).get(projectId)?.version===draftVersion&&/^edition-[0-9a-f]{16}$/.test(draftVersion))||
       (preparation==='unsupported_template'&&/^adaptive-[0-9a-f]{24}$/.test(draftVersion))||
       (revisionProjectId&&revising()&&preparation==='ready'&&/^fixed06-[0-9a-f]{16}$/.test(draftVersion)))))invalid();
   const file=filmProjectPath(task,draftVersion ? 'analysis/'+draftVersion+'/storyboard.json' : manifestPath);
@@ -86,7 +88,7 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
   // accept only the preflighted hashes of the fully staged edition.
   const saved=project.recastPreparation;
   const receipt=saved?.nextEdition?.manifestSha256===hash(bytes)?saved.nextEdition:saved;
-  if(!draftVersion&&preparation==='ready'&&hash(bytes)!==receipt.manifestSha256)throw Error('recast_storyboard_changed');
+  if(!draftVersion&&receipt?.stage==='ready'&&hash(bytes)!==receipt.manifestSha256)throw Error('recast_storyboard_changed');
   let manifest;
   try{manifest=JSON.parse(bytes);}catch{invalid();}
   if(!keys(manifest,['kind','version','timelinePath','exportPath','target','shots','previews'])||
@@ -109,7 +111,7 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
   task.filmProduction=plan;
   const timelineSha256=confirmedFilmTimelineSha(task);
   if(!timelineSha256)invalid();
-  if(!draftVersion&&preparation==='ready'&&timelineSha256!==receipt.timelineSha256)throw Error('recast_storyboard_changed');
+  if(!draftVersion&&receipt?.stage==='ready'&&timelineSha256!==receipt.timelineSha256)throw Error('recast_storyboard_changed');
   const timelineFile=filmProjectPath(task,timelinePath);
   // New manifests always point at a single executable timeline.
   const timelineBytes=readFile(timelineFile,256*1024);
@@ -150,12 +152,24 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
   if(confirm&&manifestSha256!==input.manifestSha256)throw Error('recast_storyboard_changed');
   const dispatching=!confirm&&pendingDispatch(tasks,projectId);
   const result={projectId,...(dispatching?{dispatching}:{}),...(fixed?{recastMode:project.recastMode}:{}),version,manifestSha256,timelineSha256,target:plan.target,generateShots,previews,audioLabel};
+  const edition=!draftVersion&&receipt?.version===version&&receipt.edition;
+  if(edition){
+    result.edition={parentVersion:edition.parentVersion,parentTaskId:edition.parentTaskId};
+    result.canCreateEdition=true;
+  }
+  if(!draftVersion&&receipt?.editionRequest){
+    const {stage,total,completed,shotId,imagePhase,reason}=receipt.editionRequest;
+    const interrupted=stage==='revising'&&!revising();
+    result.editionRequest={total,completed,shotId,imagePhase,stage:interrupted?'failed':stage,
+      reason:interrupted?'recast_edition_interrupted':reason};
+  }
   function existing(){
     const prior=filmByVersion(tasks.db,projectId,version);
     if(!prior)return;
     if(prior.recastStoryboard?.manifestSha256!==manifestSha256)throw Error('film_version_conflict');
     const production=tasks.filmStatus(prior.id,{forReview:true});
     return {...result,stage:'started',taskId:prior.id,production,
+      ...(fixed?{canCreateEdition:editionAvailable(prior,production)}:{}),
       ...(production.restoredShot?{}:recastRetryInfo(tasks,prior,production,{plan,recipes,workspace:project.workspace,timelineSha256}))};
   }
   function checkedBoard(){
@@ -216,7 +230,8 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
   if(generateShots.length){
     const feedback=new Map();
     const constraints=fixed?frameConstraints(tasks,project,version,feedback):new Map();
-    motions=await planInitialMotions(tasks,{task:{...task,projectId,recastStoryboard:{localInputs:local.inputs}},
+    if(edition)editionConstraints(projects,projectId,manifestSha256,version,constraints,feedback);
+    motions=await planInitialMotions(tasks,{task:{...task,projectId,recastStoryboard:{localInputs:local.inputs,templateRanges:edition?.ranges}},
       projectId,manifestSha256,plan,recipes,timeline,constraints,feedback,check(){
       projects.validateExpected(input.expectedProject);
       if(tasks.closed)throw Error('host_stopping');
@@ -234,6 +249,7 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
   const confirmation=filmEditionConfirmation({version,generateShots,timelineSha256},motions);
   tasks.create({id,kind:'agent',title:version+' · 医美换角色成片',goal:'依照已确认的分镜逐镜生成并在本地合成成片。',
     skillNames:['aesthetic-video-workflow','video-production'],permission:'full',managementEnabled:false,filmProduction:plan},
-    {source:'web',filmConfirmation:confirmation,recastStoryboard:{manifestSha256,timelineSha256,recipes,motions,mediaProfile:recastMedia,...(reviewProvider?{reviewProvider}:{}),localInputs:local.inputs,...confirmedLayout(tasks,projectId,manifestSha256)}});
+    {source:'web',filmConfirmation:confirmation,recastStoryboard:{manifestSha256,timelineSha256,recipes,motions,mediaProfile:recastMedia,...(reviewProvider?{reviewProvider}:{}),localInputs:local.inputs,
+      ...(edition?{templateRanges:edition.ranges,parentTaskId:edition.parentTaskId}:{}),...confirmedLayout(tasks,projectId,manifestSha256)}});
   return {...result,stage:'started',taskId:id,production:tasks.filmStatus(id)};
 }

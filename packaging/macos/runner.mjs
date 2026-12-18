@@ -3,7 +3,7 @@ import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {createInterface} from 'node:readline';
 import {request} from 'node:http';
-import {existsSync,readFileSync,writeFileSync,mkdirSync,renameSync,rmSync,appendFileSync,chmodSync} from 'node:fs';
+import {existsSync,readFileSync,writeFileSync,mkdirSync,renameSync,rmSync,appendFileSync,chmodSync,constants,openSync,closeSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -22,8 +22,8 @@ export function runtimeLayout(root=resolve(HERE,'../..'),env=process.env,home=ho
     node:join(bin,'node'),python:join(runtime,'python/bin/python3.11'),url:`http://127.0.0.1:${port}`};
 }
 const profiles=new Map([
-  ['local.opennova.workbench-candidate',['OpenNova Workbench Candidate',19760,19761]],
-  ['local.opennova.workbench-trial',['OpenNova Workbench Trial',19860,19861]],
+  ['local.opennova.workbench-candidate',['OpenNova Workbench Candidate',19760,19761,19762]],
+  ['local.opennova.workbench-trial',['OpenNova Workbench Trial',19860,19861,19862]],
 ]);
 // The signed launcher's bundle ID selects the persistent profile. Window mode alone
 // cannot distinguish two installed editions, and inherited overrides may point at live data.
@@ -32,9 +32,12 @@ export function controllerLayout(args,root=resolve(HERE,'../..'),home=homedir(),
   if(!args.includes('--native-windows')&&!ids.length)return runtimeLayout(root,env,home);
   const profile=ids.length===1&&profiles.get(ids[0]);
   if(!profile||!args.includes('--native-windows'))throw Error('无法确认 OpenNova 的数据目录，已停止启动。');
-  const [folder,port,webPort]=profile;
-  return runtimeLayout(root,{OPENNOVA_APP_DATA:join(home,'Library/Application Support',folder),
+  const [folder,port,webPort,ttsPort]=profile;
+  const layout=runtimeLayout(root,{OPENNOVA_APP_DATA:join(home,'Library/Application Support',folder),
     OPENNOVA_BOT_PORT:String(port),OPENNOVA_BOT_WEB_PORT:String(webPort)},home);
+  layout.ttsPort=ttsPort;
+  layout.upgradeDirectory=join(dirname(layout.data),'OpenNova Upgrades.noindex',ids[0].slice('local.opennova.'.length));
+  return layout;
 }
 const readJSON=(path,fallback={})=>{try{return JSON.parse(readFileSync(path,'utf8'));}catch(error){if(error.code==='ENOENT')return fallback;throw Error('配置文件无法读取，请查看配置目录。');}};
 function atomicJSON(path,value){
@@ -111,6 +114,24 @@ function query(layout,path,body={}){
   });
 }
 const health=async layout=>{try{const value=await query(layout,'/health');return value.ready===true&&value.workspace===layout.workspace?value:null;}catch{return null;}};
+function guardAgainstUpgrade(layout){
+  const directory=layout.upgradeDirectory;
+  if(!directory)return;
+  if(process.platform!=='darwin')throw Error('工作台安装锁需要 macOS。');
+  writableRuntimePath(directory,{OPENNOVA_PACKAGED:'1'},layout.root);
+  mkdirSync(directory,{recursive:true,mode:0o700});
+  // Darwin <sys/fcntl.h>. O_SHLOCK interoperates with install.py's flock(LOCK_EX).
+  // Never wait here: a rollback could replace the code this process already loaded.
+  const O_SHLOCK=0x10;
+  try{
+    const fd=openSync(directory,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW|constants.O_NONBLOCK|O_SHLOCK);
+    // Both the controller and its authorization child hold shared locks until exit.
+    process.once('exit',()=>closeSync(fd));
+  }catch(error){
+    if(error.code==='EAGAIN'||error.code==='EWOULDBLOCK')throw Error('此版本正在安装或回退，请在安装结束后重新打开。');
+    throw error;
+  }
+}
 function acquireInstance(layout){
   const directory=join(layout.data,'application.lock');
   try{mkdirSync(directory,{mode:0o700});}
@@ -138,6 +159,7 @@ export async function main(args=process.argv.slice(2)){
       data:layout.data,port:layout.port,webPort:layout.webPort,files},null,2));
     process.exitCode=Object.values(files).every(item=>item.exists)?0:1;return;
   }
+  guardAgainstUpgrade(layout);
   ensureConfiguration(layout);
   const env=appEnvironment(layout);for(const key of Object.keys(process.env))if(!(key in env))delete process.env[key];Object.assign(process.env,env);
   if(args.includes('--authorize')){
@@ -179,7 +201,7 @@ export async function main(args=process.argv.slice(2)){
         throw Error('安装包缺少工作台或对话页面。');
       const {launch}=await import('../../tools/voice/start.mjs');
       controller.signal.throwIfAborted();
-      return launch({voice:false,ui:false,ttsPort:18000},{root:layout.root,env:process.env,signal:controller.signal,input:null,
+      return launch({voice:false,ui:false,ttsPort:layout.ttsPort??18000},{root:layout.root,env:process.env,signal:controller.signal,input:null,
         onBotStarted:({child,health:startedHealth})=>{ownedBot=child;ownRuntime=startedHealth.runtimeId;},
         log:message=>{log(message);void checkStatus();}});
     })().catch(error=>{if(!closing&&!controller.signal.aborted){launchError='启动未完成，请打开设置与诊断查看日志。';log('启动未完成：'+error.message);emit('error',{text:launchError});}})

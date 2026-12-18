@@ -1173,7 +1173,7 @@ test('InteractiveFormCard and MediaGallery render inside ProjectConversationStre
       online: true,
       busy: false,
       loading: false,
-      onSendPrompt: (text) => sentPrompts.push(text),
+      onSendPrompt: acceptPrompt(sentPrompts),
     })
   );
 
@@ -1193,6 +1193,363 @@ test('InteractiveFormCard and MediaGallery render inside ProjectConversationStre
   assert.match(sentPrompts[0], /片尾顺序：后状态在上/);
   assert.match(sentPrompts[0], /文字要求：保留第7天字幕/);
   assert.ok(view.getByText('已提交确认'));
+});
+
+function acceptPrompt(sent) {
+  return text => {
+    sent.push(text);
+    return {status:'accepted'};
+  };
+}
+
+function embeddedCard(root, type, props) {
+  return ['```json-render', JSON.stringify({root, elements:{[root]:{type, props}}}), '```'].join('\n');
+}
+
+function captionCard(n, defaultValue = '初始字幕' + n) {
+  return embeddedCard('form', 'InteractiveFormCard', {
+    title:'分镜' + n, fields:[{key:'caption', kind:'text', label:'字幕' + n, defaultValue}],
+    submitLabel:'确认分镜' + n, submitPrefix:'已确认分镜' + n,
+  });
+}
+
+function cardError(code) {
+  return Object.assign(Error(code), {code});
+}
+
+function cardReceipt(request) {
+  return {kind:'request', id:request.id, input:request.text, source:'web', projectScoped:true,
+    entryProject:request.expectedProject, projectId:request.expectedProject.projectId, status:'queued'};
+}
+
+function cardPage(t, {text=captionCard(1), ask, result}) {
+  const project = {id:'submit', name:'提交测试'};
+  const state = {projectId:project.id, revision:4, focus:'work'};
+  const messages = [{id:'card', kind:'request', projectId:project.id, input:'核对', status:'completed', text}];
+  const asks=[], checks=[], projectDrafts=new Map();
+  let notify, snapshots=0;
+  t.mock.method(api,'events', async (_, onEvent) => { notify=onEvent; });
+  t.mock.method(api,'call', async (name,body) => {
+    if (name === 'project-detail') return {project};
+    if (name === 'projects') return {state};
+    if (name === 'snapshot') return {messages:structuredClone(messages), projects:{state}, cursor:{seq:++snapshots}};
+    if (name === 'model-settings') return {providers:[]};
+    if (name === 'project-media-preview') return new Blob(['clip'], {type:'video/mp4'});
+    if (name === 'ask') {
+      asks.push(structuredClone(body));
+      return ask(body, asks.length);
+    }
+    if (name === 'result') {
+      checks.push(body);
+      return result(asks.at(-1), checks.length);
+    }
+    throw Error(name);
+  });
+  const page = key => React.createElement(ProjectPage,{key, id:project.id, projectDrafts});
+  const view = render(page(1));
+  const button = name => view.getByRole('button',{name});
+  const click = name => act(async () => fireEvent.click(button(name)));
+  async function refresh(message) {
+    if (message) messages.push(message);
+    const before = snapshots;
+    await act(async () => {
+      notify({type:'request.updated'});
+      await new Promise(done => setTimeout(done, 65));
+    });
+    assert.ok(snapshots > before);
+  }
+  return {view, button, click, refresh, asks, checks, state, projectDrafts, reopen:() => view.rerender(page(2))};
+}
+
+test('a project form stays pending through admission, keeps rejected edits across SSE and retries only once', async t => {
+  const first = Promise.withResolvers();
+  const {view, button, click, refresh, asks, checks, state} = cardPage(t, {
+    ask:(request, n) => n === 1 ? first.promise : cardReceipt(request),
+  });
+  const input = await view.findByLabelText('字幕1');
+  fireEvent.change(input,{target:{value:'第一版修改'}});
+  await click('确认分镜1');
+  assert.ok(view.getByText('提交中…'));
+  assert.ok(input.disabled && button('确认分镜1').disabled);
+  assert.equal(view.queryByText('已提交确认'),null);
+  fireEvent.submit(input.form);
+  assert.equal(asks.length,1);
+  await act(async () => first.reject(cardError('bot_busy')));
+  await refresh();
+  assert.match(view.getByRole('alert').textContent,/正在处理另一条消息/);
+  assert.equal(view.queryByText('已提交确认'),null);
+  assert.equal(view.getByLabelText('字幕1').value,'第一版修改');
+  assert.ok(!input.disabled && !button('确认分镜1').disabled);
+  fireEvent.change(input,{target:{value:'第二版修改'}});
+  state.revision++;
+  await click('确认分镜1');
+  assert.ok(view.getByText('已提交确认'));
+  assert.ok(input.disabled);
+  assert.equal(asks.length,2);
+  assert.equal(asks[1].text,'已确认分镜1：\n- 字幕1：第二版修改');
+  assert.equal(asks[1].expectedProject.revision,5);
+  assert.deepEqual(checks,[]);
+});
+
+test('a lost form response is checked by original ID across navigation, and a foreign receipt cannot settle it', async t => {
+  const {view, click, button, asks, checks, reopen, projectDrafts} = cardPage(t, {
+    ask:() => { throw cardError('network'); },
+    result:(request,n) => {
+      if (n === 1) throw cardError('network');
+      if (n === 2) return {...cardReceipt(request),entryProject:{projectId:'other'}};
+      return {...cardReceipt(request),status:'waiting_network'};
+    },
+  });
+  fireEvent.change(await view.findByLabelText('字幕1'),{target:{value:'原始提交'}});
+  await click('确认分镜1');
+  assert.ok(view.getByText('提交结果待核对'));
+  assert.ok(button('确认分镜1').disabled);
+  assert.equal(view.queryByText('已提交确认'),null);
+  assert.equal(view.queryByText('重试原请求'),null);
+  assert.deepEqual(checks,[{id:asks[0].id}]);
+  reopen();
+  await view.findByText(/回执与本次提交不符/);
+  const field = view.getByLabelText('字幕1');
+  assert.equal(field.value,'原始提交');
+  assert.ok(field.disabled);
+  await click('查询回执');
+  assert.ok(view.getByText('已提交确认'));
+  assert.equal(projectDrafts.size,0);
+  assert.equal(asks.length,1);
+  assert.deepEqual(checks,Array(3).fill({id:asks[0].id}));
+});
+
+test('an uncertain form settles from a matching project snapshot, never from an unrelated later turn', async t => {
+  const {view, click, refresh, asks, checks} = cardPage(t, {
+    ask:() => { throw new SyntaxError('truncated response'); },
+    result:() => { throw cardError('network'); },
+  });
+  await view.findByLabelText('字幕1');
+  await click('确认分镜1');
+  await refresh({...cardReceipt(asks[0]),id:'other',status:'completed'});
+  assert.ok(view.getByText('提交结果待核对'));
+  assert.equal(view.queryByText('已提交确认'),null);
+  await refresh(cardReceipt(asks[0]));
+  assert.ok(view.getByText('已提交确认'));
+  assert.equal(asks.length,1);
+  assert.deepEqual(checks,[{id:asks[0].id}]);
+});
+
+test('identical prompts on sibling cards have separate receipts and a later turn cannot turn a rejection into success', async t => {
+  const {view, refresh, asks, checks} = cardPage(t, {
+    text:captionCard(1)+'\n'+captionCard(1),
+    ask:(_,n) => { throw cardError(n === 1 ? 'network' : 'bot_busy'); },
+    result:() => { throw cardError('network'); },
+  });
+  const [first,second] = await view.findAllByRole('button',{name:'确认分镜1'});
+  await act(async () => fireEvent.click(first));
+  assert.ok(first.disabled && !second.disabled);
+  await act(async () => fireEvent.click(second));
+  assert.equal(asks[0].text,asks[1].text);
+  assert.notEqual(asks[0].id,asks[1].id);
+  assert.deepEqual(checks,[{id:asks[0].id}]);
+  assert.ok(first.disabled && !second.disabled);
+  await refresh({id:'other',kind:'request',input:'新要求',status:'completed'});
+  assert.ok(view.getByText('提交结果待核对'));
+  assert.ok(view.getByText('提交失败'));
+  assert.equal(view.queryByText('已提交确认'),null);
+  assert.equal(view.queryByRole('button',{name:'确认分镜1'}).disabled,true);
+});
+
+test('a late form submission admitted after unknown_id and before retry runs once in the host request journal', async t => {
+  const {Operations} = await import('../operations.mjs');
+  const {Requests} = await import('../requests.mjs');
+  const {createControls} = await import('../controls.mjs');
+  const home = mkdtempSync(join(tmpdir(),'nova-card-admission-'));
+  const ops = new Operations({home, workspace:join(home,'work')});
+  const runs = [];
+  const requests = new Requests(ops, async record => {
+    runs.push(record.id);
+    return {text:'收到'};
+  }, {admit:({expectedProject}) => ({entryProject:expectedProject,projectScoped:true})});
+  t.after(async () => { await requests.close(); ops.close(); rmSync(home,{recursive:true,force:true}); });
+  const handle = createControls({ops,requests,projects:{}});
+  const {view, click, asks, checks} = cardPage(t, {
+    ask:(request,n) => {
+      if (n === 1) throw cardError('network');
+      return handle('/ask', request, true);
+    },
+    result:async request => {
+      try { return await handle('/result',{id:request.id}); }
+      catch (error) { throw cardError(error.message); }
+    },
+  });
+  await view.findByLabelText('字幕1');
+  await click('确认分镜1');
+  assert.deepEqual(checks,[{id:asks[0].id}]);
+  assert.equal(runs.length,0);
+  await handle('/ask',asks[0],true);
+  await click('重试原请求');
+  assert.ok(view.getByText('已提交确认'));
+  assert.deepEqual(asks[1],asks[0]);
+  assert.deepEqual(runs,[asks[0].id]);
+  assert.equal(ops.list('request').length,1);
+});
+
+const videoFeedback = embeddedCard('edit', 'VideoReviewCard', {
+  title:'原样片', videoPath:'review-v1.mp4', segments:[{start:0,end:2,label:'开场'},{start:2,end:4,label:'收尾'}],
+});
+
+test('rejected video notes retain timestamps and unsaved text, and only an explicit missing-ID retry resends the frozen message', async t => {
+  const {view, click, button, asks, checks, state} = cardPage(t, {
+    text:videoFeedback,
+    ask:(request,n) => {
+      if (n === 1) throw cardError('bot_busy');
+      if (n === 2) throw cardError('network');
+      return cardReceipt(request);
+    },
+    result:() => { throw cardError('unknown_id'); },
+  });
+  await view.findByPlaceholderText(/开场/);
+  await click(/秒 收尾/);
+  const input = view.getByPlaceholderText(/收尾/);
+  fireEvent.change(input,{target:{value:'放慢'}});
+  await click('添加批注');
+  fireEvent.change(input,{target:{value:'加字幕'}});
+  await click('提交修改意见（2）');
+  assert.equal(view.queryByText('已审阅'),null);
+  assert.ok(view.getByText('2.00–4.00 秒（收尾）：放慢'));
+  assert.equal(input.value,'加字幕');
+  assert.ok(!input.disabled && !button('认可这版样片').disabled);
+  await click('提交修改意见（2）');
+  assert.ok(input.disabled && button('删除批注').disabled && button('认可这版样片').disabled);
+  assert.equal(asks.length,2);
+  assert.deepEqual(checks,[{id:asks[1].id}]);
+  state.revision++;
+  await click('重试原请求');
+  assert.ok(view.getByText('已审阅'));
+  assert.equal(asks.length,3);
+  assert.deepEqual(asks[2],asks[1]);
+  assert.match(asks[2].text,/收尾.*放慢.*收尾.*加字幕/s);
+});
+
+test('direct video approval can retry rejection and accepts a recovered receipt without a second approval', async t => {
+  const {view, click, asks, checks} = cardPage(t, {
+    text:videoFeedback,
+    ask:(_,n) => { throw cardError(n === 1 ? 'bot_busy' : 'network'); },
+    result:request => ({...cardReceipt(request),status:'running'}),
+  });
+  await view.findByPlaceholderText(/开场/);
+  await click('认可这版样片');
+  assert.ok(view.getByText('提交失败'));
+  await click('认可这版样片');
+  assert.ok(view.getByText('已审阅'));
+  assert.equal(asks.length,2);
+  assert.equal(asks[1].text,'「原样片」：认可这版样片');
+  assert.deepEqual(checks,[{id:asks[1].id}]);
+});
+
+test('sliding the 60-message window keeps edits and submission locks on their own request or notice', () => {
+  const project = {id:'window'}, sent = [];
+  const messages = Array.from({length:60}, (_, index) => {
+    const n = index + 1;
+    return {id:'m'+n, projectId:project.id, kind:'request', status:'completed', createdAt:n,
+      input:'问题'+n, text:n < 59 ? '回复'+n : captionCard(n)};
+  });
+  const stream = () => React.createElement(ProjectConversationStream, {
+    project, messages:structuredClone(messages.slice(-60)), onSendPrompt: acceptPrompt(sent),
+  });
+  const view = render(stream());
+  const field = n => view.getByLabelText('字幕'+n);
+  const button = n => view.queryByRole('button', {name:'确认分镜'+n});
+  const notify = n => {
+    messages.push({id:'n'+n, projectId:project.id, kind:'task_notification', taskId:'t', createdAt:n, text:captionCard(n)});
+    view.rerender(stream());
+  };
+  fireEvent.change(field(60), {target:{value:'手工编辑的第60条'}});
+  notify(61);
+  assert.equal(field(60).value, '手工编辑的第60条');
+  assert.equal(field(59).value, '初始字幕59');
+  assert.ok(field(59).disabled);
+  assert.equal(button(59), null);
+  assert.equal(button(60).disabled, false);
+  assert.equal(field(61).value, '初始字幕61');
+  fireEvent.click(button(60));
+  assert.deepEqual(sent, ['已确认分镜60：\n- 字幕60：手工编辑的第60条']);
+  fireEvent.change(field(61), {target:{value:'通知里的修改'}});
+  notify(62);
+  assert.ok(field(60).disabled);
+  assert.equal(button(60), null);
+  assert.equal(field(61).value, '通知里的修改');
+  assert.equal(button(61).disabled, false);
+  assert.equal(field(62).value, '初始字幕62');
+  fireEvent.click(button(61));
+  assert.equal(sent[1], '已确认分镜61：\n- 字幕61：通知里的修改');
+});
+
+test('polls, status and prose changes keep card edits, while a revised form resets only its own state', () => {
+  const sent = [];
+  const stream = (first, second, options={}) => React.createElement(ProjectConversationStream, {
+    project:{id:'editions'}, messages:[{id:'same', kind:'request', status:'completed', text:first+'\n'+second}],
+    onSendPrompt: acceptPrompt(sent), ...options,
+  });
+  const sibling = embeddedCard('other', 'InteractiveFormCard', {
+    title:'附言', fields:[{key:'comment', label:'备注'}],
+  });
+  const view = render(stream(captionCard(1), sibling));
+  const caption = () => view.getByLabelText('字幕1');
+  const confirm = () => view.getByRole('button', {name:'确认分镜1'});
+  fireEvent.change(caption(), {target:{value:'修改'}});
+  fireEvent.change(view.getByLabelText('备注'), {target:{value:'保留'}});
+  const refreshed = embeddedCard('form', 'InteractiveFormCard', {
+    title:'分镜1', fields:[{defaultValue:'初始字幕1', label:'字幕1', key:'caption', kind:'text'}],
+    submitLabel:'确认分镜1', submitPrefix:'已确认分镜1', badge:'请复核',
+  });
+  view.rerender(stream('新说明\n'+sibling, refreshed, {busy:true}));
+  assert.ok(confirm().disabled);
+  assert.equal(caption().value, '修改');
+  view.rerender(stream(sibling, captionCard(1)));
+  fireEvent.click(confirm());
+  assert.deepEqual(sent, ['已确认分镜1：\n- 字幕1：修改']);
+  view.rerender(stream(sibling, captionCard(1, '新版字幕')));
+  assert.equal(caption().value, '新版字幕');
+  assert.equal(confirm().disabled, false);
+  assert.equal(view.getByLabelText('备注').value, '保留');
+  fireEvent.change(caption(), {target:{value:'当前项目'}});
+  view.rerender(stream(sibling, captionCard(1, '新版字幕'), {project:{id:'elsewhere'}}));
+  assert.equal(caption().value, '新版字幕');
+});
+
+test('video segment selection, added notes and drafts stay with a notice across window shifts and reset on a new take', async t => {
+  t.mock.method(api, 'call', async name => {
+    assert.equal(name, 'project-media-preview');
+    return new Blob(['clip'], {type:'video/mp4'});
+  });
+  const sent = [];
+  const review = videoPath => embeddedCard('review', 'VideoReviewCard', {
+    title:'样片', videoPath, segments:[{start:0, end:1, label:'开头'}, {start:1, end:3, label:'结尾'}],
+  });
+  const messages = Array.from({length:59}, (_, n) => ({id:'r'+n, status:'completed', createdAt:n, text:'回复'+n}));
+  const notice = {kind:'task_notification', taskId:'film', id:'n', createdAt:60, text:review('v1.mp4')};
+  messages.push(notice);
+  const stream = () => React.createElement(ProjectConversationStream, {
+    project:{id:'reviews'}, messages:structuredClone(messages.slice(-60)), onSendPrompt: acceptPrompt(sent),
+  });
+  const view = render(stream());
+  const button = name => view.getByRole('button', {name});
+  fireEvent.click(button(/秒 结尾/));
+  fireEvent.change(view.getByPlaceholderText(/结尾/), {target:{value:'放慢'}});
+  fireEvent.click(button('添加批注'));
+  fireEvent.change(view.getByPlaceholderText(/结尾/), {target:{value:'加字幕'}});
+  messages.push({kind:'task_notification', taskId:'film', id:'next', createdAt:61, text:'进度更新'});
+  await act(async () => view.rerender(stream()));
+  assert.equal(button(/秒 结尾/).getAttribute('aria-pressed'), 'true');
+  assert.equal(view.getByPlaceholderText(/结尾/).value, '加字幕');
+  assert.ok(view.getByText('1.00–3.00 秒（结尾）：放慢'));
+  fireEvent.click(button('提交修改意见（2）'));
+  assert.deepEqual(sent, ['针对「样片」的修改意见：\n- 1.00–3.00 秒（结尾）：放慢\n- 1.00–3.00 秒（结尾）：加字幕']);
+  view.rerender(stream());
+  assert.ok(view.getByText('已审阅'));
+  notice.text = review('v2.mp4');
+  await act(async () => view.rerender(stream()));
+  assert.equal(view.getByPlaceholderText(/开头/).value, '');
+  assert.equal(view.queryByRole('button', {name:'删除批注'}), null);
+  assert.equal(button('认可这版样片').disabled, false);
 });
 
 function loadWorkbenchStyles(t) {
@@ -1231,7 +1588,7 @@ test('a four-shot storyboard fits the complete frames and video through the subt
   const text = [gallery, spec].map((card) => ['```json-render', JSON.stringify(card), '```'].join('\n')).join('\n');
   const view = render(React.createElement(ProjectConversationStream, {
     project, messages: [{ id: 'four-shots', kind: 'request', input: '核对模板', text, status: 'completed' }],
-    online: true, onSendPrompt: (prompt) => prompts.push(prompt),
+    online: true, onSendPrompt: acceptPrompt(prompts),
   }));
 
   await view.findByLabelText('人物入画');
@@ -1292,7 +1649,7 @@ test('live storyboard options update the actual preview and keep the selected la
   const text = ['```json-render', JSON.stringify({ root: 'form', elements: { form: { type: 'InteractiveFormCard', props } } }), '```'].join('\n');
   const view = render(React.createElement(ProjectConversationStream, {
     project, messages: [{ id: 'live-form', kind: 'request', input: '开始分析', text, status: 'completed' }],
-    online: true, onSendPrompt: (prompt) => prompts.push(prompt),
+    online: true, onSendPrompt: acceptPrompt(prompts),
   }));
   const pairSources = () => view.getAllByRole('img', { name: '片尾对照' }).map((image) => image.src);
   await view.findAllByRole('img', { name: '片尾对照' });
@@ -1346,7 +1703,7 @@ test('composed storyboard frames stay intact until their own layout changes, and
   const text = ['```json-render', JSON.stringify(spec), '```'].join('\n');
   const view = render(React.createElement(ProjectConversationStream, {
     project, messages: [{ id: 'r2', kind: 'request', input: '请核对', text, status: 'completed' }],
-    online: true, onSendPrompt: (prompt) => prompts.push(prompt),
+    online: true, onSendPrompt: acceptPrompt(prompts),
   }));
   const imagePaths = (label) => view.getAllByRole('img', { name: label }).map((img) => img.src.replace('blob:test/', ''));
   const selectOrder = (order) => act(async () => fireEvent.click(view.getByText(order, { selector: 'button' })));
@@ -1410,7 +1767,7 @@ test('the edition confirmation names the shots and sends full production authori
   const prompts=[];
   const view=render(React.createElement(ProjectConversationStream,{
     messages:[{id:'full-edition',kind:'request',input:'制作',text,status:'completed'}],
-    onSendPrompt:prompt=>prompts.push(prompt),
+    onSendPrompt: acceptPrompt(prompts),
   }));
   const select=view.getByLabelText('构图');
   fireEvent.change(select,{target:{value:'需要修改'}});
@@ -1436,7 +1793,7 @@ test('accepting a saved storyboard with a production model preserves the origina
   const prompts = [];
   const view = render(React.createElement(ProjectConversationStream, {
     messages: [{ id: 'v3', kind: 'request', input: '确认方案', text, status: 'completed' }],
-    onSendPrompt: (prompt) => prompts.push(prompt),
+    onSendPrompt: acceptPrompt(prompts),
   }));
   const decision = view.getByLabelText('本版分镜与微动作安排');
   fireEvent.change(decision, { target: { value: edit } });
@@ -1466,7 +1823,7 @@ test('production forms use the video model catalog and submit the project select
   const prompts = [];
   const view = render(React.createElement(ProjectConversationStream, {
     messages: [{ id: 'production', kind: 'request', input: '选择视频模型', text, status: 'completed' }],
-    onSendPrompt: (prompt) => prompts.push(prompt),
+    onSendPrompt: acceptPrompt(prompts),
   }));
   const select = view.getByRole('combobox', { name: '人物视频模型' });
   const h3 = 'MiniMax H3 Veda（本地 Spark）';
@@ -1516,7 +1873,7 @@ test('VideoReviewCard supports timestamped segment notes and direct approval sub
       online: true,
       busy: false,
       loading: false,
-      onSendPrompt: (text) => sentPrompts.push(text),
+      onSendPrompt: acceptPrompt(sentPrompts),
     })
   );
 
@@ -2037,7 +2394,7 @@ test('a prepared local recast storyboard confirms the approved manifest directly
     throw Error('unexpected call '+name);
   });
   const stream=()=>React.createElement(ProjectConversationStream,{project,messages:[message],online:true,filmReview:{state,onUpdate:()=>updates++},
-    onSendPrompt:text=>sent.push(text),onOpenTask:id=>progress.push(id)});
+    onSendPrompt: acceptPrompt(sent),onOpenTask:id=>progress.push(id)});
   const view=render(stream());
   const card=await view.findByRole('region',{name:'本地制作分镜'});
   assert.match(card.textContent,/6 秒.*576 × 1024.*24 fps.*沿用参考片原声.*MiniMax H3 Veda（本地 Spark）/);

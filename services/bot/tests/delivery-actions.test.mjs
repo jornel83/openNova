@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {mkdtempSync,mkdirSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Operations} from '../operations.mjs';
@@ -9,6 +9,8 @@ import {Requests} from '../requests.mjs';
 import {ProjectService} from '../projects/service.mjs';
 import {createControls} from '../controls.mjs';
 import {listProjectDeliveries} from '../projects/deliveries.mjs';
+import {applyWorkspace,git,prepareWorkspace,workspaceDiff} from '../tasks/workspace.mjs';
+import {TeamReports} from '../team/reports.mjs';
 
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const ref=({id,version})=>({id,version});
@@ -105,7 +107,7 @@ test('archived patch application compares the displayed diff before dispatch, re
   db.prepare('INSERT INTO team_report VALUES(?,?)').run(report.id,JSON.stringify(report));
   x.tasks.reports={root:archiveRoot,artifact(){return artifact;}};
   let calls=0,change=true,disconnected=true;
-  x.tasks.diff=async()=>({patch:change?patch+'changed':patch,revision:'git-rev'});
+  x.tasks.diff=async()=>({patch,patchSha256:hash(change?patch+'changed':patch),revision:'git-rev'});
   x.tasks.applyChanges=async args=>{
     assert.equal(args.revision,'git-rev');assert.equal(args.id,id);assert.equal(args.runId,runId);calls++;
     if(disconnected)throw Error('interrupted_response');
@@ -120,6 +122,41 @@ test('archived patch application compares the displayed diff before dispatch, re
   const result=await x.handle('/delivery-apply',body);
   assert.equal(result.status,'applied');assert.equal(calls,2);
   assert.deepEqual(await x.handle('/delivery-apply',body),result);assert.equal(calls,2);
+});
+
+test('archived Git patches match pending task bytes across new files, edits and incremental delivery',async t=>{
+  const x=fixture(t),{tasks,workspace}=x,{db}=x.ops,home=join(x.home,'agent');
+  const task={id:'code',kind:'agent',mode:'edit',projectId:'p1',assignmentVersion:1,teamReportVersion:1,createdAt:1,status:'completed'};
+  db.exec('CREATE TABLE background_task(id TEXT PRIMARY KEY,body TEXT)');
+  Object.assign(tasks,{db,root:x.home,agentHome:()=>home,directory:()=>join(home,'job'),all:()=>[task],row:()=>task,
+    diff:()=>workspaceDiff(home),applyChanges:async body=>({application:await applyWorkspace(home,body)})});
+  tasks.reports=new TeamReports(tasks);
+  await git(workspace,['init','-q']);writeFileSync(join(workspace,'base.txt'),'base\n');
+  writeFileSync(join(workspace,'.gitignore'),'ignored.txt\n');
+  await git(workspace,['add','.']);await git(workspace,['-c','user.name=Fixture','-c','user.email=test@localhost','commit','-qm','fixture']);
+  const w=await prepareWorkspace({source:workspace,home,taskId:task.id,mode:'edit'}),gbk=Buffer.from('c4e3bac30a','hex');
+  writeFileSync(join(w.path,'new.txt'),gbk);
+  writeFileSync(join(w.path,'ignored.txt'),gbk);await git(w.path,['add','-f','ignored.txt']);
+  for(const runId of ['first','second']){
+    task.runId=runId;
+    db.prepare('INSERT OR REPLACE INTO background_task VALUES(?,?)').run(task.id,JSON.stringify(task));
+    const bytes=Buffer.concat([Buffer.from(runId+'\n'),gbk]);
+    writeFileSync(join(w.path,'base.txt'),bytes);
+    const index=await git(w.path,['write-tree']);
+    const report=tasks.reports.capture(task,{id:runId,taskId:task.id},{taskId:task.id,runId,status:'completed',cleanupConfirmed:true});
+    assert.equal(await git(w.path,['write-tree']),index);
+    const patch=report.artifacts.find(a=>a.name==='changes.patch'),archived=readFileSync(patch.path);
+    assert.ok(archived.includes(gbk));assert.equal(patch.sha256,hash(archived));
+    const diff=await workspaceDiff(home);
+    assert.equal(diff.patchSha256,patch.sha256);assert.notEqual(hash(diff.patch),patch.sha256);
+    const item=x.list().find(i=>i.kind==='patch'&&i.source.runId===runId);
+    const body={...ref(item),actionId:'apply-'+runId,expectedProject:x.expectedProject};
+    assert.equal((await x.handle('/delivery-apply',body)).status,'applied');
+    assert.deepEqual(readFileSync(join(workspace,'new.txt')),gbk);
+    assert.deepEqual(readFileSync(join(workspace,'ignored.txt')),gbk);
+    assert.deepEqual(readFileSync(join(workspace,'base.txt')),bytes);
+    assert.equal(x.list().find(i=>i.id===item.id).applied,true);
+  }
 });
 
 test('answer and cancellation bind to the report or run shown even if the task advances between clicks',async t=>{

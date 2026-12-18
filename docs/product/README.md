@@ -1,5 +1,7 @@
 # OpenNova 产品文档
 
+- [医美换角成片修订](recast-editions.md)说明如何修改已完成的视频、复用已认可镜头、查看历史版本和验证旧项目。
+
 - [Codex 工程交接与开发进展汇总](opennova-codex-handoff.md)汇总 OpenNova App 当前整体架构、已完成里程碑（含双窗口重构与动态 `@json-render` 对话流管线）、工作区改动清单、后续开发优先级与测试打包命令。
 - [MVP 产品需求文档](opennova-mvp-prd.md)记录功能范围、开发状态和验收要求。
 - [产品概念](opennova-product-concept.md)记录产品定位、核心使用场景和硬件形态。

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,readFileSync,statSync,mkdirSync} from 'node:fs';
+import fs,{mkdtempSync,rmSync,readFileSync,statSync,mkdirSync} from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {once} from 'node:events';
@@ -84,6 +85,37 @@ test('completed commands expire without a lifetime limit; unknown sends remain d
  assert.equal((await f.bridge.execute({id:'new',method:'windows.ensure',deadlineAt:30000})).status,'completed');
  assert.equal((await f.bridge.execute({id:'old-0',method:'read',deadlineAt:10000})).status,'cancelled');assert.equal(sends,2049);
  const journal=JSON.parse(readFileSync(join(f.home,'browser-commands.json'),'utf8'));assert.ok(journal.length<10);
+});
+
+test('a missing journal temp file retries storage only and never sends without a durable reservation',{timeout:5000},async t=>{
+ const f=await fixture(t),{token}=await (await f.pair(f.bridge.pairing().code)).json(),ws=await f.connect(token);
+ const path=join(f.home,'browser-commands.json'),rename=fs.renameSync,sent=[];
+ let drops=1;
+ const hook=t.mock.method(fs,'renameSync',(from,to)=>{
+   if(to===path&&drops>0){drops--;rmSync(from);}
+   return rename(from,to);
+ });
+ syncBuiltinESMExports();
+ try{
+   ws.on('message',raw=>{
+     const {command}=JSON.parse(raw);
+     if(!command)return;
+     assert.equal(new Map(JSON.parse(readFileSync(path,'utf8'))).get(command.id).confirmed,false);
+     sent.push(command.id);
+     ws.send(JSON.stringify({type:'result',result:{id:command.id,status:'completed'}}));
+   });
+   const first={id:'first',method:'read'},next={id:'next',method:'read'};
+   assert.equal((await f.bridge.execute(first)).status,'completed');
+   assert.equal((await f.bridge.execute(first)).status,'completed');
+   assert.deepEqual(sent,['first']);
+   drops=2;
+   assert.throws(()=>f.bridge.execute(next),{code:'ENOENT'});
+   assert.equal(drops,0);
+   assert.equal(f.bridge.status().pending,0);
+   assert.ok(!new Map(JSON.parse(readFileSync(path,'utf8'))).has(next.id));
+   assert.equal((await f.bridge.execute(next)).status,'completed');
+   assert.deepEqual(sent,['first','next']);
+ }finally{hook.mock.restore();syncBuiltinESMExports();}
 });
 
 test('completion storage failure settles the caller and keeps the durable reservation uncertain',{timeout:2000},async t=>{

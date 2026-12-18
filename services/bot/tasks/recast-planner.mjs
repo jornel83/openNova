@@ -32,10 +32,14 @@ const shotParameters={
 };
 
 export function publishRecastDraft(root,board,previous) {
+  const bytes=readFileSync(filmProjectPath({sourceWorkspace:root},'analysis/'+board.version+'/storyboard.json'));
+  if(sha(bytes)!==board.draftDigest)throw Error('recast_storyboard_changed');
+  publishRecastBytes(root,bytes,previous);
+}
+
+export function publishRecastBytes(root,bytes,previous) {
   const path=name=>filmProjectPath({sourceWorkspace:root},name);
   const file=path(canonical);
-  const bytes=readFileSync(path('analysis/'+board.version+'/storyboard.json'));
-  if(sha(bytes)!==board.draftDigest)throw Error('recast_storyboard_changed');
   const current=existsSync(file)?readFileSync(file):null;
   if(current?.equals(bytes))return;
   if((current&&sha(current))!==previous)throw Error('recast_storyboard_changed');

@@ -112,7 +112,7 @@ async function applyPatch(deps,body,projectId){
   if(!revision){
     checkAction(deps,ref,'apply',resolved);
     const diff=await tasks.diff(args);
-    if(!diff?.patch||createHash('sha256').update(diff.patch).digest('hex')!==ref.version)throw Error('delivery_version_changed');
+    if(diff?.empty||diff?.patchSha256!==ref.version)throw Error('delivery_version_changed');
     current(projects,body.expectedProject);
     revision=diff.revision;
     // Persist the reviewed revision before applying. After an interrupted response

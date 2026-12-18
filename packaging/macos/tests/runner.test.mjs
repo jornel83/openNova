@@ -27,14 +27,14 @@ test('different native profiles isolate the Bot, workspace, accounts and ports e
   const daily=controllerLayout([],root,home,{});
   const candidate=controllerLayout(['--native-windows','--bundle-id=local.opennova.workbench-candidate'],root,home);
   const env=appEnvironment(candidate,{OPENNOVA_BOT_HOME:daily.botHome,OPENNOVA_WORKSPACE:daily.workspace,OPENNOVA_SIWC_STORAGE:join(daily.data,'auth')});
-  assert.deepEqual([candidate.port,candidate.webPort],[19760,19761]);
+  assert.deepEqual([candidate.port,candidate.webPort,candidate.ttsPort],[19760,19761,19762]);
   assert.ok(![daily.port,daily.webPort].includes(candidate.port)&&![daily.port,daily.webPort].includes(candidate.webPort));
   assert.notEqual(candidate.data,daily.data);
   assert.equal(env.OPENNOVA_BOT_HOME,join(candidate.data,'bot'));
   assert.equal(env.OPENNOVA_WORKSPACE,join(candidate.data,'Workspace'));
   assert.equal(env.OPENNOVA_SIWC_STORAGE,join(candidate.data,'auth'));
   const trial=controllerLayout(['--native-windows','--bundle-id=local.opennova.workbench-trial'],root,home,env);
-  assert.deepEqual([trial.port,trial.webPort],[19860,19861]);
+  assert.deepEqual([trial.port,trial.webPort,trial.ttsPort],[19860,19861,19862]);
   assert.equal(trial.data,join(home,'Library/Application Support/OpenNova Workbench Trial'));
   assert.equal(candidate.data,join(home,'Library/Application Support/OpenNova Workbench Candidate'));
   ensureConfiguration(trial);

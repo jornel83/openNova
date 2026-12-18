@@ -18,7 +18,7 @@ export function feedbackRetake(film, request) {
 }
 
 export function isRecastProductionBusy(board){
-  return Boolean(board?.stage==='preparing'||board?.revisionRequest?.stage==='revising'||
+  return Boolean(board?.stage==='preparing'||board?.revisionRequest?.stage==='revising'||board?.editionRequest?.stage==='revising'&&board.projectId||
     board?.planning?.running||board?.dispatching||board?.production?.controls?.busy||
     isRecastTaskBusy(board?.production?.taskStatus));
 }
@@ -42,6 +42,11 @@ export function recastProgress(board){
   if(!board)return;
   const {production,revisionRequest,planning,dispatching}=board;
   const busy=isRecastProductionBusy(board);
+  if(board.editionRequest?.stage==='revising'){
+    const {shotId,completed,total,imagePhase}=board.editionRequest;
+    return {kind:'revision',busy:true,stage:'revising',shotId,completed,total,imagePhase,
+      label:imageLabels[imagePhase]||'正在准备成片修订版'};
+  }
   // A completed edit attempt can remain on a ready board while confirmation
   // starts video planning. Never let its old status mask the new operation.
   const revision=['paused','revising'].includes(revisionRequest?.stage) ||

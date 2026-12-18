@@ -188,12 +188,19 @@ export function extractEmbeddedJsonRender(text, { streaming = false, interrupted
   return segments;
 }
 
+function occurrence(counts, key) {
+  const index = counts.get(key) ?? 0;
+  counts.set(key, index + 1);
+  return [key, index];
+}
+
 function graftEmbeddedSpec(elements, prefix, embedded, runtimeCtx = {}) {
   const mapId = (id) => `${prefix}__${id}`;
   for (const [id, node] of Object.entries(embedded.elements)) {
     const extraProps = CONTEXTUAL_CARD_TYPES.has(node.type)
       ? {
           ...(runtimeCtx.projectId ? { _projectId: runtimeCtx.projectId } : {}),
+          ...(node.type !== 'MediaGallery' ? { _cardId: mapId(id) } : {}),
           ...(runtimeCtx.settled ? { _settled: true } : {}),
           ...(runtimeCtx.disabled ? { _disabled: true } : {}),
         }
@@ -434,12 +441,31 @@ export function buildConversationSpec({
   }
 
   // 2. Render each conversation turn (task notifications & request exchanges)
+  const anonymousTurns = new Map();
   for (let i = 0; i < messages.length; i += 1) {
     const message = messages[i];
     insertReviewsBefore(message.createdAt);
-    const base = `turn-${i}`;
+    // json-render uses these IDs as React keys. The message window slides on
+    // every new request or notification, even while a card is being edited.
+    const messageId = message.id ?? occurrence(anonymousTurns, JSON.stringify([message.createdAt, message.taskId, message.runId]));
+    const base = 'turn-' + JSON.stringify([activeProjectId ?? message.projectId, message.kind ?? 'request', messageId]);
     const timeLabel = formatTime(message.createdAt);
     const hasLaterUserTurn = messages.slice(i + 1).some((m) => m.kind !== 'task_notification' && Boolean(m.input));
+
+    // Each fence has its own ID namespace. Count only matching roots so
+    // changing the surrounding prose or moving another card preserves edits.
+    const cardRoots = new Map();
+    function embed(spec, draft = false) {
+      const cardId = occurrence(cardRoots, spec.root);
+      const prefix = `${base}-${draft ? 'demb' : 'emb'}-${JSON.stringify(cardId)}`;
+      return graftEmbeddedSpec(elements, prefix, spec, {
+        projectId: activeProjectId,
+        settled: !draft && (hasLaterUserTurn || Boolean(message.notificationObsolete)),
+        disabled: draft || busy || messageLocked || !online,
+        draft,
+        messageLocked,
+      });
+    }
 
     if (message.kind === 'task_notification') {
       if (currentRun(message.taskId, message.runId) && (!message.projectId || message.projectId === activeProjectId))
@@ -479,13 +505,7 @@ export function buildConversationSpec({
           };
           turnChildren.push(proseId);
         } else if (seg.kind === 'spec') {
-          const graftedId = graftEmbeddedSpec(elements, `${base}-emb-${si}`, seg.spec, {
-            projectId: activeProjectId,
-            settled: hasLaterUserTurn || Boolean(message.notificationObsolete),
-            disabled: busy || messageLocked || !online,
-            messageLocked,
-          });
-          turnChildren.push(graftedId);
+          turnChildren.push(embed(seg.spec));
         }
       }
 
@@ -668,13 +688,7 @@ export function buildConversationSpec({
           };
           turnChildren.push(proseId);
         } else if (seg.kind === 'spec') {
-          const graftedId = graftEmbeddedSpec(elements, `${base}-emb-${si}`, seg.spec, {
-            projectId: activeProjectId,
-            settled: hasLaterUserTurn,
-            disabled: busy || messageLocked || !online,
-            messageLocked,
-          });
-          turnChildren.push(graftedId);
+          turnChildren.push(embed(seg.spec));
         }
       }
 
@@ -713,13 +727,7 @@ export function buildConversationSpec({
               };
               turnChildren.push(draftId);
             } else if (seg.kind === 'spec') {
-              const graftedId = graftEmbeddedSpec(elements, `${base}-demb-${si}`, seg.spec, {
-                projectId: activeProjectId,
-                settled: false,
-                disabled: true,
-                draft: true,
-              });
-              turnChildren.push(graftedId);
+              turnChildren.push(embed(seg.spec, true));
             } else if (seg.kind === 'pending_card') {
               const skelId = `${base}-card-skeleton-${si}`;
               elements[skelId] = {

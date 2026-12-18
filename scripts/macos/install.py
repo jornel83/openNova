@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install one local OpenNova channel at its fixed path, or audit both without writing."""
 import argparse
+from contextlib import ExitStack
 import ctypes
 from datetime import datetime
 import json
@@ -217,33 +218,39 @@ def install(channel, dry_run=False):
     prefix = datetime.now().strftime('%Y%m%d-%H%M%S') + f'-{current or "new"}-'
     transaction = Path(tempfile.mkdtemp(prefix=prefix, dir=archive))
     incoming = transaction / BUILD['STAGE'].name
-    try:
-        subprocess.run(['/bin/cp', '-cR', source, incoming], check=True)
-        staged = incoming.lstat()
-        require(fingerprint(incoming) == signature, '复制期间构建产物已变化')
-        PREFLIGHT['check'](incoming)
-        # A user could launch or replace the app while a large payload is being copied.
-        require_idle(channel, inventory()[1])
-        require(installed(channel) == current and (not previous or os.path.samestat(previous, target.lstat())),
-                f'安装期间目标已变化，已停止 {target}')
-    except BaseException:
-        shutil.rmtree(transaction)
-        raise
-
-    # Keep this directory across all errors from the exchange onwards: it may
-    # hold the user's only previous binary, even after an abrupt interruption.
-    publish(incoming, target, previous is not None)
-    try:
-        require(os.path.samestat(staged, target.lstat()), f'安装位置已变化 {target}')
-        PREFLIGHT['check'](target)
-        register_and_check(channel)
-    except BaseException:
+    with ExitStack() as locks:
         try:
-            rollback(channel, incoming, staged, previous)
-        except BaseException as error:
-            raise RuntimeError(f'回退未能全部完成，请核对 {target} 和 {transaction}。{error}') from error
-        print('安装验证未通过，已回退本次安装。', file=sys.stderr)
-        raise
+            subprocess.run(['/bin/cp', '-cR', source, incoming], check=True)
+            staged = incoming.lstat()
+            require(fingerprint(incoming) == signature, '复制期间构建产物已变化')
+            PREFLIGHT['check'](incoming)
+            # Take the same directory lock as runner.mjs before the final idle
+            # check, and hold it through registration and any attempted rollback.
+            try:
+                locks.enter_context(BUILD['exclusive'](archive))
+            except RuntimeError as error:
+                raise ValueError(f'请完全退出 {target.name} 并等待其他安装任务结束后再升级') from error
+            require_idle(channel, inventory()[1])
+            require(installed(channel) == current and (not previous or os.path.samestat(previous, target.lstat())),
+                    f'安装期间目标已变化，已停止 {target}')
+        except BaseException:
+            shutil.rmtree(transaction)
+            raise
+
+        # Keep this directory across all errors from the exchange onwards: it may
+        # hold the user's only previous binary, even after an abrupt interruption.
+        publish(incoming, target, previous is not None)
+        try:
+            require(os.path.samestat(staged, target.lstat()), f'安装位置已变化 {target}')
+            PREFLIGHT['check'](target)
+            register_and_check(channel)
+        except BaseException:
+            try:
+                rollback(channel, incoming, staged, previous)
+            except BaseException as error:
+                raise RuntimeError(f'回退未能全部完成，请核对 {target} 和 {transaction}。{error}') from error
+            print('安装验证未通过，已回退本次安装。', file=sys.stderr)
+            raise
     if previous is None:
         transaction.rmdir()
     else:

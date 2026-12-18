@@ -1,11 +1,42 @@
 /** Durable rules and deliveries. Event consumption and new Runs commit together. */
-import {join} from 'node:path';
-import {readFileSync} from 'node:fs';
+import {isAbsolute,join} from 'node:path';
+import {readFileSync,realpathSync,statSync} from 'node:fs';
 import {eventHash,fileObservation,watchedPaths,githubSource,githubComments} from './event-sources.mjs';
 import {assertTaskOpen,taskIsClosed} from './closure.mjs';
 const assertOpen=(tasks,task)=>tasks.assertOpen?tasks.assertOpen(task):assertTaskOpen(task);
 const idOk=v=>typeof v==='string'&&/^[\w-]{1,100}$/.test(v);
 const active=new Set(['queued','running','pausing','cancelling']);
+
+function ruleState(rule,now){
+  if(!rule.enabled)return 'disabled';
+  if(!(rule.expiresAt>now))return 'expired';
+  if(!(rule.usedRuns<rule.maxRuns))return 'exhausted';
+  return rule.sourceStopped?'attention':'enabled';
+}
+
+// Agent tasks pre-dating project bindings stored their original root in cwd.
+// Neither the selected project nor the host default can repair an ambiguous binding.
+function fileWorkspace(task){
+  const root=task.sourceWorkspace??task.cwd;
+  if(task.kind!=='agent'||typeof root!=='string'||!isAbsolute(root))return null;
+  if(task.sourceWorkspace==null&&[task.specWorkspace,task.projectContext?.project?.workspace].some(path=>path!=null&&path!==root))return null;
+  return root;
+}
+function availableWorkspace(task){
+  const root=fileWorkspace(task);
+  // A canonical directory saved at admission must not turn into a link to another project.
+  try{if(root&&realpathSync(root)===root&&statSync(root).isDirectory())return root;}catch{}
+  return null;
+}
+function observeFiles(task,rule){
+  const workspace=availableWorkspace(task);
+  if(!workspace)throw Error('event_workspace_unavailable');
+  return {workspace,...fileObservation(workspace,rule.source.paths)};
+}
+function fileBaseline(task,rule){
+  const {workspace,digest}=observeFiles(task,rule);
+  return {workspace,baseline:digest};
+}
 export class TaskEventEngine{
   constructor(tasks,{now=Date.now,fetcher=fetch,githubTokenPath}={}){
     Object.assign(this,{tasks,db:tasks.db,now,fetcher,githubTokenPath});this.controller=new AbortController();this.nextPoll=0;
@@ -17,8 +48,36 @@ export class TaskEventEngine{
   put(kind,row){return this.tasks.put(kind,row);}
   rules(taskId){return this.db.prepare("SELECT body FROM background_rule WHERE json_extract(body,'$.taskId')=? ORDER BY rowid").all(taskId).map(r=>JSON.parse(r.body));}
   pending(){return this.db.prepare("SELECT body FROM background_delivery WHERE json_extract(body,'$.status')='pending' ORDER BY rowid").all().map(r=>JSON.parse(r.body));}
-  usable(rule){return rule.enabled&&rule.usedRuns<rule.maxRuns&&rule.expiresAt>this.now()&&!rule.sourceStopped&&!taskIsClosed(this.tasks.row('task',rule.taskId));}
-  view(task){return {paused:!!task.automationPaused,rules:this.rules(task.id).map(r=>({...r,state:!r.enabled?'disabled':r.sourceStopped?'attention':r.expiresAt<=this.now()?'expired':r.usedRuns>=r.maxRuns?'exhausted':'enabled'})),deliveries:this.db.prepare("SELECT body FROM background_delivery WHERE json_extract(body,'$.taskId')=? ORDER BY rowid DESC LIMIT 50").all(task.id).map(r=>JSON.parse(r.body)).map(d=>({...d,event:this.find('event',d.eventId)}))};}
+  usable(rule){return ruleState(rule,this.now())==='enabled'&&!taskIsClosed(this.tasks.row('task',rule.taskId));}
+  assertCapacity(rule,now){
+    // A temporarily paused task keeps its slots. Expired and spent rules remain in history only.
+    let total=0,local=0,hasCheck=false;
+    for(const row of this.db.prepare("SELECT body FROM background_rule WHERE json_extract(body,'$.enabled')=1 AND json_extract(body,'$.expiresAt')>?").iterate(now)){
+      const current=JSON.parse(row.body);
+      if(ruleState(current,now)!=='enabled')continue;
+      if(++total>=100)throw Error('event_rule_limit');
+      if(current.taskId!==rule.taskId)continue;
+      if(++local>=10)throw Error('event_rule_limit');
+      if(current.type==='check')hasCheck=true;
+    }
+    if(rule.type==='check'&&hasCheck)throw Error('event_check_rule_exists');
+  }
+  eventForView(task,event){
+    if(event?.type!=='file.changed'||event.data?.workspace&&event.data.workspace===fileWorkspace(task))return event;
+    return {id:event.id,type:event.type,createdAt:event.createdAt};
+  }
+  fileEventError(task,rule,event){
+    if(rule?.type!=='file'&&event?.type!=='file.changed')return;
+    const workspace=availableWorkspace(task);
+    if(!workspace)return 'event_workspace_unavailable';
+    if(rule?.type!=='file'||rule.taskId!==task.id||event?.type!=='file.changed'||event.data?.workspace!==workspace)return 'event_workspace_mismatch';
+  }
+  view(task){
+    const now=this.now(),rules=this.rules(task.id).map(r=>({...r,state:ruleState(r,now)}));
+    const deliveries=this.db.prepare("SELECT body FROM background_delivery WHERE json_extract(body,'$.taskId')=? ORDER BY rowid DESC LIMIT 50").all(task.id)
+      .map(r=>JSON.parse(r.body)).map(d=>({...d,event:this.eventForView(task,this.find('event',d.eventId))}));
+    return {paused:!!task.automationPaused,rules,deliveries};
+  }
   validate(input){
     const {id,taskId,type,instruction,maxRuns=2,ttlHours=24,enabled=false}=input;
     const task=this.tasks.row('task',taskId);
@@ -41,31 +100,34 @@ export class TaskEventEngine{
     if(this.tasks.closed)throw Error('host_stopping');
     const spec=this.validate(input),fingerprint=eventHash(JSON.stringify(spec)),old=this.find('rule',spec.id);
     if(old){if(old.fingerprint!==fingerprint)throw Error('task_id_conflict');return old;}
-    if(this.rules(spec.taskId).length>=50||spec.enabled&&(this.rules(spec.taskId).filter(r=>r.enabled).length>=10||this.rows('rule').filter(r=>r.enabled).length>=100))throw Error('event_rule_limit');
-    if(spec.type==='check'&&spec.enabled&&this.rules(spec.taskId).some(r=>r.type==='check'&&r.enabled))throw Error('event_check_rule_exists');
+    if(this.rules(spec.taskId).length>=50)throw Error('event_rule_limit');
     const at=this.now(),rule={...spec,fingerprint,createdAt:at,expiresAt:at+spec.ttlHours*3600000,revision:1,usedRuns:0,eventCount:0,sourceState:{since:at,nextPollAt:at}};
-    if(spec.type==='file')rule.sourceState={baseline:fileObservation(this.tasks.workspace,spec.source.paths).digest};
+    if(spec.enabled)this.assertCapacity(rule,at);
+    if(spec.type==='file')rule.sourceState=fileBaseline(this.tasks.row('task',spec.taskId),spec);
     const save=()=>{this.put('rule',rule);if(spec.enabled&&spec.type==='task')this.importCompletion(rule);};
     if(atomic)this.tasks.atomic(save);else save();
     return rule;
   }
   setEnabled({id,enabled,revision}){
     if(typeof enabled!=='boolean')throw Error('invalid_event_rule');const rule=this.tasks.row('rule',id);
-    if(enabled)assertOpen(this.tasks,this.tasks.row('task',rule.taskId));
+    const task=this.tasks.row('task',rule.taskId);
+    if(enabled)assertOpen(this.tasks,task);
     if(rule.revision!==revision)throw Error('event_rule_changed');
     if(rule.enabled===enabled)return rule;
-    if(enabled&&(this.rules(rule.taskId).filter(r=>r.enabled).length>=10||this.rows('rule').filter(r=>r.enabled).length>=100))throw Error('event_rule_limit');
-    if(enabled&&rule.type==='check'&&this.rules(rule.taskId).some(r=>r.id!==id&&r.type==='check'&&r.enabled))throw Error('event_check_rule_exists');
-    if(enabled&&(rule.usedRuns>=rule.maxRuns||rule.expiresAt<=this.now()))throw Error('event_rule_exhausted');
-    const baseline=enabled&&rule.type==='file'?fileObservation(this.tasks.workspace,rule.source.paths).digest:null;
+    if(enabled){
+      const now=this.now();
+      if(rule.usedRuns>=rule.maxRuns||rule.expiresAt<=now)throw Error('event_rule_exhausted');
+      this.assertCapacity(rule,now);
+    }
+    const baseline=enabled&&rule.type==='file'?fileBaseline(task,rule):null;
     this.tasks.atomic(()=>{
       Object.assign(rule,{enabled,revision:rule.revision+1,error:null,sourceStopped:false});
-      if(enabled)rule.sourceState=rule.type==='file'?{baseline}:{since:this.now(),nextPollAt:this.now()};
+      if(enabled)rule.sourceState=baseline??{since:this.now(),nextPollAt:this.now()};
       this.put('rule',rule);
       if(!enabled)for(const d of this.pending().filter(d=>d.ruleId===id))this.put('delivery',{...d,status:'cancelled',reason:'rule_disabled'});
       if(enabled&&rule.type==='task')this.importCompletion(rule);
     });
-    const task=this.tasks.row('task',rule.taskId),run=this.tasks.row('run',task.runId);
+    const run=this.tasks.row('run',task.runId);
     if(!enabled&&task.status==='queued'&&run.trigger?.ruleId===id)this.tasks.pause({id:task.id,runId:run.id});
     this.tasks.changed(this.tasks.row('task',rule.taskId));return rule;
   }
@@ -113,6 +175,12 @@ export class TaskEventEngine{
     for(const delivery of this.pending()){
       const rule=this.tasks.row('rule',delivery.ruleId),task=this.tasks.row('task',delivery.taskId),event=this.tasks.row('event',delivery.eventId);
       if(taskIsClosed(task)){this.put('delivery',{...delivery,status:'cancelled',reason:'task_closed'});continue;}
+      // Dispatch precedes polling on restart. Old deliveries need their own ownership check.
+      const fileError=this.fileEventError(task,rule,event);
+      if(fileError){
+        if(fileError==='event_workspace_unavailable')this.put('rule',{...rule,sourceStopped:true,error:fileError});
+        this.put('delivery',{...delivery,status:'ignored',reason:fileError});continue;
+      }
       if(event.type==='command.finished'&&taskIsClosed(this.tasks.row('task',event.data.taskId))){this.put('delivery',{...delivery,status:'ignored',reason:'source_task_closed'});continue;}
       if(!this.usable(rule)){this.put('delivery',{...delivery,status:'ignored',reason:rule.enabled?'rule_exhausted':'rule_disabled'});continue;}
       if(rule.type==='check'&&event.data.parentRunId!==task.runId){this.put('delivery',{...delivery,status:'ignored',reason:'source_run_superseded'});continue;}
@@ -148,11 +216,18 @@ export class TaskEventEngine{
       if(rule.type==='github'&&rule.sourceState.nextPollAt>this.now())continue;
       try{
         if(rule.type==='file'){
-          const observation=fileObservation(this.tasks.workspace,rule.source.paths),state=rule.sourceState;
-          if(observation.digest===state.baseline){if(state.candidate)delete state.candidate;else continue;}
-          else if(state.candidate?.digest!==observation.digest)state.candidate={digest:observation.digest,since:this.now()};
+          const {workspace,digest,files}=observeFiles(this.tasks.row('task',rule.taskId),rule),state=rule.sourceState;
+          // Unscoped digests and debounce candidates may describe the old host default.
+          if(state?.workspace!==workspace)rule.sourceState={workspace,baseline:digest};
+          else if(digest===state.baseline){if(state.candidate)delete state.candidate;else continue;}
+          else if(state.candidate?.digest!==digest)state.candidate={digest,since:this.now()};
           else if(this.now()-state.candidate.since>=2000){
-            this.tasks.atomic(()=>{this.publishSource(rule,{files:observation.files,workspace:this.tasks.workspace},String(rule.eventCount)+':'+observation.digest);rule.sourceState={baseline:observation.digest};if(!rule.sourceStopped)rule.error=null;this.put('rule',rule);});continue;
+            this.tasks.atomic(()=>{
+              this.publishSource(rule,{files,workspace},String(rule.eventCount)+':'+digest);
+              rule.sourceState={workspace,baseline:digest};
+              if(!rule.sourceStopped)rule.error=null;
+              this.put('rule',rule);
+            });continue;
           }
           this.put('rule',rule);
         }else{
@@ -166,7 +241,7 @@ export class TaskEventEngine{
         if(this.controller.signal.aborted)return;
         const current=this.tasks.row('rule',rule.id);if(current.revision!==rule.revision||!this.usable(current))continue;rule=current;
         rule.error=/^(github_|event_|invalid_github_)/.test(String(error.message))?error.message:'event_source_unavailable';
-        rule.sourceState.failures=(rule.sourceState.failures||0)+1;
+        rule.sourceState??={};rule.sourceState.failures=(rule.sourceState.failures||0)+1;
         rule.sourceState.nextPollAt=this.now()+Math.min(3600000,Math.max(error.retryAfterMs||0,60000*2**Math.min(6,rule.sourceState.failures-1)));
         if(rule.type==='file')rule.sourceStopped=true;this.put('rule',rule);
       }

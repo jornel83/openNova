@@ -97,6 +97,18 @@ test('code reports snapshot tracked modifications, untracked results and deletio
   writeFileSync(join(w.path,'removed.txt'),'restored');assert.throws(()=>f.reports.assertCurrent(w.task,report.id),/artifact_changed/);
 });
 
+test('a patch over the Git output limit still archives the individual changed files as incomplete evidence',t=>{
+  const f=fixture(t),w=f.work('patch-limit');w.job.artifacts=[];
+  const git=args=>{const r=spawnSync('git',args,{cwd:w.path,encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();};
+  git(['init','-q']);git(['add','.']);git(['-c','user.name=Fixture','-c','user.email=test@localhost','commit','-qm','fixture']);
+  saveJson(join(f.tasks.agentHome(w.task),'workspace.json'),{path:w.path,base:git(['rev-parse','HEAD'])});
+  writeFileSync(join(w.path,'report.md'),Buffer.alloc(8*1024*1024,65));
+  const report=f.capture(w);
+  assert.equal(report.evidence.captureIncomplete,true);
+  assert.deepEqual(report.artifacts.map(a=>a.name),['report.md']);
+  assert.equal(report.artifacts[0].status,'available');
+});
+
 test('generated Git patches do not collide with employee outputs and count toward the 50-artifact limit',t=>{
   const f=fixture(t),w=f.work('patch-names');
   const git=args=>{const r=spawnSync('git',args,{cwd:w.path,encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout.trim();};
