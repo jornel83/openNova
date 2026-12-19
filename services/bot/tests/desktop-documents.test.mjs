@@ -69,6 +69,23 @@ test('verified report video can be dispatched without selecting the archived fil
  assert.equal(opened.status,'dispatched');assert.equal(f.calls.length,1);
  assert.equal(f.context.capture().kind,'none');
 });
+test('revealing an MP4 selects it in Finder exactly once without launching the video or selecting project context',async t=>{
+ const f=fixture(t),path=join(f.workspace,'医美 修订.mp4');
+ writeFileSync(path,'sample');
+ const command={id:'reveal-video',path},options={selectContext:false,allowVideo:true,revealUnsupported:true,deliveryVersion:'v1'};
+ const result=await f.opener.open(command,{...options,reveal:true});
+ assert.equal(result.status,'dispatched');
+ assert.equal(result.file,undefined);
+ assert.deepEqual(await f.opener.open(command,{...options,reveal:true}),result);
+ await assert.rejects(f.opener.open(command,options),/command_id_conflict/);
+ assert.equal(f.calls.length,1);
+ assert.deepEqual(f.calls[0].args.slice(0,2),['/usr/bin/open',['-R','--',path]]);
+ assert.equal(f.calls[0].args[2].shell,false);
+ assert.equal(f.context.capture().kind,'none');
+ assert.equal(f.ops.list('file').length,0);
+ assert.equal((await f.opener.open({...command,id:'play-video'},options)).status,'dispatched');
+ assert.deepEqual(f.calls[1].args[1],['--',path]);
+});
 test('delivery files with unsupported types are revealed and immutable open keys distinguish versions',async t=>{
  const f=fixture(t);writeFileSync(join(f.workspace,'export.bin'),'delivery');
  const command={id:'delivery-open',path:'export.bin'},options={selectContext:false,revealUnsupported:true,deliveryVersion:'v1'};

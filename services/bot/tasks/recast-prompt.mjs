@@ -20,6 +20,10 @@ const simpleOutput='结果须为 JSON 对象 {"prompt":"一段英文正向视觉
 // A hybrid request has a separate editable layer. Reject explicit duplicate
 // drawing instructions, without treating skin lines or striped fabric as edits.
 const bakedGraphics=/\b(?:overlaid|superimposed|(?:graphic(?:al)?|digital|animated) overlays?|(?:animated|digital) (?:arrows?|grids?|lines?|markings?|curves?)|(?:arrows?|grids?|markings?|white lines?) (?:fade|appear|slide|emerge|animate|materialize|trace|sweep)s?)\b/i;
+// "Mesh" alone often describes fabric. Require a facial effect name or
+// explicit animation on a facial feature, outside quoted text in the image.
+const namedFaceMesh=/\b(?:face|facial)[ -]+(?:(?:tracking|landmark|triangular)[ -]+)?(?:mesh(?:es)?|wireframes?)\b(?![ -]+(?:mask|veil|fabric|covering)s?\b)/i;
+const movingFaceMesh=/\b(?:mesh(?:es)?|wireframes?)(?: of triangles| lines?)? (?:(?:fade|appear|emerge|form|trace|track|follow|wrap|map|cover|glow|overlay)s?|(?:is )?(?:drawn|projected)) (?:(?:in|out|on|onto|along|over|across|around|the|her|his|their|woman['’]s|man['’]s|left|right|both) ){0,5}(?:face|facial|forehead|eyes?|nose|cheeks?|lips?|chin|jawline)\b/i;
 
 const invalidRoute=Symbol('invalidRoute');
 const rewriteKeys=['prompt','exclude','release','visualBasis'];
@@ -45,7 +49,7 @@ function parseRewrite(raw, feedback, previous, partial, router) {
   const body = prompt.trim().replace(/[\t\r\n]+/g,' ');
   // Only visible text quoted from the image may be in another language.
   const prose = body.replace(/"[^"]*"/g,' ').replaceAll('<Picture 1>',' ');
-  if(route?.route==='hybrid'&&bakedGraphics.test(prose))return invalidRoute;
+  if(route?.route==='hybrid'&&(bakedGraphics.test(prose)||namedFaceMesh.test(prose)||movingFaceMesh.test(prose)))return invalidRoute;
   if (/["<>]|(?!\p{Script=Latin})\p{L}/u.test(prose) ||
       (prose.match(/[A-Za-z]+/g)?.length ?? 0) < 3 ||
       /\b(?:no|not|never|without|avoid|exclude|omit|don['’]t|free of)\b/i.test(prose)) return;

@@ -1,6 +1,6 @@
 import React, {useLayoutEffect, useRef, useState} from 'react';
-import {recastProgress} from '../recast-activity.mjs';
-import {errorText} from './api.mjs';
+import {editionRetryCount,recastProgress} from '../recast-activity.mjs';
+import {editionErrorText} from './api.mjs';
 import {Icon} from './icons.jsx';
 import {VideoPreview} from './skills.jsx';
 import './recast-edition.css';
@@ -173,11 +173,31 @@ function Editor({draft,change,board,Preview,blocked,submit}) {
       <strong>{rows.length} 镜 · {duration} 秒 · {base.fps} fps</strong>
       <p>重做 {frames} 张首帧 · 待生成 {videos} 段视频 · 沿用 {rows.length-videos} 段素材</p>
       {invalid && <p role="alert" className="wb-error">{invalid}</p>}
-      <p>{frames>0 && '本地 Spark 生成首帧可能消耗额度。'}原成片保留，{videos?'生成视频和合成':'合成'}需另行确认。</p>
+      <p>{frames>0 && '本地 Spark 生成首帧可能消耗额度。遇到暂时性故障，每张首帧最多自动重试一次，可能额外消耗额度。'}原成片保留，{videos?'生成视频和合成':'合成'}需另行确认。</p>
       <button type="button" className="wb-btn-primary" disabled={blocked || !!invalid || !edited}
         onClick={()=>submit(editsFor(draft))}>{frames?'生成 '+frames+' 张首帧并准备分镜':'准备新版分镜'}</button>
     </footer>
   </>;
+}
+
+function EditionStatus({request,canContinue}) {
+  const {shotId,completed,total,imagePhase,retryAt}=request;
+  const shot=typeof shotId==='string' && /^[A-Za-z0-9_-]{1,64}$/.test(shotId) ? ' · 镜头 '+shotId : '';
+  const frames=Number.isSafeInteger(total) && total>0 && Number.isSafeInteger(completed) && completed>=0 && completed<=total
+    ? ' · 已完成 '+completed+'/'+total+' 张首帧' : '';
+  if (request.stage==='failed') {
+    const count=editionRetryCount(request);
+    return <p role="alert" className="wb-error">修订未完成{shot}{frames}{count && ' · 已安排自动重试 '+count}。原版已保留。
+      {editionErrorText({code:request.reason})}
+      {canContinue && frames && '点击「继续修订」，相同要求会先核对并复用已完成的首帧。'}</p>;
+  }
+  const waiting=imagePhase==='retry_wait'||imagePhase==='cooling';
+  const next=waiting && Number.isSafeInteger(retryAt) ? new Date(retryAt) : null;
+  const time=next && next.getTime()>Date.now() && next.toLocaleTimeString('zh-CN',{hour12:false});
+  return <p role="status">正在准备新版分镜{shot}{frames}
+    {imagePhase && ' · '+recastProgress({editionRequest:request}).label}
+    {time && '，预计 '+time+(imagePhase==='cooling'?' 再次检查':' 重试')}
+    {waiting && '，无需重复提交'}。原成片已保留。</p>;
 }
 
 // The parent keys this component to the active project, manifest and production run.
@@ -199,7 +219,7 @@ export function RecastEdition({api,board,expectedProject,Preview,disabled,reques
     setBusy(true);
     setError('');
     try { await send(); }
-    catch (e) { if (live.current) setError(errorText(e)); }
+    catch (e) { if (live.current) setError(editionErrorText(e)); }
     finally { lock.current=false; if (live.current) setBusy(false); }
   }
   function show(next,taskId) {
@@ -236,20 +256,15 @@ export function RecastEdition({api,board,expectedProject,Preview,disabled,reques
       <button type="button" className="wb-btn-secondary" aria-haspopup="dialog" disabled={busy}
         onClick={()=>show('history')}>历史版本</button>
     </div>}
-    {revising ? <p role="status">正在准备新版分镜{request.shotId && ' · '+request.shotId}
-      {request.total>0 && ' · 已完成 '+request.completed+'/'+request.total+' 张首帧'}
-      {request.imagePhase && ' · '+recastProgress(board).label}。原成片已保留。</p> : <>
-      {request?.stage==='failed' && <p role="alert" className="wb-error">修订未完成，原版已保留。
-        {errorText(Error(request.reason || 'recast_revision_failed'))}</p>}
-      {board.canCreateEdition && <div className="jr-recast-line">
-        <button type="button" className="wb-btn-primary" aria-haspopup="dialog" disabled={blocked} onClick={()=>show('edit')}>
-          <Icon name="scissors"/>{request?.stage==='failed'?'继续修订':unpublished?'调整修订版':'创建修订版'}</button>
-        <button type="button" className="wb-btn-secondary" aria-haspopup="dialog" disabled={blocked}
-          onClick={()=>show('history')}>历史版本</button>
-        {unpublished && <button type="button" className="wb-btn-secondary" aria-haspopup="dialog" disabled={blocked}
-          onClick={()=>show('discard')}>放弃修订版</button>}
-      </div>}
-    </>}
+    {(revising || request?.stage==='failed') && <EditionStatus request={request} canContinue={board.canCreateEdition}/>}
+    {!revising && board.canCreateEdition && <div className="jr-recast-line">
+      <button type="button" className="wb-btn-primary" aria-haspopup="dialog" disabled={blocked} onClick={()=>show('edit')}>
+        <Icon name="scissors"/>{request?.stage==='failed'?'继续修订':unpublished?'调整修订版':'创建修订版'}</button>
+      <button type="button" className="wb-btn-secondary" aria-haspopup="dialog" disabled={blocked}
+        onClick={()=>show('history')}>历史版本</button>
+      {unpublished && <button type="button" className="wb-btn-secondary" aria-haspopup="dialog" disabled={blocked}
+        onClick={()=>show('discard')}>放弃修订版</button>}
+    </div>}
     {panel && !revising && <EditionDialog title={title} busy={busy} close={()=>setPanel(null)}>
       {busy && <p role="status">正在核对版本…</p>}
       {error && <p role="alert" className="wb-error">{error}</p>}

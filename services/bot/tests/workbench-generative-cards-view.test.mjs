@@ -2385,7 +2385,9 @@ test('a prepared local recast storyboard confirms the approved manifest directly
   t.mock.method(api,'call',async(name,body)=>{
     calls.push({name,body});
     if(name==='project-media-preview') return new Blob(['png']);
-    if(name==='recast-storyboard') return started ? {...board,stage:'started',production:{progress:{label:'正在本地合成'}},taskId:'film-6'} : board;
+    if(name==='recast-storyboard') return started ? {...board,stage:'started',production:{progress:{label:'正在本地合成'},
+      shots:[{id:'S02',kind:'generate',route:'hybrid',status:'succeeded',fileStatus:'available',
+        overlayStats:{trackingMode:'face_mesh',landmarkCount:478}}]},taskId:'film-6'} : board;
     if(name==='recast-storyboard-confirm') {
       await new Promise(resolve=>{finish=resolve;});
       started=true;
@@ -2412,6 +2414,7 @@ test('a prepared local recast storyboard confirms the approved manifest directly
   view.unmount();
   const restored=render(stream());
   await restored.findByText('正在本地合成');
+  assert.ok(restored.getByText('三维面部网格 · 478 点'));
   assert.equal(restored.queryByRole('button',{name:'确认分镜，生成镜头并自动合成成片'}),null);
 });
 
@@ -2485,7 +2488,7 @@ function assertWorkflowOrder(...nodes) {
   }
 }
 
-test('confirmed recast keeps the live progress before samples and the export last across pause and late receipts',async t=>{
+test('a standalone conversation without a composer keeps progress before samples and the export last across pause and late receipts',async t=>{
   const project={id:'film-08',sceneId:'film',recastMode:'fixed-template',goal:'模板视频 template.mp4 与前后状态图'};
   const history={project,deliveries:[]};
   const {view,stream,refresh,running}=failedRecastStream(t,history);
@@ -3202,4 +3205,259 @@ test('waiting for a remote video is active, resume is scoped to its exact run an
   fireEvent.click(await view.findByRole('button',{name:'继续制作'}));
   assert.deepEqual(calls[1].body,{...expected,action:'resume'});
   await act(async()=>calls[1].resolve({...running,production:p}));
+});
+
+async function recastProjectPage(t) {
+  Object.defineProperty(document,'hidden',{configurable:true,value:false});
+  t.after(()=>delete document.hidden);
+  const projectId='dock-film',project={id:projectId,sceneId:'film',name:'样片审阅',recastMode:'fixed-template'};
+  const expectedProject={projectId,revision:7},state={...expectedProject,focus:'work'};
+  const taskId='master',runId='run-5',version='v5',manifestSha256='a'.repeat(64);
+  const sample={id:'clip-12',taskId,projectId,groupId:taskId,title:'S12 样片',kind:'video',status:'ready',
+    createdAt:100,version:'b'.repeat(64),capabilities:{preview:true},
+    source:{type:'film',taskId,edition:version,runId,shotId:'S12',recordId:'video-12'}};
+  const pending={...sample,id:'clip-13',title:'S13 样片',status:'working',createdAt:200,version:'in-progress',
+    capabilities:{cancel:true},source:{...sample.source,shotId:'S13',recordId:'video-13'}};
+  const shots=[{id:'S12',kind:'generate',status:'succeeded',fileStatus:'available',recordId:'video-12',artifact:{sha256:sample.version}},
+    {id:'S13',kind:'generate',status:'running',route:'veda'},{id:'S14',kind:'generate',status:'planned'}];
+  const production={taskId,runId,version,projectId,manifestSha256,revision:3,taskStatus:'waiting_event',shots,
+    progress:{shotId:'S13',label:'S13 生成中'},controls:{stage:'generation',busy:true,canPause:true,canCancel:true}};
+  const started={stage:'started',projectId,taskId,version,manifestSha256,generateShots:shots.map(s=>s.id),
+    target:{duration:6,width:720,height:1280,fps:30},audioLabel:'原声',production,
+    previews:shots.map(({id,kind})=>({id,kind,duration:2,path:id+'.png'}))};
+  let board=started;
+  const calls=[],opened=[],reads=[],drafts=new Map([[JSON.stringify([projectId]),{text:'审阅前的草稿'}]]);
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='project-detail')return {project:body.projectId===projectId?project:{id:body.projectId,sceneId:'general'}};
+    if(name==='snapshot')return {messages:[],projects:{state},deliveries:{items:[pending,sample]}};
+    if(name==='model-settings')return {providers:[]};
+    if(name==='recast-storyboard'){reads.push(body.expectedProject);return board;}
+    if(name==='project-media-preview')return new Blob(['image']);
+    if(name==='background-film-production-preview')return new Blob(['clip'],{type:'video/mp4'});
+    if(name==='background-film-production-review'){sample.accepted=true;return {};}
+    if(name==='recast-production-control'){
+      const pending=Promise.withResolvers();
+      calls.push({body,...pending});
+      return pending.promise;
+    }
+    throw Error(name);
+  });
+  const page=(id=projectId)=>React.createElement(ProjectPage,{id,key:id,catalogState:state,projectDrafts:drafts,onTask:id=>opened.push(id)});
+  const view=render(page());
+  await view.findByRole('region',{name:'制作进度'});
+  const refresh=async changes=>{
+    board={...started,production:{...production,...changes}};
+    await act(async()=>window.dispatchEvent(new window.Event('focus')));
+    return board;
+  };
+  const dock=()=>within(view.container.querySelector('.wb-chat-dock'));
+  const button=name=>dock().getByRole('button',{name});
+  return {view,page,dock,button,calls,opened,reads,refresh,production,expected:{expectedProject,taskId,runId,filmRevision:3}};
+}
+
+test('after accepting a sample the composer keeps one live progress bar and can pause and resume the same run',async t=>{
+  const {view,dock,button,calls,opened,reads,refresh,expected}=await recastProjectPage(t);
+  const sample=view.getByRole('region',{name:'S12 样片审阅'});
+  await waitFor(()=>assert.ok(sample.querySelector('video')));
+  const player=sample.querySelector('video');
+  const before=reads.length;
+  await act(async()=>fireEvent.click(within(sample).getByRole('button',{name:'认可 S12 样片'})));
+  assert.match(sample.textContent,/已认可/);
+  assert.deepEqual(reads.slice(before),[expected.expectedProject]);
+  const progress=view.getByRole('region',{name:'制作进度'});
+  const next=view.container.querySelector('#delivery-clip-13');
+  assertWorkflowOrder(view.getByRole('region',{name:'本地制作分镜'}),sample,next,progress,view.getByLabelText('项目输入'));
+  fireEvent.click(within(next).getByText('查看样片信息'));
+  assert.ok(within(next).getByRole('button',{name:'查看原任务'}));
+  assert.ok(!within(next).queryByRole('button',{name:'取消本轮任务'}));
+  assert.ok(dock().getByRole('region',{name:'制作进度'})===progress);
+  assert.match(progress.textContent,/S13 生成中/);
+  const bar=dock().getByRole('progressbar',{name:'生成视频进度'});
+  assert.deepEqual([bar.value,bar.max],[1,3]);
+  const pause=button('暂停制作');
+  fireEvent.click(pause);fireEvent.click(pause);
+  assert.deepEqual(calls.map(c=>c.body),[{...expected,action:'pause'}]);
+  const paused=await refresh({taskStatus:'paused',controls:{stage:'generation',canResume:true,canCancel:true}});
+  await act(async()=>calls[0].resolve(paused));
+  assert.ok(within(next).getByText('已暂停跟进'));
+  const input=()=>view.getByLabelText('项目输入');
+  assert.equal(input().disabled,false);
+  assert.equal(input().value,'审阅前的草稿');
+  fireEvent.click(button('继续制作'));
+  assert.deepEqual(calls[1].body,{...expected,action:'resume'});
+  const resumed=await refresh({runId:'run-6'});
+  await act(async()=>calls[1].resolve(resumed));
+  assert.equal(input().disabled,true);
+  assert.ok(view.getByRole('region',{name:'S12 样片审阅'}).querySelector('video')===player);
+  assert.ok(!dock().queryByRole('button',{name:'取消本轮制作'}));
+  fireEvent.click(button('详情'));
+  fireEvent.click(button('查看完整任务'));
+  assert.deepEqual(opened,[expected.taskId]);
+  fireEvent.click(button('取消本轮制作'));
+  assert.equal(calls.length,2);
+  fireEvent.click(button('确认取消本轮'));
+  assert.deepEqual(calls[2].body,{...expected,runId:'run-6',action:'cancel'});
+  const cancelled=await refresh({runId:'run-6',taskStatus:'cancelled',controls:{}});
+  await act(async()=>calls[2].resolve(cancelled));
+  assert.ok(!dock().queryByRole('region',{name:'制作进度'}));
+});
+
+test('a pending cancellation cannot be confirmed after the current shot changes',async t=>{
+  const {button,dock,calls,refresh}=await recastProjectPage(t);
+  fireEvent.click(button('详情'));
+  fireEvent.click(button('取消本轮制作'));
+  assert.ok(button('确认取消本轮'));
+  await refresh({progress:{shotId:'S14',label:'S14 生成中'}});
+  assert.ok(!dock().queryByRole('button',{name:'确认取消本轮'}));
+  assert.ok(button('暂停制作'));
+  assert.equal(calls.length,0);
+});
+
+test('the progress dock reports control failures locally, follows retakes and assembly, and clears on completion and project switch',async t=>{
+  const {view,page,dock,button,calls,refresh,production}=await recastProjectPage(t);
+  fireEvent.click(button('暂停制作'));
+  await act(async()=>calls[0].reject(Error('recast_control_stale')));
+  assert.match(dock().getByRole('alert').textContent,/本轮制作进度已变化/);
+  await refresh({runId:'retake',controls:{stage:'retake',busy:true,canPause:true},scope:{generateShots:['S13']}});
+  assert.ok(!dock().queryByRole('alert'));
+  const retake=dock().getByRole('progressbar',{name:'重做镜头进度'});
+  assert.deepEqual([retake.value,retake.max],[0,1]);
+  await refresh({runId:'assemble',taskStatus:'running',controls:{stage:'compose',busy:true},
+    progress:{label:'正在本地合成'}});
+  assert.match(dock().getByRole('region',{name:'制作进度'}).textContent,/正在本地合成/);
+  assert.ok(!dock().queryByRole('progressbar'));
+  assert.ok(!dock().queryByRole('button',{name:'暂停制作'}));
+  await refresh({taskStatus:'completed',controls:{stage:'compose'},progress:{label:'已完成'}});
+  assert.ok(!dock().queryByRole('region',{name:'制作进度'}));
+  assert.equal(view.getByLabelText('项目输入').disabled,false);
+  await refresh(production);
+  fireEvent.click(button('暂停制作'));
+  view.rerender(page('other'));
+  await act(async()=>calls[1].resolve({projectId:'dock-film',taskId:'master',production}));
+  assert.ok(!view.queryByRole('region',{name:'制作进度'}));
+  assert.equal(view.getByLabelText('项目输入').disabled,false);
+});
+
+function playbackFixture(t, projectId) {
+  const project={id:projectId,sceneId:'film',recastMode:'fixed-template',workspace:'/projects/医美 项目'};
+  const expectedProject={projectId,revision:7};
+  const original={id:'original',projectId,taskId:'old-task',kind:'video',status:'ready',accepted:true,
+    title:'原版成片',version:'a'.repeat(64),createdAt:10,archived:true,capabilities:{preview:true,open:true},
+    source:{type:'video',historical:true,taskId:'old-task',edition:'first',runId:'old-run'},
+    filmExport:{path:'exports/original.mp4',duration:30}};
+  const current={id:'current',projectId,taskId:'current-task',kind:'video',status:'ready',accepted:true,
+    title:'修订版成片',version:'b'.repeat(64),createdAt:20,capabilities:{preview:true,open:true},
+    source:{type:'film',taskId:'current-task',edition:'edition-02',runId:'new-run'},
+    filmExport:{path:'exports/edition-02/final.mp4',duration:32.467}};
+  const request=(createdAt,input,text)=>({id:'ask-'+createdAt,kind:'request',projectId,createdAt,status:'completed',input,text});
+  const calls=[],plays=[],url=item=>'blob:movie/'+item.version;
+  t.mock.method(window.HTMLMediaElement.prototype,'play',async function(){plays.push(this.src);});
+  t.mock.method(URL,'createObjectURL',file=>url(file));
+  t.mock.method(api,'call',async(name,body)=>{
+    calls.push([name,body]);
+    if(name==='recast-storyboard')return {projectId,stage:'missing'};
+    if(name==='delivery-open')return {status:'dispatched'};
+    if(name==='background-film-production-preview'||name==='delivery-preview'){
+      return Object.assign(new Blob(['clip'],{type:'video/mp4'}),{version:body.sha256??body.version});
+    }
+    throw Error('Unexpected call '+name);
+  });
+  t.after(()=>{
+    window.localStorage.removeItem('opennova.workbench.hiddenCards.'+projectId);
+    for(const [name,body] of calls){
+      if(name==='recast-storyboard'||name==='delivery-open')continue;
+      if(name==='background-film-production-preview'){
+        assert.deepEqual(body,{id:current.taskId,sha256:current.version,expectedProject});
+      }else{
+        assert.equal(name,'delivery-preview');
+        assert.deepEqual(body,{id:original.id,version:original.version,projectId});
+      }
+    }
+  });
+  const stream=(messages,deliveries=[current,original])=>React.createElement(ProjectConversationStream,{
+    project,messages,deliveries,online:true,filmReview:{state:{...expectedProject,focus:'work'}},
+  });
+  return {project,expectedProject,current,original,request,stream,url,plays,opens:()=>calls.filter(([name])=>name==='delivery-open').map(([,body])=>body)};
+}
+
+test('one accepted export follows its completion notice and can be compared with a closed production without replacing the review',async t=>{
+  const {stream,request,project,current,original,url,opens}=playbackFixture(t,'export-notice');
+  const notice={id:'ready',projectId:project.id,taskId:current.taskId,runId:current.source.runId,kind:'task_notification',
+    notificationStatus:'completed',createdAt:40,text:'修订版已验收'};
+  const messages=[request(30,'做得怎么样了','即将完成'),notice];
+  const view=render(stream(messages));
+  const review=view.getByRole('region',{name:'成片审阅'});
+  await waitFor(()=>assert.equal(review.querySelector('video')?.src,url(current)));
+  assertWorkflowOrder(view.getByText('即将完成'),view.getByText(notice.text),review);
+  assert.ok(within(review).getByText('已认可'));
+  fireEvent.click(within(review).getByRole('button',{name:'历史版本'}));
+  const versions=within(review).getByRole('group',{name:'成片版本'});
+  fireEvent.click(within(versions).getByRole('button',{name:/最早版/}));
+  await waitFor(()=>assert.equal(versions.querySelector('video')?.src,url(original)));
+  assert.equal(review.querySelector('video').src,url(current));
+  fireEvent.click(within(review).getByRole('button',{name:'历史版本'}));
+  assert.equal(review.querySelectorAll('video').length,1);
+  view.rerender(stream([...messages,request(50,'谢谢','不客气')]));
+  assert.equal(view.getByRole('region',{name:'成片审阅'}),review);
+  assert.equal(view.queryByRole('region',{name:'交付视频播放'}),null);
+  assert.deepEqual(opens(),[]);
+});
+
+test('local film links replay the delivered versions in their own replies even after closing the original review',async t=>{
+  const {stream,request,project,expectedProject,current,original,url,plays,opens}=playbackFixture(t,'export-replay');
+  const finalPath=project.workspace+'/'+current.filmExport.path;
+  const originalPath=project.workspace+'/'+original.filmExport.path;
+  const messages=[
+    request(30,'帮我输出下最终交付视频','### 🎬 [点击查看最终交付视频（MP4）](<'+finalPath+'>)\n\n[查看原版视频](<'+originalPath+'>)'),
+    request(40,'可以直接叫最终交付视频显示在对话里吗','🎬 [最终交付视频 · 32.47秒](<'+finalPath+'>)'),
+    request(50,'再次播放成片','好的，下面是成片。'),
+  ];
+  const view=render(stream([]));
+  fireEvent.click(view.getByRole('button',{name:/关闭审阅卡片/}));
+  view.rerender(stream(messages));
+  const [first,second,third]=view.getAllByRole('region',{name:'交付视频播放'});
+  assertWorkflowOrder(view.getByText(messages[0].input),first,view.getByText(messages[1].input),second,
+    view.getByText(messages[2].input),third);
+  await waitFor(()=>assert.deepEqual([first,second,third].map(el=>el.querySelector('video')?.src),Array(3).fill(url(current))));
+  assert.equal(view.queryByRole('region',{name:'成片审阅'}),null);
+  assert.ok(third.querySelector('video').controls);
+  assert.ok(within(third).getByRole('slider',{name:'播放进度'}));
+  assert.ok(within(third).getByRole('button',{name:'全屏播放'}));
+  assert.deepEqual(plays,[]);
+  for(const name of [/点击查看最终交付视频/,/最终交付视频 · 32.47秒/]){
+    fireEvent.click(view.getByRole('button',{name}));
+  }
+  assert.deepEqual(plays,[url(current),url(current)]);
+  fireEvent.click(view.getByRole('button',{name:'查看原版视频'}));
+  await waitFor(()=>assert.equal(first.querySelector('video')?.src,url(original)));
+  assert.deepEqual(plays,[url(current),url(current),url(original)]);
+  assert.equal(second.querySelector('video').src,url(current));
+  assert.deepEqual(opens(),[]);
+  const reveal=async()=>act(async()=>fireEvent.click(within(first).getByRole('button',{name:'打开所在文件夹'})));
+  await reveal();
+  fireEvent.click(within(first).getByRole('button',{name:'历史版本'}));
+  fireEvent.click(within(first).getByRole('button',{name:/最新版/}));
+  await waitFor(()=>assert.equal(first.querySelector('video')?.src,url(current)));
+  assert.equal(plays.length,3,'history selection should not start playback automatically');
+  await reveal();
+  assert.deepEqual(opens().map(({actionId,...args})=>{assert.ok(actionId);return args;}),
+    [original,current].map(({id,version})=>({id,version,reveal:true,expectedProject})));
+});
+
+test('unknown, cross-project and future video links cannot fall back to another export',async t=>{
+  const {stream,request,current,original,opens,plays}=playbackFixture(t,'export-scope');
+  const foreign={...original,id:'foreign',projectId:'other',filmExport:{path:'exports/other.mp4'}};
+  const messages=[
+    request(15,'播放成片','[尚未导出](exports/edition-02/final.mp4)'),
+    request(30,'播放成片','[另一项目](exports/other.mp4)'),
+    request(40,'播放成片','[未知文件](</somewhere/else/final.mp4>)'),
+    request(50,'不要播放成片','好的。'),
+    request(60,'重新生成视频','请确认分镜。'),
+  ];
+  const view=render(stream(messages,[foreign,original,current]));
+  await waitFor(()=>assert.ok(view.container.querySelector('video')));
+  for(const title of ['尚未导出','另一项目','未知文件'])assert.equal(view.getByText(title).closest('a,button'),null);
+  assert.equal(view.queryByRole('region',{name:'交付视频播放'}),null);
+  assert.deepEqual(plays,[]);
+  assert.deepEqual(opens(),[]);
 });

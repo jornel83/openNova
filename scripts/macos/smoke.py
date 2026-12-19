@@ -50,12 +50,23 @@ urllib.request.urlopen = no_download
 model = vad.ensure_model()
 value = vad.SileroOnnx()(bytes(vad.FRAME_BYTES))
 assert 0 <= value <= 1
+mesh_backend = None
+tasks = Path(os.environ['SMOKE_CODE'])/'services/bot/tasks'
+if (tasks/'recast_face_mesh.py').is_file():
+    sys.path.insert(0, str(tasks))
+    import recast_face_mesh as mesh
+    from PIL import Image
+    try:
+        mesh.track([Image.new('RGB', (160, 160))], numpy.array([.1, .1, .8, .8]), (160, 160), 24, 1)
+    except mesh.Lost:
+        mesh_backend = 'loaded-no-face'
+    assert mesh_backend and 'cv2' not in sys.modules and 'matplotlib' not in sys.modules
 assert str(Path(sys.executable).resolve()).startswith(str(Path(os.environ['SMOKE_RUNTIME']).resolve()) + '/')
 print(json.dumps({'python':sys.version.split()[0], 'modules':{
  'numpy':numpy.__version__, 'onnxruntime':onnxruntime.__version__, 'Pillow':PIL.__version__,
  'sounddevice':sounddevice.__version__, 'websockets':websockets.__version__},
  'vadZeroFrameProbability':value, 'modelSha256':vad.MODEL_SHA256,
- 'downloadAttempted':False, 'microphoneOpened':False}))
+ 'faceLandmarker':mesh_backend, 'downloadAttempted':False, 'microphoneOpened':False}))
 '''
 
 DOCUMENT_PROBE = r'''

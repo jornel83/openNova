@@ -84,6 +84,7 @@ test('a new cut submits only requested shots and retains the separate video conf
   await view.findByText('创建修订版');
   await click('创建修订版');
   assert.ok(button('准备新版分镜').disabled);
+  assert.doesNotMatch(view.getByRole('dialog').textContent,/自动重试/);
   assert.equal(view.queryByText('仅重做动态'),null);
   change('制作方式','frame');
   change('人物原照','after');
@@ -103,6 +104,7 @@ test('a new cut submits only requested shots and retains the separate video conf
   assert.ok(button('生成 1 张首帧并准备分镜').disabled);
   change('项目内音轨路径','inputs/song.wav');
   assert.match(view.getByRole('dialog').textContent,/可能消耗额度/);
+  assert.match(view.getByRole('dialog').textContent,/每张首帧最多自动重试一次，可能额外消耗额度/);
   await click('生成 1 张首帧并准备分镜');
   assert.deepEqual(calls,[
     {name:'recast-edition-options',body:{expectedProject,manifestSha256:original.manifestSha256}},
@@ -151,6 +153,54 @@ test('selecting a previous export reloads its scope and safely discarding an unp
   await click('确认放弃');
   assert.deepEqual(calls.at(-1),{name:'recast-edition-discard',body:{expectedProject,manifestSha256:revised.manifestSha256}});
   await view.findByText('创建修订版');
+});
+
+test('edition waits and automatic retries report only host progress without submitting again',async t=>{
+  const revision={stage:'revising',shotId:'S11',completed:6,total:10};
+  const board=update=>({...original,editionRequest:{...revision,...update}});
+  const {view,refresh,calls}=setup(t,board({imagePhase:'memory_check'}));
+  await view.findByText(/镜头 S11.*已完成 6\/10 张首帧.*检查 Spark 可用内存/);
+  const retryAt=Date.now()+60000;
+  await refresh(board({imagePhase:'cooling',retryAt}));
+  await view.findByText(/等待 Spark 释放内存.*预计 .*再次检查.*无需重复提交/);
+  assert.equal(view.queryByText('继续修订'),null);
+  const retried={retryAttempt:1,retryLimit:1,retryReason:'recast_revision_vision_timeout',retryAt};
+  await refresh(board({...retried,imagePhase:'retry_wait'}));
+  await view.findByText(/视觉模型分析画面超时.*等待自动重试 1\/1.*预计 .*重试/);
+  await refresh(board({...retried,imagePhase:'retrying',retryReason:'spark_image_memory_pressure'}));
+  await view.findByText(/Spark 触发了资源保护.*正在自动重试 1\/1/);
+  assert.doesNotMatch(view.container.textContent,/预计|spark_image_|recast_revision_/);
+  await refresh(board({...retried,imagePhase:'retry_wait',retryAt:1,retryReason:'debug /private/token'}));
+  await view.findByText(/等待自动重试 1\/1/);
+  assert.doesNotMatch(view.container.textContent,/预计|private|token|debug/);
+  await refresh(board({imagePhase:'planning',shotId:'S12',completed:7}));
+  await view.findByText(/镜头 S12.*已完成 7\/10 张首帧/);
+  assert.doesNotMatch(view.container.textContent,/自动重试|无需重复提交/);
+  assert.deepEqual(calls,[]);
+});
+
+test('edition failures show the shot, saved progress and recovery advice without leaking diagnostics',async t=>{
+  const failed=reason=>({...original,editionRequest:{stage:'failed',shotId:'S11',completed:6,total:10,
+    retryAttempt:1,retryLimit:1,imagePhase:'retry_wait',retryReason:'debug /private/token',reason}});
+  const {view,refresh,calls}=setup(t,failed('spark_image_memory_pressure'));
+  const alert=await view.findByRole('alert');
+  assert.match(alert.textContent,/修订未完成.*镜头 S11.*已完成 6\/10 张首帧.*已安排自动重试 1\/1.*原版已保留/);
+  assert.match(alert.textContent,/Spark 触发了资源保护.*显卡或容器繁忙.*内存压力过高.*负载降低.*继续修订.*复用已完成的首帧/);
+  assert.doesNotMatch(alert.textContent,/spark_image_|等待自动重试|token/);
+  for(const [reason,message] of [
+    ['spark_image_memory_busy',/内存.*未达到启动条件/],
+    ['spark_image_memory_unavailable',/无法读取 Spark 内存状态/],
+    ['recast_revision_vision_timeout',/视觉模型分析画面超时.*尚未向 Spark 提交这张首帧/],
+    ['recast_revision_vision_failed',/视觉模型未能处理/],
+    ['spark_image_unknown:secret',/核对素材和服务状态/],
+    ['debug /private/token',/核对素材和服务状态/],
+  ]){
+    await refresh(failed(reason));
+    const text=view.getByRole('alert').textContent;
+    assert.match(text,message);
+    assert.doesNotMatch(text,/spark_image_|recast_revision_|secret|private|debug|token/);
+  }
+  assert.deepEqual(calls,[]);
 });
 
 test('failed edition restores the host draft, blocks invalid inputs and drops a stale project',async t=>{

@@ -25,6 +25,7 @@ Object.assign(paths,{
   caretDown:'m6 9 6 6 6-6',
   image:'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm6 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm12 8-3.09-3.09a2 2 0 0 0-2.82 0L6 21',
   play:'M6 3l14 9-14 9z',
+  pause:'M8 5v14M16 5v14',
   zoomVideo:'M15 10a5 5 0 1 1-10 0 5 5 0 0 1 10 0m-1.5 3.5 6 6M7.5 10h5M10 7.5v5',
   fullscreen:'M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5',
   exitFullscreen:'M4 9h5V4m6 0v5h5m0 6h-5v5m-6 0v-5H4',

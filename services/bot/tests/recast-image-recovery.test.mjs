@@ -56,6 +56,182 @@ function fixture(t){
   return {home,root,selection,options,calls,reads,responses,run,constraints};
 }
 
+const healthy={availableKiB:106*1024*1024,someAvg10:0,fullAvg10:0};
+const pressure={status:'failed',generation:{status:'failed'},error:{code:'spark_image_memory_pressure'}};
+function editionFixture(t){
+  const f=fixture(t);
+  const samples=[],waits=[],progress=[],probes=[];
+  let now=1_000;
+  Object.assign(f.options,{
+    now:()=>now,
+    async sleep(ms){waits.push(ms);now+=ms;},
+    async readMemory({snapshot,timeoutMs}){
+      probes.push({snapshot,timeoutMs});
+      return samples.shift()??healthy;
+    },
+  });
+  const options={check(){},edition:true,geometry:'video',revision:{key:'edition',feedback:'修改衣领'},
+    waitMs:720_000,onProgress:(phase,details)=>progress.push({phase,...details})};
+  const submit=(extra={})=>createRecastFrames(f.options)(f.selection,shot,{...options,...extra});
+  return {...f,samples,waits,progress,probes,submit};
+}
+
+test('edition admission waits for capacity AND pressure relief before a single submission',async t=>{
+  const f=editionFixture(t);
+  f.samples.push({...healthy,availableKiB:healthy.availableKiB-1},{...healthy,someAvg10:10},
+    {...healthy,someAvg10:6,fullAvg10:5},{...healthy,someAvg10:9.99,fullAvg10:4.99});
+  assert.equal((await f.submit()).stage,'ready');
+  assert.deepEqual(f.waits,[15_000,15_000,15_000]);
+  assert.deepEqual(f.progress.filter(p=>p.phase==='cooling').map(p=>p.retryAt),[16_000,31_000,46_000]);
+  assert.equal(f.probes.length,4);
+  assert.equal(f.calls.length,1);
+  assert.equal(f.progress.at(-1).phase,'submitting');
+  assert.equal((await f.submit()).stage,'ready');
+  assert.equal(f.probes.length,4,'completed operations bypass admission');
+  assert.equal(f.calls[1].recoverOnly,true);
+});
+
+test('unavailable metrics, sustained pressure or a short deadline cannot authorize a job',async t=>{
+  const f=editionFixture(t);
+  f.samples.push({},...Array(10).fill({...healthy,someAvg10:30}));
+  await assert.rejects(f.submit(),/spark_image_memory_unavailable/);
+  await assert.rejects(f.submit(),/spark_image_memory_busy/);
+  assert.equal(f.waits.length,7);
+  await assert.rejects(f.submit({waitMs:4_000}),/spark_image_memory_busy/);
+  assert.equal(f.probes.at(-1).timeoutMs,4_000);
+  f.options.readMemory=async()=>{throw Error('private connection info');};
+  await assert.rejects(f.submit(),{message:'spark_image_memory_unavailable'});
+  assert.equal(f.calls.length,0);
+  assert.equal(f.reads.length,1);
+});
+
+test('confirmed memory failure after polling cools once and retries only that operation with its saved prompt',async t=>{
+  const f=editionFixture(t);
+  f.responses.push({status:'pending',generation:{status:'running'}},pressure,
+    {generation:{taskId:'h3-image-'+'b'.repeat(32)}});
+  f.samples.push(healthy,{...healthy,someAvg10:35.996});
+  assert.equal((await f.submit()).stage,'ready');
+  assert.deepEqual(f.waits,[60_000,15_000]);
+  assert.deepEqual(f.calls.map(c=>c.recoverOnly),[false,true,false]);
+  assert.equal(f.calls[0].operationId,f.calls[1].operationId);
+  assert.equal(f.calls[2].operationId,f.calls[0].operationId.replace(/-1$/,'-2'));
+  assert.deepEqual(f.calls[0].args,f.calls[2].args);
+  assert.equal(f.reads.length,1);
+  assert.equal(f.probes.length,3);
+  assert.deepEqual(f.progress.find(p=>p.phase==='retry_wait'),{
+    phase:'retry_wait',retryAttempt:1,retryLimit:1,retryAt:61_000,retryReason:'spark_image_memory_pressure'});
+});
+
+test('a second pressure failure stops at one automatic retry per shot',async t=>{
+  const f=editionFixture(t);
+  f.responses.push(pressure,pressure);
+  await assert.rejects(f.submit(),/spark_image_memory_pressure/);
+  assert.deepEqual(f.waits,[60_000]);
+  assert.equal(f.calls.length,2);
+});
+
+test('a prepared but unsubmitted older operation must still pass admission on the current reader',async t=>{
+  const f=editionFixture(t);
+  f.samples.push({});
+  await assert.rejects(f.submit(),/spark_image_memory_unavailable/);
+  const id='frame-'+hash(JSON.stringify(['portrait-v2','P','abc','S04','revision-v1','edition','frame-v4',195])).slice(0,40);
+  const folder=join(f.home,'recast-images',id+'-1');
+  mkdirSync(folder);
+  const journal=join(f.home,'recast-images',id+'.json');
+  writeFileSync(journal,JSON.stringify({...JSON.parse(readFileSync(journal)),skillVersion:'old'}));
+  writeFileSync(join(folder,'operation.json'),JSON.stringify({status:'running',stage:'prepared',generation:{status:'not_submitted'}}));
+  assert.equal((await f.submit()).stage,'ready');
+  assert.equal(f.probes.length,2);
+  assert.equal(f.probes[1].snapshot.version,'current');
+  assert.equal(f.calls[0].snapshot.version,'old');
+  assert.equal(f.calls.length,1);
+});
+
+test('exhausting the shot window during vision does not report memory pressure or send a job',async t=>{
+  const f=editionFixture(t),read=f.options.readNative;
+  let now=1_000;
+  f.options.now=()=>now;
+  f.options.readNative=async input=>{now+=8_000;return read(input);};
+  await assert.rejects(f.submit({waitMs:5_000}),/recast_edition_frame_timeout/);
+  assert.equal(f.probes.length,0);
+  assert.equal(f.calls.length,0);
+});
+
+test('a changed task ID cannot authorize another attempt even if the status code is pressure',async t=>{
+  const f=editionFixture(t);
+  f.responses.push({status:'pending',generation:{status:'running'}},
+    {...pressure,generation:{status:'failed',taskId:'h3-image-'+'b'.repeat(32)}});
+  await assert.rejects(f.submit(),/recast_image_status_unknown/);
+  assert.deepEqual(f.calls.map(c=>c.recoverOnly),[false,true]);
+  assert.deepEqual(f.waits,[]);
+});
+
+test('vision timeout retries the read only, sharing the shot retry budget with Spark',async t=>{
+  const f=editionFixture(t),read=f.options.readNative;
+  let attempts=0;
+  f.options.readNative=async input=>{
+    if(++attempts===1)throw Object.assign(Error('private diagnostics'),{code:'agent_timeout'});
+    return read(input);
+  };
+  f.responses.push(pressure);
+  await assert.rejects(f.submit(),/spark_image_memory_pressure/);
+  assert.equal(attempts,2);
+  assert.deepEqual(f.waits,[5_000]);
+  assert.equal(f.progress[0].retryReason,'recast_revision_vision_timeout');
+  assert.equal(f.calls.length,1);
+});
+
+test('persistent vision timeouts and authentication failures are classified before submission',async t=>{
+  const f=editionFixture(t);
+  let attempts=0;
+  f.options.readNative=async()=>{attempts++;throw Error('agent_timeout');};
+  await assert.rejects(f.submit(),/recast_revision_vision_timeout/);
+  assert.equal(attempts,2);
+  f.options.readNative=async()=>{attempts++;throw Error('invalid_api_key');};
+  await assert.rejects(f.submit(),/recast_revision_vision_failed/);
+  assert.equal(attempts,3);
+  assert.deepEqual(f.waits,[5_000]);
+  assert.equal(f.probes.length,0);
+  assert.equal(f.calls.length,0);
+});
+
+test('a stopped observer or changed source prevents a cooled submission',async t=>{
+  const f=editionFixture(t),stop=new AbortController();
+  f.selection.followSignal=stop.signal;
+  f.samples.push({...healthy,someAvg10:30});
+  f.options.sleep=async()=>stop.abort();
+  await assert.rejects(f.submit(),{name:'AbortError'});
+  assert.equal(f.calls.length,0);
+  delete f.selection.followSignal;
+  let active=true;
+  f.responses.push(pressure);
+  f.options.sleep=async()=>{active=false;};
+  await assert.rejects(f.submit({check(){if(!active)throw Error('recast_storyboard_changed');}}),/recast_storyboard_changed/);
+  assert.equal(f.calls.length,1);
+});
+
+test('uncertain delivery or a pressure code on a previously submitted job cannot create a second job',async t=>{
+  const f=editionFixture(t);
+  f.responses.push({...pressure,status:'unknown'},pressure);
+  await assert.rejects(f.submit(),/recast_image_status_unknown/);
+  await assert.rejects(f.submit(),/spark_image_memory_pressure/);
+  assert.equal(f.probes.length,1);
+  assert.deepEqual(f.calls.map(c=>c.recoverOnly),[false,true]);
+  assert.equal(f.calls[0].operationId,f.calls[1].operationId);
+  assert.deepEqual(f.waits,[]);
+});
+
+for(const [kind,change] of Object.entries({
+  cancelled:{status:'cancelled'},missingId:{generation:{status:'failed',taskId:''}},
+  artifact:{artifact:{}},succeeded:{generation:{status:'succeeded'}},unrelated:{error:{code:'invalid_request'}},
+}))test('edition does not automatically retry '+kind,async t=>{
+  const f=editionFixture(t);
+  f.responses.push({...pressure,...change});
+  await assert.rejects(f.submit());
+  assert.equal(f.calls.length,1);
+  assert.deepEqual(f.waits,[]);
+});
+
 test('pause on uncertainty or repeated disconnects and follow the exact original job on retry',async t=>{
   const {run,calls,reads,responses}=fixture(t);
   responses.push({status:'unknown'},...Array(3).fill({status:'pending',error:{code:'spark_image_status_unavailable'}}));

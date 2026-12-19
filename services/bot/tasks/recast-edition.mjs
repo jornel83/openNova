@@ -102,6 +102,7 @@ async function stage(tasks,projects,ctx,flight,prepared,edits,request){
   check();
   mkdirSync(location(),{mode:0o700});
   const framePromptKeys=[];
+  const clearRetry={retryAttempt:undefined,retryLimit:undefined,retryAt:undefined,retryReason:undefined};
   for(const edit of edits.shots){
     check();
     const shotId=edit.id;
@@ -115,15 +116,16 @@ async function stage(tasks,projects,ctx,flight,prepared,edits,request){
     // Unrelated changes to the edit list or soundtrack must not pay for
     // an identical frame again. A retried request follows its own receipt.
     const frameKey=digest(JSON.stringify([parentKey,binding.outputSha256,edit.from,shot,feedback]));
-    progress({shotId,imagePhase:'planning'});
+    progress({shotId,imagePhase:'planning',...clearRetry});
     const file=privateFile(projects,id,'frame-'+frameKey);
     let image=readJson(file);
     const cached=!!image;
     if(!cached){
       selected.providerRef??=tasks.modelProviderRef?.();
-      image=await tasks.recastFrame(selected,shot,{check,signal,geometry:'video',waitMs:8*60*1000,
-        revision:{key:frameKey,feedback},onProgress:imagePhase=>{
-          if(request.imagePhase!==imagePhase)progress({imagePhase});
+      // The bounded shot window includes vision, pressure checks and one retry.
+      image=await tasks.recastFrame(selected,shot,{check,signal,geometry:'video',edition:true,waitMs:12*60*1000,
+        revision:{key:frameKey,feedback},onProgress:(imagePhase,retry)=>{
+          if(request.imagePhase!==imagePhase||retry)progress({imagePhase,retryAt:undefined,...retry});
         }});
     }
     check();
@@ -135,7 +137,7 @@ async function stage(tasks,projects,ctx,flight,prepared,edits,request){
     if(!cached)saveJson(file,image);
     frames.set(shotId,image);
     framePromptKeys.push({shotId,key:frameKey,shot});
-    progress({completed:request.completed+1});
+    progress({completed:request.completed+1,...clearRetry});
   }
   progress({shotId:undefined,imagePhase:'composing'});
   const result=build();
@@ -193,7 +195,7 @@ export async function createEdition(tasks,projects,input){
     if(live.status!=='active'||live.recastPreparation?.editionRequest?.key!==key)return;
     const code=error?.message;
     const reason=/^[a-z_]{2,100}(:[A-Za-z0-9_-]{1,64})?$/.test(code)?code:'recast_edition_failed';
-    savePreparation(projects,id,{...base,editionRequest:{...request,stage:'failed',reason}});
+    savePreparation(projects,id,{...base,editionRequest:{...request,stage:'failed',reason,retryAt:undefined}});
   }).finally(()=>{if(flights.get(id)===flight)flights.delete(id);});
   return accepted;
 }

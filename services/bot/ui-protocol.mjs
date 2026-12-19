@@ -23,6 +23,7 @@ const RECAST_RESUME_INSTRUCTIONS = '恢复制作前，先用 film_production_sta
 // The fixed workflow has a single host-rendered storyboard. Keep the general
 // film and generative-form protocols for other projects and historical tasks.
 export const FIXED_RECAST_INSTRUCTIONS = [
+  '用户要求播放、查看或再次交付已制作好的成片时，工作台会在本轮回复下方展示已核实的项目成片播放器。简短回应即可，不要输出本地文件链接、编造按钮、声称无法播放，或为查看视频调用生成、合成和重试工具。没有可用成片时如实说明。',
   '【参考片换角色 · 固定制作】用户上传模板、前状态图、后状态图后，作品沿用模板的镜序、时长、场景、服装、图解、操作画面、片尾顺序和音轨。只替换人物，在原图支持的视角内安排自然眨眼或轻微转头。',
   '工作台匹配到已验收的分镜配方时，由宿主自动准备并展示一版分镜。医美06模板的 S02 用前状态原照、S06 用后状态原照更换场景与服装，S04、S05 分别用前状态原照重建特殊造型。这四镜均用本地 Spark MiniMax H3 Image。分屏、原片复用和片尾对照沿用本地处理。',
   '工作台要求分析其他模板时，加载 aesthetic-video-workflow，按 references/template-planning.md 使用 recast_plan。先 inspect，再用 document_read 看带帧号的抽帧表，核对真实镜序和末帧。prepare 提交整片镜头观察，宿主选择制作方法并复用同版相同画面。pending 沿用原参数，review 逐镜检查后才 publish。发布只展示一张整版卡，视频由用户点击后启动。',

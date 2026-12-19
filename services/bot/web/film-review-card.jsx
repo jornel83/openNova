@@ -8,7 +8,32 @@ import {Icon} from './icons.jsx';
 
 export const FilmReviewContext = createContext({});
 
-function ReviewPlayer({taskId, projectId, revision, shotId, sha256, label}) {
+// A review and several replies can refer to the same immutable export. Share
+// its blob only while mounted, scoped by project revision, task and checksum.
+const previews = new Map();
+function retainPreview(request) {
+  const key = JSON.stringify(request);
+  let entry = previews.get(key);
+  if (!entry) {
+    entry = {users:0};
+    previews.set(key,entry);
+    entry.ready = api.call('background-film-production-preview',request).then(blob => {
+      if (entry.users) entry.url = URL.createObjectURL(blob);
+      return entry.url;
+    }).catch(error => {
+      if (previews.get(key) === entry) previews.delete(key);
+      throw error;
+    });
+  }
+  entry.users++;
+  return {ready:entry.ready,release() {
+    if (--entry.users) return;
+    if (previews.get(key) === entry) previews.delete(key);
+    if (entry.url) URL.revokeObjectURL(entry.url);
+  }};
+}
+
+export function ReviewPlayer({taskId, projectId, revision, shotId, sha256, label, videoRef, playRequest}) {
   const container = useRef(null);
   const [visible, setVisible] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -24,18 +49,17 @@ function ReviewPlayer({taskId, projectId, revision, shotId, sha256, label}) {
   }, []);
   useEffect(() => {
     if (!visible) return;
-    let active = true, objectUrl;
+    let active = true;
     setError(''); setUrl('');
-    api.call('background-film-production-preview', {
+    const preview = retainPreview({
       id:taskId, expectedProject:{projectId,revision}, sha256, ...(shotId ? {shotId} : {}),
-    }).then(blob => {
-      if (active) { objectUrl = URL.createObjectURL(blob); setUrl(objectUrl); }
-    }).catch(e => { if (active) setError(errorText(e)); });
-    return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
+    });
+    preview.ready.then(url => { if (active) setUrl(url); }).catch(e => { if (active) setError(errorText(e)); });
+    return () => { active = false; preview.release(); };
   }, [taskId,projectId,revision,shotId,sha256,visible,attempt]);
   return <div className="jr-film-player" ref={container}>
     {error ? <div><p role="alert">{error}</p><button type="button" className="wb-btn-secondary" onClick={() => setAttempt(n => n+1)}>重试加载</button></div>
-      : url ? <ReviewVideo src={url} label={label} onError={() => setError('视频暂时无法播放。')} />
+      : url ? <ReviewVideo src={url} label={label} videoRef={videoRef} playRequest={playRequest} onError={() => setError('视频暂时无法播放。')} />
       : <span>正在读取视频…</span>}
   </div>;
 }
@@ -63,7 +87,12 @@ export function FilmReviewCard({id, review, dismissButton, readOnlyPreview, vers
       if (action === 'activate') { await onActivate(); return; }
       if (action === 'accept') {
         await api.call('background-film-production-review', {id:taskId,expectedProject,sha256,...(shotId ? {shotId} : {})});
-        if (current === live.current) { setAccepted(true); onUpdate?.(); }
+        if (current === live.current) {
+          setAccepted(true);
+          if (recast?.docked && recast.started?.taskId===taskId && recast.started.version===version)
+            recast.refreshBoard();
+          onUpdate?.();
+        }
       } else {
         const latest = await api.call('background-film-production-status', {id:taskId,expectedProject});
         if (current !== live.current) return;

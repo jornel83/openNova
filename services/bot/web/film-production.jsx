@@ -7,6 +7,7 @@ import {VideoPreview,VideoFollowTimes} from './skills.jsx';
 import {videoStatusLabel} from './skill-view.mjs';
 import {taskUnavailable,validateFeedbackShot} from './task-view.mjs';
 import {useRecastRetakes} from './recast-retake.jsx';
+import {ShotTracking} from './recast-progress.jsx';
 
 const fileLabels={missing:'文件缺失',changed:'文件已变化，待重新核对',unverified:'文件待核对',mismatch:'导出规格不符',outdated:'这份成片使用了早先的剪辑方案或镜头，当前版本待导出'};
 const hasFile=shot=>shot.fileStatus==='available'&&/^[a-f0-9]{64}$/.test(shot.artifact?.sha256??'');
@@ -164,6 +165,7 @@ export function FilmProduction({api,task,production,projects,disabled,busy,onUpd
         {Number.isFinite(shot.start)&&Number.isFinite(shot.end)&&<small>计划区间 {formatSeconds(shot.start)}–{formatSeconds(shot.end)} 秒</small>}
         {shot.kind==='generate'&&<>
           {shot.model&&<small>{recastRouteLabel(shot.route) || (production.aestheticVideoModel===sparkVeda.id&&shot.model===sparkVeda.id?sparkVeda.label:shot.model)}</small>}
+          <ShotTracking shot={shot}/>
           {shot.failureMessage && shot.failureMessage !== progress?.summary && <p className="error">{shot.failureMessage}</p>}
           {!hasFile(shot) && shot.status === 'failed' && retakes.button(shot.id)}
           {shot.remoteTaskId&&<small>远端任务 {shot.remoteTaskId}</small>}

@@ -910,6 +910,30 @@ test('the compose control atomically queues one frozen edition and replays its o
   assert.equal(f.tasks.detail(id).runs.length,3);
 });
 
+test('film status projects only the completed overlay method and never private tracking data',t=>{
+  const f=fixture(t),{taskId:id,runId}=f.invoke('background_agent_start',input);
+  const outputDir=join(f.workspace,plan.shots[0].outputDir),path=join(outputDir,'video.mp4');
+  mkdirSync(outputDir,{recursive:true});writeFileSync(path,'clip');
+  const record={id:'video-'+sha256(outputDir),taskId:id,runId,outputDir,route:'hybrid',
+    remoteStatus:'succeeded',artifact:{path,size:4,sha256:sha256('clip')}};
+  function projected(overlayStats,patch={}){
+    f.video.put('remote',{...record,overlayStats,...patch});
+    return f.tasks.filmStatus(id).shots[0].overlayStats;
+  }
+  const mesh={trackingMode:'face_mesh',landmarkCount:478};
+  assert.deepEqual(projected({...mesh,tracked:true,landmarks:[[1,2,3]],debug:'private'}),mesh);
+  assert.deepEqual(projected({trackingMode:'optical_flow',landmarkCount:478,meshFallback:true}),
+    {trackingMode:'optical_flow',meshFallback:true});
+  assert.deepEqual(projected({trackingMode:'optical_flow',meshFallback:'false'}),
+    {trackingMode:'optical_flow',meshFallback:false});
+  assert.equal(projected({tracked:true,anchors:34}),undefined);
+  assert.equal(projected({trackingMode:'none'}),undefined);
+  assert.equal(projected({...mesh,tracked:false}),undefined);
+  assert.equal(projected(mesh,{remoteStatus:'failed'}),undefined);
+  assert.equal(projected(mesh,{artifact:undefined}),undefined);
+  assert.deepEqual(f.calls,[]);
+});
+
 test('a replaced take cannot wake the scheduler or leave a worker waiting on its old receipt',t=>{
   const f=fixture(t),{taskId:id,runId}=f.invoke('background_agent_start',input);
   const {task,run}=f.setStatus(id,'running'),job=f.tasks.row('job',run.jobId);

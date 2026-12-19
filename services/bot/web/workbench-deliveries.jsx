@@ -55,7 +55,7 @@ function TableExcerpt({text,format}) {
   </table></div>;
 }
 
-export function DeliveryPreview({item}) {
+export function DeliveryPreview({item,videoRef,playRequest}) {
   const container = useRef(null);
   const [visible,setVisible] = useState(false), [attempt,setAttempt] = useState(0);
   const [preview,setPreview] = useState(null), [error,setError] = useState('');
@@ -93,7 +93,7 @@ export function DeliveryPreview({item}) {
   return <div className="jr-delivery-preview" ref={container}>
     {error ? <div role="alert">{error} <button type="button" className="wb-btn-secondary" onClick={() => setAttempt(n => n+1)}>重试预览</button></div>
       : !preview ? <span>正在读取预览…</span>
-      : kind === 'video' ? <ReviewVideo src={preview.url} label={title} onError={() => setError('视频暂时无法播放。')}/>
+      : kind === 'video' ? <ReviewVideo src={preview.url} label={title} videoRef={videoRef} playRequest={playRequest} onError={() => setError('视频暂时无法播放。')}/>
       : preview.url ? <div className="jr-chat-image jr-output-image">
           <ImagePreviewButton src={preview.url} title={title} onError={() => setError('无法显示这张图片。')}/>
         </div>
@@ -116,7 +116,7 @@ function versionLabel(item) {
 }
 
 // Each retry of the same uncertain operation carries the original idempotency key.
-function useDeliveryAction() {
+export function useDeliveryAction() {
   const actionIds = useRef(new Map()), locked = useRef(false);
   const [working,setWorking] = useState(false), [error,setError] = useState('');
   async function run(endpoint, body) {
@@ -183,6 +183,11 @@ function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepte
   const {id,version,source={},capabilities={}} = item;
   const board = recast?.board;
   const sameTask = board?.stage === 'started' && item.projectId === board.projectId && item.taskId === board.taskId;
+  // The current film run has a single cancellation flow in the production bar.
+  const dockRun = recast?.docked && sameTask && source.type==='film' && source.edition===board.version &&
+    source.runId && source.runId===board.production?.runId ? board.production : null;
+  const followLabel = dockRun && item.status==='working' &&
+    ({paused:'已暂停跟进',pausing:'正在暂停',cancelling:'正在取消'})[dockRun.taskStatus];
   const failedTask = item.status === 'failed' && sameTask;
   const retry = failedTask && board.retry;
   // The remote receipt can predate the current execution report. Never attach
@@ -201,7 +206,7 @@ function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepte
   const approved = item.accepted;
   const sent = item.feedbackAt || feedbackVersions?.has(JSON.stringify([id,version]));
   const label = item.status==='working' && submitted==='cancel' ? '已请求取消' :
-    item.status==='waiting_input' && submitted==='answer' ? '已提交回答' : applied || item.applied ? '已应用' : approved ? '已选定' : sent ? '已提意见' : upload || statusLabels[item.status] || item.status;
+    item.status==='waiting_input' && submitted==='answer' ? '已提交回答' : applied || item.applied ? '已应用' : approved ? '已选定' : sent ? '已提意见' : followLabel || upload || statusLabels[item.status] || item.status;
   const disabled = !online || working;
   const legacyKey=source.type==='operation' && item.kind==='image' && source.operationId ? 'image:'+source.operationId : null;
   const hiddenKey=visibility?.hidden.has(key) ? key : legacyKey && visibility?.hidden.has(legacyKey) ? legacyKey : null;
@@ -270,7 +275,7 @@ function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepte
       <label>补充本轮所需资料<textarea rows={2} maxLength={4000} value={answer} onChange={e=>setAnswer(e.target.value)}/></label>
       <button type="submit" className="wb-btn-primary" disabled={disabled || !answer.trim()}>提交回答并接续任务</button>
     </form>}
-    {bound && capabilities.cancel && submitted!=='cancel' && (confirmCancel ? <div className="jr-delivery-actions">
+    {bound && capabilities.cancel && !dockRun && submitted!=='cancel' && (confirmCancel ? <div className="jr-delivery-actions">
       <span>取消“{item.title}”的当前执行？</span>
       <button type="button" className="wb-btn-secondary" disabled={disabled || busy}
         onClick={async()=>{if(await run('delivery-cancel',{expectedProject,id,version})){setSubmitted('cancel');onUpdate?.();}setConfirmCancel(false);}}>确认取消</button>
@@ -309,7 +314,7 @@ function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepte
         <span className={'wb-badge wb-badge-'+(item.status==='failed'?'danger':item.status==='ready'?'emerald':'neutral')}>{label}</span>
         {visibility && <VisibilityButton kind="交付" title={item.title} onClick={()=>visibility.change(key,true)}/>}
       </header>
-      {statusOnly ? <details className="wb-gen-body"><summary>查看进度</summary>{body}</details> : <div className="wb-gen-body">{body}</div>}</>}
+      {statusOnly ? <details className="wb-gen-body"><summary>{dockRun && source.shotId?'查看样片信息':'查看进度'}</summary>{body}</details> : <div className="wb-gen-body">{body}</div>}</>}
   </article>;
 }
 

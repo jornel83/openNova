@@ -113,6 +113,25 @@ test('video status distinguishes stopping local following from remote cancellati
   view.rerender(React.createElement(TaskVideoProgress,{detail,currentRun:{id:'another-old'}}));assert.equal(view.container.textContent,'');
 });
 
+test('film progress describes the verified tracking method without inferring it from the route',()=>{
+  const task={id:'film',projectId:'p'};
+  const shot={id:'S01',kind:'generate',route:'hybrid',status:'succeeded',fileStatus:'available',artifact:{sha256:'a'.repeat(64)}};
+  const scene=(overlayStats,patch={})=>React.createElement(FilmProduction,{task,
+    production:{taskId:task.id,version:'v1',shots:[{...shot,overlayStats,...patch}]}});
+  const mesh={trackingMode:'face_mesh',landmarkCount:478};
+  const view=render(scene(mesh));
+  assert.ok(view.getByText('三维面部网格 · 478 点'));
+  view.rerender(scene({trackingMode:'optical_flow',meshFallback:true}));
+  assert.ok(view.getByText('网格跟踪不可用，已改用特征点跟踪'));
+  view.rerender(scene({trackingMode:'optical_flow'}));
+  assert.ok(view.getByText('特征点跟踪'));
+  for(const candidate of [scene({tracked:true}),scene(mesh,{fileStatus:'changed'}),scene(mesh,{status:'running'}),
+    scene({trackingMode:'debug private'})]){
+    view.rerender(candidate);
+    assert.doesNotMatch(view.container.textContent,/网格|特征点|debug|private/);
+  }
+});
+
 test('film progress preserves downloaded shots after a failed run and binds review and local assembly to the displayed project',async()=>{
   const task={id:'main',projectId:'p',canContinue:true,status:'failed',failurePhase:'model'};
   const production={taskId:'main',runId:'last-run',revision:2,timelineSha256:'b'.repeat(64),taskStatus:'failed',version:'v1',target:{duration:10,width:720,height:1280,fps:30},

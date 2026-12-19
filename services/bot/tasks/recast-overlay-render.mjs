@@ -12,7 +12,7 @@ const script=fileURLToPath(new URL('./recast-overlay.py',import.meta.url));
 const renderError='recast_overlay_render_failed';
 const sourceError='recast_overlay_source_invalid';
 export function overlayError(error){
-  return /^recast_overlay_(tracking_failed|invalid|source_invalid|render_failed|font_unavailable)$/.test(error?.message)
+  return /^recast_overlay_(tracking_failed|invalid|source_invalid|render_failed|font_unavailable|mesh_unavailable)$/.test(error?.message)
     ?error.message:renderError;
 }
 
@@ -85,7 +85,8 @@ export async function renderRecastOverlay({task,outputDir,base,overlay,signal,gu
     const {elements,face,visibleSeconds,zoom}=overlay;
     const still=base.still?{still:true,duration:base.duration,fps:base.fps}:{};
     writeFileSync(plan,JSON.stringify({elements,face,visibleSeconds,zoom,...still}),{flag:'wx',mode:0o400});
-    const {frames,width,height,fps,tracked,anchors,clean,hasAudio}=await encode(['--source',source,'--output',output,'--plan',plan],signal);
+    const {frames,width,height,fps,tracked,anchors,recoveries,clean,hasAudio,trackingMode,landmarkCount,meshFallback}=
+      await encode(['--source',source,'--output',output,'--plan',plan],signal);
     check();
     if(filmArtifactFileStatus({...base,size})!=='available')throw Error(sourceError);
     const stat=lstatSync(output);
@@ -101,7 +102,8 @@ export async function renderRecastOverlay({task,outputDir,base,overlay,signal,gu
     linkSync(output,target);
     try{
       return publish({artifact,overlayBase:{path:base.path,sha256:base.sha256,size,...still},
-        overlayStats:{frames,tracked,anchors,clean},metadata:{duration:frames/fps,width,height,fps,has_audio:!!hasAudio}});
+        overlayStats:{frames,tracked,anchors,recoveries,clean,trackingMode,landmarkCount,meshFallback},
+        metadata:{duration:frames/fps,width,height,fps,has_audio:!!hasAudio}});
     }catch(error){
       // A failed database transaction must not strand an occupied sample
       // path. Unlink only the exact candidate owned by this renderer.

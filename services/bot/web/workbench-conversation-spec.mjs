@@ -1,5 +1,6 @@
 import { replyPresentation } from './reply-stream.mjs';
 import { partitionDeliveries } from './delivery-presentation.mjs';
+import { deliveryTime, filmExports, filmReply } from './film-playback.mjs';
 import { feedbackRetake } from '../recast-activity.mjs';
 import { computerReport, requestFailure, requestStatusLabel } from './request-view.mjs';
 import { canContinueProjectRequest } from '../projects/continuation.mjs';
@@ -339,6 +340,7 @@ export function buildConversationSpec({
     item.id && item.version && Number.isFinite(item.createdAt) &&
     !(fixedRecast && ['image','gif'].includes(item.kind) && ['operation','task_media'].includes(item.source?.type))).map(item => [item.id, item]));
   const deliveredOperations = new Set();
+  const exports = filmExports(byId.values(), activeProjectId);
   const deliveredFilm = new Map();
   const resultGroups = [];
   const boundaries = messages.map(message=>message.createdAt).filter(Number.isFinite).sort((a,b)=>a-b);
@@ -352,7 +354,7 @@ export function buildConversationSpec({
     }), item);
     // Give each recast player a stable parent even if an earlier shot arrives
     // later or the export shares its delivery group with the samples.
-    const separate = (fixedRecast || workflow) && (source.type === 'film' || source.historical && source.edition);
+    const separate = item.filmExport || (fixedRecast || workflow) && (source.type === 'film' || source.historical && source.edition);
     const key = separate ? 'film:' + item.id : item.groupId || item.id;
     // A late member of the same request belongs after the intervening exchange.
     while(boundary<boundaries.length && boundaries[boundary]<=item.createdAt)boundary++;
@@ -381,7 +383,7 @@ export function buildConversationSpec({
       ids:[...primary, ...technical].map(item => item.id),
       ...(technical.length ? {technicalCount:technical.length} : {}),
     }};
-    const first = group[0].createdAt;
+    const first = deliveryTime(group[0], messages);
     elements[turn] = {type:'NovaTurn',props:{timeLabel:formatTime(first),status:'completed'},children:[card]};
     reviewTurns.set(turn, first);
 
@@ -678,11 +680,15 @@ export function buildConversationSpec({
     if (message.status === 'completed' && !failure) {
       const bodyText = message.text || message.reply || (hasReport ? '' : '本轮已完成。');
       const segments = visibleSegments(bodyText);
+      // Only the host can attach verified players. Never trust model-supplied
+      // component props, even in a valid embedded JSON block.
+      const replay = segments.length === 1 && segments[0].kind === 'text'
+        ? filmReply(project, message, segments[0].text, exports) : undefined;
       for (let si = 0; si < segments.length; si += 1) {
         const seg = segments[si];
         if (seg.kind === 'text') {
           const proseId = `${base}-prose-${si}`;
-          elements[proseId] = {
+          elements[proseId] = replay ? {type:'FilmPlayback',props:{...replay,text:seg.text}} : {
             type: 'MarkdownProse',
             props: { text: seg.text, streaming: false },
           };

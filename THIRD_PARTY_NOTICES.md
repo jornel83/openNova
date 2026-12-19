@@ -7,6 +7,9 @@ OpenNova original code is distributed under the root Apache-2.0 license. That do
 | DeepSeek Harness | `engine/harness/` | https://github.com/deepseek-ai/deepseek-harness | MIT; see `engine/harness/LICENSE` and its third-party notices |
 | DeepSeek-Bot | `engine/bot/` | https://github.com/Fei2411/DeepSeek-Bot | Apache-2.0; see `engine/bot/LICENSE` and `engine/bot/ds-bot/LICENSE` |
 | Sign in with ChatGPT DevKit | `engine/siwc/` | https://github.com/openai/sign-in-with-chatgpt-devkit | Sign-in with ChatGPT DevKit Noncommercial License v1.0; see `engine/siwc/LICENSE` |
+| MediaPipe Tasks 0.10.35 (selected Python modules and native library) | macOS runtime | https://pypi.org/project/mediapipe/0.10.35/ | Apache-2.0, see `runtime/licenses/mediapipe-LICENSE` in the app |
+
+The macOS build also fetches Google's [Face Landmarker model bundle, float16 version 1](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task) separately for offline inference. See [Google's Face Landmarker documentation and model card](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker) for model information and usage guidance. The build pins both downloads by SHA-256 in `scripts/macos/build.py`.
 
 The HTTP fetch and Exa providers under `services/agent/` and the user-text projection in `services/bot/web/harness-ui.jsx` adapt DeepSeek Harness 0.2.1-alpha.2 code under the MIT license in `engine/harness/LICENSE`.
 

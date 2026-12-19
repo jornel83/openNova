@@ -26,9 +26,24 @@ export function isRecastProductionBusy(board){
 const imageLabels={
   ...sparkPhases,
   planning:'正在分析模板并拟写首帧描述',submitting:'正在提交首帧请求',checking:'正在核对原任务',
+  memory_check:'正在检查 Spark 可用内存',cooling:'正在等待 Spark 释放内存',
+  retry_wait:'正在等待自动重试',retrying:'正在自动重试',
   queued:'Spark 已接单，正在排队',running:'Spark 正在生成首帧',unknown:'正在核对 Spark 回执',
   downloading:'首帧已生成，正在取回',saving:'正在保存首帧',composing:'正在组装分镜预览',
 };
+
+const retryReasons={
+  spark_image_memory_pressure:'Spark 触发了资源保护',
+  spark_image_memory_busy:'Spark 内存未达到启动条件',
+  spark_image_memory_unavailable:'暂时无法读取 Spark 内存状态',
+  recast_revision_vision_timeout:'视觉模型分析画面超时',
+  recast_revision_vision_failed:'视觉模型暂时未能处理画面',
+};
+
+export function editionRetryCount({retryAttempt,retryLimit}){
+  if(Number.isSafeInteger(retryAttempt)&&retryAttempt>0&&Number.isSafeInteger(retryLimit)&&retryLimit>=retryAttempt)
+    return retryAttempt+'/'+retryLimit;
+}
 
 export function recastRouteLabel(route){
   if(route==='local')return '本地图形处理';
@@ -43,9 +58,14 @@ export function recastProgress(board){
   const {production,revisionRequest,planning,dispatching}=board;
   const busy=isRecastProductionBusy(board);
   if(board.editionRequest?.stage==='revising'){
-    const {shotId,completed,total,imagePhase}=board.editionRequest;
-    return {kind:'revision',busy:true,stage:'revising',shotId,completed,total,imagePhase,
-      label:imageLabels[imagePhase]||'正在准备成片修订版'};
+    const {shotId,completed,total,imagePhase,retryReason}=board.editionRequest;
+    const count=editionRetryCount(board.editionRequest);
+    let label=Object.hasOwn(imageLabels,imagePhase)?imageLabels[imagePhase]:'正在准备成片修订版';
+    if(imagePhase==='retry_wait'||imagePhase==='retrying'){
+      if(Object.hasOwn(retryReasons,retryReason))label=retryReasons[retryReason]+'，'+label;
+      if(count)label+=' '+count;
+    }else if(count)label+=' · 自动重试 '+count;
+    return {kind:'revision',busy:true,stage:'revising',shotId,completed,total,imagePhase,label};
   }
   // A completed edit attempt can remain on a ready board while confirmation
   // starts video planning. Never let its old status mask the new operation.

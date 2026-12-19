@@ -10,6 +10,7 @@ import {hasSparkImageJob, sparkImageModel} from '../images/providers.mjs';
 import {runImageGenerator} from '../images/runner.mjs';
 import {readJson, saveJson} from './agent-files.mjs';
 import {filmProjectPath} from './film-production.mjs';
+import {editionGuard} from './recast-edition-guard.mjs';
 import {conflictsWithExclusions, mergeConstraints} from './recast-exclusions.mjs';
 
 const execute = promisify(execFile);
@@ -173,15 +174,18 @@ function pendingPhase({generation,error}) {
 }
 
 export function createRecastFrames({home, readNative, getRuntime, runner = runImageGenerator,
-  script = runRecastScript, pollMs = 5000}) {
+  script = runRecastScript, pollMs = 5000, readMemory, sleep, now=Date.now}) {
   const stateDir = join(realpathSync(home), 'recast-images');
   const flights = new Map();
 
-  async function render(selection, shot, {signal, check, geometry, revision, onProgress, recoverOnly: recovery=false, waitMs = 1800000}, id) {
+  async function render(selection, shot, options, id, guard) {
+    const {signal, check, geometry, revision, onProgress, recoverOnly: recovery=false, waitMs = 1800000}=options;
     const {root, projectId, followSignal} = selection;
     // A local pause interrupts only the poll delay. An in-progress subprocess
     // must be allowed to finish its receipt without receiving a kill signal.
     const pollSignal=followSignal ? AbortSignal.any([followSignal,signal].filter(Boolean)) : signal;
+    if(options.edition && revision && !recovery)
+      guard??=editionGuard({check,signal:pollSignal,onProgress,waitMs,readNative,readMemory,sleep,now});
     const still = geometry === 'still';
     const {shotId, frameIndex, portrait, purpose} = shot;
     const path = value => filmProjectPath({sourceWorkspace:root}, value);
@@ -200,7 +204,7 @@ export function createRecastFrames({home, readNative, getRuntime, runner = runIm
             original.binding?.projectId !== projectId || !hasSparkImageJob(original.generation)) throw Error();
       } catch { throw Error('recast_image_status_unknown'); }
     } else plan = readJson(journal);
-    const deadline = Date.now() + waitMs;
+    const deadline = guard?.deadline ?? now() + waitMs;
     if (!plan) {
       const source = await script({...selection,signal}, ['--extract-image-frame', String(frameIndex), '--image-dir', directory,
         '--portrait', portrait, ...(still ? ['--still'] : [])]);
@@ -224,10 +228,12 @@ export function createRecastFrames({home, readNative, getRuntime, runner = runIm
             typeof prior.imagePrompt==='string' && prior.imagePrompt.length<=8000) previousPlan=prior;
       }
       try {
-        scene = await describeFrame(readNative, bytes, signal, selection.providerRef, shot, still ? source.size : undefined,
+        scene = await describeFrame(guard?.readVision??readNative, bytes, signal, selection.providerRef, shot, still ? source.size : undefined,
           revision, previousPlan, check);
       } catch (error) {
+        pollSignal?.throwIfAborted();
         if (!revision || signal?.aborted || error.message?.startsWith('recast_')) throw error;
+        if ((error.code??error.message)==='agent_timeout') throw Error('recast_revision_vision_timeout',{cause:error});
         throw Error('recast_revision_vision_failed',{cause:error});
       }
       check();
@@ -258,6 +264,11 @@ export function createRecastFrames({home, readNative, getRuntime, runner = runIm
     const operationId = id + '-' + plan.attempt;
     const durable=original ?? readJson(join(stateDir,operationId,'operation.json'));
     let recoverOnly = Boolean(recovery || plan.recoverOnly || durable?.status==='unknown' || hasSparkImageJob(durable?.generation));
+    // Polling switches recoverOnly on. Keep the original submission boundary
+    // so a lookup of an older operation can never authorize a new job.
+    const unsubmitted=!durable || (durable.status==='running' && ['created','prepared'].includes(durable.stage) &&
+      durable.generation?.status==='not_submitted' && !durable.generation.taskId);
+    const fresh=guard && !recoverOnly && unsubmitted && !plan.resultSha256;
     // Never switch the executor for submission. The current recovery-only
     // reader can also reconcile receipts written by an older pinned snapshot.
     const snapshot = recoverOnly ? getRuntime() : getRuntime(plan.skillVersion);
@@ -275,8 +286,11 @@ export function createRecastFrames({home, readNative, getRuntime, runner = runIm
     };
     let firstPoll=true;
     let taskId=hasSparkImageJob(durable?.generation)?durable.generation.taskId:undefined;
+    // Old plans may predate the shared SSH transport. Use the current verified
+    // reader for the probe, keeping the generator pinned to the saved version.
+    if(fresh)await guard.beforeSubmit(getRuntime());
     for (;;) {
-      signal?.throwIfAborted();
+      pollSignal?.throwIfAborted();
       check();
       if (firstPoll) onProgress?.(recoverOnly?'checking':'submitting');
       firstPoll=false;
@@ -299,8 +313,14 @@ export function createRecastFrames({home, readNative, getRuntime, runner = runIm
           result.generation.sourceArtifact?'recast_image_delivery_failed':'recast_image_download_failed');
       }
       if (result.status === 'failed' || result.status === 'cancelled') {
-        // A later explicit retry can start a fresh attempt only after a definitive failure.
+        // Advance the journal only after a terminal receipt. A retry stays in
+        // this flight, using the same plan and the original shot deadline.
         saveJson(journal, {...plan, recoverOnly:false, attempt:plan.attempt+1});
+        if(fresh && result.status==='failed' && result.error?.code==='spark_image_memory_pressure' &&
+           hasSparkImageJob(result.generation) && result.generation.status==='failed' &&
+           !result.artifact && !result.generation.sourceArtifact && !existsSync(path(output)) &&
+           await guard.retry(result.error.code))
+          return render(selection,shot,options,id,guard);
         throw Error(result.error?.code || 'recast_image_failed');
       }
       if (!hasSparkImageJob(result.generation)) throw Error('invalid_image_executor_receipt');
@@ -311,11 +331,11 @@ export function createRecastFrames({home, readNative, getRuntime, runner = runIm
         unavailable = ['spark_image_submit_unconfirmed','spark_image_status_unavailable','spark_image_download_pending']
           .includes(result.error?.code) ? unavailable+1 : 0;
         if (unavailable>=3) throw Error('recast_image_disconnected');
-        const remaining=deadline-Date.now();
+        const remaining=deadline-now();
         if (remaining<=0) return {stage:'pending', ...details, taskId:result.generation.taskId};
         recoverOnly = true;
         await delay(Math.min(remaining,pollMs * Math.max(1,unavailable)), undefined, {signal:pollSignal});
-        if(Date.now()>=deadline)return {stage:'pending', ...details, taskId:result.generation.taskId};
+        if(now()>=deadline)return {stage:'pending', ...details, taskId:result.generation.taskId};
         continue;
       }
       check();

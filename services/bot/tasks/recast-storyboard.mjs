@@ -158,9 +158,11 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
     result.canCreateEdition=true;
   }
   if(!draftVersion&&receipt?.editionRequest){
-    const {stage,total,completed,shotId,imagePhase,reason}=receipt.editionRequest;
+    const {stage,total,completed,shotId,imagePhase,reason,retryAttempt,retryLimit,retryReason,retryAt}=receipt.editionRequest;
     const interrupted=stage==='revising'&&!revising();
     result.editionRequest={total,completed,shotId,imagePhase,stage:interrupted?'failed':stage,
+      ...(retryAttempt===1&&retryLimit===1?{retryAttempt,retryLimit,retryReason}:{}),
+      ...(!interrupted&&stage==='revising'&&Number.isSafeInteger(retryAt)?{retryAt}:{}),
       reason:interrupted?'recast_edition_interrupted':reason};
   }
   function existing(){

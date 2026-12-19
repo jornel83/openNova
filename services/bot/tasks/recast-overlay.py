@@ -1,5 +1,7 @@
 """Offline renderer. Only CLI arguments identify files; the plan supplies geometry and timing."""
 import argparse
+from contextlib import closing, nullcontext
+import importlib.util
 import json
 import math
 import os
@@ -19,6 +21,13 @@ SOURCE = 'recast_overlay_source_invalid'
 TRACK = 'recast_overlay_tracking_failed'
 RENDER = 'recast_overlay_render_failed'
 FONT = 'recast_overlay_font_unavailable'
+MESH = 'recast_overlay_mesh_unavailable'
+
+# The packaged renderer runs under -I. Load only the adjacent, host-owned
+# implementation, never a module supplied by the editable project or plan.
+_spec = importlib.util.spec_from_file_location('recast_face_mesh', Path(__file__).resolve().with_name('recast_face_mesh.py'))
+mesh = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(mesh)
 
 
 class Failure(Exception):
@@ -115,7 +124,7 @@ def similarity(origin, target, valid, tolerance):
 
 
 class Tracker:
-    """Inverse compositional Lucas-Kanade, always anchored to the first frame."""
+    """Inverse compositional Lucas-Kanade against one fixed reference frame."""
     def __init__(self, first, face):
         self.ratio = min(1, 800/max(first.size))
         self.size = tuple(round(a*self.ratio) for a in first.size)
@@ -168,6 +177,50 @@ class Tracker:
         return self.scale, self.offset/self.ratio
 
 
+class RecoveringTracker:
+    """Re-anchor only to a clean, successfully tracked frame, never a lost one."""
+    def __init__(self, first, face):
+        self.tracker = Tracker(first, face)
+        self.src = self.tracker.src
+        self.minimum = len(self.src)
+        self.center = complex(*((face[:2]+face[2:]/2)*first.size))
+        self.extent = face[2:]
+        self.scale = self.base_scale = 1+0j
+        self.offset = self.base_offset = 0j
+        self.recoveries = self.stable = 0
+        self.previous = None
+
+    def update(self, frame):
+        try:
+            scale, offset = self.tracker.update(frame)
+        except Failure as error:
+            if str(error) != TRACK or self.recoveries >= 2 or self.stable < 6:
+                raise
+            # Use the last accepted transform to locate the face in the previous
+            # frame. The new tracker must pass the same corner and motion tests.
+            center = self.scale*self.center+self.offset
+            extent = self.extent*abs(self.scale)
+            origin = np.array([center.real, center.imag])/frame.size-extent/2
+            require(np.all(origin >= 0) and np.all(origin+extent <= 1.000001), TRACK)
+            candidate = Tracker(self.previous, np.concatenate((origin, extent)))
+            scale, offset = candidate.update(frame)
+            self.tracker = candidate
+            self.base_scale, self.base_offset = self.scale, self.offset
+            self.recoveries += 1
+            self.stable = 0
+        # Compose the local transform with the reference's original pose.
+        # Limit cumulative scale and rotation even across separate references.
+        self.scale = scale*self.base_scale
+        self.offset = scale*self.base_offset+offset
+        require(.65 < abs(self.scale) < 1.55 and abs(self.scale-1) < .7, TRACK)
+        self.minimum = min(self.minimum, self.tracker.minimum)
+        self.stable += 1
+        # encode() mutates the RGB frame when it draws. Keep just its luminance
+        # before that happens, so arrows can never become new tracking points.
+        self.previous = frame.convert('L')
+        return self.scale, self.offset
+
+
 # Cubics in local grid coordinates, independent of frame size or face position.
 # The mirrored version follows the opposite orbital contour.
 GRID = np.array([
@@ -218,7 +271,7 @@ class Element:
     def __init__(self, item, duration, size, face):
         require(isinstance(item, dict))
         kind, coords = item.get('kind'), item.get('points')
-        require(kind in ('grid','arrow','line','ellipse','text') and isinstance(coords, list))
+        require(kind in ('grid','mesh','arrow','line','ellipse','text') and isinstance(coords, list))
         require(2 <= len(coords) <= (4 if kind in ('line', 'arrow') else 2))
         pts = np.array([vector(p, 2)*size for p in coords])
         span = np.ptp(pts, axis=0)
@@ -238,6 +291,13 @@ class Element:
         require(isinstance(color, str) and re.fullmatch('#[A-Fa-f0-9]{6}', color))
         self.color = tuple(bytes.fromhex(color[1:]))
         width = max(.85, finite(item.get('width', .003), .0005, .05)*min(size))
+        self.mesh = kind == 'mesh'
+        self.binding = None
+        self.point = pts[-1] if kind == 'arrow' else pts.mean(0)
+        if self.mesh:
+            require(self.tracked and not np.any(self.slide) and 'text' not in item)
+            self.selection, self.width = pts, width
+            return
         margin = math.ceil(2*width + 4)
         if kind == 'arrow':
             margin = math.ceil(max(margin, min(8*width, .32*np.linalg.norm(span))))
@@ -278,7 +338,13 @@ class Element:
         require(self.mask.getbbox() is not None)
         self.extent = np.array([0j, box[0], 1j*box[1], complex(*box)])
 
-    def paste(self, frame, seconds, scale, offset):
+    def bind(self, surface):
+        if self.mesh:
+            self.triangles = surface.select(self.selection)
+        elif self.tracked:
+            self.binding = surface.bind(self.point)
+
+    def paste(self, frame, seconds, scale, offset, surface=None, points=None):
         t = seconds-self.start
         if t < 0 or (not self.hold and seconds >= self.end):
             return
@@ -289,6 +355,15 @@ class Element:
             alpha *= min(1, t/self.fade, 1 if self.hold else (self.end-seconds)/self.fade)
         if alpha <= .001:
             return
+        if self.mesh:
+            self.drawn |= surface.draw(frame, points, self.triangles, self.width, self.color, alpha, self.slide)
+            return
+        if self.binding is not None:
+            triangle, weights = self.binding
+            if not surface.visible(points, triangle[None, :])[0]:
+                return
+            anchor = weights @ points[triangle, :2]
+            offset = complex(*anchor)-scale*complex(*self.point)
         slide = (1-min(1, t/(self.fade or .25)))**3
         loc = self.origin*scale+offset+complex(*self.slide)*slide
         ends = self.extent*scale+loc
@@ -348,10 +423,28 @@ def encode(source, target, config, still, image, size, fps, count, duration):
     allocated = 0
     for element in config['elements']:
         layer = Element(element, duration, size, face)
-        allocated += layer.mask.width*layer.mask.height
+        if not layer.mesh:
+            allocated += layer.mask.width*layer.mask.height
         require(allocated <= 64*1024*1024)
         layers.append(layer)
+    explicit_mesh = any(layer.mesh for layer in layers)
     tracking = not still and any(layer.tracked for layer in layers)
+    surface, samples = None, []
+    if tracking or explicit_mesh:
+        # Analyse the same immutable input. Never switch algorithms mid-take
+        # or silently remove a requested wireframe from the output.
+        clean = iter([image]) if still else frame_stream(source, size)
+        try:
+            with closing(clean) if not still else nullcontext(clean):
+                surface, samples = mesh.track(clean, face, size, fps, 1 if still else count)
+            for layer in layers:
+                layer.bind(surface)
+        except mesh.Ambiguous:
+            raise Failure(TRACK) from None
+        except (mesh.Unavailable, mesh.Lost) as error:
+            if explicit_mesh:
+                raise Failure(MESH if isinstance(error, mesh.Unavailable) else TRACK) from None
+            surface, samples = None, []
     zoom = config.get('zoom')
     if zoom is not None:
         require(isinstance(zoom, dict))
@@ -381,15 +474,19 @@ def encode(source, target, config, still, image, size, fps, count, duration):
                 if index % 12 == 0 and target.exists():
                     require(target.stat().st_size <= 64*1024*1024, RENDER)
                 seconds = index/float(fps)
-                if tracking:
+                points = None
+                if surface is not None:
+                    require(still or index < len(samples), SOURCE)
+                    points, transform = samples[0 if still else index]
+                elif tracking:
                     if not index:
-                        tracker = Tracker(frame, face)
+                        tracker = RecoveringTracker(frame, face)
                     else:
                         transform = tracker.update(frame)
                 if seconds >= duration:
                     require(all(layer.drawn for layer in layers))
                 for layer in layers:
-                    layer.paste(frame, seconds, *transform)
+                    layer.paste(frame, seconds, *transform, surface, points)
                 if zoom:
                     frame = push(frame, zoom, anchor*transform[0]+transform[1], seconds+1/float(fps), duration)
                 child.stdin.write(frame.tobytes())
@@ -402,7 +499,10 @@ def encode(source, target, config, still, image, size, fps, count, duration):
             stream.close()
             if child.poll() is None:
                 child.kill()
-    return dict(frames=frames, tracked=bool(tracker), anchors=len(tracker.src) if tracker else 0,
+    return dict(frames=frames, tracked=bool(surface or tracker), anchors=len(tracker.src) if tracker else 0,
+                trackingMode='face_mesh' if surface else 'optical_flow' if tracker else 'none',
+                landmarkCount=mesh.POINTS if surface else 0, meshFallback=bool(tracker),
+                recoveries=tracker.recoveries if tracker else 0,
                 minInliers=tracker.minimum if tracker else 0, clean=not (layers or zoom))
 
 

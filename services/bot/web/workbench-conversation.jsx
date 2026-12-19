@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { MarkdownView } from './workbench-markdown.jsx';
 import { Icon } from './icons.jsx';
 import { FilmReviewContext, FilmReviewCard } from './film-review-card.jsx';
+import { FilmPlayback, FilmExportActions } from './film-playback.jsx';
 import { DeliveryContext, DeliveryGroupView, DeliveryLink, DeliveryPreview } from './workbench-deliveries.jsx';
 import { ImagePreviewButton } from './image-preview-button.jsx';
 import { ArkCredentialNotice } from './ark-credential-notice.jsx';
@@ -113,7 +114,8 @@ function FilmArtifactReview({props,delivery}) {
   const dismiss = visibility && <CardVisibilityButton kind="审阅" title={title} onClick={() => visibility.change(key, true)} />;
   return <FilmReviewCard key={key} id={'film-review-player-' + filmReviewKey(props)} review={props} dismissButton={dismiss}
     readOnlyPreview={delivery?.capabilities?.preview && <DeliveryPreview item={delivery}/>}
-    versionLinks={delivery?.previousId && <DeliveryLink props={{id:delivery.previousId,title:'回看上一版'}}/>}
+    versionLinks={delivery?.filmExport ? <FilmExportActions item={delivery}/> :
+      delivery?.previousId && <DeliveryLink props={{id:delivery.previousId,title:'回看上一版'}}/>}
     feedbackSent={delivery && (delivery.feedbackAt || feedbackVersions?.has(JSON.stringify([delivery.id,delivery.version])))}/>;
 }
 
@@ -394,6 +396,10 @@ export const conversationCatalog = defineCatalog(schema, {
     },
     DeliveryGroup: {props:z.object({ids:z.array(z.string()),technicalCount:z.number().int().nonnegative().optional()}),description:'Verified delivery versions grouped by their original request'},
     DeliveryLink: {props:z.object({id:z.string(),title:z.string().optional()}),description:'Return to a delivered version'},
+    FilmPlayback: {
+      props: z.object({id:z.string(),text:z.string(),links:z.array(z.object({id:z.string(),path:z.string()}))}),
+      description: 'Replay a verified project film in a completed reply',
+    },
     FilmReviewLink: {
       props: z.object({taskId:z.string(), shotId:z.string().optional(), sha256:z.string()}),
       description: 'Jump to the matching review in this conversation',
@@ -1102,6 +1108,7 @@ const { registry } = defineRegistry(conversationCatalog, {
     },
     TaskResultCard: ConversationResultCard,
     DeliveryGroup, DeliveryLink,
+    FilmPlayback,
     FilmArtifactReview,
     FilmReviewLink,
     SourceList: ({ props }) => {
@@ -1327,6 +1334,7 @@ export function ProjectConversationStream({
   return (
     <ConversationCardPreferences key={project?.id} projectId={project?.id}>
       <RecastStoryboardSession project={project} state={filmReview?.state} online={online} messages={messages}
+        progressSlot={filmReview?.progressSlot}
         onProductionBusyChange={filmReview?.onProductionBusyChange}
         refreshProgress={filmReview?.onUpdate} openTask={onOpenTask} analyzeTemplate={busy ? undefined : filmReview?.onAnalyzeTemplate}
         Preview={WorkspaceMediaPreview}>

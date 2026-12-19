@@ -7,6 +7,7 @@ const terminal = new Set(['ready','partial','failed','waiting_input','unavailabl
 
 export function useProjectDeliveries({projectId,page,deliveryId,scrollRef,stickBottom,showInfo,rendered}) {
   const head = page?.items ?? EMPTY;
+  const olderFilms = page?.olderFilms ?? EMPTY;
   const [saved,setSaved] = useState(()=>new Map()), [olderCursor,setOlderCursor] = useState(undefined);
   const [pending,setPending] = useState(false), [error,setError] = useState('');
   const [target,setTarget] = useState(null), [arrival,setArrival] = useState(null);
@@ -16,9 +17,10 @@ export function useProjectDeliveries({projectId,page,deliveryId,scrollRef,stickB
   const cursor = olderCursor === undefined ? page?.nextCursor : olderCursor;
   const items = useMemo(()=>{
     const index=new Map(saved);
+    for (const item of olderFilms) index.set(item.id,item);
     for (const item of head) index.set(item.id,item);
     return [...index.values()].filter(item=>item.projectId===projectId);
-  },[saved,head,projectId]);
+  },[saved,head,olderFilms,projectId]);
   useEffect(()=>{
     generation.current++;
     lastHead.current=null; historyLock.current=false; navigating.current=false; focusedItem.current=null;

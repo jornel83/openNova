@@ -5,6 +5,7 @@ const errors={
   recast_overlay_source_invalid:'原始底片缺失或已被改动，请先恢复对应版本的原文件。',
   recast_overlay_render_failed:'本地图形合成失败，请检查磁盘空间和本地运行环境。',
   recast_overlay_font_unavailable:'本地缺少可用字体，请检查字体或调整标注文字。',
+  recast_overlay_mesh_unavailable:'本地三维面部网格模型不可用，请检查应用安装后重试。',
   invalid_veda_memory:'请将配置目录中 veda.json 的 memoryGiB 设为 48 到 80 之间的整数，再提交视频。',
   recast_local_first_frames_required:'当前项目按模板逐镜制作首帧，请在整版分镜中查看结果。',
   recast_storyboard_confirmation_required:'请在当前项目的本地分镜卡上确认整版后启动制作。',

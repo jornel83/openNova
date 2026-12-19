@@ -1026,6 +1026,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
   // Use this project's catalog entry on first paint, then its summary until
   // the first storyboard read for the current selection has completed.
   const [production,setProduction] = useState(null);
+  const [progressSlot,setProgressSlot] = useState(null);
   const selected = project ?? conv.value?.projects?.projects?.find(item => item.id === id) ??
     (detail.loading && catalogProject?.id === id ? catalogProject : undefined);
   const revision = reviewState?.projectId === id && reviewState.focus === 'work' ? reviewState.revision : null;
@@ -1406,6 +1407,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
             filmReview={{
               state:reviewState,
               productionBusy,
+              progressSlot,
               onProductionBusyChange:project?.recastMode === 'fixed-template' ? onProductionBusyChange : undefined,
               onActivate:activateProject,
               onAnalyzeTemplate:kickoff || analysisRequest ? undefined : async (expectedProject,inputPaths) => {
@@ -1456,7 +1458,8 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
             <button type="button" className="wb-btn-secondary" disabled={sending} onClick={onEndFeedback}>返回普通对话</button>
           </div>}
           {error && <p className="wb-error" role="alert">{error}</p>}
-          {productionBusy && <div role="status" className="wb-shot-feedback-context">
+          {project?.recastMode === 'fixed-template' && <div className="wb-production-slot" ref={setProgressSlot}/>}
+          {productionBusy && <div role="status" className={'wb-shot-feedback-context'+(!draft && !images.length ? ' wb-production-hint' : '')}>
             <span>正在制作，当前项目暂时不能发送消息。{draft || images.length ? '已保留草稿，' : ''}本轮结束后可继续输入。</span>
           </div>}
           <WorkbenchComposer

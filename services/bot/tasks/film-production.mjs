@@ -221,6 +221,15 @@ function shotRecoveryCode(task,shot,record,action){
   return code;
 }
 
+// Only describe the delivered take. Legacy receipts have no tracking mode,
+// and renderer diagnostics and landmark coordinates do not belong in the UI.
+function overlayTracking(stats){
+  if(!stats||stats.tracked===false)return;
+  const {trackingMode,landmarkCount,meshFallback}=stats;
+  if(trackingMode==='face_mesh')return {trackingMode,...(Number.isSafeInteger(landmarkCount)&&landmarkCount>0?{landmarkCount}:{})};
+  if(trackingMode==='optical_flow')return {trackingMode,meshFallback:meshFallback===true};
+}
+
 export function filmStatus(db,task,{verify=true,cache}={}){
   const plan=task.filmProduction;
   if(!plan)throw Error('film_production_not_found');
@@ -250,12 +259,14 @@ export function filmStatus(db,task,{verify=true,cache}={}){
     const connection=r.runId===task.runId&&['running','waiting_event'].includes(task.status)?videoConnection(db,r):undefined;
     const projected=r.resumeCode||status==='running'&&r.lastError?'unknown':['succeeded','failed','running'].includes(status)?status:['expired','cancelled'].includes(status)?'failed':['pending','submitted','queued','processing'].includes(status)?'pending':'unknown';
     const artifact=r.artifact;
+    const overlayStats=projected==='succeeded'&&artifact&&overlayTracking(r.overlayStats);
     const action=r.generationActionId&&hasTable(db,'task_video_action')?row(db,'task_video_action',r.generationActionId):undefined;
     const recoveryCode=shotRecoveryCode(task,shot,r,action);
     const metadata=action?.result?.metadata;
     const measurements=metadata&&Number.isFinite(metadata.duration)?{metadata:{duration:metadata.duration,width:metadata.width,height:metadata.height,fps:metadata.fps,has_audio:metadata.has_audio}}:{};
     return {...shot,...attempts,...measurements,status:projected,recordId:r.id,sourceTaskId:r.taskId,remoteTaskId:r.remoteTaskId,following:!!r.following,
       ...(connection?{connection}:{}),
+      ...(overlayStats?{overlayStats}:{}),
       ...(r.recastQuality?{quality:r.recastQuality}:{}),
       ...(recoveryCode?{recoveryCode,failureMessage:recoveryMessage(shot.id,recoveryCode)}:{}),
       ...(projected==='failed'&&r.route==='local'?{failureMessage:shot.id+' '+(filmEditErrorText(r.lastError)||'本地图形合成失败。')}:

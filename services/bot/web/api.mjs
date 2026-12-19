@@ -63,6 +63,9 @@ Object.assign(labels,{
   spark_reference_size_mismatch:'size 和参考图比例不匹配。可省略 size，让 Spark 按参考图选择原生尺寸。',
   invalid_spark_image_reference_count:'Minimax H3 Image 编辑需要一张参考图；文生图无需参考图。',
   spark_image_gpu_reserved:'Spark GPU 正在执行另一项独占任务。',
+  spark_image_memory_pressure:'Spark 触发了资源保护，可能是显卡或容器繁忙、可用内存不足或内存压力过高。请等负载降低后再试。',
+  spark_image_memory_busy:'Spark 内存压力或可用内存尚未达到启动条件。请等内存释放后再试。',
+  spark_image_memory_unavailable:'暂时无法读取 Spark 内存状态。请检查 Spark 连接，稍后再试。',
   spark_image_deployment_unavailable:'Spark 图片模型服务暂时不可用。',
   image_snapshot_model_unavailable:'当前版本的图片制作技能缺少该模型，请核对技能版本。'
 });
@@ -125,15 +128,18 @@ Object.assign(labels,{
   recast_control_stale:'本轮制作进度已变化，请核对最新状态后重试。',
   recast_control_unavailable:'当前阶段暂时无法执行此操作，请查看最新制作进度。',
   recast_revision_busy:'正在修改分镜，请等待新预览。',
+  recast_storyboard_changed:'分镜或原成片已有变化，请刷新后核对当前版本。',
   invalid_recast_edition:'请检查修订镜号、时长、字幕和所选素材。',
   recast_edition_failed:'未能完成修订。原版已保留，请检查素材后重试。',
+  recast_edition_frame_timeout:'本镜准备时间过长，尚未提交新的首帧任务。请稍后继续修订。',
   recast_edition_interrupted:'修订因工作台退出而中断。再次提交相同修改会先核对已有首帧。',
   recast_edition_frame_invalid:'参考帧不在该镜的模板时间范围内，请重新选择或使用默认帧。',
   recast_edition_audio_invalid:'请选择项目目录内有效的音频文件，并检查文件路径。',
   invalid_recast_revision:'请核对镜号并填写 1 至 1000 字的修改意见。',
   recast_revision_unavailable:'当前分镜无法单独重绘，请核对最新预览。',
   recast_revision_failed:'未能更新首帧，请重试。',
-  recast_revision_vision_failed:'视觉模型未能处理这次修改，尚未提交 Spark。请稍后重试，或检查当前模型连接。',
+  recast_revision_vision_timeout:'视觉模型分析画面超时，本次尚未向 Spark 提交这张首帧。请检查模型连接后再试。',
+  recast_revision_vision_failed:'视觉模型未能处理这次修改，本次尚未向 Spark 提交这张首帧。请稍后重试，或检查当前模型连接。',
   recast_retry_unavailable:'当前镜头暂时无法重试，请查看制作进度。',
   recast_retry_stale:'本版制作进度已更新，请核对最新状态。',
   recast_retry_output_missing:'已完成的镜头文件缺失或有变化，请核对后再重试。',
@@ -166,9 +172,19 @@ Object.assign(labels,{
   film_revision_changed:'制作范围已有更新，请刷新后核对本轮要求。',
   film_production_not_found:'未找到这条任务的制作记录。',
 });
-export function errorText(error){
-  const media=/^recast_(media_short|media_invalid|overlay_invalid):([A-Za-z0-9_-]{1,64})$/.exec(error?.code||error?.message);
+function mediaErrorText(code){
+  const media=/^recast_(media_short|media_invalid|overlay_invalid):([A-Za-z0-9_-]{1,64})$/.exec(code);
   if(media)return (media[2]==='audio'?'音轨':media[2])+' '+({media_short:'素材时长不足',media_invalid:'素材无法解码',overlay_invalid:'字幕图层尺寸或透明通道不正确'})[media[1]]+'。请核对素材后重试。';
+}
+// A saved failure or executor message may include private diagnostic details.
+export function editionErrorText(error){
+  const code=error?.code||error?.message;
+  return mediaErrorText(code) || filmEditErrorText(code) ||
+    (Object.hasOwn(labels,code)?labels[code]:'请核对素材和服务状态后再试。');
+}
+export function errorText(error){
+  const media=mediaErrorText(error?.code||error?.message);
+  if(media)return media;
   const filmError=filmEditErrorText(error?.code||error?.message);
   if(filmError)return filmError;
   if(error?.diagnostic)return diagnosticText(error.diagnostic);

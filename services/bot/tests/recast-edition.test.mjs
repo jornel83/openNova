@@ -283,10 +283,13 @@ test('stale and conflicting edits cannot duplicate image requests or replace the
   assert.deepEqual(f.frames,[]);
 
   const blocked=Promise.withResolvers();
+  const retryAt=Date.now()+60_000;
   let calls=0;
   const render=tasks.recastFrame;
   tasks.recastFrame=async(...args)=>{
     calls++;
+    assert.equal(args[2].edition,true);
+    args[2].onProgress('retry_wait',{retryAttempt:1,retryLimit:1,retryAt,retryReason:'spark_image_memory_pressure'});
     await blocked.promise;
     return render(...args);
   };
@@ -297,6 +300,8 @@ test('stale and conflicting edits cannot duplicate image requests or replace the
     assert.equal(calls,1,JSON.stringify(board.editionRequest));
     assert.equal(board.editionRequest.total,1);
     assert.equal(board.editionRequest.shotId,'S02');
+    assert.deepEqual(board.editionRequest,{stage:'revising',shotId:'S02',completed:0,total:1,imagePhase:'retry_wait',
+      retryAttempt:1,retryLimit:1,retryAt,retryReason:'spark_image_memory_pressure',reason:undefined});
     assert.doesNotMatch(JSON.stringify(board),/调整服装颜色/);
     await assert.rejects(f.confirm(old),/recast_revision_busy/);
     await assert.rejects(f.submit({...request,edits:{...request.edits,audio:'keep'}}),/recast_revision_busy/);
@@ -306,6 +311,7 @@ test('stale and conflicting edits cannot duplicate image requests or replace the
   const after=await f.wait();
   assert.equal(after.editionRequest.stage,'failed');
   assert.equal(after.editionRequest.reason,'recast_storyboard_changed');
+  assert.equal(after.editionRequest.retryAt,undefined);
   assert.equal(after.taskId,old.taskId);
   assert.equal(hash(readFileSync(f.path(canonical))),f.manifest.sha256);
   assert.equal(tasks.all().length,1);
@@ -331,12 +337,14 @@ test('an interrupted edition keeps completed first frames across soundtrack and 
   const render=tasks.recastFrame,calls=[];
   tasks.recastFrame=async(selection,shot,opts)=>{
     calls.push(shot.shotId);
+    if(calls.length===1)opts.onProgress('retry_wait',{retryAttempt:1,retryLimit:1,retryReason:'recast_revision_vision_timeout'});
     if(calls.length===2)throw Error('recast_frame_unreadable');
     return render(selection,shot,opts);
   };
   const failed=await submit(request);
   assert.equal(failed.editionRequest.reason,'recast_frame_unreadable');
   assert.equal(failed.editionRequest.completed,1);
+  assert.equal(failed.editionRequest.retryAttempt,undefined);
   assert.deepEqual(calls,['S02','S07']);
   assert.equal(failed.taskId,old.taskId);
   assert.deepEqual((await f.options(failed)).initialEdits,request.edits);

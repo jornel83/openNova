@@ -30,6 +30,30 @@ test('first takes follow the H3 I2VA structure and preserve quoted screen text',
   assert.equal(revised,resultFor(clean));
 });
 
+test('hybrid prompts keep facial mesh animation local while preserving clothing and quoted text',async()=>{
+  const request={motion,duration:4,feedback:'加上三维人脸网格',routing:{hasBase:false,hasTemplate:true}};
+  const overlay={face:[0.2,0.1,0.6,0.8],elements:[{kind:'mesh',points:[[0.2,0.1],[0.8,0.9]]}]};
+  const response=prompt=>JSON.stringify({prompt,route:'hybrid',overlay,exclude:[]});
+  const clothing='She turns in a mesh blouse. The words "Face Mesh" are printed on the sleeve.';
+  for(const dirty of ['An animated facial mesh follows her gaze.',
+    'A digital 3D face-mesh slowly turns with her.',
+    'A glowing wireframe traces the jawline.',
+    'A mesh of triangles is projected onto her face.',
+    'A triangular mesh fades in across her left cheek.']){
+    let calls=0;
+    const fixed=await rewriteMotion(async()=>response(++calls===1?dirty:clothing),request);
+    assert.equal(calls,2);
+    assert.equal(fixed,resultFor(clothing));
+  }
+  for(const visual of ['She wears an airy mesh face mask.',
+    'The mesh appears on the sleeve as her face turns.',
+    'A white face mesh veil frames her shoulders.']){
+    assert.equal(await rewriteMotion(async()=>response(visual),request),resultFor(visual));
+  }
+  await assert.rejects(rewriteMotion(async()=>response('An animated face mesh traces her nose.'),request),
+    /recast_route_invalid/);
+});
+
 test('only a positive standalone description reaches the video request, with one repair at most',async()=>{
   for(const feedback of [input.feedback,'画面里不要出现人物带眼镜','全程不戴眼镜','请去掉眼镜']){
     const calls=[];

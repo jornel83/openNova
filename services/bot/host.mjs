@@ -106,6 +106,13 @@ export const name='opennova-bot-spike';
 export const inject=['shell','fs','llm','tools','systemPrompt','sessionController','sessions','sessionTitle','workspaceRegistry','workingDirectory','permissionPresets','connection'];
 export const textResult=value=>({isError:false,value:JSON.stringify(value),content:[{type:'text',text:JSON.stringify(value)}]});
 
+export function createHostFileReaders({getProvider,modelProviderHome,nativeFileReader}){
+  const reader=options=>createProviderFileReader({getProvider,modelProviderHome,
+    readChatGPT:nativeFileReader(options),prepareDocument:prepareModelDocument});
+  // Only first-frame descriptions and their reference images need extra ChatGPT time.
+  return {readNative:reader(),readRecastFrame:reader({timeoutMs:180_000})};
+}
+
 export async function apply(ctx,config) {
   const resources=ownResources(ctx);
   try {
@@ -202,8 +209,8 @@ export async function apply(ctx,config) {
     return `${id==='chatgpt'?NOVA_PROVIDER:id}/${model}`;
   };
   const nativeFileReader=config.nativeFileReaderModule?(await import(pathToFileURL(config.nativeFileReaderModule).href)).createNativeFileReader:createNativeFileReader;
-  const readNative=createProviderFileReader({getProvider:ref=>ref?modelProviders.resolveRef(ref):modelProviders.active(),
-    modelProviderHome:config.home,readChatGPT:nativeFileReader(),prepareDocument:prepareModelDocument});
+  const {readNative,readRecastFrame}=createHostFileReaders({getProvider:ref=>ref?modelProviders.resolveRef(ref):modelProviders.active(),
+    modelProviderHome:config.home,nativeFileReader});
   const files=createFileReader({home:config.home,ops,context,getRequest:()=>requests.active,readNative});
   const documentGenerator=createDocumentGenerator({home:config.home,ops,context,getRequest:()=>requests.active});
   tasks.documentTools=createTaskDocumentTools({home:config.home,ops,tasks,readNative});
@@ -217,7 +224,7 @@ export async function apply(ctx,config) {
   tasks.recastSignal=recastLifetime.signal;
   tasks.recastVision=readNative;
   resources.add(()=>recastLifetime.abort());
-  tasks.recastFrame=createRecastFrames({home:config.home,readNative,getRuntime:mediaRuntime});
+  tasks.recastFrame=createRecastFrames({home:config.home,readNative:readRecastFrame,getRuntime:mediaRuntime});
   const mediaOptions={home:config.home,ops,projects,getRequest:()=>requests.active,getRuntime:mediaRuntime};
   const images=createImageGenerator({...mediaOptions,context});
   resources.add(()=>images.close());

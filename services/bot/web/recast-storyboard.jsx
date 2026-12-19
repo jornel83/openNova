@@ -1,6 +1,7 @@
 import React, {createContext, useEffect, useLayoutEffect, useRef, useState} from 'react';
+import {createPortal} from 'react-dom';
 import {isRecastProductionBusy, recastProgress, recastRouteLabel} from '../recast-activity.mjs';
-import {RecastProgress} from './recast-progress.jsx';
+import {RecastProgress,ShotTracking} from './recast-progress.jsx';
 import {sparkVeda} from '../aesthetic-video-models.mjs';
 import {CHAT_IMAGE_ACCEPT, CHAT_IMAGE_MAX_BYTES} from '../chat-image-spec.mjs';
 import {filmEditionButton} from '../film-edition-confirmation.mjs';
@@ -130,7 +131,7 @@ function RevisionDialog({board, shot, Preview, initial, history, busy, error, on
   </dialog>;
 }
 
-export function RecastStoryboardSession({project, state, online, messages, refreshProgress, openTask, analyzeTemplate, onProductionBusyChange, Preview, children}) {
+export function RecastStoryboardSession({project, state, online, messages, refreshProgress, openTask, analyzeTemplate, onProductionBusyChange, progressSlot, Preview, children}) {
   const bound = project?.sceneId === 'film' && state?.focus === 'work' && state.projectId === project.id &&
     Number.isSafeInteger(state.revision);
   const expectedProject = bound ? {projectId:project.id, revision:state.revision} : null;
@@ -179,7 +180,8 @@ export function RecastStoryboardSession({project, state, online, messages, refre
   const started = receipt?.key === key ? receipt.value : board?.stage === 'started' ? board : null;
   const retry = started === board && board?.stage === 'started' ? board.retry : null;
   const production = started?.production;
-  const retryShot = retry && production?.shots?.find(s=>s.id===retry.shotId);
+  const produced = new Map(production?.shots?.map(s=>[s.id,s]));
+  const retryShot = retry && produced.get(retry.shotId);
   // Ordinary retrieval must never imply consent to complete an upload and start the GPU job.
   const uploadResume = retry?.uploadResume === true && retry.mode === 'resume' &&
     ['spark_upload_interrupted','spark_upload_memory_changed'].includes(retryShot?.recoveryCode) &&
@@ -397,7 +399,7 @@ export function RecastStoryboardSession({project, state, online, messages, refre
       setReceipt(null);
       refreshProgress?.();
     }catch(error){
-      if(liveScope.current===scope)setControlError({scope,message:errorText(error)});
+      if(liveScope.current===scope)setControlError({key:progressKey,message:errorText(error)});
     }finally{
       controlFlight.current=null;
       setControl(null);
@@ -428,15 +430,24 @@ export function RecastStoryboardSession({project, state, online, messages, refre
   // even when the confirmation receipt arrives before the next storyboard read.
   const info = current && !preparing && !creatingEdition && (fixed || board) ? recastProgress(visible) : null;
   const beforeReview = info?.kind === 'frames' || info?.kind === 'revision';
+  // Render the same session-owned controls once, outside the scrollable transcript.
+  // Never derive a control target from a sample delivery or a chat message.
+  const docked = Boolean(progressSlot && fixed && info && (info.busy || info.stage==='paused') &&
+    ['generation','retake','compose','planning'].includes(info.kind));
+  const progressKey = info && JSON.stringify([scope,info.kind,info.stage,visible.taskId,
+    visible.production?.runId,visible.production?.revision,visible.controlId,visible.revisionRequest?.controlId]);
+  const readError = fixed && bound && read.error && <p role="alert" className="wb-error">{read.error}
+    <button type="button" className="wb-btn-secondary" onClick={read.reload}>重新读取分镜</button>
+  </p>;
   const progress = <>
-    {info && <RecastProgress value={visible} info={info} onAction={controlProduction}
+    {info && <RecastProgress key={progressKey}
+      value={visible} info={info} onAction={controlProduction} docked={docked} openTask={openTask}
       disabled={controlling || !!read.error || online===false}/>}
-    {controlError && controlError.scope===scope && <p role="alert" className="wb-error">{controlError.message}</p>}
+    {docked && readError}
+    {controlError && controlError.key===progressKey && <p role="alert" className="wb-error">{controlError.message}</p>}
   </>;
   const workflow = bound && (fixed || board) ? <>
-    {fixed && bound && read.error && <p role="alert" className="wb-error">{read.error}
-      <button type="button" className="wb-btn-secondary" onClick={read.reload}>重新读取分镜</button>
-    </p>}
+    {!docked && readError}
     {fixed && bound && preparing && <p role="status">正在按模板准备分镜…</p>}
     {beforeReview && progress}
     {canPrepare && !preparing && value.stage==='failed' && !prepError &&
@@ -468,7 +479,8 @@ export function RecastStoryboardSession({project, state, online, messages, refre
                 alt={shot.label||shot.id} imageLabel={'放大 '+shot.id+' 分镜'}/>
             </div>
             <figcaption className="jr-media-cap"><strong>{shot.id}{shot.label && shot.label !== shot.id ? ' · '+shot.label : ''}</strong>
-              <small>{Number(shot.duration.toFixed(3))} 秒 · {shot.kind === 'generate' ? recastRouteLabel(production?.shots?.find(s=>s.id===shot.id)?.route) || '动态生成' : shot.reused?.length ? '复用 '+shot.reused.join('、') : '本地素材'}</small>
+              <small>{Number(shot.duration.toFixed(3))} 秒 · {shot.kind === 'generate' ? recastRouteLabel(produced.get(shot.id)?.route) || '动态生成' : shot.reused?.length ? '复用 '+shot.reused.join('、') : '本地素材'}</small>
+              <ShotTracking shot={produced.get(shot.id)}/>
               {shot.action !== shot.label && <small>{shot.action}</small>}
               {started?.production?.shots?.filter(s=>s.id===shot.id && s.quality).map(s=>
                 <small key={s.id} className={s.quality.message?'wb-error':''}>{s.quality.message ||
@@ -538,12 +550,17 @@ export function RecastStoryboardSession({project, state, online, messages, refre
           onCancel={() => { setFailure(null); setEditor(null); }}/>}
       </div>
     </section>}
-    {!beforeReview && progress}
+    {!beforeReview && !docked && progress}
   </> : null;
-  const context = bound ? {board, retakes, workflow, started, checking:read.loading || Boolean(read.error) || online === false,
+  const context = bound ? {board, retakes, workflow, started, docked, refreshBoard:read.reload,
+    checking:read.loading || Boolean(read.error) || online === false,
     focusRetry:canRetry ? () => {
       retryButton.current?.scrollIntoView?.({block:'center'});
       retryButton.current?.focus({preventScroll:true});
     } : null} : null;
-  return <RecastStoryboardContext.Provider value={context}>{children}{retakes.dialog}</RecastStoryboardContext.Provider>;
+  return <RecastStoryboardContext.Provider value={context}>
+    {children}
+    {docked && createPortal(progress,progressSlot)}
+    {retakes.dialog}
+  </RecastStoryboardContext.Provider>;
 }

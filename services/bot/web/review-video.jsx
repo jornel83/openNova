@@ -8,8 +8,16 @@ function timeLabel(seconds) {
 
 // Keep the native video mounted as it moves into the browser's top layer.
 // Native controls still provide audio, captions and playback even in a narrow tile.
-export function ReviewVideo({src, label, videoRef, onError}) {
+export function ReviewVideo({src, label, videoRef, playRequest, onError}) {
   const ownVideo = useRef(null), video = videoRef || ownVideo;
+  useEffect(() => {
+    // A link click can precede the lazy preview load. Opening a thread alone
+    // never starts playback. Native controls remain usable if WebKit blocks it.
+    if (playRequest?.current && video.current) {
+      playRequest.current = false;
+      video.current.play()?.catch(() => {});
+    }
+  }, [src,playRequest,video]);
   const player = useRef(null), slot = useRef(null), returnFocus = useRef(null);
   const [duration, setDuration] = useState(0), [position, setPosition] = useState(0);
   const [view, setView] = useState('inline');

@@ -204,8 +204,15 @@ function projectReceipts({ops, tasks, projects}, projectId, after) {
     }
     if (status.output) {
       const out = status.output;
+      // Local links can identify an export, never authorize access to a path.
+      // The client still needs the delivery ID and verified version to play or reveal it.
+      const workspace = t.sourceWorkspace || t.cwd;
+      const filmExport = {
+        ...(inside(workspace,out.path) ? {path:relative(workspace,out.path)} : {}),
+        ...(Number.isFinite(out.metadata?.duration) ? {duration:out.metadata.duration} : {}),
+      };
       const entry = file({source, owner:t, identity:['film',t.id,'export'], lineage:JSON.stringify(['export',t.id]),
-        title:status.version + ' 成片', at:time(out.readyAt,t.createdAt), accepted:out.review?.status === 'accepted', status:'ready'}, out, {fileStatus:status.outputStatus, defaultKind:'video'});
+        filmExport, title:status.version + ' 成片', at:time(out.readyAt,t.createdAt), accepted:out.review?.status === 'accepted', status:'ready'}, out, {fileStatus:status.outputStatus, defaultKind:'video'});
       if (digest(out.sha256)) primaryFiles.set(JSON.stringify([t.id,out.path,out.sha256]), entry);
     }
   }
@@ -482,7 +489,12 @@ export function listProjectDeliveries(deps, {projectId, limit = 50, after = -1, 
   const options = {tasks:deps.tasks, decisions:deliveryDecisions(deps.ops.db,projectId), fileCache:context(deps.ops)};
   const entries = id ? (records.has(id) ? [records.get(id)] : []) : [...records.values()].filter(({item}) => item.createdAt > after && (!operationId || item.source.operationId === operationId) && (!end || compare(item,end) > 0)).sort((a,b) => compare(a.item,b.item));
   const page = entries.slice(0,limit), last = page.at(-1)?.item;
-  return {items:page.map(e => finish(e,options).item), nextCursor:entries.length > limit ? Buffer.from(JSON.stringify([projectId,last.createdAt,last.id])).toString('base64url') : null};
+  // A long production can push the original film out of the first page of samples.
+  // Preserve cursor semantics and include only export receipts, never media bytes.
+  const olderFilms = !cursor && !id && !operationId && after === -1
+    ? entries.slice(limit).filter(e => e.item.filmExport).map(e => finish(e,options).item) : [];
+  return {items:page.map(e => finish(e,options).item), ...(olderFilms.length ? {olderFilms} : {}),
+    nextCursor:entries.length > limit ? Buffer.from(JSON.stringify([projectId,last.createdAt,last.id])).toString('base64url') : null};
 }
 
 export function resolveDeliveries(deps, projectId, refs) {

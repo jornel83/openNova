@@ -14,7 +14,7 @@ const textResult=text=>({bytes:Buffer.from(text),contentType:'text/plain; charse
 const validString=(v,n)=>typeof v==='string'&&v.length>0&&v.length<=n&&v.trim()===v&&!/[\u0000-\u001f]/.test(v);
 const requestFields={
   '/delivery-preview':['id','version','projectId','expectedProject'],
-  '/delivery-open':['id','version','expectedProject','actionId'],
+  '/delivery-open':['id','version','expectedProject','actionId','reveal'],
   '/delivery-apply':['id','version','expectedProject','actionId'],
   '/delivery-cancel':['id','version','expectedProject','actionId'],
   '/delivery-review-run':['id','version','expectedProject','actionId','decision','text'],
@@ -201,13 +201,16 @@ export async function deliveryControl(path,deps,body){
     return result;
   }
   const ref=reference(body),action=path==='/delivery-open'?'open':'preview';
-  if(action==='open'&&!validString(body.actionId,180))throw Error('invalid_delivery_action');
+  if(action==='open'&&(!validString(body.actionId,180)||body.reveal!==undefined&&typeof body.reveal!=='boolean'))throw Error('invalid_delivery_action');
   const {file}=checkAction(deps,ref,action,resolveDelivery(deps,projectId,ref));
   if(!file)throw Error('delivery_preview_unavailable');
   recheck();
   if(action==='open'){
     const id='delivery-open-'+createHash('sha256').update(body.actionId).digest('hex');
-    const opened=await documents.open({id,path:file.path},{selectContext:false,allowVideo:true,revealUnsupported:true,deliveryVersion:JSON.stringify([projectId,ref.id,ref.version])});
+    const opened=await documents.open({id,path:file.path},{
+      selectContext:false,allowVideo:true,revealUnsupported:true,reveal:body.reveal===true,
+      deliveryVersion:JSON.stringify([projectId,ref.id,ref.version]),
+    });
     if(opened.status!=='dispatched')throw Error(opened.error||'open_failed');
     return {status:opened.status};
   }

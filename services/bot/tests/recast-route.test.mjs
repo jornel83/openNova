@@ -44,6 +44,54 @@ test('one visual rewrite returns the route and the full timed drawing independen
   assert.deepEqual(normalizeOverlay(decision.overlay,2),decision.overlay);
 });
 
+test('visible face mesh is a separate tracked selection for a requested or template effect',async()=>{
+  const mesh={kind:'mesh',points:[[0.2,0.1],[0.8,0.9]],color:'#2BC0f0',width:0.001,
+    start:0.2,end:1.8,opacity:0.45,fade:0.3};
+  const drawing={face,elements:[mesh]};
+  const decision=await rewriteMotionPlan(async({system})=>{
+    assert.match(system,/只有用户明确要求画出三维面部网格.*模板本镜.*三角网格.*mesh/);
+    assert.match(system,/仅要求跟踪、定位或保持贴合时，不绘制可见网格/);
+    return result({route:'local',overlay:drawing});
+  },{...base,routing:{hasBase:true,hasTemplate:false},feedback:'给整张脸画出三维面部网格'});
+  assert.equal(decision.route,'local');
+  assert.deepEqual(decision.overlay,{visibleSeconds:2,face,elements:[{...mesh,slide:[0,0],track:true}]});
+  assert.doesNotMatch(decision.prompt,/mesh|2BC0f0/);
+  const inherited=await plan({...retake,previousOverlay:decision.overlay},{route:'veda'},'眨眼慢一点');
+  assert.equal(inherited.route,'hybrid');
+  assert.deepEqual(inherited.overlay,decision.overlay);
+
+  const local={...mesh,points:[[0.56,0.49],[0.34,0.26]],track:true,slide:[0,0]};
+  const template={face,elements:[local,line]};
+  const hybrid=await plan(first,{route:'hybrid',overlay:template});
+  assert.deepEqual(hybrid.overlay.elements[0],local);
+  const still=await plan({...first,canAnimateStill:true},{route:'local',baseMode:'still',overlay:template});
+  assert.equal(still.baseMode,'still');
+  assert.deepEqual(still.overlay,hybrid.overlay);
+});
+
+test('mesh needs a tracked face and a bounded selection without free motion or external inputs',async()=>{
+  const mesh={kind:'mesh',points:[[0.25,0.2],[0.7,0.8]]};
+  for(const item of [mesh,{...mesh,track:true},{...mesh,track:false}])
+    assert.equal(normalizeOverlay({elements:[item]},2),undefined);
+  for(const change of [{track:false},{slide:[0.01,0]},{slide:[0,-0.1]},{slide:[null,0]},
+    {points:[[0.1,0.2],[0.1,0.5]]},{points:[[0.1,0.2],[0.2,0.2]]},{points:[[0,0],[1,1.01]]},
+    {points:line.points},{points:[[0,0]]},{text:'x'},{vertices:[]},{model:'external.task'}])
+    assert.equal(normalizeOverlay({face,elements:[{...mesh,...change}]},2),undefined);
+  const invalid={face,elements:[{...mesh,track:false}]};
+  await assert.rejects(plan(retake,{route:'local',overlay:invalid}),/recast_route_invalid/);
+  await assert.rejects(plan({...retake,previousOverlay:invalid},{route:'veda'}),/recast_route_invalid/);
+});
+
+test('legacy curved grids and ordinary tracked lines keep the stored overlay schema',()=>{
+  const grid={kind:'grid',points:[[0.25,0.2],[0.7,0.8]],track:false,slide:[0.2,-0.1]};
+  const legacy={visibleSeconds:2,face,elements:[
+    {...grid,color:'#ffffff',width:0.003,start:0,end:2,fade:0,opacity:1},
+    {...line,color:'#ffffff',width:0.003,fade:0,slide:[0,0],opacity:1,track:true},
+  ]};
+  assert.deepEqual(normalizeOverlay({face,elements:[grid,line]},2),legacy);
+  assert.deepEqual(normalizeOverlay(legacy,2),legacy);
+});
+
 test('local requires a real source or explicitly authorized still, otherwise movement needs a new base',async()=>{
   const request={route:'local',overlay};
   const opinion='请把它稍稍往下挪';

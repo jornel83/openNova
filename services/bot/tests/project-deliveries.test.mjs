@@ -177,3 +177,26 @@ test('only the current run needing human review offers whole-run decisions, inde
   f.task({kind:'agent',runId:'other'});
   assert.equal(current(),undefined);
 });
+
+test('film replays retain older verified cuts across pages without leaking absolute filenames or changing pagination', t => {
+  const f = fixture(t);
+  const files = {old:f.artifact('original.mp4','original'),next:f.artifact('final.mp4','final')};
+  for (const id of Object.keys(files)) f.task({id,sourceWorkspace:f.dir,filmProduction:{version:id,shots:[]}});
+  f.deps.tasks={filmStatus(id){return {version:id,shots:[],outputStatus:'available',
+    output:{...files[id],metadata:{duration:32.467},readyAt:id==='old'?100:200}};}};
+  const page = f.list({limit:1});
+  assert.equal(page.items.length,1);
+  assert.equal(page.items[0].source.taskId,'next');
+  assert.equal(page.olderFilms.length,1);
+  assert.deepEqual(page.olderFilms[0].filmExport,{path:'original.mp4',duration:32.467});
+  assert.equal(JSON.stringify(page).includes(f.dir),false);
+  const next = f.list({limit:1,cursor:page.nextCursor});
+  assert.deepEqual(next.items,page.olderFilms);
+  assert.equal(next.olderFilms,undefined);
+  assert.equal(f.list({id:page.items[0].id}).olderFilms,undefined);
+  writeFileSync(files.old.path,'replaced');
+  const changed = f.list({limit:1}).olderFilms[0];
+  assert.equal(changed.status,'unavailable');
+  assert.equal(changed.capabilities.open,false);
+  assert.equal(changed.capabilities.preview,false);
+});

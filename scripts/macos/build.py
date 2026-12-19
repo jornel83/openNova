@@ -22,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 CUA_NATIVE = Path('engine/harness/packages/computer-use/cua-macos/native')
@@ -32,7 +33,7 @@ PRACTICE_ID = 'local.opennova.computer-practice'
 INTERNAL = 'internal'
 CANDIDATE = 'workbench-candidate'
 TRIAL = 'workbench-trial'
-WORKBENCH_BUILD = '45'
+WORKBENCH_BUILD = '50'
 STAGE = Path('stage.noindex/OpenNova.payload')
 
 
@@ -68,6 +69,11 @@ def configure_output(channel=INTERNAL):
 
 configure_output()
 NODE_VERSION = '24.24.0'
+FACE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'
+FACE_SHA256 = '64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff'
+FACE_WHEEL = ('https://files.pythonhosted.org/packages/aa/c2/439e948d2a9a542498aee5d8fa3fb91ac6f4478be5d502f0c78ca3fb2333/'
+              'mediapipe-0.10.35-py3-none-macosx_11_0_arm64.whl')
+FACE_WHEEL_SHA256 = '3b31376f34ca3665e34b834565996464cd66c9c91316e914fa7f149c891ce7ac'
 NODE_SHA256 = 'a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14'
 VAD_SHA256 = '1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3'
 VAD_REV = '1e261b036686cd0017d500ee96acd1c4ba572a9d'
@@ -310,6 +316,29 @@ class Dylibs:
         return target
 
 
+def face_runtime():
+    """Bundle the pinned CPU task and its Python bindings, without GUI imports."""
+    model = fetch(FACE_MODEL, CACHE / 'face_landmarker.task', FACE_SHA256)
+    wheel = fetch(FACE_WHEEL, CACHE / Path(FACE_WHEEL).name, FACE_WHEEL_SHA256)
+    copy(model, RUNTIME / 'models/face_landmarker.task')
+    site = RUNTIME / 'python/lib/python3.11/site-packages'
+    # Use namespace packages instead of the wheel's convenience importers.
+    # No plotting, camera capture, OpenCV, or other task front ends are used.
+    with zipfile.ZipFile(wheel) as archive:
+        license_path = RUNTIME / 'licenses/mediapipe-LICENSE'
+        license_path.parent.mkdir(parents=True, exist_ok=True)
+        license_path.write_bytes(archive.read('mediapipe-0.10.35.dist-info/licenses/LICENSE'))
+        for name in archive.namelist():
+            if name not in ('mediapipe/tasks/c/libmediapipe.dylib', 'mediapipe/tasks/c/__init__.py',
+                            'mediapipe/tasks/python/vision/face_landmarker.py'):
+                if (name.endswith('/__init__.py') or
+                        not re.fullmatch(r'mediapipe/tasks/python/(?:core|vision/core|components/containers)/[a-z_]+\.py', name)):
+                    continue
+            target = site / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive.read(name))
+
+
 def runtime():
     BIN.mkdir(parents=True, exist_ok=True)
     CACHE.mkdir(parents=True, exist_ok=True)
@@ -358,6 +387,7 @@ def runtime():
     model = fetch(f'https://raw.githubusercontent.com/snakers4/silero-vad/{VAD_REV}/src/silero_vad/data/silero_vad.onnx',
                   CACHE / 'silero_vad.onnx', VAD_SHA256)
     copy(model, RUNTIME / 'models/silero_vad.onnx')
+    face_runtime()
     copy(ROOT / 'tools/asr/LICENSE.silero', RUNTIME / 'licenses/silero-LICENSE')
     libs = Dylibs()
     print('Collecting FFmpeg and its dynamic libraries...', flush=True)

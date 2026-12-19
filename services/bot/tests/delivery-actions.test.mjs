@@ -78,6 +78,33 @@ test('a displayed project can preview with read-only scope, while opening a file
   assert.equal(x.opened.length,1);
 });
 
+test('reveal resolves a verified film export in the active project and rejects stale versions and client paths',async t=>{
+  const x=fixture(t),{db}=x.ops,path=join(x.workspace,'修订成片 2.mp4'),bytes=Buffer.from('film export');
+  writeFileSync(path,bytes);
+  const task={id:'master',projectId:'p1',status:'completed',createdAt:1,sourceWorkspace:x.workspace,filmProduction:{version:'v2',shots:[]}};
+  db.exec('CREATE TABLE background_task(id TEXT PRIMARY KEY,body TEXT); CREATE TABLE task_video_remote(id TEXT PRIMARY KEY,body TEXT)');
+  db.prepare('INSERT INTO background_task VALUES(?,?)').run(task.id,JSON.stringify(task));
+  x.tasks.row=()=>task;
+  x.tasks.filmStatus=()=>({version:'v2',shots:[],output:{path,sha256:hash(bytes),size:bytes.length,readyAt:2},outputStatus:'available'});
+  const film=x.list().find(item=>item.source.type==='film');
+  const body={...ref(film),actionId:'reveal-v2',expectedProject:x.expectedProject,reveal:true};
+  await assert.rejects(x.handle('/delivery-open',{...body,path}),/invalid_delivery_action/);
+  await assert.rejects(x.handle('/delivery-open',{...body,reveal:'true'}),/invalid_delivery_action/);
+  await assert.rejects(x.handle('/delivery-open',{...body,version:'older'}),/delivery_version_changed/);
+  x.state.projectId='p2';
+  await assert.rejects(x.handle('/delivery-open',body),/project_state_changed/);
+  x.state.projectId='p1';
+  assert.equal(x.opened.length,0);
+  assert.deepEqual(await x.handle('/delivery-open',body),{status:'dispatched'});
+  assert.equal(x.opened[0].c.path,path);
+  assert.equal(x.opened[0].opts.reveal,true);
+  assert.equal(x.opened[0].opts.selectContext,false);
+  assert.deepEqual(JSON.parse(x.opened[0].opts.deliveryVersion),['p1',film.id,hash(bytes)]);
+  writeFileSync(path,'film edited');
+  await assert.rejects(x.handle('/delivery-open',{...body,actionId:'stale'}),/delivery_version_changed/);
+  assert.equal(x.opened.length,1);
+});
+
 test('feedback is bound to exactly the displayed delivery on admission, survived replay cannot change text or target',async t=>{
   const x=fixture(t),r=ref(x.image('object','data')),other=ref(x.image('different','v2'));
   const ask={id:'request-comment',text:'调整标题',deliveryRef:r,source:'web',projectScoped:true,expectedProject:x.expectedProject};
