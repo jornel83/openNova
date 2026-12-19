@@ -202,7 +202,7 @@ pnpm run test:bot
 
 本机正式版使用 `local.opennova.workbench-candidate`、端口 `19760 / 19761` 和原数据目录 `~/Library/Application Support/OpenNova Workbench Candidate/`。试用版使用 `local.opennova.workbench-trial`、端口 `19860 / 19861` 和 `~/Library/Application Support/OpenNova Workbench Trial/`。旧内部版的 `19560 / 19561` 已不用于这两个入口。
 
-先按[打包说明](../../packaging/macos/README.md#native-workbench-candidate)准备依赖。下面以正式版为例，仅构建和离线验证。
+先按[打包说明](../../packaging/macos/README.md#native-workbench-candidate)准备依赖。`--audit` 只读核对已安装的正式版，不要求试用版存在。首次安装可跳过此步。以下命令不替换已安装的应用。
 
 ```sh
 python3.11 -I -B scripts/macos/install.py --audit

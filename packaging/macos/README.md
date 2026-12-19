@@ -19,7 +19,7 @@ Build from the repository root on Apple Silicon macOS 15 or later with the repos
 
 ### Build and validate offline
 
-Run `python3.11 -I -B scripts/macos/install.py --audit` at any time to check both installation entries. This read-only check requires no channel flag or build. To prepare the main application, run the following checks. For the trial, replace `--candidate` with `--trial` and set `payload=output/macos/workbench-trial/stage.noindex/OpenNova.payload`.
+Run `python3.11 -I -B scripts/macos/install.py --audit` to check only the main installation at `/Applications/OpenNova.app`. It verifies the app identity and registration, checks for duplicate main apps, and reports the build and running status. This read-only check requires no channel flag, staged build, or trial installation. To prepare the main application, run the following checks. For the trial, replace `--candidate` with `--trial` and set `payload=output/macos/workbench-trial/stage.noindex/OpenNova.payload`.
 
 ```sh
 pnpm run build
@@ -43,7 +43,7 @@ Finish or pause jobs in the selected application, then use ⌘Q to quit it compl
 python3.11 -I -B scripts/macos/install.py --candidate --dry-run
 ```
 
-After the checks pass, run the command for **one** channel. Use `python3.11 -I -B scripts/macos/install.py --candidate` for the main application or `python3.11 -I -B scripts/macos/install.py --trial` for the trial. Recheck with `python3.11 -I -B scripts/macos/install.py --audit` and launch only the installed path in the table. If a different application occupies the target, inspect it before proceeding. Do not delete apps by name.
+After the checks pass, run the command for **one** channel. Use `python3.11 -I -B scripts/macos/install.py --candidate` for the main application or `python3.11 -I -B scripts/macos/install.py --trial` for the trial. After installing the main application, recheck it with `python3.11 -I -B scripts/macos/install.py --audit`. Launch only the installed path in the table. If a different application occupies the target, inspect it before proceeding. Do not delete apps by name.
 
 An upgrade saves the previous program at `~/Library/Application Support/OpenNova Upgrades.noindex/<channel>/<unique directory>/OpenNova.payload`. If installation fails after replacement, the installer attempts to restore the old program. Check its report and the audit before reopening. It leaves user profiles in place and does not back up or migrate accounts, jobs, projects or settings. For a later downgrade, verify data compatibility and preserve matching program and data backups before opening the older build.
 

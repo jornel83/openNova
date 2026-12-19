@@ -36,12 +36,12 @@ class InstallTests(unittest.TestCase):
         self.running = set()
         self.register = Mock(side_effect=self.change_registration)
         self.check = Mock()
-        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
-        self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+        self.stdout = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.stderr = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
         self.enterContext(patch.multiple(installer, STAGING=self.stage, SUPPORT=self.support,
                                         BACKUPS=self.backups, TARGETS=self.targets,
                                         indexed_apps=lambda ids: self.indexed,
-                                        workspace=lambda: (self.registered, self.running),
+                                        workspace=self.workspace,
                                         register=self.register))
         self.enterContext(patch.dict(installer.PREFLIGHT, check=self.check))
         self.enterContext(patch.dict(installer.BUILD, verify_application=Mock()))
@@ -51,6 +51,10 @@ class InstallTests(unittest.TestCase):
             self.enterContext(patch.object(installer.subprocess, 'run',
                                            lambda args, **kwargs: shutil.copytree(*args[-2:])))
             self.enterContext(patch.object(installer.subprocess, 'check_output', return_value=''))
+
+    def workspace(self, *channels):
+        selected = channels or self.registered
+        return {k: self.registered[k] for k in selected}, self.running.intersection(selected)
 
     def portable_publish(self, source, target, replace):
         if replace:
@@ -90,6 +94,63 @@ class InstallTests(unittest.TestCase):
     def update(self, channel, version):
         self.stage_build(channel, version)
         installer.install(channel)
+
+    def test_audit_main_only_without_staging_or_trial(self):
+        self.update(MAIN, 50)
+        shutil.rmtree(self.stage)
+        self.register.reset_mock()
+        for running, expected in [(False, '已安装'), (True, '运行中')]:
+            with self.subTest(running=running):
+                if running:
+                    self.running.add(MAIN)
+                with (
+                    patch.object(sys, 'platform', 'darwin'),
+                    patch.object(sys, 'argv', ['install.py', '--audit']),
+                    patch.object(installer, 'workspace', wraps=self.workspace) as workspace,
+                    patch.object(installer, 'indexed_apps', return_value=set()) as indexed,
+                ):
+                    self.assertEqual(installer.main(), 0)
+                workspace.assert_called_once_with(MAIN)
+                indexed.assert_called_once_with({'local.opennova.' + MAIN})
+                self.assertIn(f'{self.main} · Build 50 · {expected}', self.stdout.getvalue())
+                self.assertNotIn('试用版', self.stdout.getvalue())
+                self.assertEqual(self.stderr.getvalue(), '')
+        self.register.assert_not_called()
+        self.assertFalse(self.trial.exists())
+
+    def test_audit_requires_a_valid_main_installation(self):
+        with self.assertRaisesRegex(ValueError, '缺少 .*OpenNova.app'):
+            installer.audit()
+        shutil.copytree(self.stage_build(TRIAL, 49), self.main)
+        with self.assertRaisesRegex(ValueError, '通道'):
+            installer.audit()
+        self.register.assert_not_called()
+
+    def test_audit_ignores_unrelated_registration_and_legacy_trial(self):
+        self.update(MAIN, 50)
+        self.trial.mkdir(parents=True)  # An incomplete trial must not block a main audit.
+        copy = self.root / 'Documents/Archive.app'
+        shutil.copytree(self.stage_build(TRIAL, 49), copy)
+        self.registered[TRIAL].add(copy)
+        shutil.copytree(copy, self.stage / TRIAL / 'stage/OpenNova.app')
+        shutil.copytree(copy, self.stage / MAIN / 'stage/OpenNova.app')
+        installer.audit()
+        self.assertNotIn('试用版', self.stdout.getvalue())
+        with self.assertRaisesRegex(ValueError, '应用身份'):
+            installer.inventory()
+
+    def test_audit_detects_main_copies_even_in_other_channel_locations(self):
+        self.update(MAIN, 50)
+        for extra in (self.trial, self.stage / TRIAL / 'stage/OpenNova.app',
+                      self.stage / MAIN / 'stage/OpenNova.app', self.root / 'Documents/Old.app'):
+            with self.subTest(extra=extra):
+                shutil.copytree(self.main, extra)
+                if extra.name == 'Old.app':
+                    self.indexed.add(extra)
+                with self.assertRaisesRegex(ValueError, '额外'):
+                    installer.audit()
+                self.assertTrue(extra.is_dir())
+                shutil.rmtree(extra)
 
     def test_two_installations_repeated_upgrades_and_no_op(self):
         marker = self.support / 'OpenNova Workbench Candidate/user.txt'

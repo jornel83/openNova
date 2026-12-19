@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install one local OpenNova channel at its fixed path, or audit both without writing."""
+"""Install one local OpenNova channel or check the main installation without writing."""
 import argparse
 from contextlib import ExitStack
 import ctypes
@@ -29,7 +29,7 @@ REGISTER = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 require = PREFLIGHT['require']
 
 
-def workspace():
+def workspace(*channels):
     """Ask Launch Services for these identifiers only, without opening any bundle."""
     query = r'''
 import AppKit
@@ -42,7 +42,8 @@ for channel in CommandLine.arguments.dropFirst() {
 let result: [String: Any] = ["apps": apps, "running": running]
 FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: result))
 '''
-    output = subprocess.check_output(['/usr/bin/swift', '-e', query, *TARGETS, BUILD['INTERNAL']], timeout=45)
+    channels = channels or (*TARGETS, BUILD['INTERNAL'])
+    output = subprocess.check_output(['/usr/bin/swift', '-e', query, *channels], timeout=45)
     result = json.loads(output)
     return {key: set(map(Path, paths)) for key, paths in result['apps'].items()}, set(result['running'])
 
@@ -55,37 +56,48 @@ def indexed_apps(identifiers):
     return {Path(os.fsdecode(p)) for p in output.split(b'\0') if p.endswith(b'.app')}
 
 
+def matches_identifier(bundle, identifiers):
+    try:
+        info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return False
+    identifier = info.get('CFBundleIdentifier') if isinstance(info, dict) else None
+    return isinstance(identifier, str) and identifier in identifiers
+
+
 def extra_copies(registered):
     # Include new Finder copies before Launch Services has indexed them.
     paths = {p for channel, group in registered.items() for p in group
              if p != TARGETS.get(channel) and p.exists()}
     identifiers = {'local.opennova.' + channel for channel in registered}
-    paths.update(p for p in indexed_apps(identifiers) if p not in TARGETS.values() and p.exists())
+    targets = {path for channel, path in TARGETS.items() if channel in registered}
+    paths.update(p for p in indexed_apps(identifiers) if p not in targets and p.exists())
+    # A second main app can also be in ~/Applications, even at another channel's path.
     for directory in {target.parent for target in TARGETS.values()}:
         for bundle in directory.glob('*.app'):
-            if bundle in TARGETS.values() or bundle in paths:
-                continue
-            try:
-                info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
-            except (OSError, ValueError, plistlib.InvalidFileException):
-                continue
-            if isinstance(info, dict) and info.get('CFBundleIdentifier') in identifiers:
+            if bundle not in targets and bundle not in paths and matches_identifier(bundle, identifiers):
                 paths.add(bundle)
+    # Installation blocks every legacy bundle. A scoped audit matches by identity.
+    all_channels = TARGETS.keys() <= registered.keys()
     for directory in (STAGING, STAGING / CANDIDATE, STAGING / TRIAL):
         legacy = directory / 'stage/OpenNova.app'
-        if legacy.exists():
+        if legacy.exists() and (all_channels or matches_identifier(legacy, identifiers)):
             paths.add(legacy)
     return sorted(paths)
+
+
+def checked_workspace(*channels):
+    registered, running = workspace(*channels)
+    extras = extra_copies(registered)
+    if extras:
+        raise ValueError('发现额外的 OpenNova 副本。请先核对，未自动移除。\n' + '\n'.join(map(str, extras)))
+    return registered, running
 
 
 def inventory():
     for channel in TARGETS:
         installed(channel)  # Detect even an unregistered trial placed in the main slot.
-    registered, running = workspace()
-    extras = extra_copies(registered)
-    if extras:
-        raise ValueError('发现额外的 OpenNova 副本。请先核对，未自动移除。\n' + '\n'.join(map(str, extras)))
-    return registered, running
+    return checked_workspace()
 
 
 def installed(channel):
@@ -100,19 +112,13 @@ def installed(channel):
 
 
 def audit():
-    registered, running = inventory()
-    problems = []
-    for channel, target in TARGETS.items():
-        build = installed(channel)
-        if build is None:
-            problems.append(f'缺少 {target}')
-        elif target not in registered[channel]:
-            problems.append(f'尚未注册 {target}')
-        else:
-            state = '运行中' if channel in running else '已安装'
-            print(f'{target} · Build {build} · {state}')
-    require(not problems, '\n'.join(problems))
-    print('本机正式版和试用版各有一个入口。')
+    target = TARGETS[CANDIDATE]
+    build = installed(CANDIDATE)
+    require(build is not None, f'缺少 {target}')
+    registered, running = checked_workspace(CANDIDATE)
+    require(target in registered[CANDIDATE], f'尚未注册 {target}')
+    state = '运行中' if CANDIDATE in running else '已安装'
+    print(f'正式版 {target} · Build {build} · {state}')
 
 
 def require_idle(channel, running):
@@ -263,7 +269,7 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--candidate', dest='channel', action='store_const', const=CANDIDATE, help='本机正式版')
     group.add_argument('--trial', dest='channel', action='store_const', const=TRIAL, help='独立试用版')
-    group.add_argument('--audit', action='store_true', help='只读核对两版安装和注册路径')
+    group.add_argument('--audit', action='store_true', help='只读核对正式版安装路径、注册状态和额外副本')
     parser.add_argument('--dry-run', action='store_true', help='预演升级，不写入安装位置或注册记录')
     args = parser.parse_args()
     if sys.platform != 'darwin' or (args.audit and args.dry_run):

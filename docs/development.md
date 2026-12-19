@@ -112,7 +112,7 @@ node scripts/verify-harness-migration.mjs /absolute/path/to/previous/openNova \
 
 第一参数也可以指向旧版已构建的 `.app/Contents/Resources/app`，两端 Harness 修订须不同。打包产物不含测试目录，脚本会从当前源码载入离线模拟模型。只使用受信任的本机工程或安装包。
 
-用 `git archive` 导出的源码验证无 Git 构建。macOS 打包依赖 Git 文件清单，须在干净的 Git 工作区运行。日常测试使用 `--trial`，本机正式版沿用 `--candidate`。按[工作台升级流程](product/macos-workbench-trial.md#本机安装与升级)对 `OpenNova.payload` 预检、冒烟，再用 `install.py` 安装到所选通道的固定路径。同一通道的所有副本共用数据目录和端口，避免直接启动构建副本。运行 `python3.11 -I -B scripts/macos/install.py --audit` 可以只读检查两个安装入口。
+用 `git archive` 导出的源码验证无 Git 构建。macOS 打包依赖 Git 文件清单，须在干净的 Git 工作区运行。本机开发、测试和升级使用正式版 `--candidate`。按[工作台升级流程](product/macos-workbench-trial.md#本机安装与升级)对 `OpenNova.payload` 预检、冒烟，再用 `install.py` 安装到 `/Applications/OpenNova.app`。同一通道的所有副本共用数据目录和端口，避免直接启动构建副本。运行 `python3.11 -I -B scripts/macos/install.py --audit` 只读检查正式版安装路径、注册状态和额外副本。
 
 ## 本次验证边界
 
