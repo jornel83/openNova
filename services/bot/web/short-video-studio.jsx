@@ -5,15 +5,14 @@ import {ShortVideoStudio} from './short-video-brief.jsx';
 import {Research,ResearchTasks,Directions,Board} from './short-video-planning.jsx';
 import {Looks} from './short-video-looks.jsx';
 import {Timings,estimate,videoApproval} from './short-video-production.jsx';
-import {Review} from './short-video-review.jsx';
 import './short-video-studio.css';
 
 export {ShortVideoStudio};
 const labels={inspect:'复核对白与画面',insertFile:'载入补充素材',pickups:'补拍画面',frames:'生成分镜首帧',research:'调研选题与素材',directions:'生成三个创意方向',storyboard:'编写剧本与分镜',looks:'生成参考图',
   candidate:'生成新图预览',shots:'制作镜头',edit:'分析剪辑要求',compose:'合成审阅版'};
-const views={research:Research,directions:Directions,board:Board,looks:Looks,shots:Board,chat:Review};
+const views={research:Research,directions:Directions,board:Board,looks:Looks,shots:Board};
 
-function Progress({w,act}){
+export function Progress({w,act}){
   const {job:j,status}=w;
   const [now,clock]=useState(Date.now());
   const live=status==='running';
@@ -82,20 +81,18 @@ function Progress({w,act}){
   </div>;
 }
 
-export function ShortVideoProject({read,selectProject,onChange,onChat}){
-  const incoming=read.value.workflow;
+// The full-screen planning pages and inline project conversation share one
+// action contract. Ignore stale polls while a newer revision is already known.
+export function useShortVideoActions({read,selectProject,onChange}){
+  const incoming=read.value?.workflow;
   const [saved,remember]=useState(null);
-  const w=saved?.revision>incoming.revision?saved:incoming;
-  const [local,navigate]=useState(null),[menu,show]=useState(false),[error,warn]=useState(''),[waiting,wait]=useState(false);
-  const busy=useRef(false),mounted=useRef(true),scroll=useRef(null);
-  const page=local?.revision===w.revision?local.page:w.stage;
-  const go=p=>{navigate({page:p,revision:w.revision});show(false);warn('');};
-  const ready=w.status==='ready',disabled=!ready||!!w.candidate||!!w.proposal||waiting;
+  const w=saved?.projectId===incoming?.projectId&&saved?.revision>incoming?.revision?saved:incoming;
+  const [error,warn]=useState(''),[waiting,wait]=useState(false);
+  const busy=useRef(false),mounted=useRef(true);
   const {reload}=read;
   useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
-  useEffect(()=>{if(scroll.current)scroll.current.scrollTop=0;},[page,w.status]);
   async function act(action,fields={},file){
-    if(busy.current)return;
+    if(busy.current||!w)return;
     busy.current=true;wait(true);warn('');
     try{
       const asset=file?await upload(w.projectId,file):undefined;
@@ -105,7 +102,7 @@ export function ShortVideoProject({read,selectProject,onChange,onChat}){
       if(fields.shots)fields={...fields,shots:fields.shots.map(({title,seconds,method,prompt,dialogue,locked,offset,cast,actions,lines,generationSeconds})=>
         ({title,seconds,method,prompt,dialogue,locked,offset,cast,actions,lines,generationSeconds}))};
       const result=await api.call('short-video-action',{action,actionId:crypto.randomUUID(),revision:w.revision,expectedProject,...fields,asset});
-      if(mounted.current){remember(result.workflow);navigate(null);show(false);}
+      if(mounted.current&&result.workflow?.projectId===w.projectId){remember(result.workflow);return true;}
     }catch(e){
       if(mounted.current)warn(explain(e));
     }finally{
@@ -113,6 +110,22 @@ export function ShortVideoProject({read,selectProject,onChange,onChat}){
       if(mounted.current){wait(false);reload();}
     }
   }
+  return {w,error,warn,waiting,act};
+}
+
+export function ShortVideoProject({read,selectProject,onChange,onChat,initialPage}){
+  const {w,error,warn,waiting,act:submit}=useShortVideoActions({read,selectProject,onChange});
+  const [local,navigate]=useState(initialPage),[menu,show]=useState(false),scroll=useRef(null);
+  const page=local?.revision===w.revision?local.page:w.stage;
+  const go=p=>{navigate({page:p,revision:w.revision});show(false);warn('');};
+  const ready=w.status==='ready',disabled=!ready||!!w.candidate||!!w.proposal||waiting;
+  const {reload}=read;
+  useEffect(()=>{if(scroll.current)scroll.current.scrollTop=0;},[page,w.status]);
+  useEffect(()=>{if(page==='chat')onChat();},[page,onChat]);
+  async function act(...args){
+    if(await submit(...args)){navigate(null);show(false);}
+  }
+  if(page==='chat')return null;
   if(ready&&page==='brief')return <ShortVideoStudio w={w} selectProject={selectProject}
     onCreated={()=>{navigate(null);reload();}} back={w.research?()=>go('research'):onChat}/>;
   const Page=views[page];
@@ -121,9 +134,9 @@ export function ShortVideoProject({read,selectProject,onChange,onChat}){
   const enabled={research:w.research,directions:w.groups.length,board:w.board,
     looks:w.board&&['looks','shots','chat'].includes(w.stage),shots:['shots','chat'].includes(w.stage),chat:w.stage==='chat'};
   return <section className="sv" ref={scroll}><main className="sv-wrap">
-    {page!=='chat'&&<Steps page={page} open={disabled?null:i=>go(['research','directions','looks'][i])}/>}
+    <Steps page={page} open={disabled?null:i=>go(['research','directions','looks'][i])}/>
     <header className="sv-title"><h1>{titles[page]||'短视频创作'}</h1>
-      <div className="sv-row"><Btn onClick={onChat}>普通对话</Btn><Btn disabled={disabled} onClick={()=>show(true)}>全部步骤</Btn></div></header>
+      <div className="sv-row"><Btn onClick={onChat}>{w.stage==='chat'?'返回项目对话':'普通对话'}</Btn><Btn disabled={disabled} onClick={()=>show(true)}>全部步骤</Btn></div></header>
     {(error||read.error)&&<div role="alert" className="sv-warning sv-row"><span className="sv-grow">{error||read.error}</span>
       <Btn onClick={()=>{warn('');reload();}}>刷新状态</Btn></div>}
     <fieldset disabled={waiting} className="sv-stack">

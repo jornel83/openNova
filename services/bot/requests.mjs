@@ -1,6 +1,7 @@
 /** Serial foreground admission; client lifetimes do not own the running work. */
 import {diagnosticHint,errorEvent} from '../agent/errors.mjs';
 import {NetworkWaitQueue,interruptComputerRequest} from './projects/network-wait.mjs';
+import {publicRequest} from './operations.mjs';
 import {computerReport} from './desktop/computer-summary.mjs';
 export class Requests {
   constructor(ops,run,{context,events,replyStream,admit,openDocuments,networkRecovery}={}) {
@@ -39,6 +40,7 @@ export class Requests {
       throw Error('computer_interrupted');
     const {id,input,source}=r,controller=new AbortController();
     const current={id,inputText:input,events:[],cancelled:false,controller,signal:controller.signal,
+      ...(r.shortVideoRef?{videoDiscussion:true}:{}),
       interactiveWeb:interactiveWeb===true&&!networkResume,...(r.computerOnly===true?{computerOnly:true,computerPreparing:true}:{}),
       networkResume,sliceStartedAt:this.network?.now()??Date.now()};
     if(this.network){try{current.networkTarget=this.network.target();}catch{}}
@@ -55,7 +57,7 @@ export class Requests {
       };
     }
     this.active=current;
-    if(this.openDocuments&&!networkResume){
+    if(this.openDocuments&&!networkResume&&!current.videoDiscussion){
       // Pin the window when Send is accepted, before routing or model latency.
       // Unreferenced desktop paths stay out of the request journal and prompt.
       try{current.entryOpenDocument=Promise.resolve(this.openDocuments.capture({source})).catch(()=>({status:'unavailable'}));}
@@ -119,6 +121,6 @@ export class Requests {
       ...(current.timedOut?{timeoutReason:current.timeoutReason}:{}),
       diagnostic:current.timedOut?errorEvent(Error('agent_timeout'),'conversation'):undefined,
       userMessage:current.timedOut?diagnosticHint({code:'agent_timeout'}):undefined});
-    this.active=undefined;this.events?.publish('request.updated',this.ops.request(current.id),current.id);this.network?.schedule();
+    this.active=undefined;this.events?.publish('request.updated',publicRequest(this.ops.request(current.id)),current.id);this.network?.schedule();
   }
 }

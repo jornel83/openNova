@@ -46,7 +46,7 @@ async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,a
     }))};
     if(input.stage==='storyboard')return {
       roles:plain?[]:[{name:'阿简',description:'棕色围裙',ref:1},{name:'小蓝',description:'深蓝长发、精灵耳',ref:null}],
-      scene:{description:'厨房',ref:3},shots:shots(),
+      scene:{description:'厨房',ref:3},shots:hooks.shots??shots(),
     };
     if(input.stage==='edit')return hooks.edit(input.prior);
     throw Error('unexpected_plan');
@@ -93,7 +93,8 @@ async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,a
   async function restart(){
     await service?.close();
     service=createShortVideoService({home,ops,projects,music,modelContext,audit,arkCredential,plan:planner??(modelContext?undefined:plan),generate,compose:realCut?undefined:compose});
-    handle=createControls({home,ops,projects,shortVideo:service,documents,requests:{exclusive:fn=>fn()}});
+    handle=createControls({home,ops,projects,shortVideo:service,documents,requests:{exclusive:fn=>fn(),
+      submit:(id,text,source,entry)=>ops.submit(id,text,source,undefined,projects.admit(entry))}});
     service.recover();
   }
   await restart();
@@ -122,7 +123,7 @@ async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,a
     const w=await directions();
     return act('storyboard',{group:0,choice:w.choice,option:{...w.groups[0].options[w.choice],title:'选用自定标题'}});
   }
-  return {workspace:root,projectId,projects,plans,renders,cuts,hooks,scores,tracks,scoreFile,create,restart,state,call,upload,body,act,wait,media,directions,board};
+  return {workspace:root,projectId,projects,ops,plans,renders,cuts,hooks,scores,tracks,scoreFile,create,restart,state,call,upload,body,act,wait,media,directions,board};
 }
 
 test('short video: retry disabled research after enabling native web, retain both references and report a blocked video',async t=>{
@@ -1234,4 +1235,86 @@ test('late browser events and image callbacks cannot overwrite a retried researc
   assert.equal(complete.research.observation.status,'skipped');
   attempts[1].onVideoProgress('迟到的进度');attempts[1].saveVideo({material:{text:'迟到的画面'}});
   assert.deepEqual(state(),complete);
+});
+
+test('ordinary chat reopens a 12-shot short video, reviews a paused frame and refines its proposal without media calls',async t=>{
+  const audit=async()=>({warnings:['检查起点'],missing:[],cues:[],offset:0,sourceDuration:5});
+  const {act,board,call,body,projectId,projects,ops,restart,state,hooks,plans,renders,cuts,scores,wait}=await fixture(t,{audit});
+  hooks.shots=Array.from({length:12},(_,i)=>({title:'分镜'+(i+1),dialogue:'原声'+(i+1),seconds:i%2?2:3,prompt:'原稿'+(i+1)}));
+  const initial=await board();
+  await act('looks',{shots:initial.board.shots,allowGeneration:true});
+  const looks=await act('confirm');
+  await act('render',{shots:looks.board.shots,allowGeneration:true});
+  const chatRef=()=>({revision:state().revision,version:state().currentVersion??null});
+  const binding={focus:'work',projectId};
+  async function message(input,ref=chatRef(),imageIds){
+    const id=randomUUID();
+    const receipt=await call('ask',{id,text:input,projectScoped:true,source:'web',expectedProject:projects.state(),imageIds,shortVideoRef:ref});
+    assert.equal(receipt.shortVideoContext,undefined);
+    assert.deepEqual(receipt.shortVideoRef,ref);
+    return ops.finish(id,{status:'completed',binding,projectId,text:'讨论结果 '+input});
+  }
+  const pre=await message('先合成再看');
+  assert.equal(pre.shortVideoContext.version,null);
+  await act('lock',{index:0});
+  await act('compose',{captions:true});
+  const original=await act('export',{number:1});
+  const originalDB=ops.list('short_video')[0];
+  assert.equal(originalDB.versions[0].shotSeconds,undefined);
+  const count=renders.length;
+  await restart();
+  const w=state(),v=w.versions[0];
+  assert.equal(w.stage,'chat');assert.equal(v.seconds,30);
+  assert.deepEqual(v.shotSeconds,[3,2,3,2,3,2,3,2,3,2,3,2]);
+  const frame=await call('project-chat-image-upload',{projectId,filename:'暂停帧.png',stream:Readable.from([picture])});
+  const photo=await call('project-chat-image-upload',{projectId,filename:'参考图.png',stream:Readable.from([picture])});
+  const ref={...chatRef(),video:v.video,shotIndex:4,imageIndex:1,time:12.36};
+  await assert.rejects(message('错误定位',{...ref,shotIndex:3},[photo.id,frame.id]),/short_video_feedback_invalid/);
+  const first=await message('这张图和定妆照有什么差别',ref,[photo.id,frame.id]);
+  assert.deepEqual(first.shortVideoContext.frame,{imageNumber:2,shotNumber:5,time:12.36,secondsIntoShot:2.36});
+  assert.equal(first.shortVideoContext.shots[0].locked,true);
+  assert.deepEqual(ops.list('short_video')[0],originalDB);
+  assert.equal(first.shortVideoContext.editable,true);
+  const next=await message('先缩短这个镜头');
+  await assert.rejects(act('edit',{feedbackId:first.id}),/short_video_feedback_invalid/);
+  await assert.rejects(act('edit',{feedbackId:next.id,request:'伪造输入'}),/short_video_feedback_invalid/);
+  hooks.edit=({shots,feedback})=>{
+    assert.equal(feedback.assistant,next.text);
+    assert.equal(feedback.prior.length,1);assert.equal(feedback.prior[0].shotNumber,5);
+    assert.equal(feedback.prior[0].reply,first.text);
+    return {shots:shots.map((s,i)=>i===4?{...s,seconds:2}:s),summary:'缩短第 5 镜'};
+  };
+  const command=body('edit',{feedbackId:next.id,captions:true});
+  await call('short-video-action',command);
+  const planned=await wait();
+  assert.equal(planned.proposal.shots[4].seconds,2);assert.equal(planned.board.shots[4].seconds,3);
+  assert.equal(plans.at(-1).prior.request,next.input);
+  const calls=plans.length;
+  await call('short-video-action',command);
+  assert.equal(calls,plans.length);
+  await assert.rejects(act('edit',{feedbackId:next.id}),/short_video_changed/);
+  const correction=await message('只保留原时长，不要动第 5 镜');
+  assert.deepEqual(correction.shortVideoContext.proposal.changes,[{index:4,seconds:2}]);
+  hooks.edit=({feedback,shots})=>{
+    assert.equal(feedback.proposal.summary,'缩短第 5 镜');
+    assert.equal(feedback.prior.length,0);
+    return {shots,summary:'保留原时长'};
+  };
+  await act('edit',{feedbackId:correction.id,captions:true});
+  await restart();
+  assert.equal(state().proposal.summary,'保留原时长');
+  assert.equal(state().board.shots[4].seconds,3);
+  assert.deepEqual(state().versions,original.versions);
+  assert.deepEqual(ops.list('short_video')[0].receipts,originalDB.receipts);
+  assert.equal(cuts.length,1);assert.equal(renders.length,count);assert.equal(scores.length,0);
+  await act('discard');
+  await act('voice',{index:4,pitchRatio:1.08});
+  const stale=await message('仅讨论',{...ref,revision:state().revision},[photo.id,frame.id]);
+  assert.equal(stale.shortVideoContext.editable,false);
+  await assert.rejects(act('edit',{feedbackId:stale.id}),/short_video_feedback_restore/);
+  await act('compose',{captions:false});
+  const old=await message('回看第 1 版',{...ref,revision:state().revision},[photo.id,frame.id]);
+  assert.equal(old.shortVideoContext.currentVersion,2);assert.equal(old.shortVideoContext.editable,false);
+  await assert.rejects(act('edit',{feedbackId:old.id}),/short_video_feedback_restore/);
+  assert.equal(renders.length,count);
 });

@@ -18,7 +18,9 @@ import { AiEditStudio } from './ai-edit-studio.jsx';
 import { AiEditConversation, useAiEdit } from './ai-edit-conversation.jsx';
 import { BeautyStudio } from './beauty-studio.jsx';
 import { BeautyConversation, useBeauty } from './beauty-conversation.jsx';
-import { ShortVideoStudio, ShortVideoProject } from './short-video-studio.jsx';
+import { ShortVideoStudio, ShortVideoProject, useShortVideoActions } from './short-video-studio.jsx';
+import { ShortVideoCard, VideoFeedbackTarget } from './short-video-conversation.jsx';
+import { addFeedbackFrame, feedbackReference, canPlanFromFeedback } from './short-video-discussion.mjs';
 import { SocialImageStudio, SocialImageProject } from './social-image-studio.jsx';
 import { BriefFields, SocialBriefCard } from './social-brief-card.jsx';
 import { MusicCard, MusicStudio } from './music-studio.jsx';
@@ -1208,7 +1210,22 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
   const otherMedia = socialMedia && !hasImageStudio;
   const videoRead = useWorkbenchRead(otherMedia ? 'short-video-state' : null, {projectId:id}, 3000);
   const [regularChat, setRegularChat] = useState(null);
-  const shortVideo = social && videoRead.value?.workflow;
+  const videoSession = useShortVideoActions({read:videoRead,selectProject:selectProjectForMessage,onChange});
+  const shortVideo = otherMedia && videoSession.w?.projectId === id ? videoSession.w : null;
+  const [videoGuide,setVideoGuide] = useState(null);
+  const [videoSettings,setVideoSettings] = useState(null);
+  const reviewSettings = videoSettings?.id===id && videoSettings.revision===shortVideo?.revision ? videoSettings.settings : null;
+  const guided = shortVideo && videoGuide?.id === id && videoGuide.revision === shortVideo.revision;
+  // A delivery link merely locates an item in the same timeline. Only an
+  // explicit feedback target or project info should replace the video context.
+  const projectChat = !showInfo && !deliveryTarget && !activeShot;
+  const videoReview = projectChat && shortVideo && !guided && (shortVideo.stage === 'chat' ||
+    shortVideo.job?.kind === 'compose' || (shortVideo.job?.kind === 'shots' && shortVideo.versions?.length > 0));
+  // Never dispatch an unrestricted turn while the project context is still being resolved.
+  const awaitingVideo = otherMedia && projectChat && !videoRead.value && (videoRead.loading || !!videoRead.error && regularChat!==id);
+  const videoPending = videoReview && (shortVideo.status !== 'ready' || videoSession.waiting);
+  const openStudio = projectChat && (!deliveryId || guided) && regularChat !== id && !videoReview;
+  const inStudio = openStudio && !!(shortVideo || hasImageStudio);
   const music = useWorkbenchRead(otherMedia ? 'music-state' : null, {projectId:id}, 4000);
   const normalKey = JSON.stringify([id]);
   const deliveryDraftKey = item => JSON.stringify([id,'delivery',item.id,item.version]);
@@ -1216,6 +1233,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
     activeShot ? JSON.stringify([id,activeShot.taskId,activeShot.shotId,activeShot.sha256]) : normalKey;
   const [draftEntry, setDraftEntry] = useState(() => drafts.get(draftKey) ?? {text:''});
   const {text:draft, images=[], editGroup=null} = draftEntry;
+  const videoLinked = videoReview && !draftEntry.omitVideo;
   function openDeliveryFeedback(item) {
     if (sendingRequest.current) return;
     setError('');
@@ -1231,8 +1249,9 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
   const mounted = useRef(false);
   useEffect(() => { mounted.current=true; return () => { mounted.current=false; }; }, []);
   const canSendMessage = () => mounted.current && !productionLock.current;
-  function updateDraft(text,files,group=editGroup) {
-    const entry={text,images:files,uploaded:draftEntry.uploaded??new WeakMap(),...(group !== null && {editGroup:group})};
+  function updateDraft(text,files,group=editGroup,frame=draftEntry.videoFrame,omitVideo=draftEntry.omitVideo) {
+    const entry={text,images:files,uploaded:draftEntry.uploaded??new WeakMap(),...(group !== null && {editGroup:group}),
+      ...(frame && files.includes(frame.file) ? {videoFrame:frame} : omitVideo ? {omitVideo:true} : {})};
     if (text || files.length || group !== null) drafts.set(draftKey, entry);
     else drafts.delete(draftKey);
     setDraftEntry(entry);
@@ -1252,8 +1271,18 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
     stickBottom.current = true;
   }, [id]);
 
+  function attachVideoFrame(frame) {
+    if (!mounted.current || sendingRequest.current || !videoReview || videoPending) return;
+    try {
+      const files=addFeedbackFrame(images,draftEntry.videoFrame,frame.file);
+      updateDraft(draft,files,null,frame);
+      setError('');
+      scrollRef.current?.parentElement.querySelector('.wb-composer-input')?.focus({preventScroll:true});
+    } catch (e) { setError(errorText(e)); }
+  }
+
   const delivery = useProjectDeliveries({projectId:id,page:conv.value?.deliveries,deliveryId,scrollRef,stickBottom,
-    rendered:!!project,showInfo});
+    rendered:!!project && !inStudio,showInfo});
 
   async function adjustImages(brief) {
     const done = await editor.perform('adjust', {brief, ...(editGroup !== null && {index:editGroup})});
@@ -1327,6 +1356,14 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
       return {status:'rejected', error:errorText(Error(sendingRequest.current ? 'bot_busy' : 'recast_production_busy'))};
     }
     const target = fromComposer ? activeShot : null;
+    const reviewing = !continuationOf && (fromComposer ? videoLinked : !!videoReview);
+    if (!continuationOf && (awaitingVideo || (reviewing && videoPending))) {
+      return {status:'rejected',error:'请等短视频状态更新后再试。'};
+    }
+    if (fromComposer && draftEntry.videoFrame && !reviewing) {
+      setError('请返回成片审阅后再发送，或移除已选画面。');
+      return;
+    }
     const deliveryRef = fromComposer && deliveryTarget ? {id:deliveryTarget.id,version:deliveryTarget.version} : null;
     const key = card?.key ?? (fromComposer ? draftKey : JSON.stringify(continuationOf ? [id, 'continue', continuationOf] : [id, 'card', clean]));
     // An explicit retry after a missing receipt must carry the exact request
@@ -1345,7 +1382,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
         try {
           state = (await api.call('projects', {})).state;
         } catch (error) {
-          if (target || deliveryRef || continuationOf || files.length) throw error;
+          if (target || deliveryRef || reviewing || continuationOf || files.length) throw error;
         }
         if (!canSendMessage()) throw Error('recast_production_busy');
         if ((target || deliveryRef) && (state?.projectId !== id || state.focus !== 'work')) throw Error('project_state_changed');
@@ -1356,6 +1393,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
           id:entry.requestId, ...message, source:'web', projectScoped:true, expectedProject,
           ...(continuationOf ? {continuationOf} : {}),
           ...(deliveryRef ? {deliveryRef} : {}),
+          ...(reviewing ? {shortVideoRef:feedbackReference(shortVideo,entry.videoFrame,entry.uploaded,message.imageIds)} : {}),
           ...(target ? {filmShot:{taskId:target.taskId, version:target.version, shotId:target.shotId, sha256:target.sha256}} : {}),
         };
       }
@@ -1386,6 +1424,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
       }
       if (mounted.current) setError(errorText(e));
       if (e.code === 'project_continuation_unavailable') conv.reload();
+      if (reviewing && e.code === 'short_video_changed') videoRead.reload();
     } finally {
       sendingRequest.current = false;
       if (mounted.current) setSending(false);
@@ -1488,28 +1527,63 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
     }
   }
 
+  const openingCut = videoReview && !deliveryId && !shortVideo.proposal && shortVideo.status==='ready' && shortVideo.currentVersion;
   useEffect(() => {
     const el = scrollRef.current;
     if (showInfo || !el || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(delivery.pinToEnd);
+    let opening = !!openingCut;
+    function align() {
+      delivery.pinToEnd();
+      // A tall last card can push its own player above the viewport. Show the
+      // heading once, without taking over a later discussion or a delivery link.
+      if (!opening || !stickBottom.current) return;
+      const card = el.querySelector('.sv-inline:last-child');
+      if (!card?.querySelector('.sv-player video')?.videoHeight) return;
+      opening = false;
+      const top = card.getBoundingClientRect().top - el.getBoundingClientRect().top;
+      if (top < 0) {
+        stickBottom.current = false;
+        el.scrollTop += top - 8;
+      }
+    }
+    const observer = new ResizeObserver(align);
     observer.observe(el);
     observer.observe(el.firstElementChild);
+    align();
     return () => observer.disconnect();
-  }, [id, showInfo, delivery.pinToEnd]);
+  }, [id, showInfo, delivery.pinToEnd, inStudio, openingCut]);
 
   useEffect(() => {
     if (showInfo && scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [showInfo, id]);
 
-  const openStudio = regularChat !== id && !deliveryId && !showInfo && !deliveryTarget && !activeShot;
   if (openStudio && hasImageStudio) {
     return <SocialImageProject key={id} projectId={id} read={imageRead} drafts={drafts}
       selectProject={selectProjectForMessage} onChange={onChange} onBack={()=>setRegularChat(id)}/>;
   }
   if (shortVideo && openStudio) {
-    return <ShortVideoProject key={id} read={videoRead} selectProject={selectProjectForMessage}
-      onChange={onChange} onChat={()=>setRegularChat(id)}/>;
+    return <ShortVideoProject key={id} read={{...videoRead,value:{workflow:shortVideo}}} selectProject={selectProjectForMessage}
+      initialPage={guided?videoGuide:null}
+      onChange={onChange} onChat={()=>{setVideoGuide(null);setRegularChat(id);}}/>;
   }
+  const shortVideoReview = videoReview ? {
+    workflow:shortVideo, waiting:videoSession.waiting,
+    card:<ShortVideoCard session={videoSession} read={videoRead} blocked={busy || sending}
+      onOpen={page=>{setRegularChat(null);setVideoGuide({id,page,revision:shortVideo.revision});}}
+      onFrame={attachVideoFrame} initialSettings={reviewSettings}
+      onSettingsChange={settings=>setVideoSettings({id,revision:shortVideo.revision,settings})}/>,
+    plan(feedbackId) {
+      const message=messages.findLast(m=>m.kind!=='task_notification');
+      if (sendingRequest.current || busy || videoPending || !conv.online || message?.status!=='completed' ||
+          message.id!==feedbackId || message.projectId!==id || !canPlanFromFeedback(shortVideo,message.shortVideoRef)) return;
+      const p=shortVideo.proposal;
+      const settings=reviewSettings ??
+        {captions:p?.captions??shortVideo.captions,music:p?.music??shortVideo.music,
+          ...(p?.quality ? {quality:p.quality} : {}),...(p?.subtitles ? {subtitles:p.subtitles} : {})};
+      stickBottom.current=true;
+      void videoSession.act('edit',{feedbackId,...settings});
+    },
+  } : null;
   return (
     <section className="wb-chat-view">
       <div className="wb-chat-scroll" ref={scrollRef} onScroll={event=>delivery.scrolled(event.currentTarget)}>
@@ -1618,6 +1692,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
             stopping={stopping}
             online={conv.online}
             loading={conv.loading}
+            shortVideoReview={shortVideoReview}
             filmReview={{
               state:reviewState,
               productionBusy,
@@ -1660,9 +1735,18 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
             reload={detail.reload} onChange={onChange}/>}
           {hasImageStudio && <button className="wb-btn-secondary" onClick={()=>setRegularChat(null)}>返回图片创作</button>}
           {social && imageRead.error && !hasImageStudio && <button className="wb-btn-secondary" onClick={imageRead.reload}>重新读取图片项目</button>}
-          {shortVideo && <button className="wb-btn-secondary" onClick={()=>setRegularChat(null)}>返回短视频创作</button>}
-          {otherMedia && videoRead.error && <button className="wb-btn-secondary" onClick={videoRead.reload}>重新读取短视频项目</button>}
-          {otherMedia && <MusicCard key={id} projectId={id} read={music} drafts={drafts} selectProject={selectProjectForMessage}
+          {shortVideo && !videoReview && <button className="wb-btn-secondary" onClick={()=>{
+            if(deliveryId)window.location.hash=projectLink(id);
+            if(deliveryTarget)leaveDeliveryFeedback();
+            if(showInfo)onCloseInfo?.();
+            setRegularChat(null);
+          }}>返回短视频创作</button>}
+          {otherMedia && videoRead.error && !videoReview && <div role="status" className="wb-alert">
+            <span>未能读取短视频状态。{videoRead.error}</span>
+            <button className="wb-btn-secondary" onClick={videoRead.reload}>重新读取短视频项目</button>
+            {awaitingVideo && !draftEntry.videoFrame && <button className="wb-btn-secondary" onClick={()=>setRegularChat(id)}>继续普通对话</button>}
+          </div>}
+          {otherMedia && !videoReview && <MusicCard key={id} projectId={id} read={music} drafts={drafts} selectProject={selectProjectForMessage}
             onChange={onChange} compact={!!deliveryId || !!showInfo}/>}
         </div>
       </div>
@@ -1705,6 +1789,10 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
           {productionBusy && <div role="status" className={'wb-shot-feedback-context'+(!draft && !images.length ? ' wb-production-hint' : '')}>
             <span>正在制作，当前项目暂时不能发送消息。{draft || images.length ? '已保留草稿，' : ''}本轮结束后可继续输入。</span>
           </div>}
+          {videoReview && <VideoFeedbackTarget w={shortVideo} frame={draftEntry.videoFrame} disabled={sending}
+            linked={videoLinked} toggle={()=>updateDraft(draft,images,null,null,videoLinked)}
+            remove={()=>updateDraft(draft,images.filter(f=>f!==draftEntry.videoFrame.file))}
+            onReview={()=>scrollRef.current?.querySelector('.sv-inline')?.scrollIntoView({block:'start'})}/>}
           {!aiEditor.draft && <WorkbenchComposer
             value={draft}
             onChange={(text)=>updateDraft(text,images)}
@@ -1716,11 +1804,11 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
             focusOnMount={Boolean(activeShot || deliveryTarget || selected?.sceneId === 'development')}
             onStop={activeRequestId && conv.online ? () => void cancelProjectRequest(activeRequestId) : null}
             stopping={stopping}
-            placeholder={attachedChat ? '告诉 Nova 你想了解这些图片的哪些细节…' : continueAi ? '描述想怎么修改当前图片，确认设置后生成…' : imageEditing ? (editGroup === null ? '继续调整，例如，第 2 组前后反了…' : '告诉 Nova 这一组怎么调整…') : productionBusy ? '制作中，请稍候…' : deliveryTarget ? '你希望这一版怎么修改？' : activeShot ? '哪一处画面需要改？你希望改成什么样？' : '继续围绕当前项目提要求…'}
+            placeholder={videoLinked ? (draftEntry.videoFrame ? '这处画面哪里需要调整？' : '讨论这条短片，或上传图片说明修改要求…') : attachedChat ? '告诉 Nova 你想了解这些图片的哪些细节…' : continueAi ? '描述想怎么修改当前图片，确认设置后生成…' : imageEditing ? (editGroup === null ? '继续调整，例如，第 2 组前后反了…' : '告诉 Nova 这一组怎么调整…') : productionBusy ? '制作中，请稍候…' : deliveryTarget ? '你希望这一版怎么修改？' : activeShot ? '哪一处画面需要改？你希望改成什么样？' : '继续围绕当前项目提要求…'}
             inputLocked={productionBusy || editor.loading || !!editor.readError || aiEditor.loading || !!aiEditor.readError || beauty.loading || !!beauty.readError ||
               (imageEditing && editor.locked) || (aiEditing && aiEditor.locked) || (beautifying && beauty.busy)}
             disabled={sending}
-            pending={sending || busy}
+            pending={Boolean(awaitingVideo || (videoLinked && videoPending) || sending || busy)}
           />}
         </div>
       </div>

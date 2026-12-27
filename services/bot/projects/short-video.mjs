@@ -7,6 +7,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {materialLibrary,projectBinding} from './short-video-files.mjs';
 import {applyImage,createBoard,creation,digest,direction,editProposal,ensure,frameFor,identifier,
   imagePrompt,lengthOf,requireLook,reviseBoard,seconds,selectedResearch,shotSpec,text} from './short-video-model.mjs';
+import {chatFeedback,editFeedback,shotSeconds,unsavedCut as hasUnsavedCut} from './short-video-feedback.mjs';
 import {planShortVideo} from './short-video-plan.mjs';
 import {shortVideoWebAccess,materialBytes} from './short-video-plan-sources.mjs';
 import {generateShortVideoMedia} from './short-video-media.mjs';
@@ -61,17 +62,14 @@ function publicState(w){
     captions,music,error,updatedAt,job,versions,history,final,currentVersion}=w;
   const active=versions.find(v=>v.number===currentVersion);
   const fps=w.fps??active?.fps??(active?30:24);
-  const timeline=shots=>shots?.map(({media,seconds,offset,subtitle,dialogue,audit,insert,fixText,useEmbedded,timingPlan,manualOffset,pitchRatio})=>
-    [media,seconds,offset,subtitle??dialogue,audit,insert,fixText,useEmbedded,timingPlan,manualOffset,pitchRatio]);
-  const unsavedCut=!!versions.length&&(!active||active.branch!==w.branch||
-    digest(timeline(board?.shots)??[])!==digest(timeline(active.board.shots))||active.music!==music||active.captions!==captions||
-    active.brief.quality!==brief.quality||(active.fps??30)!==fps||active.coverAt!==w.coverAt);
+  const unsavedCut=hasUnsavedCut(w);
   // The browser can choose a registered asset, never a path, receipt or model endpoint.
   const assets=Object.fromEntries(Object.values(w.assets).map(({id,name,type,upload})=>[id,{id,name,type,upload}]));
   return {projectId,revision,stage,status,brief,canObserveVideo:linkedVideo(brief),research,originalResearch,groups,group,choice,direction,board,candidate,proposal,
     captions,music,error,updatedAt,history,final,currentVersion,unsavedCut,assets,timings:w.timings||[],fps,coverAt:w.coverAt,
-    versions:versions.map(({number,video,clean,subtitles,width,height,seconds,request,saved,createdAt,fps,cover,coverAt})=>
-      ({number,video,clean,subtitles,width,height,seconds,request,saved,createdAt,fps:fps??30,cover,coverAt})),
+    versions:versions.map(({number,video,clean,subtitles,width,height,seconds,request,saved,createdAt,fps,cover,coverAt,board})=>
+      ({number,video,clean,subtitles,width,height,seconds,request,saved,createdAt,fps:fps??30,cover,coverAt,
+        shotSeconds:shotSeconds({board,seconds})})),
     job:job&&{kind:job.kind,refreshResearch:!!job.refreshResearch,canSkipVideo:job.canSkipVideo===true,reason:job.reason,label:job.label,startedAt:job.startedAt,position:job.position,total:job.queue?.length,
       ...(job.kind==='research'&&job.researchPlan?{researchPlan:displayResearchPlan(job.researchPlan)}:{}),
       cloud:pendingModel(w,'happywan'),seedance:pendingModel(w,'seedance'),
@@ -101,6 +99,14 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     ensure(projects.store.get(identifier(projectId)).sceneId==='social','invalid_project_scene');
     return {projectId,workflow:publicState(read(projectId))};
   };
+  function feedback({projectId,ref,images}){
+    const w=read(projectId);
+    ensure(w&&w.projectId===projectId,'short_video_feedback_invalid');
+    projectBinding(projects,projectId,w);
+    const message=chatFeedback(w,ref,images);
+    if(message.context.frame)materialLibrary(projects,w).get(ref.video);
+    return message;
+  }
   function media({projectId,id}){
     const w=read(projectId);ensure(w);
     return materialLibrary(projects,w).media(id);
@@ -338,7 +344,11 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
         ensure(w.board?.shots.every(s=>s.media));
         ensure(b.quality===undefined||[720,1080].includes(b.quality));
         ensure(b.subtitles===undefined||Array.isArray(b.subtitles)&&b.subtitles.length===w.board.shots.length);
-        queue(w,'edit',{request:text(b.request,3000),captions:b.captions===true,music:b.music===true,
+        ensure(b.feedbackId===undefined||b.request===undefined,'short_video_feedback_invalid');
+        const message=b.feedbackId===undefined?{request:text(b.request,3000)}:
+          editFeedback(ops,projects,w,identifier(b.feedbackId));
+        if(message.feedback?.frame)library.get(w.versions.find(v=>v.number===w.currentVersion).video);
+        queue(w,'edit',{...message,captions:b.captions===true,music:b.music===true,
           quality:b.quality,subtitles:b.subtitles?.map(s=>text(s,500,true))});break;
       }
       case 'compose':{
@@ -469,7 +479,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       return {...f,path,sha256};
     });
     const research=stage==='research'?null:j.research??group?.research??w.research;
-    const prior=stage==='edit'?{shots:w.board.shots,request:j.request,captions:j.captions,music:j.music}:
+    const prior=stage==='edit'?{shots:w.board.shots,request:j.request,captions:j.captions,music:j.music,feedback:j.feedback}:
       w.groups.slice(-4).flatMap(g=>g.options);
     const result=await plan({...planningTools(w,lib),home,stage,files,signal,research,prior,
       brief:{...w.brief,seconds:j.refreshResearch?.seconds??j.retryResearch?.seconds??research?.seconds??w.brief.seconds},choice:j.choice,
@@ -778,6 +788,6 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     controller.abort();
     await Promise.allSettled([...workers.values()].map(v=>v.promise));
   }
-  return {action,state,media,recover,close};
+  return {action,state,media,feedback,recover,close};
 }
 

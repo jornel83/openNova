@@ -34,7 +34,7 @@ export class ProjectService {
     if(expected!==undefined&&(!expected||expected.projectId!==state.projectId||expected.revision!==state.revision))throw Error('project_state_changed');
     return state;
   }
-  admit({expectedProject,projectScoped,continuationOf,filmShot,deliveryRef,deliveryTitle,deliveryContext,images,assets}){
+  admit({expectedProject,projectScoped,continuationOf,filmShot,deliveryRef,deliveryTitle,deliveryContext,shortVideoRef,shortVideoContext,images,assets}){
     const state=this.validateExpected(expectedProject);
     if(projectScoped&&(!expectedProject||state.focus!=='work'||this.store.get(state.projectId).status!=='active'))throw Error('project_state_changed');
     if(continuationOf){
@@ -43,9 +43,13 @@ export class ProjectService {
       if(latest?.id!==continuationOf||!canContinueProjectRequest(latest,state.projectId)||
         session?.projectId!==state.projectId||session.focus!=='work'||
         session.sessionId!==(latest.sessionId??latest.binding.sessionId))throw Error('project_continuation_unavailable');
+      // A retry of interrupted feedback must not turn into an unrestricted action.
+      if(latest.shortVideoRef)({shortVideoRef,shortVideoContext}=latest);
     }
-    const context=this.context.capture();
-    return frozen({...projectScoped?{projectScoped:true}:{},...continuationOf?{continuationOf}:{},...filmShot?{filmShot}:{},...deliveryRef?{deliveryRef,deliveryTitle,deliveryContext}:{},...images?{images}:{},...assets?{assets}:{},entryProject:{...state,projectRevision:this.store.get(state.projectId).revision},entryContext:context,context});
+    // Feedback attaches only the selected frame and uploads, never a stale desktop selection.
+    const context=shortVideoRef?{kind:'none'}:this.context.capture();
+    return frozen({...projectScoped?{projectScoped:true}:{},...continuationOf?{continuationOf}:{},...filmShot?{filmShot}:{},...deliveryRef?{deliveryRef,deliveryTitle,deliveryContext}:{},
+      ...shortVideoRef?{shortVideoRef,shortVideoContext}:{},...images?{images}:{},...assets?{assets}:{},entryProject:{...state,projectRevision:this.store.get(state.projectId).revision},entryContext:context,context});
   }
   latestWorkRequest(projectId){
     const row=this.ops.db.prepare(`SELECT body FROM records WHERE kind='request' AND json_extract(body,'$.source') IS NOT 'project-panel'
@@ -243,7 +247,7 @@ export class ProjectService {
     if(!projectId)throw Error('project_required');
     if(!same(entry,{projectId,focus:route.focus}))await this.transition({projectId,focus:route.focus,revision:entry.revision,actionId:'route-'+record.id,signal:active.signal});
     const project=this.store.get(projectId),session=this.sessions.capture();
-    if(record.projectScoped&&!record.filmShot&&!record.deliveryRef&&!record.images?.length&&!record.assets?.length&&(documentReviews.length||documentUndos.length))
+    if(record.projectScoped&&!record.filmShot&&!record.deliveryRef&&!record.shortVideoRef&&!record.images?.length&&!record.assets?.length&&(documentReviews.length||documentUndos.length))
       active.documentChoices=frozen({documentReviews,documentUndos});
     const binding=frozen({...session,focus:route.focus,projectId:route.focus==='work'?projectId:null,
       resumableProjectId:projectId,revision:this.state().revision,projectRevision:project.revision,

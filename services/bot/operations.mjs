@@ -26,6 +26,13 @@ export function isProjectResult(record){
   return !!(record.imageEdit===true||record.sourceEdition||record.artifact?.sourceEdition||
     ['project_handoff','project_edition','project_experiment'].includes(record.operation));
 }
+// A video discussion persists a bounded model snapshot. The workbench only needs
+// the public target to render the turn and to request an edit from its id.
+export function publicRequest(record){
+  if(!record||!Object.hasOwn(record,'shortVideoContext'))return record;
+  const {shortVideoContext,...visible}=record;
+  return visible;
+}
 export class Operations {
   constructor({home,workspace,legacyWorkspace=workspace,events,getRequestId=()=>undefined}) {
     mkdirSync(home,{recursive:true,mode:0o700});mkdirSync(workspace,{recursive:true,mode:0o700});
@@ -69,7 +76,8 @@ export class Operations {
     if(record.requestId&&!Object.hasOwn(record,'projectId')){
       try{const source=this.request(record.requestId);if(Object.hasOwn(source,'projectId'))record={...record,projectId:source.projectId};}catch{}
     }
-    this.db.prepare('INSERT INTO records VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body').run(record.id,record.kind,JSON.stringify(record));if(record.kind==='request')this.events?.publish('request.updated',record,record.id);
+    this.db.prepare('INSERT INTO records VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body').run(record.id,record.kind,JSON.stringify(record));
+    if(record.kind==='request')this.events?.publish('request.updated',publicRequest(record),record.id);
     else if(['tool','approval'].includes(record.kind)){
       // Project-specific comparisons are read from the scoped snapshot after this invalidation.
       const event=record.proposal||isProjectResult(record)?{id:record.id,operation:record.operation,status:record.status,projectId:record.projectId,...(record.phase?{phase:record.phase}:{})}:record;

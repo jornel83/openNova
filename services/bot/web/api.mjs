@@ -289,6 +289,9 @@ Object.assign(labels,{skill_delete_forbidden:'仅经验技能可以删除。',sk
 // leaving this tab's CSRF stale; other 403 errors must never replay an operation.
 const sessionExpired=(response,value)=>response.status===401||(response.status===403&&value?.error==='unauthorized');
 Object.assign(labels,{
+  short_video_changed:'短视频项目已更新。请核对版本和镜头后重新发送。',
+  short_video_feedback_invalid:'无法关联这条反馈，请核对成片版本并重新选取画面。',
+  short_video_feedback_restore:'这是历史画面。如需按此版本修改，请先恢复该版并重新提意见。',
   chat_image_model_unsupported:'当前模型不支持图片，请切换到支持识图的模型后发送。',
   chat_image_request_rejected:'模型服务未接受这条带图消息，请确认所选模型支持图片输入后重试。',
   chat_image_unreadable:'未能读取参考图，请检查图片后重新发送。',
