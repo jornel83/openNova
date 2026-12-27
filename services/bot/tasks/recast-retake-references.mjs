@@ -1,10 +1,10 @@
 // Read only the feedback attached to this exact take. Neither a filename in the
 // chat nor a matching shot number grants access to another image or video.
-import {spawn} from 'node:child_process';
+import {imagePreview,visionJpeg} from '../images/vision-preview.mjs';
 import {createHash} from 'node:crypto';
 import {constants} from 'node:fs';
 import {open} from 'node:fs/promises';
-import {dirname,extname,join,relative} from 'node:path';
+import {dirname,extname,relative} from 'node:path';
 import {CHAT_IMAGE_MAX_BYTES,CHAT_IMAGE_MAX_COUNT,CHAT_IMAGE_TOTAL_BYTES} from '../chat-image-spec.mjs';
 import {readChatImage} from '../projects/chat-images.mjs';
 import {filmProjectPath} from './film-production.mjs';
@@ -14,8 +14,6 @@ const feedbackChanged='recast_retake_feedback_changed';
 const imageUnavailable='recast_reference_image_unavailable';
 const templateChanged='recast_reference_template_changed';
 const templateUnavailable='recast_reference_template_unavailable';
-const imageFormats=new Map([['image/png','png_pipe'],['image/jpeg','jpeg_pipe'],['image/webp','webp_pipe']]);
-const maxSheet=2*1024*1024;
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
 
 function boundNote(tasks,task,shot,feedbackId,sha256){
@@ -53,35 +51,6 @@ function visualNotes(note,timeline){
   }).join('\n').slice(0,2400)||undefined;
 }
 
-// Strip metadata, shrink large attachments and give the decoder only one
-// bounded input (an image pipe or the already verified template descriptor).
-function jpeg(args,filter,signal,{bytes,fd}){
-  signal?.throwIfAborted();
-  const ffmpeg=process.env.OPENNOVA_BIN_DIR?join(process.env.OPENNOVA_BIN_DIR,'ffmpeg'):'ffmpeg';
-  return new Promise((resolve,reject)=>{
-    const child=spawn(ffmpeg,['-nostdin','-v','error','-xerror','-threads','1','-max_pixels','40000000',
-      ...args,'-map','0:v:0','-an','-map_metadata','-1','-vf',filter,'-frames:v','1','-threads','1',
-      '-c:v','mjpeg','-q:v','3','-f','image2pipe','pipe:1'],
-      {stdio:bytes?['pipe','pipe','ignore']:['ignore','pipe','ignore',fd],timeout:12000,signal,killSignal:'SIGKILL'});
-    const chunks=[];
-    let size=0;
-    child.on('error',reject);
-    child.stdout.on('data',chunk=>{
-      size+=chunk.length;
-      if(size>maxSheet)child.kill('SIGKILL');
-      else chunks.push(chunk);
-    });
-    child.on('close',code=>{
-      if(code!==0||!size||size>maxSheet)return reject(Error('invalid_reference'));
-      resolve(Buffer.concat(chunks,size));
-    });
-    if(bytes){
-      child.stdin.on('error',()=>{}); // The decoder may finish before all input is consumed.
-      child.stdin.end(bytes);
-    }
-  });
-}
-
 async function feedbackImages(tasks,task,note,signal){
   const refs=note?.images??[];
   if(!Array.isArray(refs)||refs.length>CHAT_IMAGE_MAX_COUNT)throw Error(imageUnavailable);
@@ -89,12 +58,10 @@ async function feedbackImages(tasks,task,note,signal){
   let total=0;
   for(const ref of refs){
     const {contentType,bytes}=readChatImage(tasks.ops??tasks,task.projectId,ref.id);
-    const format=imageFormats.get(contentType);
     total+=bytes.length;
-    if(!format||ref.projectId!==task.projectId||ref.contentType!==contentType||ref.sha256!==digest(bytes)||
+    if(ref.projectId!==task.projectId||ref.contentType!==contentType||ref.sha256!==digest(bytes)||
         bytes.length!==ref.bytes||bytes.length>CHAT_IMAGE_MAX_BYTES||total>CHAT_IMAGE_TOTAL_BYTES)throw Error(imageUnavailable);
-    const thumbnail=await jpeg(['-protocol_whitelist','pipe','-f',format,'-i','pipe:0'],
-      "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease,setsar=1",signal,{bytes});
+    const thumbnail=await imagePreview({contentType,bytes},signal);
     images.push({role:'feedback',filename:'feedback-'+(images.length+1)+'.jpg',mime:'image/jpeg',bytes:thumbnail});
   }
   return images;
@@ -151,7 +118,7 @@ async function templateSheet(source,task,shot,timeline,signal){
     const format=extname(source.path).toLowerCase()==='.webm'?'matroska':'mov';
     const input=process.platform==='win32'?['-protocol_whitelist','fd','-fd','3','-i','fd:']:
       ['-protocol_whitelist','file','-i','/dev/fd/3'];
-    const bytes=await jpeg(['-f',format,'-ss',String(start/fps),'-t',String(seconds),...input],filter,signal,{fd:handle.fd});
+    const bytes=await visionJpeg(['-f',format,'-ss',String(start/fps),'-t',String(seconds),...input],filter,signal,{fd:handle.fd});
     const after=await handle.stat();
     if(['size','mtimeMs','ctimeMs'].some(key=>after[key]!==stat[key]))throw Error(templateChanged);
     return {image:{role:'template',filename:'template-motion.jpg',mime:'image/jpeg',bytes},

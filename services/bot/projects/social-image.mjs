@@ -2,13 +2,16 @@
 import {createHash,randomInt,randomUUID} from 'node:crypto';
 import {closeSync,constants,copyFileSync,linkSync,openSync,realpathSync,statSync,unlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {supportsChatImages} from '../../agent/chat-vision.mjs';
+import {imagePreview} from '../images/vision-preview.mjs';
 import {validSparkSource} from '../images/ai-edit-spec.mjs';
 import {checkedMediaFile,projectPath} from '../images/generator.mjs';
 import {sparkImageConnection} from '../images/spark-api.mjs';
 import {createSocialImageRunner} from '../images/social-image-runner.mjs';
 import {socialConfig,socialFrame,socialMentions,socialLooks,socialScenes} from '../images/social-image-spec.mjs';
 import {socialEditRequest,socialFreshRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
-import {planSocialImage,socialImagePrompts,socialDirectionCount} from './social-image-plan.mjs';
+import {planFromPreviews,planSocialImage,socialImagePrompts,socialImageTask,socialDirectionCount} from './social-image-plan.mjs';
+import {h3Guide} from './social-image-h3.mjs';
 import {removalSource} from './social-image-removal.mjs';
 import {readProjectMediaPreview,verifySocialImageUpload} from './assets.mjs';
 
@@ -53,7 +56,7 @@ function view(w){
       index,status,error,...file&&{file:publicFile(file)},
     }));
     return {id,scene,prompt,ratio,quality,count,camera,tone,style,width,height,frame,selected,createdAt,
-      ...(r.intent&&{intent:r.intent,textMode:r.textMode}),refs:r.refs.map(publicFile),candidates};
+      ...(r.intent&&{intent:r.intent,textMode:r.textMode}),...(r.analysis&&{analysis:r.analysis}),refs:r.refs.map(publicFile),candidates};
   });
   return {workflow:{projectId,revision,status,rounds}};
 }
@@ -100,7 +103,7 @@ function allocate(r,index,prompt,taken){
     ...(seed&&{seed})};
 }
 
-export function createSocialImageService({home,ops,projects,getRuntime,events,models,clientFactory,
+export function createSocialImageService({home,ops,projects,getRuntime,events,models,clientFactory,readNative,
   plan=planSocialImage,identity=()=>profile(home),
   execute=createSocialImageRunner({home,ops,projects,getRuntime})}){
   const active=new Map(),planning=new Map();
@@ -249,7 +252,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       history:hint==='create'?[]:historyFor(w.rounds,order.map(i=>refs[i]))};
     return {r,brief};
   }
-  function newRound(w,{r,brief},result){
+  function newRound(w,{r,brief},{result,removal,sources,vision}){
     r.id='round-'+randomUUID();
     r.createdAt=Date.now();
     r.lookVersion=2;
@@ -261,10 +264,11 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     // Resolve only the verified transport input. @图2 may be the sole selected
     // source. Keep candidate hints local and outside the text planner's input.
     const source=r.order.length===1?removalSource(w.rounds,r.refs[r.order[0]]):undefined;
-    const {intent,textMode,prompts}=socialImagePrompts({...brief,source,plan:result,direction:r.direction,count:r.count});
+    const {intent,textMode,prompts}=socialImagePrompts({...brief,source,plan:result,removal,vision,direction:r.direction,count:r.count});
+    r.promptGuide={...h3Guide,task:socialImageTask(brief),input:vision?'vision':result?'text':'local'};
     Object.assign(r,{intent,textMode});
     const seeds=usedSeeds(w);
-    r.candidates=prompts.map((prompt,i)=>allocate(r,i,prompt,seeds));
+    r.candidates=prompts.map((prompt,i)=>allocate(r,i,sources?sources+' '+prompt:prompt,seeds));
     return r;
   }
 
@@ -351,14 +355,61 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
   }
   // Do not reserve Spark work until the plan is ready and all original guards
   // have been checked again. Duplicate clicks share only the exact same request.
-  function planRound(body,w,receipt,brief){
+  async function visionPlan(w,r,brief,providerRef,guard,request){
+    const parent=guard.controller.signal;
+    const signal=AbortSignal.any([parent,AbortSignal.timeout(35000)]);
+    const images=[];
+    for(const i of r.order){
+      const file=r.refs[i];
+      const source=await readProjectMediaPreview({projects,socialImage:true},
+        {projectId:w.projectId,path:file.path,expectedSha256:file.sha256});
+      parent.throwIfAborted();
+      try{
+        images.push({bytes:await imagePreview(source,signal),mime:'image/jpeg'});
+      }catch{
+        parent.throwIfAborted();
+        return;
+      }
+    }
+    // Check authorization after asynchronous decoding, before any pixels leave
+    // the machine. Invalid project/asset bindings must never be a soft failure.
+    parent.throwIfAborted();
+    projects.validateExpected(request.expectedProject);
+    directoryOf(projects,w.projectId,w);
+    inputs(w,r);
+    if(identity()!==guard.profile)throw Error('spark_api_identity_changed');
+    if(hash(models.activeRef())!==hash(providerRef))changed();
+    if(signal.aborted)return;
+    try{
+      return await planFromPreviews({brief,images,readNative,providerRef,signal});
+    }catch(error){
+      parent.throwIfAborted();
+      if(!signal.aborted)throw error;
+    }
+  }
+  function planRound(body,w,receipt,{r,brief}){
     const {projectId}=w,controller=new AbortController();
-    const guard={receipt,controller,profile:identity(),directory:w.directory,ino:w.ino,birthtimeMs:w.birthtimeMs};
+    const guard={receipt,controller,profile:identity(),directory:w.directory,ino:w.ino,birthtimeMs:w.birthtimeMs,
+      sources:hash(r.order.map(i=>r.refs[i]))};
     const request=structuredClone(body);
     guard.done=Promise.resolve().then(async()=>{
-      const result=await plan({home,models,clientFactory,signal:controller.signal,...brief});
+      const literal=!!request.allowVision&&socialImageTask(brief)==='literal';
+      let providerRef;
+      if(request.allowVision&&!literal&&readNative){
+        try{providerRef=models?.activeRef();}catch{/* No configured provider. */}
+      }
+      let result,removal,sources,vision=false;
+      if(supportsChatImages(providerRef)){
+        const observation=await visionPlan(w,r,brief,providerRef,guard,request);
+        result=observation?.plan;
+        removal=observation?.removal;
+        sources=observation?.sources;
+        vision=!!(result||removal||sources);
+      }else if(!literal){
+        result=await plan({home,models,clientFactory,signal:controller.signal,...brief});
+      }
       controller.signal.throwIfAborted();
-      return action(request,{guard,result});
+      return action(request,{guard,result,removal,sources,vision});
     }).finally(()=>planning.delete(projectId));
     planning.set(projectId,guard);
     return guard.done;
@@ -369,13 +420,15 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     if(!Object.hasOwn(actions,action)||!identifier(actionId)||!identifier(expectedProject?.projectId)||
        !Number.isSafeInteger(revision)||revision<0||
        Object.keys(body).some(k=>!(action==='generate'&&k==='detached'&&body.detached===true)&&
+         !(action==='generate'&&k==='allowVision'&&body.allowVision===true&&body.refs?.length)&&
          !['action','actionId','expectedProject','revision',...actions[action]].includes(k)))invalid();
     const {projectId,focus}=projects.validateExpected(expectedProject);
     if(focus!=='work')throw Error('project_state_changed');
     const current=load(projectId),binding=directoryOf(projects,projectId,current);
     const receipt={id:'social-action-'+hash(actionId),kind:'social_image_action',projectId,
       // Keep old request fingerprints valid across upgrades.
-      fingerprint:hash([projectId,action,revision,...actions[action].map(key=>body[key]),...(body.detached?[true]:[])])};
+      fingerprint:hash([projectId,action,revision,...actions[action].map(key=>body[key]),...(body.detached?[true]:[]),
+        ...(body.allowVision?['vision']:[])])};
     const prior=read(receipt.id,receipt.kind);
     if(prior){
       if(receipt.fingerprint!==prior.fingerprint||!current)changed();
@@ -401,8 +454,10 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       }
       const prepared=prepareRound(w,body,planned?.result?.intent);
       if(prepared.needsReference)return {...view(current),...prepared};
-      if(!planned)return planRound(body,w,receipt,prepared.brief);
-      r=newRound(w,prepared,planned.result);
+      if(!planned)return planRound(body,w,receipt,prepared);
+      if(hash(prepared.r.order.map(i=>prepared.r.refs[i]))!==planned.guard.sources)changed();
+      r=newRound(w,prepared,planned);
+      if(body.allowVision)r.analysis=planned.vision?'vision':r.promptGuide.task==='literal'?'literal':'fallback';
       w.rounds.push(r);
       items=r.candidates;
     }else{

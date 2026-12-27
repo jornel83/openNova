@@ -251,7 +251,7 @@ export async function apply(ctx,config) {
   const aiEdit=createAiEditService({...mediaOptions,events,imageEdit,readNative,providerRef:modelProviders.activeRef,getRuntime:cropRuntime});
   resources.add(()=>aiEdit.close());
   aiEdit.recover();
-  const socialImage=createSocialImageService({...mediaOptions,events,getRuntime:cropRuntime,
+  const socialImage=createSocialImageService({...mediaOptions,events,getRuntime:cropRuntime,readNative,
     models:modelProviders,clientFactory:config.chatGPTClientFactory});
   resources.add(()=>socialImage.close());
   socialImage.recover();

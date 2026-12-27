@@ -2,7 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import {Icon} from './icons.jsx';
 import {socialFrame,socialConfig} from '../images/social-image-spec.mjs';
 import {socialEditRequest} from '../images/social-image-target.mjs';
-import {effectiveReferences,insertImageMention,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
+import {effectiveReferences,imageAnalysisNote,insertImageMention,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
   ratios,moveReference,removeReference,scenes,selectedLooks} from './social-image-draft.mjs';
 import {Photo} from './social-image-results.jsx';
 
@@ -231,6 +231,7 @@ export function Composer({projectId,draft,resolved,suggestion,rounds,pick,reconn
           </div>
         </div>
       </div>
+      {!!resolved.refs.length&&!issue&&<div className="si-analysis-note">{imageAnalysisNote}</div>}
       <div className="si-controls">
         {tool('scene','创作场景','image',scenes[draft.scene]?.title||'图片生成')}
         {tool('ratio','比例与清晰度','layout',<>{ratioLabel(resolved.ratio)}<small> · {resolved.quality}</small></>)}
