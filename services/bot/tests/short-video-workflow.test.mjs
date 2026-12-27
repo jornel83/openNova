@@ -1,0 +1,1223 @@
+/** H2.6 host integration. Real temporary projects and SQLite, deterministic offline adapters. */
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {mkdtempSync,readFileSync,readdirSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {Readable} from 'node:stream';
+import test from 'node:test';
+import {setImmediate as tick} from 'node:timers/promises';
+import {execFileSync} from 'node:child_process';
+import {createBridge} from '../http.mjs';
+import {createControls} from '../controls.mjs';
+import {Operations} from '../operations.mjs';
+import {ProjectService} from '../projects/service.mjs';
+import {ProjectStore} from '../projects/store.mjs';
+import {digest} from '../projects/music-spark.mjs';
+import {createShortVideoService} from '../projects/short-video.mjs';
+import {loadResearchConfig,publicResearchConfig} from '../research/config.mjs';
+import {createContentFetcher} from '../../agent/web-fetch-content.mjs';
+import {loadSettings} from '../../agent/settings.mjs';
+
+const picture=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2ZJgAAAAASUVORK5CYII=','base64');
+const clip=Buffer.from('000000146674797069736f6d0000020069736f6d','hex');
+const shots=()=>[1,2,3].map(i=>({title:'镜头 '+i,prompt:'第 '+i+' 个画面',dialogue:'对白 '+i,seconds:4}));
+const brief={topic:'图1是阿简，图3是厨房。阿简和小蓝讨论煎蛋粘锅。',ratio:'9:16',quality:720,seconds:null};
+
+async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,arkCredential}={}){
+  const home=realpathSync(mkdtempSync(join(tmpdir(),'nova-short-video-'))),workspace=join(home,'default');
+  const ops=new Operations({home,workspace}),store=new ProjectStore({ops,home,workspace});
+  const projects=new ProjectService({store,ops,sessions:{activate:async()=>({sessionId:'test'}),capture:()=>({sessionId:'old'})},
+    context:{capture:()=>({kind:'none'}),restore(){}}});
+  const create=async(sceneId='social')=>{
+    const id=(await projects.action({action:'create',actionId:randomUUID(),name:'短片 '+randomUUID().slice(0,8),sceneId})).result.id;
+    if(projects.state().projectId!==id||projects.state().focus!=='work')
+      await projects.action({action:'select',actionId:randomUUID(),projectId:id,revision:projects.state().revision,focus:'work'});
+    return id;
+  };
+  const projectId=await create(),root=projects.project().workspace;
+  const plans=[],renders=[],cuts=[],hooks={};
+  async function plan(input){
+    plans.push(input);
+    if(input.stage==='research')return {title:'煎蛋',summary:'调研摘要',seconds:12,hasCharacters:!plain,
+      sources:[1,2].map(i=>({title:'资料 '+i,url:'https://example.org/'+i,excerpt:'要点 '+i}))};
+    if(input.stage==='directions')return {recommended:1,options:[1,2,3].map(i=>({
+      title:'创意 '+i,format:'科普短剧',synopsis:'故事梗概 '+i,hook:'开场 '+i,reason:'推荐理由 '+i,
+    }))};
+    if(input.stage==='storyboard')return {
+      roles:plain?[]:[{name:'阿简',description:'棕色围裙',ref:1},{name:'小蓝',description:'深蓝长发、精灵耳',ref:null}],
+      scene:{description:'厨房',ref:3},shots:shots(),
+    };
+    if(input.stage==='edit')return hooks.edit(input.prior);
+    throw Error('unexpected_plan');
+  }
+  async function generate(input){
+    renders.push(input);
+    if(hooks.generate)await hooks.generate(input);
+    if(!input.receipt)input.onReceipt({id:input.requestId,phase:'done'});
+    writeFileSync(input.output,input.kind==='image'?picture:(hooks.clip??clip),{flag:'wx'});
+    return {path:input.output};
+  }
+  async function compose(input){
+    cuts.push(input);
+    if(hooks.cutError)throw Error(hooks.cutError);
+    const path=input.output,subtitlePath=path.slice(0,-4)+'.srt';
+    writeFileSync(path,clip,{flag:'wx'});
+    writeFileSync(subtitlePath,'1\n00:00:00,000 --> 00:00:04,000\n对白 1\n',{flag:'wx'});
+    const coverPath=path.slice(0,-4)+'.jpg';
+    writeFileSync(coverPath,Buffer.from('ffd8ffd9','hex'),{flag:'wx'});
+    return {path,subtitlePath,coverPath,seconds:input.shots.reduce((n,s)=>n+s.seconds,0),width:720,height:1280};
+  }
+  const scores=[],tracks=[],scoreFile=join(root,'music.wav');
+  const music={
+    state:()=>({versions:tracks,revision:tracks.length}),
+    async action(request){
+      scores.push(request);
+      if(request.action==='resume'){
+        const track=tracks.find(t=>t.id===request.id);
+        assert.equal(track.status,'paused');
+        track.status='succeeded';return;
+      }
+      const id='music_'+randomUUID().replaceAll('-','');
+      writeFileSync(scoreFile,Buffer.alloc(16));
+      tracks.push({id,status:hooks.music??'succeeded',seconds:request.seconds,sha256:digest(readFileSync(scoreFile))});
+      ops.put({kind:'music_action',id:'music-action-'+digest(request.actionId),projectId,jobId:id});
+    },
+    media:({projectId:id,id:jobId,sha256})=>{
+      assert.equal(id,projectId);
+      assert.equal(sha256,tracks.find(track=>track.id===jobId).sha256);
+      return {path:scoreFile};
+    },
+  };
+  let service,handle;
+  async function restart(){
+    await service?.close();
+    service=createShortVideoService({home,ops,projects,music,modelContext,audit,arkCredential,plan:planner??(modelContext?undefined:plan),generate,compose:realCut?undefined:compose});
+    handle=createControls({home,ops,projects,shortVideo:service,requests:{exclusive:fn=>fn()}});
+    service.recover();
+  }
+  await restart();
+  t.after(async()=>{await service.close();ops.close();rmSync(home,{recursive:true,force:true});});
+  const state=()=>service.state({projectId}).workflow;
+  const call=(name,body,interactive=true)=>handle('/'+name,body,interactive);
+  const upload=(filename,bytes,actionId=randomUUID(),id=projectId)=>call('project-asset-upload',
+    {actionId,projectId:id,slot:'short-video',webClient:true,filename,stream:Readable.from([bytes])});
+  const body=(action,fields={})=>({action,actionId:randomUUID(),revision:state()?.revision??0,expectedProject:projects.state(),...fields});
+  async function wait(status='ready'){
+    const end=Date.now()+(realCut?30000:3000);
+    await tick();
+    while(state()?.status==='running'&&Date.now()<end)await new Promise(resolve=>setTimeout(resolve,5));
+    const w=state();
+    assert.equal(w?.status,status,`${w?.job?.kind??'idle'} ${w?.status} ${w?.error??''}`);
+    return w;
+  }
+  async function act(action,fields,status){
+    await call('short-video-action',body(action,fields));
+    return wait(status);
+  }
+  const media=async id=>call('short-video-media',{projectId,id});
+  const directions=()=>act('directions',{summary:'编辑后的摘要',selected:[1],seconds:12});
+  async function board(input=brief){
+    await act('research',{brief:input});
+    const w=await directions();
+    return act('storyboard',{group:0,choice:w.choice,option:{...w.groups[0].options[w.choice],title:'选用自定标题'}});
+  }
+  return {workspace:root,projectId,projects,plans,renders,cuts,hooks,scores,tracks,scoreFile,create,restart,state,call,upload,body,act,wait,media,directions,board};
+}
+
+test('short video: retry disabled research after enabling native web, retain both references and report a blocked video',async t=>{
+  const tmp=mkdtempSync(join(tmpdir(),'short-video-research-'));
+  t.after(()=>rmSync(tmp,{recursive:true,force:true}));
+  const configFile=join(tmp,'config.json'),secretsFile=join(tmp,'secrets.json');
+  const config=enabled=>{
+    writeFileSync(configFile,JSON.stringify({web:{enabled,provider:'deepseek'}}));
+    writeFileSync(secretsFile,JSON.stringify({web:{deepseek_api_key:'fixture-key'}}));
+    return publicResearchConfig(loadResearchConfig({configFile,secretsFile,env:{}}));
+  };
+  const link='https://example.org/video?xsec_token=private',source='https://example.org/recipe';
+  const observed=[],queries=[],images=[],prompts=[];
+  const reader=await createContentFetcher(loadSettings().harnessRoot);
+  reader.transport.fetch=async({url})=>{
+    observed.push(url);
+    return {url,statusCode:url===link?403:200,truncated:false,body:{kind:'html',
+      content:url===link?'请登录后查看':'<article><h1>麻婆豆腐</h1><p>烹饪调研样例</p></article>'}};
+  };
+  const ctx={webConfig:config(false),fetchPage:(request,signal)=>reader.fetch(request,signal),
+    search:async({query})=>{queries.push(query);return {sources:[{url:source,title:'做法',snippet:'摘要'}]};},
+    readNative:async({filename})=>{images.push(filename);return {status:'read',content:'参考图描述'};},
+    complete:async({text})=>{prompts.push(text);return JSON.stringify({title:'制作麻婆豆腐',summary:'来自公开文章',seconds:30,hasCharacters:true});}};
+  const {act,upload,restart,call,renders}=await fixture(t,{modelContext:ctx});
+  const access=()=>call('short-video-state',{researchOnly:true});
+  assert.deepEqual(await access(),{webAccess:{read:false,search:false}});
+  const refs=[];
+  for(const number of [1,2])refs.push({number,id:(await upload('角色'+number+'.png',picture)).reference.id});
+  const topic='用图1和图2里的两个角色介绍麻婆豆腐，参考网上的烹饪资料。';
+  const failed=await act('research',{brief:{...brief,topic,url:link,refs}},'failed');
+  assert.equal(failed.error,'short_video_plan_web_disabled');
+  assert.equal(observed.length+images.length+queries.length+prompts.length,0);
+  ctx.webConfig=config(true);
+  await restart();
+  assert.deepEqual(await access(),{webAccess:{read:true,search:true}});
+  const w=await act('resume',{});
+  assert.equal(w.stage,'research');
+  assert.equal(w.brief.files.length,2);
+  assert.equal(images.length,2);
+  assert.deepEqual(observed,[link,source]);
+  assert.deepEqual(queries,['麻婆豆腐']);
+  assert.equal(prompts.length,1);
+  assert.match(prompts[0],/烹饪调研样例/);
+  assert.doesNotMatch(prompts[0],/xsec_token|private|fixture-key/);
+  assert.deepEqual(w.research.sources.map(s=>s.url),[source]);
+  assert.match(w.research.webNotes.join(''),/指定链接未能读取/);
+  assert.equal(renders.length,0);
+});
+
+test('short video: numbered uploads, recommendation, individual preview, retake, review and project export',async t=>{
+  const {workspace,projectId,plans,renders,cuts,hooks,upload,act,media,call,body,board,restart,state}=await fixture(t);
+  const actor=await upload('阿简.png',picture);
+  const scene=await upload('厨房.png',picture);
+  const main=await upload('文稿.md',Buffer.from('# 为什么鸡蛋粘锅'));
+  let w=await board({...brief,url:'https://example.org/post?xsec_token=test-value#private',main:main.reference.id,refs:[{number:1,id:actor.reference.id},{number:3,id:scene.reference.id}]});
+  assert.deepEqual(plans.map(p=>p.stage),['research','directions','storyboard']);
+  assert.equal(plans[0].brief.seconds,null);
+  assert.deepEqual(plans[0].files.map(f=>[f.number,f.path]),[[null,main.path],[1,actor.path],[3,scene.path]]);
+  assert.deepEqual(plans[1].research.sources.map(s=>s.title),['资料 2']);
+  assert.equal(plans[2].research.summary,'编辑后的摘要');
+  assert.equal(plans[2].directions.options[1].title,'选用自定标题');
+  assert.equal(w.choice,1);assert.equal(w.stage,'board');
+  const list=w.board.shots;
+  list[0].locked=true;
+  await assert.rejects(act('looks',{shots:list}),/short_video_confirmation/);
+  w=await act('looks',{shots:list,allowGeneration:true});
+  const {role0,role1,scene:background}=w.board.looks;
+  assert.equal(role0.image,actor.reference.id);assert.equal(role0.number,1);
+  assert.equal(background.image,scene.reference.id);assert.equal(background.number,3);
+  assert.equal(renders.length,1);
+  assert.equal((await media(role1.image)).path,renders[0].output);
+  const change={key:'role1',request:'只把长发扎成高马尾，保留精灵耳',allowGeneration:true};
+  const before=w.board;
+  w=await act('regenerate',change);
+  assert.deepEqual(w.board,before);
+  assert.deepEqual(renders.at(-1).references,[renders[0].output]);
+  assert.match(renders.at(-1).prompt,/只把长发扎成高马尾/);
+  assert.match(renders.at(-1).prompt,/保持不变/);
+  const discarded=w.candidate.image;
+  assert.deepEqual((await act('discard')).board,before);
+  w=await act('regenerate',{...change,request:'只改成齐耳短发'});
+  await assert.rejects(act('accept',{image:discarded}),/short_video_invalid/);
+  w=await act('accept',{image:w.candidate.image});
+  assert.equal(w.board.looks.role1.request,'只改成齐耳短发');
+  assert.equal(w.board.looks.role1.history[0].image,role1.image);
+  assert.deepEqual(w.board.looks.role0,role0);assert.deepEqual(w.board.looks.scene,background);
+  const replacement=await upload('夜景.png',picture);
+  w=await act('replace',{key:'scene',asset:replacement.reference.id});
+  assert.equal(w.assets[w.board.looks.scene.image].upload,true);
+  assert.equal(w.board.looks.scene.history[0].number,3);
+  w=await act('confirm',{looks:w.board.looks});
+  w=await act('render',{shots:w.board.shots,allowGeneration:true});
+  assert.equal(w.stage,'chat');assert.equal(renders.length,6);
+  assert.deepEqual(renders.at(-1).references,[actor.path,renders[2].output,replacement.path]);
+  const original=w.board.shots.map(s=>s.media);
+  w=await act('compose',{captions:true,music:false});
+  assert.equal(w.versions.length,1);assert.equal(w.versions[0].seconds,12);
+  assert.equal(cuts.length,1);assert.equal(cuts[0].captions,true);
+  hooks.edit=({shots})=>({summary:'只改第 2 镜',shots:shots.map((s,i)=>i===2?s:{...s,dialogue:'重写对白'})});
+  w=await act('edit',{request:'改第二镜的对白'});
+  assert.deepEqual(w.proposal.changed,[1]);
+  assert.deepEqual(w.board.shots.map(s=>s.media),original);
+  await assert.rejects(act('compose',{captions:true}),/short_video_confirmation/);
+  w=await act('compose',{captions:true,allowGeneration:true});
+  assert.equal(renders.length,7);assert.equal(cuts.length,2);
+  assert.equal(w.board.shots[0].media,original[0]);
+  assert.notEqual(w.board.shots[1].media,original[1]);assert.equal(w.board.shots[2].media,original[2]);
+  w=await act('restore',{number:1});
+  assert.deepEqual(w.board.shots.map(s=>s.media),original);
+  const command=body('export',{number:1});
+  await call('short-video-action',command);
+  await call('short-video-action',command);
+  await restart();
+  w=state();
+  assert.equal(w.final,1);assert.equal(w.versions.length,2);
+  const {mp4,srt,plan,folder}=w.versions[0].saved;
+  assert.ok(folder.startsWith(join(workspace,'short-video')+'/'));
+  assert.deepEqual(readdirSync(folder).sort(),['制作单.json','字幕.srt','成片.mp4','封面.jpg'].sort());
+  assert.deepEqual(readFileSync((await media(mp4)).path),clip);
+  assert.match(readFileSync((await media(srt)).path,'utf8'),/对白 1/);
+  const sheet=JSON.parse(readFileSync((await media(plan)).path,'utf8'));
+  assert.equal(sheet.brief.url,'https://example.org/post');
+  assert.ok(!JSON.stringify(sheet).includes('test-value'));
+  assert.equal(sheet.board.looks.role1.request,'只改成齐耳短发');
+  assert.ok(sheet.sources.some(s=>s.id===replacement.reference.id&&s.origin==='用户上传'));
+  assert.ok(!JSON.stringify(sheet).includes(workspace));
+  assert.equal((await call('short-video-state',{projectId})).workflow.final,1);
+});
+
+test('short video: no characters uses keyframes, source offset and stills without generating clips',async t=>{
+  const {board,act,upload,renders,cuts,hooks}=await fixture(t,{plain:true});
+  const scene=await upload('景.png',picture),main=await upload('片.mov',clip);
+  let w=await board({...brief,topic:'全片无人出镜。图3是场景。',main:main.reference.id,refs:[{id:scene.reference.id,number:3}]});
+  assert.deepEqual(Object.keys(w.board.looks),['frame0','frame1','frame2']);
+  assert.equal(w.board.looks.frame0.image,scene.reference.id);
+  const queue=w.board.shots.map((s,i)=>({...s,method:i===1?'source':'still',offset:i===1?1.25:0}));
+  w=await act('looks',{shots:queue,allowGeneration:true});
+  assert.equal(renders.length,2);
+  for(const r of renders)assert.match(r.prompt,/无人出镜/);
+  w=await act('confirm',{looks:w.board.looks});
+  w=await act('render',{allowGeneration:true,shots:w.board.shots});
+  assert.equal(w.stage,'chat');
+  w=await act('compose',{captions:false});
+  assert.deepEqual(cuts[0].shots.map(s=>s.path),[scene.path,main.path,renders.at(-1).output]);
+  assert.equal(cuts[0].shots[1].offset,1.25);
+  assert.equal(cuts[0].captions,false);
+  hooks.edit=({shots})=>({shots:shots.map((s,i)=>i===1?{...s,seconds:2}:s),summary:'缩短第二镜'});
+  w=await act('edit',{request:'缩短第二镜'});
+  assert.deepEqual(w.proposal.changed,[]);
+  w=await act('compose',{captions:false});
+  assert.equal(w.versions.at(-1).seconds,10);
+  assert.equal(renders.length,2);
+});
+
+test('short video: pending receipt resumes the same render without repeating completed work',async t=>{
+  const {board,act,renders,hooks,body,call,wait,restart,state}=await fixture(t);
+  const w=await board();
+  const remote={id:'private-receipt',phase:'running'};
+  hooks.generate=async input=>{
+    if(renders.length===2){
+      input.onReceipt(remote);
+      throw Error('short_video_media_pending');
+    }
+  };
+  const cmd=body('looks',{shots:w.board.shots,allowGeneration:true});
+  await call('short-video-action',cmd);
+  const p=await wait('paused');
+  assert.equal(p.job.position,1);assert.equal(p.job.total,3);
+  assert.equal(p.job.hasReceipt,true);assert.equal(p.job.phase,remote.phase);
+  assert.ok(!JSON.stringify(p).includes(remote.id));
+  assert.ok(!JSON.stringify(p).includes(renders[0].output));
+  await call('short-video-action',cmd);
+  await assert.rejects(call('short-video-action',{...cmd,allowGeneration:false}),/short_video_changed/);
+  await assert.rejects(call('short-video-action',{...cmd,actionId:randomUUID()}),/short_video_changed/);
+  assert.equal(renders.length,2);
+  await restart();
+  assert.equal(state().status,'paused');
+  await assert.rejects(act('resume'),/short_video_confirmation/);
+  const resumed=await act('resume',{allowGeneration:true});
+  assert.equal(renders.length,4);
+  assert.equal(renders[1].requestId,renders[2].requestId);
+  assert.equal(renders[1].output,renders[2].output);
+  assert.deepEqual(renders[2].receipt,remote);
+  assert.deepEqual(p.board.looks.role0,resumed.board.looks.role0);
+  assert.equal(Object.keys(resumed.assets).length,3);
+});
+
+for(const saved of [true,false])test(`short video: interrupted in flight ${saved?'with':'before'} receipt`,async t=>{
+  const {board,act,renders,hooks,body,call,restart,state}=await fixture(t);
+  const w=await board();
+  const started=Promise.withResolvers();
+  hooks.generate=async input=>{
+    if(saved)input.onReceipt({id:'remote',phase:'pending'});
+    started.resolve();
+    await new Promise((_,reject)=>input.signal.addEventListener('abort',()=>reject(input.signal.reason),{once:true}));
+  };
+  await call('short-video-action',body('looks',{shots:w.board.shots,allowGeneration:true}));
+  await started.promise;
+  assert.equal(state().status,'running');
+  await restart();
+  hooks.generate=null;
+  assert.equal(renders.length,1);
+  assert.equal(state().status,saved?'paused':'unconfirmed');
+  if(saved){
+    await act('resume',{allowGeneration:true});
+    assert.equal(renders[1].requestId,renders[0].requestId);
+    assert.equal(renders[1].receipt.id,'remote');
+    assert.equal(renders.length,4);
+  }else{
+    await assert.rejects(act('resume',{allowGeneration:true}),/short_video_media_unconfirmed/);
+    await assert.rejects(act('dismiss'),/short_video_invalid/);
+    assert.equal(renders.length,1);
+  }
+});
+
+test('short video: only authorized social projects and registered local assets can participate',async t=>{
+  const {projects,projectId,create,act,body,call,upload,media,state,plans}=await fixture(t);
+  for(const name of ['short-video-state','short-video-action','short-video-media','project-asset-upload'])
+    await assert.rejects(call(name,{projectId,slot:'short-video'},false),/short_video_unavailable/);
+  await assert.rejects(upload('文件.gif',Buffer.from('GIF87a')),/unsupported_project_asset_type/);
+  await assert.rejects(upload('文件.png',clip),/invalid_project_asset_content/);
+  await assert.rejects(upload('空白.txt',Buffer.alloc(0)),/invalid_project_asset_content/);
+  for(const [extension,contents] of [['doc',Buffer.from('d0cf11e0a1b11ae1','hex')],['docx',Buffer.from('504b0304','hex')],
+    ['pdf',Buffer.from('%PDF-1.4')],['txt',Buffer.from('正文')],['markdown',Buffer.from('# 标题')]]){
+    const file=await upload(`文档.${extension}`,contents);
+    assert.deepEqual(readFileSync(file.path),contents);
+    await assert.rejects(act('research',{brief:{...brief,refs:[{id:file.reference.id,number:1}]}}),/short_video_invalid/);
+  }
+  const key=randomUUID(),image=await upload('参考图.png',picture,key);
+  const {id}=image.reference;
+  assert.equal((await upload('参考图.png',picture,key)).reference.id,id);
+  await assert.rejects(upload('参考图.png',Buffer.concat([picture,Buffer.of(1)]),key),/project_action_conflict/);
+  await assert.rejects(act('research',{brief:{...brief,refs:[{id,number:1},{id,number:1}]}}),/short_video_invalid/);
+  await assert.rejects(act('research',{brief:{...brief,main:image.path}}),/short_video_invalid/);
+  await assert.rejects(act('research',{brief:{...brief,seconds:301}}),/short_video_invalid/);
+  assert.equal(state(),null);
+  const input={...brief,refs:[{id,number:1}]};
+  const original=await act('research',{brief:input});
+  assert.deepEqual((await media(id)).path,image.path);
+  await assert.rejects(media(image.path),/short_video_invalid/);
+  const stale=body('directions',{summary:'不应执行',selected:[1],seconds:12});
+  const other=await create();
+  assert.equal(projects.state().projectId,other);
+  await assert.rejects(call('short-video-action',stale),/project_state_changed/);
+  await assert.rejects(call('short-video-action',body('research',{brief:input,revision:0})),/project_asset_changed/);
+  assert.equal((await call('short-video-state',{projectId:other})).workflow,null);
+  assert.deepEqual(state(),original);
+  const film=await create('film');
+  await assert.rejects(upload('图.png',picture,randomUUID(),film),/invalid_project_scene/);
+  await assert.rejects(call('short-video-state',{projectId:film}),/invalid_project_scene/);
+  await assert.rejects(call('short-video-action',body('research',{brief,revision:0})),/invalid_project_scene/);
+  writeFileSync(image.path,'changed');
+  await assert.rejects(media(id),/project_asset_changed/);
+  assert.equal(plans.length,1);
+});
+
+test('short video: pausing finishes the current shot and returning to a direction retains completed media',async t=>{
+  const {board,act,renders,hooks,body,call,wait,state,plans}=await fixture(t);
+  let w=await board();
+  const started=Promise.withResolvers(),release=Promise.withResolvers();
+  hooks.generate=async()=>{started.resolve();await release.promise;};
+  await call('short-video-action',body('looks',{shots:w.board.shots,allowGeneration:true}));
+  await started.promise;
+  try{
+    await call('short-video-action',body('pause'));
+    assert.equal(state().job.stop,true);
+  }finally{release.resolve();}
+  const paused=await wait('paused');
+  assert.equal(paused.job.position,1);
+  assert.equal(renders.length,1);
+  w=await act('resume',{allowGeneration:true});
+  assert.equal(renders.length,3);
+  assert.deepEqual(paused.board.looks.role0,w.board.looks.role0);
+  const first=w.board,group=w.groups[0];
+  w=await act('storyboard',{group:0,choice:0,option:group.options[0]});
+  assert.equal(w.choice,0);assert.equal(w.board.looks.role0.image,undefined);
+  w=await act('storyboard',{group:0,choice:1,option:group.options[1]});
+  assert.equal(w.choice,1);
+  assert.deepEqual(w.board,first);
+  assert.equal(plans.filter(p=>p.stage==='storyboard').length,2);
+  await act('looks',{shots:w.board.shots});
+  assert.equal(renders.length,3);
+});
+
+test('short video: reuse a paused soundtrack receipt on restart and retry local export without new generation',async t=>{
+  const {board,act,renders,hooks,scores,tracks,scoreFile,cuts,restart,projectId}=await fixture(t);
+  let w=await board();
+  w=await act('looks',{shots:w.board.shots,allowGeneration:true});
+  w=await act('confirm',{looks:w.board.looks});
+  w=await act('render',{shots:w.board.shots,allowGeneration:true});
+  await assert.rejects(act('compose',{music:true}),/short_video_confirmation/);
+  hooks.music='paused';
+  w=await act('compose',{music:true,allowGeneration:true},'paused');
+  assert.equal(w.error,'short_video_music_paused');
+  assert.equal(scores[0].expectedProject.projectId,projectId);
+  assert.equal(scores[0].seconds,12);
+  assert.equal(scores[0].lyrics,'[Instrumental]');
+  assert.equal(cuts.length,0);
+  await restart();
+  tracks[0].status='succeeded';
+  hooks.cutError='short_video_cut_encode';
+  w=await act('resume',{allowGeneration:true},'failed');
+  assert.equal(w.error,hooks.cutError);
+  assert.equal(w.versions.length,0);
+  hooks.cutError=null;
+  w=await act('resume',{allowGeneration:true});
+  assert.equal(w.versions.length,1);
+  w=await act('compose',{captions:true,music:true,allowGeneration:true});
+  assert.equal(w.versions.length,2);
+  assert.equal(renders.length,6);
+  assert.equal(scores.length,1);
+  assert.deepEqual(cuts.map(c=>c.musicPath),[scoreFile,scoreFile,scoreFile]);
+  assert.equal(new Set(cuts.map(c=>c.output)).size,3);
+});
+
+test('short video: resume paused music from the review without a second generation',async t=>{
+  const {board,act,hooks,scores,tracks}=await fixture(t);
+  let w=await board();
+  w=await act('looks',{shots:w.board.shots,allowGeneration:true});
+  w=await act('confirm',{looks:w.board.looks});
+  await act('render',{shots:w.board.shots,allowGeneration:true});
+  hooks.music='paused';
+  w=await act('compose',{music:true,allowGeneration:true},'paused');
+  assert.equal(w.job.canDismiss,false);
+  w=await act('resume',{allowGeneration:true});
+  assert.deepEqual(scores.map(s=>s.action),['generate','resume']);
+  assert.equal(scores[1].id,tracks[0].id);
+  assert.equal(tracks.length,1);
+  assert.equal(w.versions.length,1);
+});
+
+test('short video: an invalid receipt cannot restart generation or discard the existing reservation',async t=>{
+  const {board,act,hooks,renders}=await fixture(t);
+  let w=await board();
+  hooks.generate=async input=>{
+    if(!input.receipt)input.onReceipt({id:'pending',phase:'submitted'});
+    throw Error('short_video_media_invalid');
+  };
+  w=await act('looks',{shots:w.board.shots,allowGeneration:true},'unconfirmed');
+  assert.equal(w.job.hasReceipt,true);
+  await assert.rejects(act('dismiss'),/short_video_invalid/);
+  hooks.generate=null;
+  await act('resume',{allowGeneration:true});
+  assert.equal(renders[0].requestId,renders[1].requestId);
+  assert.equal(renders[1].receipt.id,'pending');
+});
+
+test('short video: user replacement survives a revised keyframe prompt',async t=>{
+  const {board,act,upload}=await fixture(t,{plain:true});
+  let w=await board();
+  w=await act('looks',{shots:w.board.shots,allowGeneration:true});
+  const replacement=await upload('主景.png',picture);
+  w=await act('replace',{key:'frame0',asset:replacement.reference.id});
+  const shots=w.board.shots;
+  shots[0].prompt='调整运镜，缓慢推进';
+  w=await act('saveBoard',{shots});
+  assert.equal(w.board.looks.frame0.image,replacement.reference.id);
+});
+
+
+test('short video: new model choices survive reopening and require separate cloud approvals on generation and retakes',async t=>{
+  const arkCredential=()=> 'test-only-ark-key';
+  const {board,act,restart,state,renders,cuts,hooks}=await fixture(t,{arkCredential});
+  const list=(await board({...brief,ratio:'16:9',quality:1080})).board.shots;
+  assert.deepEqual(list.map(s=>s.method),['h3','h3','h3']);
+  Object.assign(list[0],{method:'seedance',seconds:2,cast:[1],lines:[{speaker:'小蓝',text:list[0].dialogue}]});
+  list[1].method='happywan';
+  await act('saveBoard',{shots:list});
+  await restart();
+  assert.deepEqual(state().board.shots.map(s=>s.method),['seedance','happywan','h3']);
+  await act('looks',{shots:state().board.shots,allowGeneration:true});
+  const {shots}=(await act('confirm')).board;
+  await assert.rejects(act('render',{shots,allowGeneration:true,allowSeedance:true}),/short_video_cloud_confirmation/);
+  await assert.rejects(act('render',{shots,allowGeneration:true,allowCloud:true}),/short_video_seedance_confirmation/);
+  assert.equal(renders.length,3);
+  let w=await act('render',{shots,allowGeneration:true,allowSeedance:true,allowCloud:true});
+  const [a,b,scene,seed,wan,h3]=renders;
+  assert.deepEqual([seed.method,wan.method,h3.method],['seedance','happywan','h3']);
+  assert.deepEqual([seed.seconds,seed.quality,seed.ratio],[4,1080,'16:9']);
+  assert.deepEqual(seed.references,[b.output,scene.output]);
+  assert.match(seed.prompt,/小蓝：“对白 1”/);assert.doesNotMatch(seed.prompt,/<d>/);
+  assert.equal(seed.arkCredential,arkCredential);
+  for(const r of [a,b,scene,wan,h3])assert.equal(r.arkCredential,undefined);
+  assert.equal(w.board.shots[0].seconds,2);
+  const rest=w.board.shots.slice(1).map(s=>s.media);
+  await assert.rejects(act('redo',{index:0,request:'',allowGeneration:true,allowCloud:true}),/short_video_seedance_confirmation/);
+  await act('redo',{index:0,request:'拉近',allowGeneration:true,allowSeedance:true});
+  hooks.edit=({shots})=>({shots:shots.map((s,i)=>i===0?{...s,prompt:'新的画面'}:s),summary:'重做首镜'});
+  w=await act('edit',{request:'重做首镜'});
+  assert.deepEqual(w.proposal.changed,[0]);
+  assert.equal(w.proposal.shots[0].method,'seedance');
+  await assert.rejects(act('compose',{allowGeneration:true,allowCloud:true}),/short_video_seedance_confirmation/);
+  w=await act('compose',{allowGeneration:true,allowSeedance:true});
+  assert.deepEqual(renders.slice(6).map(r=>r.method),['seedance','seedance']);
+  assert.deepEqual(w.board.shots.slice(1).map(s=>s.media),rest);
+  assert.equal(cuts[0].shots[0].seconds,2);
+  assert.equal(cuts[0].shots[0].path,renders.at(-1).output);
+  assert.doesNotMatch(JSON.stringify(w),/test-only-ark-key/);
+});
+
+test('short video: an uploaded Seedance first frame and its private receipt survive restart without a second submit',async t=>{
+  const {board,act,upload,restart,state,renders,hooks}=await fixture(t,{plain:true});
+  const list=(await board()).board.shots;
+  assert.ok(list.every(s=>s.method==='h3'));
+  Object.assign(list[1],{method:'seedance',generationSeconds:15});
+  await act('looks',{shots:list,allowGeneration:true});
+  await act('confirm');
+  await act('frames',{indices:[1],allowGeneration:true});
+  const file=await upload('首帧.png',picture);
+  const w=await act('frameUpload',{index:1,asset:file.reference.id});
+  const ticket={phase:'video',video:{taskId:'private-cgt-id'}};
+  hooks.generate=input=>{
+    if(input.method==='seedance'&&!input.receipt){
+      input.onReceipt(ticket);throw Error('short_video_media_pending');
+    }
+  };
+  await act('render',{shots:w.board.shots,allowGeneration:true,allowSeedance:true},'paused');
+  await restart();
+  const paused=state();
+  assert.equal(paused.job.seedance,true);assert.equal(paused.job.cloud,false);
+  assert.equal(paused.job.hasReceipt,true);assert.doesNotMatch(JSON.stringify(paused),/private-cgt-id/);
+  await assert.rejects(act('resume',{allowGeneration:true,allowCloud:true}),/short_video_seedance_confirmation/);
+  const done=await act('resume',{allowGeneration:true,allowSeedance:true});
+  assert.equal(done.stage,'chat');
+  const videos=renders.filter(v=>v.kind==='video');
+  assert.deepEqual(videos.map(v=>v.method),['h3','seedance','seedance','h3']);
+  const [,submitted,recovered]=videos;
+  assert.deepEqual(submitted.references,[file.path]);assert.equal(submitted.firstFrame,true);
+  assert.deepEqual([submitted.seconds,submitted.quality,submitted.ratio],[15,720,'9:16']);
+  assert.deepEqual(recovered.receipt,ticket);assert.equal(recovered.requestId,submitted.requestId);
+  assert.equal(done.board.shots[1].keyframe.image,file.reference.id);
+  assert.equal(done.timings.filter(r=>r.method==='seedance').length,1);
+});
+
+test('short video: mixed recovery checks only the providers with unfinished shots',async t=>{
+  const {board,act,hooks,renders}=await fixture(t);
+  const list=(await board()).board.shots;
+  list[0].method='seedance';list[1].method='happywan';
+  await act('looks',{shots:list,allowGeneration:true});
+  const {shots}=(await act('confirm')).board;
+  hooks.generate=input=>{
+    if(input.method==='h3'||input.receipt)return;
+    input.onReceipt({phase:'video',video:{taskId:'private-'+input.method}});
+    throw Error('short_video_media_pending');
+  };
+  const approved={allowGeneration:true,allowSeedance:true,allowCloud:true};
+  const first=await act('render',{shots,...approved},'paused');
+  assert.equal(first.job.seedance,true);assert.equal(first.job.cloud,true);
+  await assert.rejects(act('resume',{...approved,allowSeedance:false}),/short_video_seedance_confirmation/);
+  await assert.rejects(act('resume',{...approved,allowCloud:false}),/short_video_cloud_confirmation/);
+  const second=await act('resume',approved,'paused');
+  assert.equal(second.job.seedance,false);assert.equal(second.job.cloud,true);
+  await assert.rejects(act('resume',{allowGeneration:true,allowSeedance:true}),/short_video_cloud_confirmation/);
+  const done=await act('resume',{allowGeneration:true,allowCloud:true});
+  assert.equal(done.stage,'chat');
+  assert.deepEqual(renders.filter(r=>r.kind==='video'&&!r.receipt).map(r=>r.method),['seedance','happywan','h3']);
+});
+
+test('short video: reopening and saving legacy local shots preserves source offsets and never requests a video model',async t=>{
+  const {board,act,upload,restart,state,renders,cuts}=await fixture(t,{plain:true});
+  const file=await upload('主素材.mov',clip);
+  const list=(await board({...brief,main:file.reference.id})).board.shots;
+  const legacy=['motion','still','source'];
+  list.forEach((s,i)=>{s.method=legacy[i];});list[2].offset=1.25;
+  await act('saveBoard',{shots:list});
+  await restart();
+  let w=await act('saveBoard',{shots:state().board.shots});
+  assert.deepEqual(w.board.shots.map(s=>s.method),legacy);
+  await act('looks',{shots:w.board.shots,allowGeneration:true});
+  w=await act('confirm');
+  await act('render',{shots:w.board.shots,allowGeneration:true});
+  await act('compose',{captions:false});
+  assert.equal(renders.filter(r=>r.kind==='video').length,0);
+  assert.equal(cuts[0].shots[2].path,file.path);assert.equal(cuts[0].shots[2].offset,1.25);
+});
+
+test('short video: HappyWan requires explicit cloud confirmation even when Spark generation is allowed',async t=>{
+  const {board,act,renders}=await fixture(t);
+  let w=await board();
+  w=await act('looks',{shots:w.board.shots,allowGeneration:true});
+  w=await act('confirm',{looks:w.board.looks});
+  const shots=w.board.shots;
+  shots[0].method='happywan';
+  shots[1].method='motion';
+  shots[2].method='still';
+  const count=renders.length;
+  await assert.rejects(act('render',{shots,allowGeneration:true}),/short_video_cloud_confirmation/);
+  assert.equal(renders.length,count);
+  w=await act('render',{shots,allowGeneration:true,allowCloud:true});
+  assert.equal(renders.length,count+1);
+  assert.equal(renders.at(-1).method,'happywan');
+  assert.equal(renders.at(-1).quality,720);
+  assert.equal(w.board.shots[1].media,w.board.looks.scene.image);
+  await assert.rejects(act('redo',{index:0,request:'',allowGeneration:true}),/short_video_cloud_confirmation/);
+  assert.equal(renders.length,count+1);
+});
+
+test('short video: lock other clips, change only subtitle and resolution, and restore the previous cut',async t=>{
+  const {board,act,renders,cuts}=await fixture(t);
+  let w=await board();
+  w=await act('looks',{shots:w.board.shots,allowGeneration:true});
+  w=await act('confirm',{looks:w.board.looks});
+  w=await act('render',{shots:w.board.shots,allowGeneration:true});
+  w=await act('lock',{index:1,others:true});
+  assert.deepEqual(w.board.shots.map(s=>s.locked),[true,false,true]);
+  await assert.rejects(act('redo',{index:0,request:'',allowGeneration:true}),/short_video_invalid/);
+  const count=renders.length;
+  await act('compose',{captions:true});
+  const subtitles=['第一行','修改后的字幕',''];
+  w=await act('compose',{captions:true,quality:1080,subtitles});
+  assert.equal(cuts[1].quality,1080);
+  assert.deepEqual(cuts[1].shots.map(s=>s.subtitle),subtitles);
+  assert.equal(cuts[1].shots[1].dialogue,'对白 2');
+  w=await act('restore',{number:1});
+  assert.equal(w.brief.quality,720);
+  assert.equal(w.board.shots[1].subtitle,undefined);
+  assert.equal(renders.length,count);
+  w=await act('redo',{index:1,request:'只改第二镜',allowGeneration:true});
+  assert.equal(renders.length,count+1);
+  assert.match(renders.at(-1).prompt,/只改第二镜/);
+});
+
+
+test('short video: authenticated HTTP upload, motion edit, real local export and range playback',async t=>{
+  const f=await fixture(t,{realCut:true});
+  const server=createBridge({token:'private-api',web:{assets:f.workspace},handle:(path,body,user)=>f.call(path.slice(1),body,user===true)});
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  t.after(()=>{server.closeAllConnections();server.close();});
+  const origin='http://127.0.0.1:'+server.address().port;
+  const headers={Origin:origin,'Content-Type':'application/json','X-OpenNova-Web':'1'};
+  const post=(name,body)=>fetch(origin+'/web/'+name,{method:'POST',headers,body:JSON.stringify(body)});
+  const session=await post('session',{});
+  headers.Cookie=session.headers.get('set-cookie').split(';')[0];
+  const projectId=f.projectId;
+  assert.equal((await post('api/short-video-state',{projectId})).status,403);
+  headers['X-OpenNova-CSRF']=(await session.json()).csrf;
+  const bin=name=>process.env.OPENNOVA_BIN_DIR?join(process.env.OPENNOVA_BIN_DIR,name):name;
+  const image=execFileSync(bin('ffmpeg'),['-v','error','-f','lavfi','-i','testsrc2=s=360x640','-frames:v','1','-f','image2pipe','-c:v','png','pipe:1']);
+  const imported=await fetch(origin+'/web/upload/project-asset',{method:'POST',headers:{...headers,'Content-Type':'image/png',
+    'X-OpenNova-Project-Id':projectId,'X-OpenNova-Slot':'short-video','X-OpenNova-Filename':'test.png','X-OpenNova-Action-Id':randomUUID()},body:image});
+  assert.equal(imported.status,200);
+  const asset=(await imported.json()).reference.id;
+  let w=await f.board({...brief,refs:[{id:asset,number:3}]});
+  const action=async(name,fields)=>{
+    const response=await post('api/short-video-action',f.body(name,fields));
+    assert.equal(response.status,200,await response.text());
+    return f.wait();
+  };
+  // Supply the remaining references manually so the test cannot call any model.
+  for(const key of ['role0','role1'])w=await action('replace',{key,asset});
+  w=await action('confirm',{looks:w.board.looks});
+  w=await action('render',{shots:w.board.shots.map((s,i)=>({...s,seconds:1,method:i?'still':'motion'})),allowGeneration:true});
+  assert.equal(f.renders.length,0);
+  w=await action('compose',{captions:true,subtitles:['开场','主体','结尾']});
+  w=await action('export',{number:1});
+  const saved=w.versions[0].saved;
+  const read=async(key,range)=>{
+    const {url}=await (await post('api/short-video-media',{id:saved[key],projectId})).json();
+    assert.match(url,/^\/web\/media\/[a-f0-9]{64}$/);
+    assert.equal((await fetch(origin+url)).status,401);
+    return fetch(origin+url,{headers:{Cookie:headers.Cookie,...range?{Range:range}:{}}});
+  };
+  const part=await read('mp4','bytes=4-7');
+  assert.equal(part.status,206);assert.equal(await part.text(),'ftyp');
+  const jpg=await read('cover');
+  assert.equal(jpg.headers.get('content-type'),'image/jpeg');
+  assert.equal(Buffer.from(await jpg.arrayBuffer()).subarray(0,2).toString('hex'),'ffd8');
+  assert.match(await (await read('srt')).text(),/主体/);
+  const plan=await (await read('plan')).json();
+  assert.equal(plan.height,1280);assert.equal(plan.decisions.length,3);
+  const csv=await read('csv');assert.match(csv.headers.get('content-type'),/text\/csv/);
+  assert.match(await csv.text(),/本地合成/);
+  const clean=await read('clean','bytes=4-7');assert.equal(await clean.text(),'ftyp');
+  execFileSync(bin('ffmpeg'),['-nostdin','-v','error','-xerror','-i',join(saved.folder,'成片.mp4'),'-f','null','-']);
+});
+
+
+test('short video: first-frame lock and history, cast isolation, repeat audit and local version edits',async t=>{
+  const audits=[];
+  const audit=async({shot,asr})=>{
+    audits.push([shot.offset,asr]);
+    return {sourceDuration:5,audioStart:.25,audioEnd:4.45,offset:.25,missing:[],warnings:[],cues:[],burnIn:true,
+      audioSource:asr?'asr':'vad',captionCandidates:[{x:.2,y:.76,w:.6,h:.08,start:1,end:2}]};
+  };
+  const {act,board,upload,renders,cuts,restart,state}=await fixture(t,{audit});
+  let w=await board();
+  const list=w.board.shots;
+  Object.assign(list[0],{cast:[1],generationSeconds:6,actions:['举起勺子'],lines:[{speaker:'阿简',offscreen:true,text:list[0].dialogue}]});
+  list[1].cast=[];list[2].cast=[0];
+  w=await act('looks',{shots:list,allowGeneration:true});
+  w=await act('confirm');
+  const [a,b,scene]=renders.map(r=>r.output);
+  await assert.rejects(act('frames',{indices:[0]}),/short_video_confirmation/);
+  w=await act('frames',{indices:[0,1],allowGeneration:true});
+  const first=w.board.shots[0].keyframe.image,food=w.board.shots[1].keyframe.image;
+  assert.deepEqual(renders[3].references,[b,scene]);assert.deepEqual(renders[4].references,[scene]);
+  const uploadId=(await upload('局部修改.png',picture)).reference.id;
+  w=await act('frameUpload',{index:0,asset:uploadId});
+  w=await act('frameRestore',{index:0,item:0});
+  assert.equal(w.board.shots[0].keyframe.image,first);
+  w=await act('frameLock',{index:0});
+  await assert.rejects(act('frameUpload',{index:0,asset:uploadId}),/short_video_invalid/);
+  w=await act('replace',{key:'role1',asset:uploadId});
+  assert.equal(w.board.shots[1].keyframe.image,food);
+  assert.equal(w.board.shots[0].keyframe.image,first);
+  w=await act('confirm');
+  w=await act('render',{shots:w.board.shots,allowGeneration:true});
+  assert.deepEqual(renders[5].references,[renders[3].output]);
+  assert.deepEqual(renders[6].references,[renders[4].output]);
+  assert.deepEqual(renders[7].references,[a,scene]);
+  assert.match(renders[5].prompt,/举起勺子/);assert.match(renders[5].prompt,/阿简（画外音）/);
+  assert.equal(renders[5].seconds,6);
+  w=await act('textMode',{index:0,mode:'repair'});
+  await assert.rejects(act('inspect',{asr:true}),/short_video_invalid/);
+  w=await act('inspect',{asr:true,allowAnalysis:true});
+  assert.ok(w.board.shots[0].fixText);
+  assert.deepEqual(audits,[[0,false],[0,false],[0,false],[0,true],[0,true],[0,true]]);
+  w=await act('compose',{captions:true,fps:24,coverAt:1.5});
+  assert.equal(cuts[0].shots[0].audioEnd,4.45);
+  assert.equal(cuts[0].shots[0].repairs.length,1);
+  await restart();assert.equal(state().board.shots[0].keyframe.image,first);
+  w=await act('voice',{index:0,pitchRatio:.95});assert.ok(w.unsavedCut);
+  w=await act('compose',{fps:30});
+  assert.equal(cuts[1].shots[0].pitchRatio,.95);
+  w=await act('restore',{number:1});
+  assert.equal(w.fps,24);assert.equal(w.coverAt,1.5);assert.ok(!w.unsavedCut);
+  assert.equal(renders.length,8);
+});
+
+test('short video: explicit pickup selection, real previous-frame extraction and reuse with original voice',async t=>{
+  const {act,board,hooks,renders,upload,cuts}=await fixture(t,{realCut:false,audit:async()=>({
+    sourceDuration:5,offset:0,cues:[],missing:['下锅'],warnings:[]})});
+  const ffmpeg=process.env.OPENNOVA_BIN_DIR?join(process.env.OPENNOVA_BIN_DIR,'ffmpeg'):'ffmpeg';
+  hooks.clip=execFileSync(ffmpeg,['-v','error','-f','lavfi','-i','color=red:s=160x256:r=24:d=5',
+    '-vf','drawbox=c=blue:t=fill:enable=gte(t\\,4)','-c:v','libx264','-movflags','empty_moov+frag_keyframe','-f','mp4','pipe:1']);
+  let w=await board();
+  w=await act('looks',{shots:w.board.shots,allowGeneration:true});w=await act('confirm');
+  w=await act('render',{shots:w.board.shots,allowGeneration:true});
+  const media=w.board.shots.map(s=>s.media),num=renders.length;
+  hooks.edit=prior=>({summary:'补两段',shots:prior.shots,pickups:[1,2].map(index=>({index,duration:32/24,request:'下锅',previous:true}))});
+  w=await act('edit',{request:'保留声音，只补画面'});
+  await assert.rejects(act('confirmPickups',{indices:[1]}),/short_video_confirmation/);
+  await assert.rejects(act('confirmPickups',{indices:[0],allowGeneration:true}),/short_video_invalid/);
+  w=await act('confirmPickups',{indices:[1],allowGeneration:true});
+  assert.equal(renders.length,num+1);
+  assert.deepEqual(w.board.shots.map(s=>s.media),media);
+  assert.ok(w.board.shots[1].insert);assert.ok(!w.board.shots[2].insert);
+  const rgb=execFileSync(ffmpeg,['-v','error','-i',renders.at(-1).references[0],'-vf','scale=1:1','-pix_fmt','rgb24','-f','rawvideo','pipe:1']);
+  assert.ok(rgb[0]>200&&rgb[2]<30,'use selected red cut, not unused blue tail');
+  const asset=(await upload('已有素材.mp4',hooks.clip)).reference.id;
+  w=await act('insertFile',{index:2,asset,at:0,duration:44/24});
+  w=await act('adjustInsert',{index:2,at:0,duration:44/24,offset:.1,span:3,ambience:true});
+  w=await act('compose',{fps:24,captions:true});
+  const first=cuts[0].shots;
+  assert.deepEqual(first[1].segments.map(s=>s.frames),[32,64]);
+  assert.deepEqual(first[2].segments.map(s=>s.frames),[44,52]);
+  assert.equal(first[2].ambience.length,1);assert.notEqual(first[2].path,first[2].segments[0].path);
+  w=await act('removeInsert',{index:2});
+  w=await act('compose',{fps:30,captions:true});
+  assert.deepEqual(cuts[1].shots[1].segments.map(s=>s.frames),[40,80]);
+  assert.ok(!cuts[1].shots[2].segments);assert.equal(renders.length,num+1);
+  w=await act('restore',{number:1});assert.equal(w.board.shots[2].insert.media,asset);
+});
+
+const linkedBrief={...brief,topic:'',url:'https://www.xiaohongshu.com/explore/1234?xsec_token=private'};
+const captured=()=>({status:'captured',duration:30,count:18,
+  images:[1,2].map(i=>({mime:'image/jpeg',bytes:Buffer.from('ffd8ff0'+i+'ffd9','hex')}))});
+const browserModel=()=>({
+  webConfig:{available:true,httpAvailable:true},
+  fetchPage:async({url})=>({url,statusCode:403,body:{kind:'text',content:'请登录后查看'}}),
+  observeVideo:async()=>captured(),
+  readNative:async()=>({status:'read',content:'F01 开场锅中红油跳动，F18 两人品尝。'}),
+  complete:async()=>JSON.stringify({title:'麻婆豆腐',summary:'开场红油特写',seconds:30,hasCharacters:true}),
+});
+
+test('a link alone survives HTTP 403, yields previewable sheets and carries visual evidence into directions and storyboard',async t=>{
+  const ctx=browserModel(),seen=[],prompts=[],vision=[];
+  ctx.observeVideo=async({url,onProgress})=>{seen.push(url);onProgress('正在取帧');return captured();};
+  ctx.readNative=async args=>{vision.push(args);return {status:'read',content:'F01 红油特写，F18 两人品尝'};};
+  ctx.search=async()=>{throw Error('should not search');};
+  ctx.complete=async({text})=>{
+    prompts.push(JSON.parse(text));
+    return JSON.stringify([
+      {title:'麻婆豆腐',summary:'开场红油特写',seconds:12,hasCharacters:true},
+      {recommended:1,options:[1,2,3].map(i=>({title:'麻婆豆腐 '+i,format:'情景短剧',synopsis:'剧情 '+i,hook:'开场',reason:'推荐'}))},
+      {roles:[{name:'阿简',description:'厨师'}],scene:{description:'厨房'},shots:shots()},
+    ][prompts.length-1]);
+  };
+  const {act,restart,media,renders}=await fixture(t,{modelContext:ctx});
+  const r=(await act('research',{brief:linkedBrief})).research;
+  assert.deepEqual(seen,[linkedBrief.url]);assert.equal(r.observation.status,'observed');assert.equal(r.observation.count,18);
+  assert.equal(vision.length,1);assert.equal(vision[0].requireVision,true);assert.equal(vision[0].referenceImages.length,1);
+  assert.match(vision[0].question,/未分析原声/);
+  assert.deepEqual(prompts[0].referenceNumbers,[]);assert.equal(prompts[0].materials[0].id,'参考观察');
+  assert.equal(r.sources.length,0);assert.doesNotMatch(r.summary,/未使用网络资料/);
+  assert.doesNotMatch(JSON.stringify(r),/未分析参考视频|xsec_token|private|bytes|\.jpg/);
+  await restart();
+  const path=(await media(r.observation.sheets[0])).path;
+  assert.deepEqual(readFileSync(path),captured().images[0].bytes);
+  const d=await act('directions',{summary:r.summary,seconds:12,selected:[]});
+  const board=await act('storyboard',{group:0,choice:d.choice,option:d.groups[0].options[d.choice]});
+  assert.equal(board.stage,'board');
+  for(const prompt of prompts.slice(1))assert.match(prompt.videoNotes[0].text,/F01 红油/);
+  assert.doesNotMatch(JSON.stringify(prompts),/xsec_token|private|bytes|\.jpg/);
+  assert.equal(seen.length,1);assert.equal(renders.length,0);
+});
+
+test('linked two-role brief ignores unrelated AI docs and allows skip plus video-only retry without duplicate calls',async t=>{
+  const ctx=browserModel(),queries=[],vision=[],browser=[],completions=[];
+  ctx.search=async({query})=>{
+    queries.push(query);return {sources:[
+      {url:'https://example.org/docs/models',title:'参考视频生成 - 跳转到主要内容',snippet:'千问AI平台 搜索文档 SDK'},
+      {url:'https://example.org/recipe',title:'食谱',snippet:'麻婆豆腐的做法'},
+      {url:'https://example.org/other',title:'食材',snippet:'麻婆豆腐用料'},
+    ]};
+  };
+  const loading=Promise.withResolvers();
+  ctx.observeVideo=async({signal,onProgress,url})=>{
+    browser.push(url);
+    if(browser.length===1){
+      loading.resolve(onProgress);
+      return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+    }
+    return captured();
+  };
+  ctx.readNative=async({filename})=>{vision.push(filename);return {status:'read',content:filename==='frame.jpg'?'F01 红油特写':'角色图'};};
+  ctx.complete=async({text})=>{completions.push(text);return browserModel().complete();};
+  const {call,act,body,wait,state,upload,renders}=await fixture(t,{modelContext:ctx});
+  const refs=[];
+  for(const number of [1,2])refs.push({number,id:(await upload('角色'+number+'.png',picture)).reference.id});
+  await call('short-video-action',body('research',{brief:{...linkedBrief,refs,topic:'用图1和图2里的两个角色介绍麻婆豆腐，参考网上的烹饪资料。'}}));
+  const update=await loading.promise;
+  assert.ok(state().job.canSkipVideo);
+  const skip=body('skipVideo');
+  update('等待登录');
+  await call('short-video-action',skip);
+  const first=await wait();
+  assert.equal(first.research.observation.status,'skipped');
+  assert.equal(first.research.sources.length,2);assert.deepEqual(queries,['麻婆豆腐']);
+  assert.deepEqual(vision,['角色1.png','角色2.png']);
+  assert.doesNotMatch(completions[0],/千问|xsec_token|private/);
+  const result=await act('retryVideo',{selected:[1],summary:'只参考镜头节奏',seconds:24});
+  assert.equal(result.research.summary,'只参考镜头节奏');assert.equal(result.research.seconds,24);
+  assert.equal(result.research.observation.status,'observed');assert.equal(result.research.sources.length,1);
+  assert.equal(result.research.sources[0].title,'食材');assert.equal(result.originalResearch.sources.length,2);
+  assert.equal(result.brief.files.length,2);assert.match(result.research.videoNotes[0].text,/红油/);
+  assert.equal(completions.length,1);assert.equal(queries.length,1);
+  assert.deepEqual(vision,['角色1.png','角色2.png','frame.jpg']);assert.equal(renders.length,0);
+});
+
+test('a plate of thumbnails without a successful vision response is never labelled observed or sent to a text planner',async t=>{
+  const ctx=browserModel();let launches=0,calls=0,plans=0;
+  ctx.observeVideo=async()=>{launches++;return captured();};
+  ctx.readNative=async()=>++calls===1?{status:'error'}:{status:'read',content:'F01 在灶台旁'};
+  ctx.complete=async()=>{plans++;return browserModel().complete();};
+  const {act,restart,call,body}=await fixture(t,{modelContext:ctx});
+  const first=await act('research',{brief:linkedBrief});
+  assert.equal(first.research.observation.status,'failed');assert.ok(first.research.needsVideo);assert.equal(plans,0);
+  assert.equal(first.research.videoNotes,undefined);assert.equal(first.research.observation.sheets.length,2);
+  await assert.rejects(call('short-video-action',body('directions',{summary:'xxx',seconds:12,selected:[]})),/short_video_invalid/);
+  await restart();
+  const second=await act('retryVideo',{summary:'',seconds:23,selected:[]});
+  assert.equal(second.research.observation.status,'observed');assert.equal(second.research.seconds,23);
+  assert.equal(launches,1);assert.equal(calls,2);assert.equal(plans,1);
+});
+
+test('browser evidence survives a downstream planning failure, no second upload or browser on resume',async t=>{
+  const ctx=browserModel();let launches=0,calls=0,plans=0;
+  ctx.observeVideo=async()=>{launches++;return captured();};
+  ctx.readNative=async()=>{calls++;return {status:'read',content:'F02 切豆腐'};};
+  ctx.complete=async()=>++plans===1?'{}':browserModel().complete();
+  const {act,restart}=await fixture(t,{modelContext:ctx});
+  await act('research',{brief:linkedBrief},'failed');
+  await restart();
+  const second=await act('resume',{});
+  assert.equal(second.research.observation.status,'observed');assert.match(second.research.videoNotes[0].text,/F02/);
+  assert.equal(launches,1);assert.equal(calls,1);assert.equal(plans,2);
+});
+
+test('HTTP 200 login shell is not creative evidence, real visible frames still get analysed when available',async t=>{
+  const ctx=browserModel();let opened=0,analysed=0,search=0;
+  ctx.fetchPage=async({url})=>({url,statusCode:200,body:{kind:'text',content:'小红书 - 你的生活兴趣社区\n扫码登录后查看'}});
+  ctx.observeVideo=async()=>++opened===1?{status:'blocked',message:'请先登录。'}:captured();
+  ctx.search=async()=>{search++;return {sources:[]};};
+  ctx.readNative=async()=>{analysed++;return {status:'read',content:'F03 原料特写'};};
+  const {act}=await fixture(t,{modelContext:ctx});
+  const {research:first}=await act('research',{brief:linkedBrief});
+  assert.equal(first.observation.status,'blocked');assert.ok(first.needsVideo);
+  assert.deepEqual(first.sources,[]);assert.equal(analysed,0);
+  const {research:second}=await act('retryVideo',{summary:'',seconds:30,selected:[]});
+  assert.equal(second.observation.status,'observed');assert.equal(second.needsVideo,undefined);
+  assert.equal(opened,2);assert.equal(analysed,1);assert.equal(search,0);
+});
+
+test('disabled network, an ordinary article and a reader profile cannot launch the video browser',async t=>{
+  const ctx=browserModel();let opened=0,read=0;
+  ctx.observeVideo=async()=>{opened++;return captured();};
+  ctx.fetchPage=async({url})=>{read++;return {url,statusCode:200,body:{kind:'text',content:'麻婆豆腐的做法'}};};
+  ctx.webConfig={enabled:false,available:true,httpAvailable:true};
+  const {act}=await fixture(t,{modelContext:ctx});
+  assert.equal((await act('research',{brief:linkedBrief},'failed')).error,'short_video_plan_web_disabled');
+  assert.equal(opened+read,0);
+  await act('dismiss',{});
+  ctx.webConfig={enabled:true,httpAvailable:true};
+  for(const url of ['https://www.zhihu.com/question/123','https://www.xiaohongshu.com/user/profile/1234']){
+    const result=await act('research',{brief:{...linkedBrief,url}});
+    assert.equal(result.canObserveVideo,false);assert.equal(result.research.observation,undefined);
+  }
+  assert.equal(opened,0);assert.equal(read,2);
+});
+
+test('only the interactive owner may request a pairing code and connection refresh only returns capability flags',async t=>{
+  const ctx=browserModel();
+  let connected=false,issued=0;
+  ctx.videoBridge=()=>({
+    status:()=>({paired:true,connected,videoObserve:connected?1:0,extensionOrigin:'private-origin',pending:3}),
+    pairing:()=>{issued++;return {code:'fixture-code',expiresAt:Date.now()+60000};},
+  });
+  const {call,state}=await fixture(t,{modelContext:ctx});
+  await assert.rejects(async()=>call('short-video-state',{pairVideo:true},false),/short_video_unavailable/);
+  const access=async()=>(await call('short-video-state',{researchOnly:true})).webAccess.browser;
+  assert.deepEqual(await access(),{paired:true,connected:false,videoObserve:0});
+  assert.equal(issued,0);
+  const pair=await call('short-video-state',{pairVideo:true});
+  assert.equal(pair.code,'fixture-code');
+  connected=true;
+  assert.deepEqual(await access(),{paired:true,connected:true,videoObserve:1});
+  assert.equal(issued,1);
+  assert.ok(!state());
+});
+
+const oldResearch=()=>({
+  title:'麻婆豆腐',seconds:30,hasCharacters:true,summary:'旧的调研摘要',
+  sources:[{url:'https://example.org/old',title:'过期资料',excerpt:'旧资料'}],
+  observation:{status:'observed',pages:2,duration:30,count:18,sheets:['sheet-1','sheet-2']},
+  videoNotes:[{id:'参考观察',text:'F01 红油特写，F18 两人品尝'}],
+});
+const freshResearch=seconds=>({...oldResearch(),seconds,summary:'重新调研的结果',
+  sources:[{url:'https://example.org/new',title:'新资料',excerpt:'新依据'}]});
+
+test('refreshResearch uses only retained evidence and numbered metadata, and never starts a second worker',async t=>{
+  const pending=Promise.withResolvers(),started=Promise.withResolvers(),calls=[];
+  const planner=async input=>{
+    calls.push(input);
+    if(!input.refreshResearch)return oldResearch();
+    input.onResearchProgress('检索新资料');
+    input.saveResearchCheckpoint({proof:'internal-article-checkpoint'});
+    started.resolve();
+    await pending.promise;
+    return freshResearch(input.brief.seconds);
+  };
+  const {call,act,upload,body,state,wait,renders}=await fixture(t,{modelContext:browserModel(),planner});
+  const reference=await upload('角色.png',picture);
+  const prior=await act('research',{brief:{...linkedBrief,refs:[{id:reference.reference.id,number:3}]}});
+  rmSync(reference.path);
+  const request=body('refreshResearch',{summary:'  '+prior.research.summary+' ',seconds:42});
+  await call('short-video-action',request);
+  await started.promise;
+  const now=state();
+  assert.equal(now.status,'running');assert.equal(now.job.kind,'research');assert.equal(now.job.refreshResearch,true);
+  assert.equal(now.job.label,'检索新资料');assert.equal(now.job.canSkipVideo,false);
+  assert.deepEqual(now.research,prior.research);assert.deepEqual(now.originalResearch,prior.originalResearch);
+  assert.doesNotMatch(JSON.stringify(now),/internal-article-checkpoint|researchCheckpoint/);
+  const input=calls[1];
+  assert.deepEqual(input.refreshResearch,{...prior.research,seconds:42});
+  assert.equal(Object.hasOwn(input.refreshResearch,'userRequirement'),false);
+  assert.equal(input.brief.seconds,42);assert.deepEqual(input.files,prior.brief.files);assert.equal(input.files[0].number,3);
+  for(const key of ['observeVideo','readNative','videoBridge'])assert.equal(Object.hasOwn(input,key),false);
+  input.onResearchProgress('检索新资料');assert.equal(state().revision,now.revision);
+  await call('short-video-action',request);assert.equal(calls.length,2);
+  await assert.rejects(call('short-video-action',{...request,actionId:randomUUID()}),/short_video_changed/);
+  await assert.rejects(call('short-video-action',body('refreshResearch',{summary:'重试',seconds:22})),/short_video_busy/);
+  await assert.rejects(call('short-video-action',body('skipVideo')),/short_video_invalid/);
+  pending.resolve();
+  const result=await wait();
+  assert.deepEqual(result.research,freshResearch(42));assert.deepEqual(result.originalResearch,result.research);
+  assert.equal(result.job,undefined);assert.deepEqual(result.assets,prior.assets);
+  await call('short-video-action',request);
+  input.onResearchProgress('已过期的进度');input.saveResearchCheckpoint({proof:'late'});
+  assert.equal(state().revision,result.revision);assert.equal(calls.length,2);assert.equal(renders.length,0);
+});
+
+test('refreshResearch preserves an edited summary across video retry and resumes only its own saved checkpoint',async t=>{
+  let attempts=0;const received=[];
+  const planner=async input=>{
+    if(input.retryResearch)return {...oldResearch(),summary:input.retryResearch.summary};
+    if(!input.refreshResearch){
+      input.onResearchProgress('初次查询');
+      input.saveResearchCheckpoint({query:'first-checkpoint'});
+      return {...oldResearch(),observation:{status:'blocked'},videoNotes:[]};
+    }
+    received.push(input);
+    if(++attempts===1){
+      input.saveResearchCheckpoint({query:'private-checkpoint'});
+      throw Error('short_video_plan_web_search');
+    }
+    return freshResearch(input.brief.seconds);
+  };
+  const {act,restart,renders}=await fixture(t,{modelContext:browserModel(),planner});
+  await act('research',{brief:linkedBrief});
+  const summary='开场保留小蓝尝辣的反应';
+  const prior=await act('retryVideo',{summary,selected:[0],seconds:30});
+  assert.equal(prior.originalResearch.summary,oldResearch().summary);
+  assert.equal(prior.research.summary,summary);
+  const failed=await act('refreshResearch',{summary,seconds:41},'failed');
+  assert.equal(failed.error,'short_video_plan_web_search');
+  assert.deepEqual(failed.research,prior.research);assert.deepEqual(failed.originalResearch,prior.originalResearch);
+  assert.doesNotMatch(JSON.stringify(failed),/private-checkpoint/);
+  await restart();
+  const resumed=await act('resume');
+  assert.equal(received.length,2);
+  assert.equal(received[0].researchCheckpoint,undefined);
+  assert.deepEqual(received[1].researchCheckpoint,{query:'private-checkpoint'});
+  for(const input of received){
+    assert.equal(input.refreshResearch.userRequirement,summary);assert.equal(input.brief.seconds,41);
+    assert.equal(input.observeVideo,undefined);
+  }
+  assert.equal(renders.length,0);assert.deepEqual(resumed.research,freshResearch(41));
+});
+
+test('failed refreshResearch can be dismissed without changing the old result; a new brief detaches old evidence',async t=>{
+  const planner=async input=>{
+    if(input.refreshResearch||input.brief.topic==='新选题')throw Error('short_video_plan_web_empty');
+    return oldResearch();
+  };
+  const {act}=await fixture(t,{planner});
+  const prior=await act('research',{brief:linkedBrief});
+  const failed=await act('refreshResearch',{summary:'新要求',seconds:17},'failed');
+  assert.equal(failed.error,'short_video_plan_web_empty');
+  const dismissed=await act('dismiss');
+  assert.equal(dismissed.stage,'research');assert.deepEqual(dismissed.research,prior.research);
+  assert.deepEqual(dismissed.originalResearch,prior.originalResearch);assert.deepEqual(dismissed.brief,prior.brief);
+  await act('research',{brief:{...brief,topic:'新选题'}},'failed');
+  const newBrief=await act('dismiss');
+  assert.equal(newBrief.stage,'brief');assert.equal(newBrief.brief.topic,'新选题');
+  assert.equal(newBrief.research,undefined);assert.equal(newBrief.originalResearch,undefined);
+  await assert.rejects(act('refreshResearch',{summary:'新要求',seconds:17}),/short_video_invalid/);
+});
+
+test('refreshResearch rejects missing or invalid inputs and cannot supersede existing directions or a board',async t=>{
+  const {act,plans,directions}=await fixture(t);
+  const fields={summary:'新要求',seconds:21};
+  await assert.rejects(act('refreshResearch',fields),/short_video_invalid/);
+  await act('research',{brief});
+  for(const bad of [{seconds:0},{seconds:301},{seconds:1.5},{summary:123},{summary:'a'.repeat(2401)}]){
+    await assert.rejects(act('refreshResearch',{...fields,...bad}),/short_video_invalid/);
+  }
+  const group=await directions();
+  await assert.rejects(act('refreshResearch',fields),/short_video_invalid/);
+  await act('storyboard',{group:0,choice:group.choice,option:group.groups[0].options[group.choice]});
+  await assert.rejects(act('refreshResearch',fields),/short_video_invalid/);
+  assert.deepEqual(plans.map(p=>p.stage),['research','directions','storyboard']);
+});
+
+test('research and refreshResearch resume their own checkpoints after an interrupted worker',async t=>{
+  const calls=[];
+  const planner=async input=>{
+    const key=input.refreshResearch?'refresh':'first';
+    calls.push([key,input.researchCheckpoint?.phase]);
+    if(!input.researchCheckpoint){
+      input.onResearchProgress('核对资料');
+      input.saveResearchCheckpoint({phase:key+'-checkpoint'});
+      return new Promise((_,reject)=>input.signal.addEventListener('abort',()=>reject(input.signal.reason),{once:true}));
+    }
+    return input.refreshResearch?freshResearch(input.brief.seconds):oldResearch();
+  };
+  const {call,act,body,restart,state,renders}=await fixture(t,{planner});
+  for(const refreshing of [false,true]){
+    const action=refreshing?'refreshResearch':'research';
+    const fields=refreshing?{summary:oldResearch().summary,seconds:25}:{brief:linkedBrief};
+    await call('short-video-action',body(action,fields));
+    assert.equal(state().job.refreshResearch,refreshing);
+    assert.equal(state().job.label,'核对资料');
+    assert.doesNotMatch(JSON.stringify(state()),/-checkpoint/);
+    await restart();
+    assert.equal(state().status,'paused');assert.equal(state().job.refreshResearch,refreshing);
+    if(refreshing)assert.deepEqual(state().research,oldResearch());
+    const resumed=await act('resume');
+    assert.deepEqual(resumed.research,refreshing?freshResearch(25):oldResearch());
+  }
+  assert.deepEqual(calls,[['first',undefined],['first','first-checkpoint'],['refresh',undefined],['refresh','refresh-checkpoint']]);
+  assert.equal(renders.length,0);
+});
+
+const researchRow=(changes={})=>({id:'search-1',kind:'search',title:'核对麻婆豆腐的做法',status:'running',...changes});
+
+test('research plan publishes only bounded display fields without replacing the current activity',async t=>{
+  const pending=Promise.withResolvers();
+  let current;
+  const planner=async input=>{
+    current=input;
+    input.onResearchProgress('查看食材资料');
+    input.saveResearchCheckpoint({secret:'internal-checkpoint'});
+    await pending.promise;
+    return {...oldResearch(),researchPlan:{tasks:[researchRow({status:'done'})]}};
+  };
+  const {call,body,state,wait}=await fixture(t,{planner});
+  await call('short-video-action',body('research',{brief}));
+  const before=state();assert.equal(before.job.researchPlan,undefined);
+  const row=researchRow({detail:' 查阅 https://private.invalid/a?token=private 和材料 ',query:'private-query',
+    providerRef:'private-provider',url:'https://private.invalid',checkpoint:{secret:'private'}});
+  const raw={tasks:[row,{...row,title:'重复'},researchRow({id:1}),researchRow({id:'bad-1',kind:'browser'}),
+    researchRow({id:'bad-2',status:'unknown'}),researchRow({id:'https://private.invalid'}),null,
+    researchRow({id:'t2',kind:'video',status:'reused',detail:{raw:'private'}})],
+    conclusion:'已有证据 www.private.invalid/a',gaps:['尚未核对',null,{token:'private'},'xsec_token=private'],
+    checkpoint:'private',model:'private'};
+  current.onResearchPlan(raw);
+  const first=state();
+  assert.equal(first.revision,before.revision+1);
+  assert.equal(first.job.label,'查看食材资料');
+  assert.deepEqual(first.job.researchPlan,{tasks:[researchRow({detail:'查阅 和材料'}),
+    researchRow({id:'t2',kind:'video',status:'reused'})],conclusion:'已有证据',gaps:['尚未核对']});
+  assert.doesNotMatch(JSON.stringify(first.job),/private|https?:|www\.|checkpoint|token/i);
+  row.title='意外修改';raw.gaps.push('新字段');
+  current.onResearchPlan(null);current.onResearchPlan({tasks:[null]});current.onResearchPlan(first.job.researchPlan);
+  current.onResearchProgress('查看食材资料');
+  assert.equal(state().revision,first.revision);
+  const kinds=['search','article','video','material','synthesis'],statuses=['pending','running','done','reused','skipped','failed'];
+  current.onResearchPlan({tasks:Array.from({length:24},(_,i)=>researchRow({id:'任务-'+i,kind:kinds[i%5],
+    status:statuses[i%6],title:'题'.repeat(500),detail:'文'.repeat(600)}))});
+  current.onResearchProgress('整理最新资料');
+  const bounded=state().job.researchPlan;
+  assert.equal(bounded.tasks.length,20);assert.equal(bounded.tasks.at(-1).id,'任务-19');
+  assert.equal(bounded.tasks[0].title.length,160);assert.equal(bounded.tasks[0].detail.length,360);
+  assert.deepEqual([...new Set(bounded.tasks.map(v=>v.kind))],kinds);
+  assert.deepEqual([...new Set(bounded.tasks.map(v=>v.status))],statuses);
+  pending.resolve();
+  const completed=await wait();
+  assert.equal(completed.job,undefined);assert.equal(completed.research.researchPlan.tasks[0].status,'done');
+  current.onResearchPlan(raw);assert.equal(state().revision,completed.revision);
+});
+
+test('refresh plan and checkpoint survive restart independently, with stale callbacks ignored',async t=>{
+  const calls=[];
+  const planner=async input=>{
+    if(!input.refreshResearch)return oldResearch();
+    calls.push(input);
+    if(input.researchCheckpoint)return freshResearch(input.brief.seconds);
+    input.onResearchPlan({tasks:[researchRow({status:'failed',detail:'资料暂不可用'})]});
+    input.saveResearchCheckpoint({internal:'private-proof'});
+    return new Promise((_,reject)=>input.signal.addEventListener('abort',()=>reject(input.signal.reason),{once:true}));
+  };
+  const {call,body,act,restart,state}=await fixture(t,{planner});
+  await act('research',{brief});
+  await call('short-video-action',body('refreshResearch',{summary:oldResearch().summary,seconds:23}));
+  const running=state();
+  assert.equal(running.job.refreshResearch,true);assert.equal(running.job.researchPlan.tasks[0].status,'failed');
+  assert.deepEqual(running.research,oldResearch());
+  await restart();
+  const paused=state();
+  assert.equal(paused.status,'paused');assert.deepEqual(paused.job.researchPlan,running.job.researchPlan);
+  assert.doesNotMatch(JSON.stringify(paused),/private-proof/);
+  calls[0].onResearchPlan({tasks:[researchRow()]});calls[0].onResearchProgress('过期消息');
+  calls[0].saveResearchCheckpoint({internal:'stale'});
+  assert.deepEqual(state(),paused);
+  const resumed=await act('resume');
+  assert.deepEqual(calls[1].researchCheckpoint,{internal:'private-proof'});
+  assert.deepEqual(resumed.research,freshResearch(23));
+});
+
+test('late browser events and image callbacks cannot overwrite a retried research job',async t=>{
+  const oldBrowser=Promise.withResolvers(),retryStarted=Promise.withResolvers();
+  const ctx=browserModel(),attempts=[],observers=[];
+  let pendingCapture;
+  ctx.observeVideo=async input=>{
+    observers.push(input);
+    if(observers.length===1)return oldBrowser.promise;
+    retryStarted.resolve();
+    return new Promise((_,reject)=>input.signal.addEventListener('abort',()=>reject(input.signal.reason),{once:true}));
+  };
+  const planner=async input=>{
+    attempts.push(input);
+    const read=input.observeVideo({url:linkedBrief.url,signal:input.signal});
+    if(attempts.length===1){
+      pendingCapture=read.catch(()=>null);
+      throw Error('short_video_plan_web_search');
+    }
+    input.onResearchPlan({tasks:[researchRow({title:'等待视频'})]});
+    const result=await read;
+    return {...oldResearch(),observation:result};
+  };
+  const {call,body,act,state,wait}=await fixture(t,{planner,modelContext:ctx});
+  const failed=await act('research',{brief:linkedBrief},'failed');
+  assert.equal(failed.job.canSkipVideo,false);assert.equal(observers[0].signal.aborted,true);
+  await call('short-video-action',body('resume'));
+  await retryStarted.promise;
+  const current=state();assert.equal(current.job.canSkipVideo,true);
+  attempts[0].onVideoProgress('旧任务');attempts[0].saveVideo({material:{text:'旧画面'}});
+  attempts[0].onResearchPlan({tasks:[researchRow({title:'旧任务'})]});
+  observers[0].onProgress('迟到的取帧');
+  oldBrowser.resolve(captured());await pendingCapture;
+  assert.deepEqual(state(),current);
+  await call('short-video-action',body('skipVideo'));
+  const complete=await wait();
+  assert.equal(complete.research.observation.status,'skipped');
+  attempts[1].onVideoProgress('迟到的进度');attempts[1].saveVideo({material:{text:'迟到的画面'}});
+  assert.deepEqual(state(),complete);
+});

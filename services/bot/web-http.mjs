@@ -1,15 +1,23 @@
 /** Browser access is separate from the CLI bearer API and stays on loopback. */
 import {randomBytes,timingSafeEqual} from 'node:crypto';
-import {readFile} from 'node:fs/promises';
+import {constants} from 'node:fs';
+import {open,readFile,realpath} from 'node:fs/promises';
+import {pipeline} from 'node:stream/promises';
 import {resolve,extname,sep} from 'node:path';
 import {modelSettingsRoutes} from './model-settings-controls.mjs';
 import {mediaCredentialRoutes} from './images/ark-credentials.mjs';
 
 const routes=new Set(['team','team-member','desktop-open','voice-control','snapshot','context-clear','document-open','ask','result','cancel','approvals','approve','reject']);
 routes.add('computer-use');
+routes.add('app-version');
 routes.add('computer-summary');
 routes.add('computer-retry');
 routes.add('project-delivery-inbox');
+routes.add('delivery-media');
+routes.add('spark-access');
+routes.add('spark-quick');
+for(const name of ['social-image-config','social-image-state','social-image-action','social-image-media','social-image-save',
+  'music-state','music-action','music-media','short-video-state','short-video-action','short-video-media'])routes.add(name);
 routes.add('recast-storyboard');
 routes.add('recast-edition-options');
 routes.add('recast-edition-create');
@@ -31,13 +39,21 @@ for(const name of modelSettingsRoutes)routes.add(name);
 for(const name of mediaCredentialRoutes)routes.add(name);
 for(const name of ['background-video-preview','image-preview','image-select','image-open','gif-open','project-media-preview','project-chat-image-preview'])routes.add(name);
 for(const name of ['background-film-production-status','background-film-production-review','background-film-production-preview','background-film-production-compose','background-film-model-switch','background-film-planned-model'])routes.add(name);
-for(const name of ['projects','project-detail','project-deliveries','project-action','project-reference','project-record','project-directory-pick'])routes.add(name);
+for(const name of ['projects','project-detail','project-deliveries','project-action','project-reference','project-record','project-directory-pick','project-development-open'])routes.add(name);
+routes.add('ai-edit-config');
+routes.add('ai-edit-state');
+routes.add('ai-edit-action');
+routes.add('beauty-state');
+routes.add('beauty-action');
+routes.add('image-edit-state');
+routes.add('image-edit-action');
 for(const name of ['project-edition','project-edition-file','project-experiments','experiment-evidence'])routes.add(name);
 for(const name of ['skills','skill-action','skill-history','skill-candidate'])routes.add(name);
-for(const name of ['team-overview','team-watch','team-watch-policy','team-watch-ack'])routes.add(name);
+for(const name of ['team-board','team-board-item','team-overview','team-watch','team-watch-policy','team-watch-ack'])routes.add(name);
 for(const name of ['background-task-close','background-task-reopen'])routes.add(name);
 for(const name of ['background-tasks','background-task','background-task-start','background-task-cancel','background-task-retry','background-task-read','background-task-log','background-task-open','background-task-message','background-task-pause','background-task-continue','background-task-diff','background-task-apply','background-task-rule','background-task-rule-toggle','background-task-automation'])routes.add(name);
 for(const name of ['tasks/review','tasks/management','tasks/reassign','tasks/dependencies','tasks/report-artifact'])routes.add(name);
+routes.add('background-task-feature-upgrade');
 const types={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.woff2':'font/woff2','.woff':'font/woff','.ttf':'font/ttf','.svg':'image/svg+xml'};
 const equal=(a,b)=>typeof a==='string'&&Buffer.byteLength(a)===Buffer.byteLength(b)&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
 const json=(res,status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(value));};
@@ -46,8 +62,59 @@ export function sendArtifactBytes(res,result){
   res.end(result.bytes);
 }
 
+// Native players request byte ranges without custom CSRF headers. A validated
+// POST mints a short-lived URL scoped to this browser session and saved version.
+const mediaTTL=30*60*1000;
+function mediaRange(header,size){
+  if(header===undefined)return {start:0,end:size-1};
+  const match=/^bytes=(\d*)-(\d*)$/i.exec(header);
+  if(!match||(!match[1]&&!match[2]))return;
+  const start=match[1]?Number(match[1]):Math.max(0,size-Number(match[2]));
+  const end=match[1]&&match[2]?Math.min(size-1,Number(match[2])):size-1;
+  if(Number.isSafeInteger(start)&&Number.isSafeInteger(end)&&start<=end&&start<size)return {start,end};
+}
+async function sendMedia(req,res,file){
+  const {size,contentType,version}=file;
+  const range=mediaRange(req.headers.range,size);
+  res.setHeader('Accept-Ranges','bytes');
+  res.setHeader('Cross-Origin-Resource-Policy','same-origin');
+  res.setHeader('Cache-Control','private, no-store');
+  if(!range){res.writeHead(416,{'Content-Range':'bytes */'+size});res.end();return;}
+  const {start,end}=range;
+  let handle;
+  async function verify(){
+    const stat=await handle.stat();
+    if(!stat.isFile()||['dev','ino','size','mtimeMs','ctimeMs'].some(key=>stat[key]!==version[key]))
+      throw Error('delivery_version_changed');
+  }
+  async function* chunks(){
+    for(let position=start;position<=end;){
+      const bytes=Buffer.allocUnsafe(Math.min(512*1024,end-position+1));
+      const {bytesRead}=await handle.read(bytes,0,bytes.length,position);
+      if(!bytesRead)throw Error('delivery_version_changed');
+      await verify();
+      position+=bytesRead;
+      yield bytes.subarray(0,bytesRead);
+    }
+  }
+  try{
+    if(await realpath(file.path)!==file.path)throw Error('delivery_version_changed');
+    handle=await open(file.path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    await verify();
+    const headers={'Content-Type':contentType,'Content-Length':end-start+1};
+    if(req.headers.range)headers['Content-Range']=`bytes ${start}-${end}/${size}`;
+    res.writeHead(req.headers.range?206:200,headers);
+    if(req.method==='HEAD')res.end();
+    else await pipeline(chunks(),res);
+  }catch{
+    if(res.headersSent||res.destroyed)res.destroy();
+    else json(res,409,{error:'delivery_version_changed'});
+  }finally{await handle?.close().catch(()=>{});}
+}
+
 export function browserHandler({assets,events,computerUse,computerSummary,computerRetry},handle) {
   const cookie=randomBytes(32).toString('hex'),csrf=randomBytes(32).toString('hex');
+  const media=new Map();
   const root=resolve(assets);
   return async(req,res)=>{
     const path=req.url?.split('?')[0];
@@ -65,6 +132,21 @@ export function browserHandler({assets,events,computerUse,computerSummary,comput
       catch{json(res,404,{error:'web_assets_unavailable'});}
       return true;
     }
+    // Browsers share cookies across ports. Each local Bot needs its own session.
+    const cookiePrefix=`opennova_web_${port}=`;
+    const supplied=req.headers.cookie?.split(';').map(s=>s.trim()).find(s=>s.startsWith(cookiePrefix))?.slice(cookiePrefix.length);
+    if((req.method==='GET'||req.method==='HEAD')&&path.startsWith('/web/media/')){
+      if(!equal(supplied,cookie)){json(res,401,{error:'web_session_expired'});return true;}
+      if((req.headers.origin&&req.headers.origin!==`http://${host}`)||
+          (req.headers['sec-fetch-site']&&req.headers['sec-fetch-site']!=='same-origin')){
+        json(res,403,{error:'unauthorized'});return true;
+      }
+      const entry=media.get(req.url);
+      if(!entry||entry.expires<=Date.now()){media.delete(req.url);json(res,404,{error:'delivery_preview_unavailable'});return true;}
+      entry.expires=Date.now()+mediaTTL;
+      await sendMedia(req,res,entry.file);
+      return true;
+    }
     const isChatUpload=path==='/web/upload/project-chat-image';
     const isUpload=isChatUpload||path==='/web/upload/project-asset';
     if(req.method!=='POST'||req.headers.origin!==`http://${host}`||req.headers['x-opennova-web']!=='1'
@@ -73,13 +155,10 @@ export function browserHandler({assets,events,computerUse,computerSummary,comput
       ||(isUpload&&!/^(?:application\/octet-stream|image\/[\w.+-]+|video\/[\w.+-]+)(?:;|$)/i.test(req.headers['content-type']||''))){
       json(res,403,{error:'unauthorized'});return true;
     }
-    // Browsers share cookies across ports. Each local Bot needs its own session.
-    const cookiePrefix=`opennova_web_${port}=`;
     if(path==='/web/session'){
       res.setHeader('Set-Cookie',`${cookiePrefix}${cookie}; HttpOnly; SameSite=Strict; Path=/web/`);
       json(res,200,{csrf});return true;
     }
-    const supplied=req.headers.cookie?.split(';').map(s=>s.trim()).find(s=>s.startsWith(cookiePrefix))?.slice(cookiePrefix.length);
     if(!equal(supplied,cookie)){json(res,401,{error:'web_session_expired'});return true;}
     if(!equal(req.headers['x-opennova-csrf'],csrf)){json(res,403,{error:'unauthorized'});return true;}
     if(isUpload){
@@ -93,7 +172,7 @@ export function browserHandler({assets,events,computerUse,computerSummary,comput
           purpose:decodeHeader(req.headers['x-opennova-purpose']),
           stream:req,
           webClient:true,
-        });
+        },!isChatUpload&&['short-video','social-image'].includes(req.headers['x-opennova-slot']));
         json(res,200,result);
       }catch(error){
         req.resume();
@@ -104,7 +183,7 @@ export function browserHandler({assets,events,computerUse,computerSummary,comput
     const name=path.slice('/web/api/'.length);
     if(path!=='/web/events'&&(!path.startsWith('/web/api/')||!routes.has(name))){json(res,404,{error:'unknown_route'});return true;}
     try{
-      const chunks=[];let bytes=0;for await(const chunk of req){bytes+=chunk.length;if(bytes>100000)throw Error('request_too_large');chunks.push(chunk);}
+      const chunks=[];let bytes=0;for await(const chunk of req){bytes+=chunk.length;if(bytes>(name==='short-video-action'?512000:100000))throw Error('request_too_large');chunks.push(chunk);}
       const raw=Buffer.concat(chunks).toString('utf8');
       let body;
       try{body=JSON.parse(raw||'{}');}catch{throw Error('invalid_request');}
@@ -126,7 +205,21 @@ export function browserHandler({assets,events,computerUse,computerSummary,comput
         if(!computerRetry)throw Error('computer_retry_unavailable');
         json(res,200,await computerRetry(body));return true;
       }
-      const result=await handle('/'+name,body,name==='ask');
+      if(name==='delivery-media'||name==='music-media'||name==='short-video-media'){
+        const file=await handle('/'+name,body,true);
+        const url='/web/media/'+randomBytes(32).toString('hex');
+        const now=Date.now();
+        for(const [key,entry] of media)if(entry.expires<=now)media.delete(key);
+        if(media.size>=128)media.delete(media.keys().next().value);
+        media.set(url,{file,expires:now+mediaTTL});
+        json(res,200,{url});return true;
+      }
+      const activation=name==='media-credential-save'&&body?.provider==='spark'&&Object.hasOwn(body,'inviteCode');
+      const sparkControl=name==='spark-access'||name==='spark-quick'||activation;
+      if(sparkControl)res.setHeader('Cache-Control','no-store');
+      const interactive=sparkControl||name.startsWith('social-image-')||name==='short-video-state'||name==='short-video-action'||name==='ask'||name==='music-state'||name==='music-action'||name==='background-task-feature-upgrade'||
+        (name==='project-action'&&['prepare-delete','delete'].includes(body?.action));
+      const result=await handle('/'+name,body,interactive);
       if(['delivery-preview','background-video-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview','project-chat-image-preview','background-film-production-preview'].includes(name))sendArtifactBytes(res,result);
       else json(res,200,result);
     }catch(error){

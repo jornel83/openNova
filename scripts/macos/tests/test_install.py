@@ -44,7 +44,10 @@ class InstallTests(unittest.TestCase):
                                         workspace=self.workspace,
                                         register=self.register))
         self.enterContext(patch.dict(installer.PREFLIGHT, check=self.check))
-        self.enterContext(patch.dict(installer.BUILD, verify_application=Mock()))
+        self.checkout = self.root / '源码 checkout'
+        self.checkout.mkdir()
+        self.hint = self.support / 'OpenNova Workbench Candidate/config/development-source.json'
+        self.enterContext(patch.dict(installer.BUILD, verify_application=Mock(), ROOT=self.checkout))
         # On macOS the tests exercise actual clone, RENAME_EXCL and RENAME_SWAP.
         if sys.platform != 'darwin':
             self.enterContext(patch.object(installer, 'publish', self.portable_publish))
@@ -83,17 +86,200 @@ class InstallTests(unittest.TestCase):
         (contents / 'MacOS/OpenNova').write_text(f'inert fixture {channel} {version} {marker}')
         info = installer.BUILD['bundle_info'](channel)
         info.update(CFBundleVersion=str(version))
+        if channel == MAIN and version >= 85:
+            info['OpenNovaReleaseDate'] = '2026-01-09'
+            info['CFBundleShortVersionString'] = installer.BUILD['public_version']('2026-01-09', version)
+        else:
+            info.pop('OpenNovaReleaseDate', None)
+            info['CFBundleShortVersionString'] = '0.1.0'
         (contents / 'Info.plist').write_bytes(plistlib.dumps(info))
         data = dict(channel=channel, version=info['CFBundleShortVersionString'], product='OpenNova',
                     build=str(version), bundleIdentifier=info['CFBundleIdentifier'],
                     minimumMacOS='15.0', architecture='arm64')
-        (code / 'package.json').write_text(json.dumps(dict(version=data['version'])))
+        if 'OpenNovaReleaseDate' in info:
+            data.update(releaseDate=info['OpenNovaReleaseDate'], packageVersion='0.1.0')
+        (code / 'package.json').write_text(json.dumps(dict(version='0.1.0')))
         (contents / 'Resources/release.json').write_text(json.dumps(data))
         return bundle
+
+    def test_public_version_preserves_legacy_rollback_and_rejects_mismatched_release(self):
+        metadata = installer.PREFLIGHT['metadata']
+        self.assertEqual(metadata(self.stage_build(MAIN, 84), MAIN)[0]['version'], '0.1.0')
+        bundle = self.stage_build(MAIN, 85)
+        release, build = metadata(bundle, MAIN)
+        self.assertEqual((release['version'], build), ('26.0109.85', '85'))
+        for key, wrong in [('version', '26.0109.86'), ('releaseDate', '2026-01-10'), ('packageVersion', '0.2.0')]:
+            (bundle / 'Contents/Resources/release.json').write_text(json.dumps({**release, key: wrong}))
+            with self.assertRaises(ValueError):
+                metadata(bundle, MAIN)
 
     def update(self, channel, version):
         self.stage_build(channel, version)
         installer.install(channel)
+
+    def prepare_checkout(self):
+        (self.checkout / '.git').mkdir()
+        (self.checkout / 'package.json').write_text('{"name":"opennova"}')
+        (self.checkout / 'pnpm-lock.yaml').touch()
+        (self.checkout / 'services/bot/web').mkdir(parents=True)
+        (self.checkout / 'services/bot/web/workbench.jsx').touch()
+
+    def test_candidate_dry_run_and_install_enforce_space_before_copy(self):
+        self.update(MAIN, 67)
+        payload = self.stage_build(MAIN, 68)
+        with patch.object(installer, 'candidate_space', side_effect=ValueError('磁盘空间不足')) as space, \
+                patch.object(installer, 'candidate_backup') as backup:
+            for dry_run in (True, False):
+                with self.assertRaisesRegex(ValueError, '磁盘空间不足'):
+                    installer.install(MAIN, dry_run=dry_run)
+                space.assert_called_with(self.hint.parent.parent, payload, True)
+                self.assertEqual(installer.installed(MAIN), 67)
+                self.assertEqual(list((self.backups / MAIN).iterdir()), [])
+            backup.assert_not_called()
+
+    def test_confirmed_upgrade_requires_both_original_build_and_checked_payload(self):
+        self.update(MAIN, 63)
+        payload = self.stage_build(MAIN, 64)
+        signature = installer.fingerprint(payload)
+        with patch.dict(os.environ, OPENNOVA_EXPECTED_PAYLOAD_SHA256=signature,
+                        OPENNOVA_EXPECTED_INSTALLED_BUILD='62'):
+            with self.assertRaisesRegex(ValueError, '预检后'):
+                installer.install(MAIN)
+            os.environ['OPENNOVA_EXPECTED_INSTALLED_BUILD'] = '63'
+            installer.install(MAIN, dry_run=True)
+            self.stage_build(MAIN, 64, 'replacement')
+            with self.assertRaisesRegex(ValueError, '预检后'):
+                installer.install(MAIN)
+            self.assertEqual(installer.installed(MAIN), 63)
+
+    def test_offline_data_backup_wraps_only_actual_main_upgrades(self):
+        profile = self.hint.parent.parent
+        (profile / 'bot').mkdir(parents=True)
+        steps = []
+
+        @contextlib.contextmanager
+        def backup(data, payload, feature_build):
+            self.assertEqual(data, profile)
+            self.assertTrue(payload.exists())
+            if feature_build:
+                steps.append(('reuse', feature_build))
+                yield
+                return
+            steps.append(('backup', installer.installed(MAIN)))
+            yield
+            steps.append(('prune', installer.installed(MAIN)))
+
+        with patch.object(installer, 'candidate_backup', backup):
+            self.update(MAIN, 61)
+            installer.install(MAIN)
+            self.update(TRIAL, 44)
+            self.update(TRIAL, 45)
+            payload = self.stage_build(MAIN, 62)
+            installer.install(MAIN, dry_run=True)
+            self.assertEqual(steps, [])
+            self.register.side_effect = [RuntimeError('register failed'), None]
+            with self.assertRaisesRegex(RuntimeError, 'register failed'):
+                installer.install(MAIN)
+            self.assertEqual(steps, [('backup', 61)])
+            self.register.side_effect = self.change_registration
+            installer.install(MAIN)
+            self.assertEqual(steps, [('backup', 61), ('backup', 61), ('prune', 62)])
+            self.stage_build(MAIN, 63)
+            with patch.dict(os.environ, OPENNOVA_EXPECTED_PAYLOAD_SHA256=installer.fingerprint(payload),
+                            OPENNOVA_EXPECTED_INSTALLED_BUILD='62'):
+                installer.install(MAIN)
+            self.assertEqual(steps[3:], [('reuse', 63)])  # The feature driver owns its backup.
+
+    def test_backup_failure_prevents_exchange(self):
+        self.update(MAIN, 61)
+        (self.hint.parent.parent / 'bot').mkdir(parents=True)
+        with patch.object(installer, 'candidate_backup', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                self.update(MAIN, 62)
+        self.assertEqual(installer.installed(MAIN), 61)
+        self.assertEqual(list((self.backups / MAIN).iterdir()), [])
+
+    def test_source_hint_tracks_only_successfully_installed_candidate_checkouts(self):
+        self.prepare_checkout()
+        self.stage_build(MAIN, 61)
+        installer.install(MAIN, dry_run=True)
+        self.assertFalse(self.hint.exists())
+        installer.install(MAIN)
+        self.assertEqual(json.loads(self.hint.read_text()), {'version': 1, 'source': str(self.checkout)})
+        self.assertEqual(self.hint.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(list(self.main.rglob(self.hint.name)))
+        self.assertFalse(list(self.stage.rglob(self.hint.name)))
+        self.hint.unlink()
+        installer.audit()
+        self.assertFalse(self.hint.exists())
+        installer.install(MAIN)
+        original = self.hint.read_bytes()
+        moved = self.root / 'relocated'
+        self.checkout.rename(moved)
+        (moved / '.git').rmdir()
+        (moved / '.git').write_text('gitdir: ../.git/worktrees/relocated')
+        self.checkout.symlink_to(moved)
+        self.register.side_effect = [RuntimeError('register failed'), None]
+        with self.assertRaisesRegex(RuntimeError, 'register failed'):
+            self.update(MAIN, 62)
+        self.assertEqual(self.hint.read_bytes(), original)
+        self.register.side_effect = self.change_registration
+        installer.install(MAIN)
+        self.assertEqual(json.loads(self.hint.read_text()), {'version': 1, 'source': str(moved)})
+
+    def test_source_hint_requires_local_checkout_markers(self):
+        self.prepare_checkout()
+        self.stage_build(MAIN, 62)
+        for marker in ('.git', 'pnpm-lock.yaml', 'services/bot/web/workbench.jsx'):
+            with self.subTest(marker=marker):
+                source = self.checkout / marker
+                other = self.root / 'moved-file'
+                source.rename(other)
+                installer.install(MAIN)
+                self.assertFalse(self.hint.exists())
+                source.symlink_to(other)
+                installer.install(MAIN)
+                self.assertFalse(self.hint.exists())
+                source.unlink()
+                other.rename(source)
+        (self.checkout / 'package.json').write_text('{"name":"another-project"}')
+        installer.install(MAIN)
+        self.assertFalse(self.hint.exists())
+
+    def test_source_hint_never_follows_links_or_replaces_unknown_settings(self):
+        self.prepare_checkout()
+        self.hint.parent.parent.mkdir()
+        outside = self.root / 'unrelated'
+        outside.mkdir()
+        user_file = outside / self.hint.name
+        user_file.write_text('{"setting":42}')
+        self.hint.parent.symlink_to(outside)
+        self.update(MAIN, 62)
+        self.assertEqual(installer.installed(MAIN), 62)
+        self.assertEqual(user_file.read_text(), '{"setting":42}')
+        self.hint.parent.unlink()
+        self.hint.parent.mkdir()
+        self.hint.symlink_to(user_file)
+        installer.install(MAIN)
+        self.assertTrue(self.hint.is_symlink())
+        self.hint.unlink()
+        for payload in ('{"setting":42}', '{"version":2,"source":"/future"}', 'malformed'):
+            self.hint.write_text(payload)
+            installer.install(MAIN)
+            self.assertEqual(self.hint.read_text(), payload)
+        self.assertIn('未登记自主开发源码目录', self.stderr.getvalue())
+
+    def test_source_hint_write_failure_keeps_previous_hint_and_installed_app(self):
+        self.prepare_checkout()
+        self.hint.parent.mkdir(parents=True)
+        previous = '{"version":1,"source":"/previous"}'
+        self.hint.write_text(previous)
+        with patch.object(installer.os, 'replace', side_effect=OSError('cannot update hint')):
+            self.update(MAIN, 62)
+        self.assertEqual(installer.installed(MAIN), 62)
+        self.assertEqual(self.hint.read_text(), previous)
+        self.assertEqual(list(self.hint.parent.iterdir()), [self.hint])
+        self.assertIn('cannot update hint', self.stderr.getvalue())
 
     def test_audit_main_only_without_staging_or_trial(self):
         self.update(MAIN, 50)
@@ -170,9 +356,230 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(installer.installed(MAIN), 47)
         self.assertEqual(installer.installed(TRIAL), 48)
         self.assertEqual(marker.read_text(), 'unchanged')
-        for channel, versions in [(MAIN, ['45', '46']), (TRIAL, ['44'])]:
+        for channel, versions in [(MAIN, ['46']), (TRIAL, ['44'])]:
             payloads = (self.backups / channel).glob('*/OpenNova.payload')
             self.assertEqual(sorted(installer.PREFLIGHT['metadata'](p, channel)[1] for p in payloads), versions)
+
+    def test_keep_just_the_displaced_main_even_for_same_build_and_reordered_backups(self):
+        self.update(MAIN, 50)
+        self.update(MAIN, 51)
+        archive = self.backups / MAIN
+        old, = archive.iterdir()
+        old.rename(archive / '20990101-120000-50-old_1234')
+        for marker in ('rebuild', 'second rebuild'):
+            previous = installer.fingerprint(self.main)
+            self.stage_build(MAIN, 51, marker)
+            installer.install(MAIN)
+            backup, = archive.iterdir()
+            self.assertEqual(installer.fingerprint(backup / 'OpenNova.payload'), previous)
+
+    def test_prune_only_known_installations_in_this_channel(self):
+        self.update(TRIAL, 44)
+        self.update(TRIAL, 45)
+        trial_backup, = (self.backups / TRIAL).glob('*/OpenNova.payload')
+        self.update(MAIN, 45)
+        self.update(MAIN, 46)
+        archive = self.backups / MAIN
+        old, = archive.glob('*/OpenNova.payload')
+        external = self.root / 'private' / old.name
+        shutil.copytree(old, external)
+        (archive / '20260101-100000-45-linkdir1').symlink_to(external.parent)
+        linked = archive / '20260101-100000-45-linkapp1' / old.name
+        linked.parent.mkdir()
+        linked.symlink_to(external)
+        for name in ('manual', '20260101-100000-45-personal', '20260101-100000-44-mismatch',
+                     '20260101-100000-45-damaged1'):
+            shutil.copytree(old, archive / name / old.name)
+        note = archive / '20260101-100000-45-personal/notes'
+        note.write_text('preserve')
+        (archive / '20260101-100000-45-damaged1' / old.name / 'Contents/Info.plist').write_text('invalid')
+        shutil.copytree(trial_backup, archive / '20260101-100000-44-otherapp' / old.name)
+        untouched = set(archive.iterdir()) - {old.parent}
+        self.update(MAIN, 47)
+        self.assertFalse(old.parent.exists())
+        self.assertEqual(note.read_text(), 'preserve')
+        self.assertTrue(linked.is_symlink())
+        for bundle in [external, trial_backup, *(p / old.name for p in untouched)]:
+            self.assertTrue((bundle / 'Contents/Info.plist').is_file())
+
+    def test_no_pruning_for_preview_no_op_or_failed_exchange(self):
+        self.update(MAIN, 45)
+        self.update(MAIN, 46)
+        old, = (self.backups / MAIN).glob('*/OpenNova.payload')
+        self.update(MAIN, 46)
+        self.stage_build(MAIN, 46, 'failed rebuild')
+        installer.install(MAIN, dry_run=True)
+        self.assertTrue(old.exists())
+        self.register.side_effect = [RuntimeError('register failed'), None]
+        with self.assertRaisesRegex(RuntimeError, 'register failed'):
+            installer.install(MAIN)
+        self.assertTrue(old.exists())
+        failed, = set((self.backups / MAIN).glob('*/OpenNova.payload')) - {old}
+        self.register.side_effect = self.change_registration
+        self.update(MAIN, 47)
+        self.assertTrue(failed.exists())
+        self.assertFalse(old.exists())
+
+    def deferred_upgrade(self):
+        self.update(MAIN, 73)
+        self.update(MAIN, 74)
+        archive = self.backups / MAIN
+        old, = archive.glob('*/OpenNova.payload')
+        previous = installer.fingerprint(self.main)
+        before = self.main.stat()
+        signed = installer.fingerprint(self.stage_build(MAIN, 75))
+        with patch.dict(os.environ, OPENNOVA_EXPECTED_PAYLOAD_SHA256=signed,
+                        OPENNOVA_EXPECTED_INSTALLED_BUILD='74', OPENNOVA_DEFER_ROLLBACK_PRUNE='1'):
+            installer.install(MAIN)
+        self.assertTrue(old.exists())
+        pending, = archive.glob('*/.pending')
+        incoming = pending.with_name('OpenNova.payload')
+        self.assertTrue(os.path.samestat(before, incoming.lstat()))
+        self.assertEqual(installer.installed(MAIN), 75)
+        self.register.reset_mock()
+        return (74, previous, before, signed), incoming, old
+
+    def test_healthy_restart_commits_retention_even_with_live_controller(self):
+        args, incoming, old = self.deferred_upgrade()
+        fd = os.open(self.backups / MAIN, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.running.add(MAIN)
+            installer.finalize_candidate(*args)
+        finally:
+            os.close(fd)
+        self.assertFalse(old.exists())
+        self.assertEqual(list(incoming.parent.iterdir()), [incoming])
+        self.assertEqual(installer.installed(MAIN), 75)
+        self.running.clear()
+        with self.assertRaises(ValueError):
+            installer.recover_candidate(*args)
+        self.register.assert_not_called()
+
+    def test_failed_restart_restores_the_exact_previous_app_and_preserves_data_and_old_backup(self):
+        args, incoming, old = self.deferred_upgrade()
+        marker = self.hint.parent.parent / 'bot/receipt'
+        marker.parent.mkdir(parents=True)
+        marker.write_text('unchanged')
+        installer.recover_candidate(*args)
+        self.assertEqual(installer.installed(MAIN), 74)
+        self.assertTrue(os.path.samestat(args[2], self.main.lstat()))
+        self.assertEqual(installer.fingerprint(self.main), args[1])
+        self.assertEqual(marker.read_text(), 'unchanged')
+        self.assertEqual(list((self.backups / MAIN).iterdir()), [old.parent])
+        self.assertFalse(incoming.exists())
+        self.register.assert_called_once_with(self.main)
+        with self.assertRaises(ValueError):
+            installer.recover_candidate(*args)
+
+    def test_redirected_launch_is_rechecked_before_recovery(self):
+        with patch.object(installer.time, 'sleep') as pause:
+            installer.require_idle(MAIN, {MAIN}, retry_launch=True)
+            pause.assert_called_once()
+        with self.assertRaisesRegex(ValueError, '完全退出'):
+            installer.require_idle(MAIN, {MAIN})
+
+    def test_recovery_rejects_locks_active_app_and_unsigned_or_unrelated_builds(self):
+        args, incoming, old = self.deferred_upgrade()
+        for directory in (self.backups, self.backups / MAIN):
+            with installer.BUILD['exclusive'](directory), self.assertRaises(RuntimeError):
+                installer.recover_candidate(*args)
+        self.running.add(MAIN)
+        with self.assertRaisesRegex(ValueError, '完全退出'):
+            installer.recover_candidate(*args)
+        self.running.clear()
+        for index, wrong in enumerate((73, 'a' * 64, old.stat(), '0' * 64)):
+            changed = list(args)
+            changed[index] = wrong
+            with self.assertRaises(ValueError):
+                installer.recover_candidate(*changed)
+        with patch.dict(installer.BUILD, verify_application=Mock(side_effect=RuntimeError('signature'))):
+            with self.assertRaisesRegex(RuntimeError, 'signature'):
+                installer.recover_candidate(*args)
+        self.assertEqual(installer.installed(MAIN), 75)
+        self.assertTrue(incoming.exists() and old.exists())
+        self.register.assert_not_called()
+
+    def test_pending_upgrade_rejects_identical_copies_symlinks_and_changed_transaction(self):
+        args, incoming, old = self.deferred_upgrade()
+        for path in (incoming, self.main):
+            other = self.root / 'elsewhere.payload'
+            path.rename(other)
+            for link in (True, False):
+                if link:
+                    path.symlink_to(other)
+                else:
+                    shutil.copytree(other, path)
+                with self.assertRaises(ValueError):
+                    installer.recover_candidate(*args)
+                with self.assertRaises(ValueError):
+                    installer.finalize_candidate(*args)
+                if link:
+                    path.unlink()
+                else:
+                    shutil.rmtree(path)
+            other.rename(path)
+        incoming.with_name('.pending').write_text('stale')
+        with self.assertRaises(ValueError):
+            installer.recover_candidate(*args)
+        self.assertEqual(installer.installed(MAIN), 75)
+        self.assertTrue(old.exists())
+        self.register.assert_not_called()
+
+    def test_failed_recovery_registration_never_publishes_failed_build_as_a_backup(self):
+        args, incoming, old = self.deferred_upgrade()
+        self.register.side_effect = RuntimeError('register failed')
+        with self.assertRaisesRegex(RuntimeError, 'register failed'):
+            installer.recover_candidate(*args)
+        self.assertTrue(os.path.samestat(args[2], self.main.lstat()))
+        self.assertTrue(incoming.with_name('.pending').exists())
+        self.assertTrue(old.exists())
+
+    def test_recovery_preserves_an_unexpected_file_added_during_registration(self):
+        args, incoming, old = self.deferred_upgrade()
+        note = incoming.with_name('notes')
+
+        def change(path):
+            self.change_registration(path)
+            note.write_text('preserve')
+
+        self.register.side_effect = change
+        installer.recover_candidate(*args)
+        self.assertTrue(os.path.samestat(args[2], self.main.lstat()))
+        self.assertTrue(incoming.with_name('.pending').exists())
+        self.assertTrue(incoming.exists() and old.exists())
+        self.assertEqual(note.read_text(), 'preserve')
+        self.assertIn('未清理本次失败的安装包', self.stderr.getvalue())
+
+    def test_cleanup_failure_does_not_undo_install_and_next_upgrade_retries(self):
+        self.update(MAIN, 45)
+        self.update(MAIN, 46)
+        old, = (self.backups / MAIN).glob('*/OpenNova.payload')
+        with patch.object(installer.shutil, 'rmtree', side_effect=PermissionError('denied')):
+            self.update(MAIN, 47)
+        self.assertEqual(installer.installed(MAIN), 47)
+        self.assertTrue(old.exists())
+        self.assertIn('denied', self.stderr.getvalue())
+        self.update(MAIN, 48)
+        latest, = (self.backups / MAIN).glob('*/OpenNova.payload')
+        self.assertEqual(installer.PREFLIGHT['metadata'](latest)[1], '47')
+
+    def test_unverified_new_backup_protects_all_earlier_backups(self):
+        self.update(MAIN, 45)
+        self.update(MAIN, 46)
+        archive = self.backups / MAIN
+        old, = archive.glob('*/OpenNova.payload')
+
+        def reject_backup(path, *args):
+            if path.is_relative_to(archive) and path != old:
+                raise RuntimeError('invalid signature')
+
+        with patch.dict(installer.BUILD, verify_application=reject_backup):
+            self.update(MAIN, 47)
+        self.assertEqual(installer.installed(MAIN), 47)
+        self.assertTrue(old.is_dir())
+        self.assertIn('invalid signature', self.stderr.getvalue())
+        self.assertEqual(len(list(archive.glob('*/OpenNova.payload'))), 2)
 
     def test_dry_run_and_same_build_different_signature(self):
         self.update(MAIN, 45)

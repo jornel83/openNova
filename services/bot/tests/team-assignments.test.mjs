@@ -16,7 +16,7 @@ function fixture(t){
   const state={mainBotIds:['chief'],bots:{chief:{id:'chief',name:'总管'},a:{id:'a',name:'资料员'},b:{id:'b',name:'编辑'}}};
   const rt={home:join(home,'bot'),state,botOf:id=>state.bots[id]};
   tasks.team=new TeamRegistry({rt,db:ops.db,workspace});tasks.team.tasks=tasks;
-  for(const id of ['a','b'])tasks.team.put('bot:'+id,{enabled:true,revision:1,taskTypes:[]});
+  for(const id of ['a','b'])tasks.team.put('bot:'+id,{enabled:true,revision:1});
   tasks.supervisor=new TeamSupervisor({tasks,reports:tasks.reports,createManagementTask:()=>{throw Error('unexpected management');}});
   t.after(async()=>{await tasks.close();ops.close();rmSync(home,{recursive:true,force:true});});return {tasks,home,workspace};
 }
@@ -190,7 +190,7 @@ test('changed accepted files block new consumers and transferred snapshot corrup
   assert.throws(()=>stageTaskInputs({workspace:space,inputs:[input]}),/artifact_changed/);
 });
 test('disabled employees expose a blocking reason without silently choosing a different owner',t=>{
-  const {tasks}=fixture(t);const d=create(tasks,'blocked-worker');tasks.team.put('bot:a',{enabled:false,revision:2,taskTypes:[]});tasks.assignments.tick();
+  const {tasks}=fixture(t);const d=create(tasks,'blocked-worker');tasks.team.put('bot:a',{enabled:false,revision:2});tasks.assignments.tick();
   const task=tasks.row('task',d.task.id);assert.equal(task.status,'blocked');assert.equal(task.blockedReason,'team_member_disabled');assert.equal(task.assignedBotId,'a');
 });
 test('handoff preserves already pinned dependency material in the new employee workspace',async t=>{

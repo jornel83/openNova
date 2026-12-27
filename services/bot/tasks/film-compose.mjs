@@ -3,7 +3,7 @@
 import {hasFullFilesystemAccess} from './execution.mjs';
 import {confirmedFilmTimelineSha,prepareFilmEdit} from './film-edit-plan.mjs';
 import {filmEditionConfirmation,isFilmEditionConfirmation} from '../film-edition-confirmation.mjs';
-import {sparkVeda} from '../aesthetic-video-models.mjs';
+import {recastTaskModel,sparkVeda} from '../aesthetic-video-models.mjs';
 import {updateFilmScope} from './film-production.mjs';
 
 const fields=new Set(['id','version','runId','actionId','filmRevision','timelineSha256','expectedProject']);
@@ -16,8 +16,10 @@ export function bindFilmEditionConfirmation(task,input,storyboard=task.recastSto
   const line=input.split('\n',1)[0].replace(/：$/u,'');
   const plan=task.filmProduction,shots=plan.shots.filter(shot=>shot.kind==='generate');
   const timelineSha256=confirmedFilmTimelineSha(task);
-  const expected=filmEditionConfirmation({version:plan.version,generateShots:shots.map(shot=>shot.id),timelineSha256},storyboard?.motions);
-  if(!expected||line!==expected||!plan.scope.allowEdit||shots.some(shot=>shot.model!==sparkVeda.id||
+  // Only the native storyboard can bind consent to send these frames to a cloud model.
+  const videoModel=storyboard?recastTaskModel({...task,recastStoryboard:storyboard}):sparkVeda.id;
+  const expected=filmEditionConfirmation({version:plan.version,generateShots:shots.map(shot=>shot.id),timelineSha256,videoModel},storyboard?.motions);
+  if(!expected||line!==expected||!plan.scope.allowEdit||shots.some(shot=>shot.model!==videoModel||
       !plan.scope.generateShots.includes(shot.id)))throw Error('film_edition_confirmation_mismatch');
   task.filmAutoCompose={revision:task.filmRevision,timelineSha256};
 }

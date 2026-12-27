@@ -44,7 +44,7 @@ function createStoryboard(root){
     timelinePath,exportPath:'final.mp4',target:{duration:1.5,width:96,height:64,fps:24},shots,previews}));
 }
 
-export async function fixture(t,{failFirstRetake=false,initialRoutes={}}={}){
+export async function fixture(t,{failFirstRetake=false,initialRoutes={},videoModel,beforeConfirm}={}){
   const home=realpathSync(mkdtempSync(join(tmpdir(),'nova-recast-retake-'))),workspace=join(home,'work');
   mkdirSync(workspace);
   const ops=new Operations({home,workspace}),tasks=new TaskManager({ops,home,workspace});
@@ -64,7 +64,7 @@ export async function fixture(t,{failFirstRetake=false,initialRoutes={}}={}){
     assert.equal(mime,'image/png');
     assert.ok(requireVision);
     const request=JSON.parse(question.split('\n').at(-1));
-    const first=request.motion==='正面自然眨眼'||request.motion===compiled(opening);
+    const first=request.motion==='正面自然眨眼'||request.motion===compiled(opening)||request.motion===opening;
     assert.deepEqual(bytes,readFileSync(join(workspace,(first?'S01':'S02')+'.png')));
     await delay(20,undefined,{signal});
     if(!request.feedback){
@@ -77,6 +77,7 @@ export async function fixture(t,{failFirstRetake=false,initialRoutes={}}={}){
     return response(revisedMotion,['eyeglasses','accessories']);
   };
   const video=tasks.video=new VideoService({db:ops.db,home,tasks,credential:()=>assert.fail('unexpected remote credential'),
+    bailianCredential:()=>videoModel?.startsWith('happywan')?'mock-bailian-key':assert.fail('unexpected Bailian credential'),
     onReady:record=>tasks.resumeVideo(record),pollMs:5});
   const server=createBridge({token:'fixture',taskRuntime:createTaskRuntimeBridge({tasks}),handle:()=>assert.fail('unexpected control')});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -118,13 +119,16 @@ export async function fixture(t,{failFirstRetake=false,initialRoutes={}}={}){
   };
   const {manifestSha256}=await read();
   assert.deepEqual(planned,[]);
-  const confirm=()=>control('/recast-storyboard-confirm',{expectedProject,manifestSha256});
+  const selection=videoModel?{videoModel}:{};
+  if(beforeConfirm)await beforeConfirm({tasks,control,video,workspace,read,expectedProject,manifestSha256,selection});
+  const confirm=()=>control('/recast-storyboard-confirm',{expectedProject,manifestSha256,...selection});
   const [{taskId},duplicate]=await Promise.all([confirm(),confirm()]);
   assert.equal(duplicate.taskId,taskId);
   assert.deepEqual(planned.sort(),['正面自然眨眼',originalMotion].sort());
   const saved=tasks.row('task',taskId).recastStoryboard;
   assert.equal(saved.recipes[1].prompt,originalMotion);
-  assert.deepEqual(saved.motions.map(m=>m.prompt),[compiled(opening),compiled(initialMotion)]);
+  assert.deepEqual(saved.motions.map(m=>m.prompt),videoModel?.startsWith('happywan')?
+    [opening,initialMotion]:[compiled(opening),compiled(initialMotion)]);
   tasks.runtimeBridge={hostTools:[]};tasks.tick();
   async function settled(){
     const deadline=Date.now()+20000;

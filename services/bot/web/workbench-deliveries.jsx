@@ -1,4 +1,6 @@
 import {ReviewVideo} from './review-video.jsx';
+import {codeGroups, changeSummary, changePage, reviewPatch} from './code-changes.mjs';
+import './code-changes.css';
 import React, {createContext, useContext, useEffect, useRef, useState} from 'react';
 import {ImagePreviewButton} from './image-preview-button.jsx';
 import {api} from './workbench-data.mjs';
@@ -17,8 +19,8 @@ const statusLabels = {
   ready:'已就绪', working:'进行中', failed:'失败', partial:'部分完成', unknown:'已发出，结果未知',
   waiting_input:'待补充资料', unavailable:'文件不可用',
 };
-const kindLabels = {image:'图片',gif:'动图',document:'文档',table:'表格',patch:'补丁',video:'视频',file:'文件',report:'报告'};
-const mediaKinds = new Set(['image','gif','video']);
+const kindLabels = {image:'图片',gif:'动图',document:'文档',table:'表格',patch:'补丁',video:'视频',audio:'音频',file:'文件',report:'报告'};
+const mediaKinds = new Set(['image','gif','video','audio']);
 const refOf = ({id,version}) => ({id,version});
 
 export function DeliveryLink({props}) {
@@ -60,6 +62,7 @@ export function DeliveryPreview({item,videoRef,playRequest}) {
   const [visible,setVisible] = useState(false), [attempt,setAttempt] = useState(0);
   const [preview,setPreview] = useState(null), [error,setError] = useState('');
   const {id,version,kind,projectId} = item;
+  const stream = (kind === 'video' || kind === 'audio') && item.size > 64*1024*1024;
   useEffect(() => {
     if (typeof IntersectionObserver === 'undefined') { setVisible(true); return; }
     const observer = new IntersectionObserver(entries => {
@@ -73,6 +76,12 @@ export function DeliveryPreview({item,videoRef,playRequest}) {
     let alive = true, url;
     setPreview(null); setError('');
     async function read() {
+      if (stream) {
+        const media = await api.call('delivery-media',{projectId,id,version});
+        if (!/^\/web\/media\/[a-f0-9]{64}$/.test(media?.url)) throw Error('delivery_preview_unavailable');
+        if (alive) setPreview({url:media.url});
+        return;
+      }
       const blob = await api.call('delivery-preview',{projectId,id,version});
       if (!alive) return;
       if (mediaKinds.has(kind)) {
@@ -88,12 +97,13 @@ export function DeliveryPreview({item,videoRef,playRequest}) {
     }
     read().catch(e => { if (alive) setError(errorText(e)); });
     return () => { alive=false; if (url) URL.revokeObjectURL(url); };
-  },[visible,attempt,projectId,id,version,kind]);
+  },[visible,attempt,projectId,id,version,kind,stream]);
   const title = item.name || item.title;
   return <div className="jr-delivery-preview" ref={container}>
     {error ? <div role="alert">{error} <button type="button" className="wb-btn-secondary" onClick={() => setAttempt(n => n+1)}>重试预览</button></div>
       : !preview ? <span>正在读取预览…</span>
       : kind === 'video' ? <ReviewVideo src={preview.url} label={title} videoRef={videoRef} playRequest={playRequest} onError={() => setError('视频暂时无法播放。')}/>
+      : kind === 'audio' ? <audio controls preload="metadata" src={preview.url} aria-label={title} onError={() => setError('音频暂时无法播放。')}/>
       : preview.url ? <div className="jr-chat-image jr-output-image">
           <ImagePreviewButton src={preview.url} title={title} onError={() => setError('无法显示这张图片。')}/>
         </div>
@@ -172,7 +182,7 @@ function RunDecision({item,expectedProject,online,onUpdate}) {
   </section>;
 }
 
-function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepted,grouped,previewEnabled}) {
+function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepted,grouped,previewEnabled,compactReport}) {
   const {state,onUpdate,onActivate,busy,online} = useContext(FilmReviewContext);
   const recast = useContext(RecastStoryboardContext);
   const {feedback,onOpenTask,focus,feedbackVersions,records,proposalIds} = useContext(DeliveryContext);
@@ -181,6 +191,10 @@ function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepte
   const [lookup,setLookup] = useState({}), lookupLock=useRef(false);
   const [answer,setAnswer] = useState(''), [confirmCancel,setConfirmCancel] = useState(false);
   const {id,version,source={},capabilities={}} = item;
+  // Keep the inbox anchor and project actions. The music card already plays
+  // the selected version, so avoid fetching every WAV on project open.
+  const music = item.kind === 'audio' && /^music_[a-f0-9]{32}$/.test(source.operationId);
+  const [playMusic,setPlayMusic] = useState(false);
   const board = recast?.board;
   const sameTask = board?.stage === 'started' && item.projectId === board.projectId && item.taskId === board.taskId;
   // The current film run has a single cancellation flow in the production bar.
@@ -222,7 +236,10 @@ function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepte
       setSubmitted('answer');setAnswer('');onUpdate?.();
     }
   }
-  const meta = [kindLabels[item.kind],item.name && item.name!==item.title ? item.name : null,
+  const meta = [item.deliveryRole==='primary' && item.kind==='video' ? '成片' : kindLabels[item.kind],item.name && item.name!==item.title ? item.name : null,
+    item.videoInfo && item.videoInfo.width+' × '+item.videoInfo.height,
+    item.videoInfo && Number(item.videoInfo.duration.toFixed(2))+' 秒',
+    item.videoInfo && (item.videoInfo.hasAudio ? '含音轨' : '无音轨'),
     versionText && item.kind!=='status' ? '版本 '+versionText : null,
     grouped && item.createdAt ? new Date(item.createdAt).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}) : null,
     Number.isFinite(item.size) ? (item.size>=1024*1024?(item.size/1024/1024).toFixed(1)+' MB':Math.ceil(item.size/1024)+' KB') : null].filter(Boolean);
@@ -243,15 +260,19 @@ function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepte
     } catch(e) { setLookup({message:errorText(e)}); }
     finally {lookupLock.current=false;}
   }
+  const report = summary && item.kind==='report' && <div className="jr-delivery-report">
+      <DeliveryMarkdown text={summary} item={item}
+        onOpen={bound && !disabled ? ref=>void run('delivery-open',{expectedProject,...refOf(ref)}) : undefined}/>
+    </div>;
   const body = <>
     {meta.length>0 && <small>{meta.join(' · ')}</small>}
     {item.archived && <small>交付时的版本</small>}
-    {summary && (item.kind==='report' ? <div className="jr-delivery-report">
-      <DeliveryMarkdown text={summary} item={item}
-        onOpen={bound && !disabled ? ref=>void run('delivery-open',{expectedProject,...refOf(ref)}) : undefined}/>
-    </div> : summary.length>700 ? <details><summary className="jr-delivery-summary">{summary.slice(0,240)}…</summary>
+    {report && (compactReport && summary.length>200 ? <details><summary>查看制作说明</summary>{report}</details> : report)}
+    {summary && !report && (summary.length>700 ? <details><summary className="jr-delivery-summary">{summary.slice(0,240)}…</summary>
       <p className="jr-delivery-summary">{summary}</p></details> : <p className="jr-delivery-summary">{summary}</p>)}
-    {previewEnabled && capabilities.preview && !item.proposal && <DeliveryPreview item={item}/>}
+    {previewEnabled && capabilities.preview && !item.proposal && (music && !playMusic
+      ? <button type="button" className="wb-btn-secondary" onClick={()=>setPlayMusic(true)}>载入音频试听</button>
+      : <DeliveryPreview item={item}/>)}
     {item.proposal && (!Array.isArray(item.proposal.changes) || !item.proposal.basePath) &&
       <small>旧版回执缺少文档对照内容，请核对原提案。</small>}
     {Array.isArray(item.proposal?.changes) && item.proposal.basePath && <DocumentComparison operationId={source.operationId} preview={item.proposal}
@@ -318,6 +339,78 @@ function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepte
   </article>;
 }
 
+function LineStats({stats}) {
+  return stats && <span className="jr-change-stats"><span>+{stats.added}</span><span>−{stats.removed}</span></span>;
+}
+
+function CodeChanges({group,renderItem,hidden}) {
+  const {patch,files} = group;
+  const {projectId,id,version,size} = patch;
+  const [expanded,setExpanded] = useState(false), [selected,setSelected] = useState(null);
+  const [preview,setPreview] = useState(null), [reviewing,setReviewing] = useState(false);
+  const readable = !hidden && patch.capabilities?.preview;
+  const loading = readable && !preview;
+  const {text,truncated} = preview || {};
+  useEffect(() => {
+    if (!readable) return;
+    let live = true;
+    api.call('delivery-preview',{projectId,id,version}).then(async blob => {
+      const text = await blob.text();
+      const truncated = text.endsWith('\n…') || (Number.isFinite(size) && blob.size !== size);
+      if (live) setPreview({text,truncated});
+    }).catch(() => { if (live) setPreview({}); });
+    return () => { live=false; };
+  },[projectId,id,version,size,readable]);
+  const names = JSON.stringify(files.map(item=>[item.id,item.name]));
+  const {entries:rows,total,complete,attachments} = React.useMemo(()=>changeSummary(text,files,truncated),[text,names,truncated]);
+  useEffect(()=>{
+    if (selected?.id!==id || !truncated) return;
+    let live=true;
+    setReviewing(true);
+    reviewPatch((name,body)=>api.call(name,body),patch).then(full=>{
+      if (live && full) setPreview({text:full,truncated:false});
+    }).catch(()=>{/* Keep the archived excerpt for older or busy tasks. */})
+      .finally(()=>{ if(live) setReviewing(false); });
+    return ()=>{ live=false; };
+  },[selected?.id,id,truncated]);
+  const {visible,extra} = changePage(rows,expanded);
+  const active = selected && rows.find(row=>row.path===selected.path);
+  function show(item,path) {
+    setSelected(selected?.id===item.id && selected.path===path ? null : {id:item.id,path});
+  }
+  return <section className="jr-changes" aria-label="代码变更">
+    <div className="jr-change-head">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 1.5h6l4 4v9H3z M9 2v4h4 M5 9h6 M5 12h4"/></svg>
+      <strong>{complete ? `${rows.length} 个文件变更` : loading ? '正在统计变更…' : rows.length ? `${rows.length} 个相关文件 · 统计不完整` : '代码变更'}</strong>
+      <LineStats stats={total}/>
+      <button type="button" className="wb-btn-secondary" aria-expanded={selected?.id===id && !selected.path}
+        onClick={()=>show(patch)}>{selected?.id===id && !selected.path ? '收起变更' : '查看变更'}</button>
+    </div>
+    {visible.map(row=><button type="button" className="jr-change-file" key={row.path} title={row.path}
+      aria-expanded={active===row} onClick={()=>show(row.items?.[0] || patch,row.path)}>
+      <span>{row.path.slice(0,row.path.lastIndexOf('/')+1)}</span><strong>{row.path.split('/').pop()}</strong>
+      <LineStats stats={row.stats}/>
+    </button>)}
+    {extra>0 && <button type="button" className="jr-change-more" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>
+      {expanded ? '收起文件' : `再显示 ${extra} 个文件`}</button>}
+    {selected?.id===id && text && <pre key={active?.path || id}>{active?.text || text}</pre>}
+    {selected?.id===id && truncated && <small>{reviewing ? '正在核对完整差异…' : '仅显示归档差异开头，完整内容请查看补丁文件。'}</small>}
+    {active?.text && selected.id!==id && <button type="button" className="jr-change-more" onClick={()=>show(patch,active.path)}>查看此文件差异</button>}
+    {[patch,...files].map(item=>{
+      const open=selected?.id===item.id;
+      const attachment=attachments.includes(item);
+      return <details className="jr-delivery-technical jr-change-detail" key={item.id} open={open}
+        onToggle={e=>{
+          if(e.currentTarget.open && !open) setSelected({id:item.id});
+          if(!e.currentTarget.open && open) setSelected(null);
+        }}>
+        <summary hidden={!attachment && !open}>{attachment ? '附件 · '+item.name : '收起详情'}</summary>
+        {renderItem(item,open && (item!==patch || (!loading && !text)))}
+      </details>;
+    })}
+  </section>;
+}
+
 export function DeliveryGroupView({ids,technicalCount=0,visibility,VisibilityButton,renderFilm}) {
   const {byId} = useContext(DeliveryContext);
   const {state,online,onUpdate} = useContext(FilmReviewContext);
@@ -325,9 +418,19 @@ export function DeliveryGroupView({ids,technicalCount=0,visibility,VisibilityBut
   const [chosen,setChosen] = useState(new Set()), [confirmed,setConfirmed] = useState(new Set());
   const [technicalOpen,setTechnicalOpen] = useState(false);
   const split=ids.length-technicalCount;
-  const primary=ids.slice(0,split).map(id=>byId?.get(id)).filter(Boolean);
+  const main=ids.slice(0,split).map(id=>byId?.get(id)).filter(Boolean);
+  const groups=codeGroups(main);
+  const cards=new Map(groups.map(group=>[group.patch,group]));
+  const grouped=new Set(groups.flatMap(group=>[...group.files,...group.logs]));
+  const primary=main.filter(item=>!grouped.has(item));
+  const movieReports=new Set(primary.filter(item=>item.deliveryRole==='primary' && item.kind==='video' &&
+    item.status==='ready' && item.source?.reportId).map(item=>item.source.reportId));
   const technical=ids.slice(split).map(id=>byId?.get(id)).filter(Boolean);
-  const items=[...primary,...technical];
+  const items=[...main,...technical];
+  technical.push(...groups.flatMap(group=>group.logs));
+  const hasProjectFiles=technical.some(item=>item.deliveryRole==='supporting');
+  const unavailable=technical.filter(item=>item.status==='unavailable').length;
+
   const candidates=items.filter(item=>item.capabilities?.accept && item.source?.type!=='film' &&
     !item.accepted && !confirmed.has(item.id) && state?.projectId===item.projectId && state.focus==='work');
   const selected=candidates.filter(item=>chosen.has(item.id));
@@ -346,20 +449,27 @@ export function DeliveryGroupView({ids,technicalCount=0,visibility,VisibilityBut
     return item.source?.type==='film' && item.status==='ready' && !item.supersededBy
       ? <React.Fragment key={item.id}>{renderFilm(item)}</React.Fragment>
       : <DeliveryRow key={JSON.stringify([item.id,item.version])} item={confirmed.has(item.id)?{...item,accepted:true}:item}
+          compactReport={movieReports.has(item.source?.reportId)}
           visibility={visibility} VisibilityButton={VisibilityButton} grouped={items.length>1} selected={chosen.has(item.id)}
           previewEnabled={previewEnabled} onAccepted={id=>setConfirmed(prev=>new Set(prev).add(id))}
           toggle={multi && candidates.includes(item) && (selected.length<50 || chosen.has(item.id)) ? toggle : null}/>;
   }
   const counts=new Map();
-  for(const item of items)counts.set(item.status,(counts.get(item.status)||0)+1);
+  const visible=hasProjectFiles || groups.length ? primary : items;
+  for(const item of visible)counts.set(item.status,(counts.get(item.status)||0)+1);
   return <div className="jr-delivery-group">
-    {items.length>1 && <div className="jr-delivery-group-heading"><strong>{items.length} 项交付</strong>
+    {visible.length>1 && <div className="jr-delivery-group-heading"><strong>{visible.length} 项交付</strong>
       <span>{[...counts].map(([status,n])=>n+' 项'+(statusLabels[status]||status)).join('，')}</span></div>}
     {primary.length>0 && <div className={'jr-delivery-list'+(primary.length>1 && primary.every(item=>['image','gif'].includes(item.kind))?' is-gallery':'')}>
-      {primary.map(item=>renderItem(item,true))}
+      {primary.map(item=>{
+        if (!cards.has(item)) return renderItem(item,true);
+        const key=JSON.stringify([item.id,item.version]);
+        const hidden=visibility?.hidden.has('delivery:'+key);
+        return <CodeChanges key={key+hidden} group={cards.get(item)} hidden={hidden} renderItem={renderItem}/>;
+      })}
     </div>}
     {technical.length>0 && <details className="jr-delivery-technical" onToggle={e=>setTechnicalOpen(e.currentTarget.open)}>
-      <summary>查看技术详情（{technical.length}）</summary>
+      <summary>{hasProjectFiles ? '查看工程附件' : '查看技术详情'}（{technical.length}{unavailable ? '，其中 '+unavailable+' 项不可用' : ''}）</summary>
       <div className="jr-delivery-list">{technical.map(item=>renderItem(item,technicalOpen))}</div>
     </details>}
     {selected.length>0 && <div className="jr-delivery-batch">

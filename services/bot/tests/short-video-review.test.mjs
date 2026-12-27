@@ -1,0 +1,256 @@
+import test,{after,afterEach} from 'node:test';
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
+import {build} from 'esbuild';
+
+const root=resolve(import.meta.dirname,'../../..');
+const require=createRequire(join(root,'engine/harness/packages/client/ui-primitives/package.json'));
+const {JSDOM}=require('jsdom');
+const dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'http://localhost/',pretendToBeVisual:true});
+dom.window.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+dom.window.HTMLDialogElement.prototype.close=function(){this.open=false;};
+Object.assign(globalThis,{window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,
+  requestAnimationFrame:dom.window.requestAnimationFrame.bind(dom.window),IS_REACT_ACT_ENVIRONMENT:true});
+const React=require('react');
+const {render,fireEvent,act,cleanup,within}=require('@testing-library/react');
+const directory=mkdtempSync(join(tmpdir(),'nova-short-video-review-'));
+afterEach(cleanup);
+after(()=>{dom.window.close();rmSync(directory,{recursive:true,force:true});});
+const bundle=await build({
+  stdin:{contents:`export {Review} from './services/bot/web/short-video-review.jsx';
+    export {api} from './services/bot/web/workbench-data.mjs';`,resolveDir:root},
+  bundle:true,write:false,platform:'node',format:'cjs',jsx:'automatic',
+  plugins:[{name:'shared-react',setup(builder){
+    builder.onResolve({filter:/^react(?:-dom)?(?:\/.*)?$/},args=>({path:require.resolve(args.path),external:true}));
+  }}],
+});
+writeFileSync(join(directory,'review.cjs'),bundle.outputFiles[0].text);
+const {Review,api}=require(join(directory,'review.cjs'));
+
+const shots=['云层','雨滴','彩虹'].map((title,i)=>({title,prompt:`特写${title}`,dialogue:`观察${title}`,seconds:5,
+  method:i===2?'still':'h3',locked:i===0,media:'part'+i,offset:0}));
+const versions=[1,2].map(number=>({number,video:'film'+number,subtitles:'captions'+number,
+  width:720,height:1280,seconds:number===1?15:14,request:number===1?'':'第二镜缩短一秒',createdAt:1770000000000+number}));
+const saved={mp4:'export',cover:'cover',srt:'subtitles',plan:'sheet',folder:'/mock/project/short-video/v1'};
+const assets=Object.fromEntries([
+  ['part0','开头.mp4','video/mp4'],['part1','特写.mp4','video/mp4'],['part2','结尾.png','image/png'],
+  ...versions.flatMap(v=>[[v.video,v.video+'.mp4','video/mp4'],[v.subtitles,v.subtitles+'.srt','application/x-subrip']]),
+  [saved.cover,'封面.jpg','image/jpeg'],[saved.mp4,'成片.mp4','video/mp4'],[saved.srt,'字幕.srt','application/x-subrip'],[saved.plan,'制作单.json','application/json'],
+].map(([id,name,type])=>[id,{id,name,type}]));
+const request='把第 2 镜改成逆光拍摄，保留雨滴特写。';
+const proposal={request,summary:'仅重做雨滴镜头，保留其他镜头。',changed:[1],captions:true,music:false,
+  shots:shots.map((shot,i)=>i===1?{...shot,prompt:'逆光拍摄雨滴',media:undefined}:shot)};
+const base={projectId:'short-video-review',brief:{ratio:'9:16',quality:720,files:[]},stage:'chat',
+  direction:{title:'雨从哪里来'},board:{shots,looks:{}},assets,history:[],captions:true,music:false,versions:[]};
+
+async function openReview(t,patch={}){
+  const calls=[],navigation=[],reads=[],w=structuredClone({...base,...patch});
+  t.mock.method(api,'call',async(name,body)=>{
+    reads.push({name,...body});
+    return {url:'/media/'+body.id};
+  });
+  const view=render(React.createElement(Review,{w,act:(...args)=>calls.push(args),go:page=>navigation.push(page)}));
+  await act(async()=>{});
+  const button=(name,scope=view)=>scope.getByRole('button',{name});
+  const click=(name,scope)=>act(async()=>{fireEvent.click(button(name,scope));});
+  const change=(node,value)=>fireEvent.change(node,{target:{value}});
+  return {view,w,calls,navigation,reads,button,click,change};
+}
+
+test('review: project chat exposes captions and soundtrack, no manual tempo control',async t=>{
+  const {view,w,calls,navigation,reads,button,click}=await openReview(t);
+  assert.ok(view.getByText('项目对话'));
+  assert.ok(view.getByText('9:16 · 720p · 15 秒'));
+  assert.deepEqual(view.getAllByRole('group',{name:/.+/}).map(el=>el.getAttribute('aria-label')),['字幕','配乐']);
+  assert.equal(button('开启').getAttribute('aria-pressed'),'true');
+  assert.equal(button('不添加').getAttribute('aria-pressed'),'true');
+  assert.ok(view.getByText(/保留原声，在本机合成/));
+  assert.equal(view.queryByRole('combobox',{name:'审阅版本'}),null);
+  assert.deepEqual(reads,shots.map(s=>({name:'short-video-media',projectId:w.projectId,id:s.media})));
+  await click('查看定妆');
+  await click('查看分镜');
+  assert.deepEqual(navigation,['looks','shots']);
+  assert.equal(calls.length,0);
+  await click('合成审阅版');
+  assert.deepEqual(calls,[['compose',{captions:true,music:false,allowGeneration:true}]]);
+});
+
+test('review: a suggestion or custom prompt requests a proposal without immediately generating media',async t=>{
+  const {view,button,click,calls,change}=await openReview(t);
+  const field=view.getByRole('textbox',{name:'剪辑要求'});
+  assert.ok(button('发送').disabled);
+  await click('结尾多停一秒');
+  assert.equal(field.value,'结尾多停一秒');
+  change(field,'    ');
+  assert.ok(button('发送').disabled);
+  fireEvent.keyDown(field,{key:'Enter'});
+  await click('关闭');
+  await click('自动搭配');
+  assert.ok(view.getByText(/可用时复用配乐/));
+  change(field,'  '+request+'  ');
+  fireEvent.keyDown(field,{key:'Enter',shiftKey:true});
+  fireEvent.keyDown(field,{key:'Enter',isComposing:true});
+  assert.equal(calls.length,0);
+  fireEvent.keyDown(field,{key:'Enter'});
+  assert.deepEqual(calls,[['edit',{request,captions:false,music:true}]]);
+});
+
+test('review: an edit proposal lists locked, changed and reused shots, blocks conflicting actions and waits for approval',async t=>{
+  const history=[{request,summary:proposal.summary}];
+  const {view,w,button,calls,click}=await openReview(t,{proposal,history,versions,captions:false,music:true});
+  assert.ok(view.getByRole('heading',{name:'确认剪辑方案'}));
+  assert.ok(view.getByText(request));
+  assert.ok(view.getByText(proposal.summary));
+  assert.ok(view.getByText('需重新生成'));
+  assert.ok(view.getByText(/逆光拍摄雨滴/));
+  assert.ok(view.getByText('沿用画面'));
+  assert.ok(view.getByText('Spark 生成 1 个镜头'));
+  assert.equal(button('开启').getAttribute('aria-pressed'),'true');
+  assert.equal(button('不添加').getAttribute('aria-pressed'),'true');
+  assert.equal(view.queryByRole('textbox',{name:'剪辑要求'}),null);
+  for(const name of ['查看定妆','查看分镜','恢复此版','定稿并导出'])assert.ok(button(name).disabled);
+  fireEvent.click(view.getByText('镜头预览与单独重做'));
+  for(const btn of view.getAllByRole('button',{name:'重做此镜头'}))assert.ok(btn.disabled);
+  assert.equal(calls.length,0);
+  await click('确认并合成');
+  assert.deepEqual(calls,[['compose',{captions:true,music:false,allowGeneration:true}]]);
+  assert.deepEqual(w.board.shots,shots);
+});
+
+test('review: read a local timing proposal and discard it without overwriting the working cut',async t=>{
+  const local={...proposal,changed:[],request:'第二镜缩短一秒',summary:'保留画面，只修改时长',
+    shots:shots.map((s,i)=>i===1?{...s,seconds:4}:s)};
+  const {view,w,click,calls}=await openReview(t,{proposal:local});
+  assert.ok(view.getByText('9:16 · 720p · 14 秒'));
+  assert.equal(view.queryByText(/Spark 生成/),null);
+  assert.ok(view.getByText(/保留原声，在本机合成/));
+  await click('放弃方案');
+  assert.deepEqual(calls,[['discard']]);
+  assert.deepEqual(w.board.shots,shots);
+});
+
+test('review: lock prevents retakes, cancelled changes stay local and a confirmed retake targets one shot',async t=>{
+  const {view,w,button,calls,click,change}=await openReview(t);
+  fireEvent.click(view.getByText('镜头预览与单独重做'));
+  assert.ok(button('已锁定').disabled);
+  assert.equal(view.getByLabelText('雨滴').getAttribute('src'),'/media/part1');
+  assert.equal(view.getByRole('img',{name:'彩虹'}).getAttribute('src'),'/media/part2');
+  const [middle,last]=view.getAllByRole('button',{name:'重做此镜头'});
+  fireEvent.click(last);
+  const first=within(view.getByRole('dialog',{name:'重做镜头 3'}));
+  assert.ok(first.getByText(/原为本地制作.*Spark.*MiniMax H3/));
+  change(first.getByLabelText('修改要求'),'这条要求不应提交');
+  await click('取消',first);
+  assert.equal(view.queryByRole('dialog'),null);
+  fireEvent.click(middle);
+  const dialog=within(view.getByRole('dialog',{name:'重做镜头 2'}));
+  const field=dialog.getByLabelText('修改要求');
+  assert.equal(field.value,'');
+  assert.equal(field.maxLength,900);
+  assert.ok(dialog.getByText(/仅生成这个镜头/));
+  change(field,request);
+  assert.equal(calls.length,0);
+  await click('确认重新生成',dialog);
+  assert.deepEqual(calls,[['redo',{index:1,request,allowGeneration:true}]]);
+  assert.deepEqual(w.board.shots,shots);
+});
+
+for(const [method,flag,provider] of [['seedance','allowSeedance','火山方舟'],['happywan','allowCloud','阿里云百炼']]){
+  test('review: '+method+' retake explains the provider and only authorizes that provider',async t=>{
+    const rows=shots.map((s,i)=>i===1?{...s,method}:s);
+    const {view,click,calls}=await openReview(t,{board:{shots:rows,looks:{}}});
+    fireEvent.click(view.getByText('镜头预览与单独重做'));
+    fireEvent.click(view.getAllByRole('button',{name:'重做此镜头'})[0]);
+    const modal=within(view.getByRole('dialog'));
+    assert.ok(modal.getByText(new RegExp(provider+'.*计费')));
+    assert.equal(calls.length,0);
+    await click('确认重新生成',modal);
+    assert.deepEqual(calls,[['redo',{index:1,request:'',allowGeneration:true,[flag]:true}]]);
+  });
+}
+
+test('review: a mixed edit separately discloses both providers and a local-to-H3 change',async t=>{
+  const rows=shots.map((s,i)=>({...s,locked:false,method:['seedance','happywan','still'][i]}));
+  const changed=rows.map((s,i)=>({...s,media:undefined,method:i===2?'h3':s.method}));
+  const {view,calls,click}=await openReview(t,{board:{shots:rows,looks:{}},proposal:{...proposal,shots:changed,changed:[0,1,2]}});
+  assert.ok(view.getByText(/原为本地制作.*Spark.*MiniMax H3/));
+  assert.ok(view.getByText(/HappyWan.*阿里云百炼.*Seedance.*火山方舟.*Spark 生成 1 个镜头/));
+  assert.equal(calls.length,0);
+  await click('确认并合成');
+  assert.deepEqual(calls,[['compose',{captions:true,music:false,allowGeneration:true,allowCloud:true,allowSeedance:true}]]);
+});
+
+test('review: retained Seedance clips support inspection and never authorize a new cloud job during local composition',async t=>{
+  const rows=[{...shots[1],method:'seedance'}];
+  const {view,calls,click}=await openReview(t,{board:{shots:rows,looks:{}},timings:[]});
+  assert.ok(view.getByText(/0 \/ 1 已分析/));
+  await click('检查画面与台词');
+  assert.ok(view.getByRole('button',{name:'确认检查 1 镜'}));
+  await click('取消',within(view.getByRole('dialog')));
+  await click('合成审阅版');
+  assert.deepEqual(calls,[['compose',{captions:true,music:false,allowGeneration:true}]]);
+});
+
+test('review: switching the preview alone is read-only, restore and export target the selected version',async t=>{
+  const {view,calls,change,click}=await openReview(t,{versions,currentVersion:1});
+  const select=view.getByRole('combobox',{name:'审阅版本'});
+  assert.equal(select.value,'1');
+  assert.equal(view.getByLabelText('第 1 版').getAttribute('src'),'/media/film1');
+  await act(async()=>{change(select,'2');});
+  assert.equal(view.getByLabelText('第 2 版').getAttribute('src'),'/media/film2');
+  assert.ok(view.getByText('720 × 1280 · 14 秒'));
+  assert.ok(view.getByText(versions[1].request));
+  assert.equal(calls.length,0);
+  await click('恢复此版');
+  assert.deepEqual(calls,[['restore',{number:2}]]);
+  await act(async()=>{change(select,'1');});
+  await click('定稿并导出');
+  assert.deepEqual(calls[1],['export',{number:1}]);
+});
+
+test('review: exported version offers the project MP4, SRT and production sheet without repeating export',async t=>{
+  const {view,button,calls,reads,change}=await openReview(t,{versions:[{...versions[0],saved},versions[1]],final:1});
+  const select=view.getByRole('combobox',{name:'审阅版本'});
+  assert.equal(select.value,'2');
+  assert.equal(view.queryByRole('link'),null);
+  await act(async()=>{change(select,'1');});
+  assert.ok(button('已定稿导出').disabled);
+  assert.ok(view.getByText(saved.folder));
+  for(const [name,id] of [['成片 MP4',saved.mp4],['封面 JPG',saved.cover],['字幕 SRT',saved.srt],['制作单 JSON',saved.plan]]){
+    const link=view.getByRole('link',{name});
+    assert.equal(link.getAttribute('href'),'/media/'+id);
+    assert.equal(link.download,assets[id].name);
+  }
+  assert.ok(reads.every(r=>r.name==='short-video-media'&&r.projectId===base.projectId));
+  assert.equal(calls.length,0);
+});
+
+test('review: retry a preview after player failure without regenerating a shot or a version',async t=>{
+  const {view,calls,click,reads}=await openReview(t,{versions});
+  const player=view.getByLabelText('第 2 版');
+  assert.ok(player.controls);
+  fireEvent.error(player);
+  await click('重新载入');
+  assert.equal(view.getByLabelText('第 2 版').getAttribute('src'),'/media/film2');
+  assert.equal(reads.filter(r=>r.id==='film2').length,2);
+  assert.equal(calls.length,0);
+});
+
+test('review: subtitle-only edits and resizing are staged until the next local compose',async t=>{
+  const {view,change,click,calls}=await openReview(t,{versions});
+  await click('1080p');
+  await click('编辑字幕');
+  const modal=within(view.getByRole('dialog',{name:'编辑字幕'}));
+  const fields=modal.getAllByRole('textbox');
+  change(fields[1],'第二镜新字幕');
+  await click('应用到下次合成',modal);
+  assert.equal(calls.length,0);
+  await click('合成审阅版');
+  assert.equal(calls[0][0],'compose');
+  assert.equal(calls[0][1].quality,1080);
+  assert.equal(calls[0][1].subtitles[1],'第二镜新字幕');
+});
+

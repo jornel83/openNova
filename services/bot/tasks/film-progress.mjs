@@ -77,9 +77,9 @@ export function filmProgress(status,{canResume=false,newExport=false,editAction,
   }
   const stalled=shots.find(s=>!ready(s)&&s.status!=='planned');
   if(stalled){
-    const reason=stalled.status==='failed'?(stalled.failureMessage??'远端记录显示生成失败。'):
+    const reason=stalled.failureMessage??(stalled.status==='failed'?'远端记录显示生成失败。':
       stalled.status==='succeeded'?'远端已生成，尚无可播放的本地文件回执。':
-      stalled.waitingTimedOut?'后台等待已超时，请核对原远端任务。':'请核对原远端任务的最新结果。';
+      stalled.waitingTimedOut?'后台等待已超时，请核对原远端任务。':'请核对原远端任务的最新结果。');
     return phase('generation_attention',shotName(stalled)+' 生成结果待核对',reason,stalled.id);
   }
   const authorized=shots.find(s=>s.status==='planned'&&status.scope?.generateShots?.includes(s.id));

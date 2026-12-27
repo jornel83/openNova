@@ -118,3 +118,33 @@ test('video_generate resumes the same Spark job after restart, downloads once, a
   assert.deepEqual(preview,readFileSync(artifact.path));assert.ok(preview.length>1000);
   const counters=counts();assert.equal(counters.posts,1);assert.ok(counters.queries>=1);assert.equal(counters.downloads,1);
 });
+
+test('management protects bundled and personal skills and their existing runs and assignments across restart',{timeout:90000},async t=>{
+  const h=await lifecycleHost(t,{provider:'skills-provider.mjs',foregroundProvider:'skills-provider.mjs'});
+  const health=await h.start(),member=await h.employee('回归测试员');
+  const name='video-production';
+  const read=async()=> (await h.api('/skills',{includeDisabled:true,management:true})).skills.find(s=>s.name===name);
+  const baseline=await read();
+  const owners=[health.botId,member.id].sort();
+  await h.api('/skill-action',{action:'distribute',actionId:'assign-video',name,previous:baseline.assignedBotIds,revision:baseline.revision,botIds:owners});
+  const before=await read();
+  assert.deepEqual(before.assignedBotIds.sort(),owners);
+  await startTask(h,'test-pinned-deletion',member,plan([['skill',{name}],['task_question',{question:'等候本地测试确认。'}]]));
+  const pinned=await settle(h,'test-pinned-deletion','waiting_input');
+  const rejectDelete=async skill=>{
+    const result=await h.api('/skill-action',{action:'delete',actionId:'remove-'+skill.name,name:skill.name,
+      revision:skill.revision,previous:skill.assignedBotIds,relatedIds:skill.relatedIds},400);
+    assert.equal(result.error,'skill_delete_forbidden');
+  };
+  await rejectDelete(before);
+  await h.api('/skill-action',{action:'save',actionId:'create-test',name:'my-method',description:'Private method',content:'Read the document and check the exported result.'});
+  const personal=(await h.api('/skills',{management:true})).skills.find(s=>s.name==='my-method');
+  assert.equal(personal.source,'personal');
+  await rejectDelete(personal);
+  await h.stop();await h.start();
+  const detail=await h.api('/background-task',{id:'test-pinned-deletion'});
+  assert.equal(detail.skills[0].version,pinned.skills[0].version);
+  assert.equal(detail.task.runId,pinned.task.runId);
+  assert.deepEqual((await read()).assignedBotIds.sort(),owners);
+  assert.equal((await h.api('/skills')).skills.find(s=>s.name==='my-method').version,personal.version);
+});

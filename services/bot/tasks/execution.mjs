@@ -1,4 +1,5 @@
 /** Execution permission is independent of employee specialty and workspace template. */
+import {developing} from './self-development.mjs';
 export const EXECUTION_POLICY_VERSION=2;
 export const LOCAL_TASK_TOOLS=['glob','grep','read','write','edit','task_command','task_check','task_question'];
 export const HOST_TASK_TOOLS=['browser_open','browser_read','browser_click','browser_fill','browser_scroll','browser_close','nova_show','document_open'];
@@ -8,7 +9,7 @@ export const TASK_MEDIA_TOOLS=[...TASK_MEDIA_OPERATIONS,'task_media_status','pro
 export const plainWorkspace=task=>['general','documents'].includes(task.workspaceMode);
 // V2 Full Access already permits local commands. Its filesystem tools must
 // have the same host-user reach, while legacy and review contracts stay scoped.
-export const hasFullFilesystemAccess=task=>task.policyVersion>=EXECUTION_POLICY_VERSION&&task.permission==='full'&&!task.managementReview;
+export const hasFullFilesystemAccess=task=>task.policyVersion>=EXECUTION_POLICY_VERSION&&task.permission==='full'&&!task.managementReview&&!developing(task);
 export function executionSpec(input){
   if(input.mode!==undefined&&!['analysis','edit'].includes(input.mode))throw Error('invalid_task_permission');
   const permission=input.permission??(input.mode==='analysis'?'read-only':'full');
@@ -26,6 +27,9 @@ export function allowedTaskMediaTools(config){
 }
 export function allowedTaskTools(config){
   if(config.summaryRecovery)return [];
+  if(developing(config))return ['glob','grep','read','write','edit','task_command','task_question'];
+  if(config.managementReview?.kind==='skill-repair')return ['read','skill_repair_source','skill_repair_edit','skill_repair_submit'];
+  if(config.managementReview?.kind==='skill-evaluation')return ['read','skill_regression','skill_evaluate'];
   if(config.managementReview)return ['glob','grep','read',config.managementReview.kind==='skill-extraction'?'skill_draft':'review_decide'];
   const writable=(config.permission??(config.mode==='analysis'?'read-only':'full'))==='full';
   if(config.documentResearch){

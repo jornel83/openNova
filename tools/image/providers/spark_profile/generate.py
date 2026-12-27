@@ -1,4 +1,4 @@
-"""Run one guarded square generation or portrait edit against the installed Spark deployment."""
+"""Run guarded H3 generation and edits against the installed Spark deployment."""
 from contextlib import ExitStack
 import fcntl
 import hashlib
@@ -48,10 +48,52 @@ RUN_SECONDS = 900
 RELEASE_SECONDS = 120
 
 
-def prepare_geometry(run_id, out, prompt, reference, deadline):
+def stage_multi_references(out, sources):
+    """Freeze ordered inputs and select the canvas from the base alone."""
+    if not 2 <= len(sources) <= 16:
+        raise ValueError("unexpected Spark input count")
+    folder = out / "refs"
+    folder.mkdir()
+    refs = []
+    for index, source in enumerate(sources, 1):
+        if source.is_symlink() or not source.is_file():
+            raise ValueError("invalid Spark reference")
+        reference = folder / f"{index:02d}.png"
+        shutil.copyfile(source, reference)
+        with Image.open(reference) as image:
+            if image.format != "PNG" or image.n_frames != 1:
+                raise ValueError("expected a static Spark input PNG")
+            if index == 1:
+                canvas = {(1024, 1024): (2048, 2048), (720, 1280): (864, 1536)}.get(image.size)
+                if not canvas:
+                    raise ValueError("unexpected Spark edit base size")
+            elif (max(image.size) > 1792 or min(image.size) > 768 or
+                  3 * max(image.size) > 7 * min(image.size)):
+                raise ValueError("unexpected normalized reference size")
+        refs.append(reference)
+
+    # The same task-owned settings must drive both the CPU probe and GPU CLI.
+    # Preserve the deployed single-image paths and their separate geometries.
+    pipeline = HERE / "portrait_pipeline.json"
+    if canvas == (2048, 2048):
+        settings = json.loads(pipeline.read_text())
+        for key in settings:
+            if key.endswith("_short_edge"):
+                settings[key] = 768
+        settings["min_generation_area"] = canvas[0] * canvas[1]
+        pipeline = out / "pipeline.json"
+        pipeline.write_text(json.dumps(settings))
+    return refs, canvas, pipeline
+
+
+def prepare_geometry(run_id, out, prompt, reference, deadline, *, canvas=(864, 1536), pipeline_path=None):
     """Read locked model metadata and tokenize a prompt in a bounded CPU container."""
     model_root = ROOT / "models" / "MiniMax-H3-Image"
-    (out / "sampling.json").write_text(json.dumps({"prompt": prompt, "width": 864, "height": 1536, "min_generation_area": 864 * 1536}, ensure_ascii=False), encoding="utf-8")
+    width, height = canvas
+    pipeline_path = pipeline_path or HERE / "portrait_pipeline.json"
+    mounts, paths = edit_runner.reference_mounts(reference)
+    sampling = dict(prompt=prompt, width=width, height=height, min_generation_area=width * height)
+    (out / "sampling.json").write_text(json.dumps(sampling, ensure_ascii=False), encoding="utf-8")
     args = [
         "docker", "create", "--name", run_id, "--network", "none", "--runtime", "runc",
         "--restart", "no", "--label", f"{IMAGE_LABEL}={run_id}", "--pids-limit", "2048",
@@ -59,8 +101,8 @@ def prepare_geometry(run_id, out, prompt, reference, deadline):
         "-e", "CUDA_VISIBLE_DEVICES=", "-e", "HF_HUB_OFFLINE=1", "-e", "PYTHONDONTWRITEBYTECODE=1",
         "-v", f"{ROOT}/build/fa4_2k_probe.py:{PROBE}:ro",
         "-v", f"{HERE}/edit_probe.py:{EDIT_PROBE}:ro",
-        "-v", f"{HERE}/portrait_pipeline.json:/portrait_pipeline.json:ro",
-        "-v", f"{reference}:/reference.png:ro", "-v", f"{out}:/run-output",
+        "-v", f"{pipeline_path}:/portrait_pipeline.json:ro",
+        *mounts, "-v", f"{out}:/run-output",
         "-v", f"{ROOT}/models/MiniMax-H3/text_encoder/config.json:/models/MiniMax-H3/text_encoder/config.json:ro",
     ]
     for entry in ("tokenizer", "processor", "model_index.json", "transformer/config.json"):
@@ -70,7 +112,7 @@ def prepare_geometry(run_id, out, prompt, reference, deadline):
         args += ["-v", f"{source}:{MODEL}/{entry}:ro"]
     args += [
         "--entrypoint", "python3", IMAGE, EDIT_PROBE, "geometry", "--model-root", MODEL,
-        "--sampling", "/run-output/sampling.json", "--reference", "/reference.png",
+        "--sampling", "/run-output/sampling.json", "--reference", *paths,
         "--output", "/run-output/fa4-geometry.json",
     ]
     (out / "request.json").write_text(json.dumps({"args": args}, indent=2))
@@ -102,10 +144,21 @@ def prepare_geometry(run_id, out, prompt, reference, deadline):
     payload = json.loads(geometry.read_text())
     if payload["prompt_sha256"] != hashlib.sha256(prompt.encode("utf-8")).hexdigest():
         raise RuntimeError("CPU geometry prompt differs from the generation request")
+    if isinstance(reference, list):
+        if payload["references_sha256"] != [hashlib.sha256(p.read_bytes()).hexdigest() for p in reference]:
+            raise RuntimeError("CPU geometry reference order differs from the staged inputs")
     return geometry
 
 
-def run(run_id, prompt, reference_path, on_running):
+def run(run_id, prompt, reference_path, on_running, *, count=1, on_image=None, seed=edit_runner.UNSET_SEED):
+    seeded = seed is not edit_runner.UNSET_SEED
+    if seeded:
+        edit_runner.first_seed(seed)
+        if reference_path is None:
+            raise ValueError("a Spark edit seed requires an input image")
+    if (type(count) is not int or count not in (1, 2, 3, 4)
+            or (count > 1 and (reference_path is None or not callable(on_image)))):
+        raise ValueError("invalid edit series")
     if socket.gethostname() != "spark-469e":
         raise RuntimeError("this entry point must run on Spark")
     out = ROOT / "runs" / run_id
@@ -137,6 +190,13 @@ def run(run_id, prompt, reference_path, on_running):
             warm_mode = "fa4-warm"
             final_stage = image_runner.run
             extra = {}
+        elif isinstance(reference_path, list):
+            references, canvas, pipeline = stage_multi_references(out, reference_path)
+            geometry = prepare_geometry(run_id + "-geometry", cpu, prompt, references, deadline,
+                                        canvas=canvas, pipeline_path=pipeline)
+            warm_stage = final_stage = edit_runner.run
+            warm_mode = "warm"
+            extra = dict(reference=references, canvas=canvas, pipeline_path=pipeline, count=count, on_image=on_image)
         else:
             reference = out / "reference.png"
             shutil.copyfile(reference_path, reference)
@@ -153,6 +213,14 @@ def run(run_id, prompt, reference_path, on_running):
             warm_mode = "warm"
             final_stage = stages.run
             extra = {"reference": reference}
+            if count > 1 or seeded:
+                # Preserve the original single-input geometry and warmup, including
+                # native square edits. Only the image stage needs the series probe.
+                canvas = (2048, 2048) if is_square else (864, 1536)
+                final_stage = edit_runner.run
+                extra.update(canvas=canvas, count=count, on_image=on_image)
+        if seeded:
+            extra["seed"] = seed
         geometry_payload = json.loads(geometry.read_text())
         cache = out / "fa4-cache"
         cache.mkdir()
@@ -179,11 +247,21 @@ def run(run_id, prompt, reference_path, on_running):
         result = out / "image"
         result.mkdir()
         (result / "fa4-warm.json").write_bytes(proof)
-        final_stage("image", run_id + "-image", result, prompt,
-                        admission=admission, deadline=deadline, cache=cache, **extra)
+        published = final_stage("image", run_id + "-image", result, prompt,
+                                admission=admission, deadline=deadline, cache=cache, **extra)
         log = (result / "container.log").read_text()
         hits = set(re.findall(r"FA4_CACHE phase=image event=disk-hit object=(\S+)", log))
         if hits != objects.keys():
             raise RuntimeError("generation did not verify all warmed FA4 objects")
+        if count > 1:
+            for index in range(published, count):
+                path = edit_runner.series_output(result, index, canvas, seed=seed)
+                if not path:
+                    raise RuntimeError("incomplete edit series")
+                on_image(index, path)
+        elif (seeded or isinstance(reference_path, list)) and not edit_runner.series_output(result, 0, canvas, seed=seed):
+            raise RuntimeError("missing edit receipt")
         (out / "passed").touch(exist_ok=False)
+        if count > 1:
+            return None
     return out / "image" / "smoke.png"

@@ -1,0 +1,180 @@
+import React,{useEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react';
+import {api} from './workbench-data.mjs';
+import {Icon} from './icons.jsx';
+import {formStore} from './ai-edit-studio.jsx';
+import {validSparkSource} from '../images/ai-edit-spec.mjs';
+import {localAsset} from './ai-edit-draft.mjs';
+import {imageSession,invalidDraft,maxRefs,newDraft,referencePrompt,restoredDraft,running,
+  submitImageAction,useExample} from './social-image-draft.mjs';
+import {Composer,Inspiration} from './social-image-composer.jsx';
+import {ImagePreview,ImageRound,message} from './social-image-results.jsx';
+
+const initial=(mode,projectId)=>({form:newDraft(mode),session:imageSession(projectId),status:'',error:'',notice:'',screen:null});
+const homes={write:formStore(initial('write')),cover:formStore(initial('cover'))};
+
+export function SocialImageStudio({mode='write',selectProject,onCreated}){
+  return <Studio key={mode} mode={mode} store={homes[mode]} selectProject={selectProject} onCreated={onCreated}/>;
+}
+
+export function SocialImageProject({projectId,drafts,read,selectProject,onChange,onBack}){
+  const key=JSON.stringify([projectId,'social-image']);
+  const store=useMemo(()=>drafts?.get(key)||formStore(initial(null,projectId)),[drafts,key,projectId]);
+  useEffect(()=>{drafts?.set(key,store);},[drafts,key,store]);
+  if(read.loading&&!read.value)return <p role="status" className="wb-page">正在读取图片创作记录…</p>;
+  if((read.error&&!read.value)||(read.value?.workflow&&read.value.workflow.projectId!==projectId)){
+    return <div className="wb-page" role="alert">暂时无法读取当前项目的图片记录。
+      <button className="wb-btn-secondary" onClick={read.reload}>重新读取</button>
+    </div>;
+  }
+  return <Studio key={projectId} {...{projectId,read,store,selectProject,onChange,onBack}}/>;
+}
+
+function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBack}){
+  const {update,get}=store;
+  const {form:draft,session,status,error,notice,screen}=useSyncExternalStore(store.subscribe,get);
+  const [receipt,setReceipt]=useState(null),[preview,setPreview]=useState(null),[drag,setDrag]=useState(false);
+  const [samples,setSamples]=useState(null),[sampleFailure,setSampleFailure]=useState(false),[retrySamples,reloadSamples]=useState(0);
+  const mounted=useRef(false),idea=useRef(null),flow=useRef(null);
+  const polled=read?.value?.workflow;
+  const workflow=receipt&&(!polled||receipt.revision>polled.revision)?receipt:polled;
+  const rounds=workflow?.rounds||[],revision=workflow?.revision||0;
+  const live=rounds.find(r=>r.candidates.some(running));
+  const uncertain=rounds.some(r=>r.candidates.some(c=>c.status==='unknown'));
+  const busy=!!status;
+  const intro=screen==='intro'||!rounds.length;
+  const enlarged=preview&&rounds.find(r=>r.id===preview.id);
+  const active=()=>mounted.current;
+  const focus=()=>requestAnimationFrame(()=>idea.current?.focus());
+  const change=form=>update({form,error:'',notice:''});
+  const choose=index=>{change(useExample(draft,index));focus();};
+  const history=()=>update({screen:'history'});
+  const fresh=()=>{change(newDraft());update({screen:'intro'});focus();};
+  const open=(id,index)=>setPreview({id,index});
+  useEffect(()=>{
+    mounted.current=true;
+    return ()=>{mounted.current=false;};
+  },[]);
+  useEffect(()=>{
+    let ignore=false;
+    setSampleFailure(false);
+    import('./social-image-thumbnails.mjs').then(data=>{
+      if(!ignore)setSamples(data.default);
+    },()=>{if(!ignore)setSampleFailure(true);});
+    return ()=>{ignore=true;};
+  },[retrySamples]);
+  useEffect(()=>{
+    if(!flow.current)return;
+    if(intro)flow.current.scrollTop=0;
+    else if(rounds.length>1)flow.current.querySelector('.si-round:last-child')?.scrollIntoView?.({block:'start'});
+  },[intro,rounds.length]);
+
+  async function addFiles(files,at=null){
+    if(!files.length||get().status)return;
+    if(files.length+draft.refs.length>maxRefs){update({error:'最多可添加 4 张参考图，请减少图片后再试。'});return;}
+    update({status:'正在读取参考图…',error:'',notice:''});
+    try{
+      const additions=[];
+      for(const file of files){
+        const image=await localAsset(file,true);
+        if(!validSparkSource(image))throw Error(message('social_image_input_size'));
+        additions.push(image);
+      }
+      const refs=[...draft.refs,...additions];
+      let prompt=draft.prompt;
+      if(at!==null){
+        const skip=prompt[at]==='@'?1:0;
+        prompt=prompt.slice(0,at)+'@图'+(draft.refs.length+1)+' '+prompt.slice(at+skip);
+      }else if(!prompt.trim())prompt=referencePrompt;
+      change({...draft,prompt,refs});
+      if(active())focus();
+    }catch(e){update({error:e.message});}
+    finally{update({status:''});}
+  }
+
+  function useReference(round,file){
+    setPreview(null);
+    change({...newDraft(),refs:[file],prompt:referencePrompt,count:1,quality:round.quality,ratio:round.ratio});
+    update({notice:'已放入参考图，可直接修改描述。'});
+    focus();
+  }
+
+  async function run(fields=null,repeat=null){
+    if(get().status||read?.error)return;
+    const generation=fields?null:repeat?restoredDraft(repeat):draft;
+    if(generation&&(invalidDraft(generation)||live||uncertain))return;
+    if(fields?.action==='retry'&&live)return;
+    update({status:'正在核对项目…',error:'',notice:''});
+    try{
+      const next=await submitImageAction({api,session,revision,draft:generation,fields,active,
+        selectProject:(id,state)=>selectProject(id,state,onChange),progress:status=>update({status})});
+      if(!next)return;
+      if(!projectId){
+        update(initial(mode));
+        if(active())onCreated(next.projectId);
+        return;
+      }
+      if(generation)update({screen:'history',...(get().form===generation?{form:newDraft()}:{})});
+      if(!active())return;
+      setReceipt(next);
+      if(fields?.action==='stop'){
+        const round=next.rounds.find(r=>r.id===fields.roundId);
+        update({notice:round?.candidates.some(c=>c.status==='unknown'||c.status==='running')
+          ?'已停止等待，任务仍可能在运行。请按原任务取回结果。':'已取消排队，已完成的图片仍可查看。'});
+      }
+      read.reload();
+      onChange?.();
+    }catch(e){
+      const code=e.code||e.message;
+      const changed=code==='social_image_changed'||code==='project_state_changed';
+      if(code==='social_image_recheck')update({screen:'history'});
+      update({error:code==='social_image_recheck'?'上次操作后记录已更新，本次未重复提交。请先核对结果。':changed?'项目已更新，请刷新后核对当前结果，再决定是否继续。':
+        message(e,'操作未收到确认，请核对项目记录。再次提交相同请求会沿用原操作编号。')});
+      if(active())read?.reload();
+    }finally{update({status:''});}
+  }
+
+  const context={projectId,busy:busy||!!read?.error,live,uncertain,open,run,useReference,
+    edit:round=>{change(restoredDraft(round));focus();}};
+  const hasFiles=e=>Array.from(e.dataTransfer.types).includes('Files');
+  return <section className={'si-studio'+(drag?' si-drag':'')} aria-label="图片创作"
+    onPaste={e=>{
+      if(!preview&&e.clipboardData.files.length){e.preventDefault();void addFiles([...e.clipboardData.files]);}
+    }}
+    onDragOver={e=>{if(hasFiles(e)){e.preventDefault();if(!preview)setDrag(true);}}}
+    onDragLeave={e=>{if(!e.currentTarget.contains(e.relatedTarget))setDrag(false);}}
+    onDrop={e=>{
+      e.preventDefault();setDrag(false);
+      if(!preview)void addFiles([...e.dataTransfer.files]);
+    }}>
+    <div className="si-flow" ref={flow}>
+      {intro?<Inspiration {...{draft,samples,choose,history,busy,onBack}} count={rounds.length}/>:
+        <div className="si-results si-wrap">
+          <div className="si-links">
+            <button className="si-small" onClick={()=>update({screen:'intro'})}><Icon name="back"/>创作灵感</button>
+            {onBack&&<button className="si-small" onClick={onBack}>项目对话</button>}
+            <button className="si-small" disabled={busy} onClick={fresh}><Icon name="plus"/>新建图片</button>
+          </div>
+          <div>{rounds.map(round=><ImageRound key={round.id} round={round} context={context}/>)}</div>
+        </div>}
+    </div>
+    {sampleFailure&&<div className="si-info" role="alert">示例图读取失败。
+      <button onClick={()=>reloadSamples(n=>n+1)}>重新载入</button></div>}
+    {read?.error?<div role="alert" className="si-info si-error">记录未同步，暂时显示上次读取的内容。
+      <button onClick={read.reload}>刷新</button></div>:
+      error?<div role="alert" className="si-info si-error">{error}
+        {read&&<button onClick={()=>{update({error:''});read.reload();}}>刷新</button>}
+        {!projectId&&session.projectId&&<button onClick={()=>onCreated(session.projectId)}>查看项目</button>}
+      </div>:
+      (status||notice||uncertain)&&<div className="si-info" role="status">
+        {status||notice||'有图片尚未收到确认，请先取回原任务结果。'}
+        {!status&&intro&&rounds.length>0&&<button onClick={history}>查看结果</button>}
+        {!status&&notice&&<button aria-label="关闭提示" onClick={()=>update({notice:''})}><Icon name="close"/></button>}
+      </div>}
+    <Composer {...{projectId,draft,change,choose,addFiles,samples,idea,busy}} submit={()=>run()}
+      stop={live&&!read?.error?()=>run({action:'stop',roundId:live.id}):null}
+      stopLabel={live?.candidates.some(c=>c.status==='running')?'停止等待':'取消排队'}
+      blocked={uncertain||!!read?.error}/>
+    {enlarged&&<ImagePreview round={enlarged} index={preview.index} context={context} error={read?.error||error}
+      close={()=>setPreview(null)} jump={index=>open(preview.id,index)}/>}
+  </section>;
+}

@@ -15,6 +15,7 @@ const outstanding=`(json_extract(body,'$.proposal.status') IN ('pending','confli
 // NULL is the shared history. A project-only receipt without a project must
 // never join that history. Keep this expression aligned with operationRecords.
 const operationScope=`CASE WHEN json_extract(body,'$.proposal') NOT IN (0,'')
+  OR json_extract(body,'$.imageEdit')=1
   OR json_extract(body,'$.sourceEdition') NOT IN (0,'') OR json_extract(body,'$.artifact.sourceEdition') NOT IN (0,'')
   OR json_extract(body,'$.operation') IN ('document_proposal_decide','project_handoff','project_edition','project_experiment')
   THEN coalesce(json_extract(body,'$.projectId'),0) END`;
@@ -22,7 +23,7 @@ const operationTime="CAST(json_extract(body,'$.createdAt') AS NUMERIC)";
 const routingRequest=`kind='request' AND json_extract(body,'$.source') IS NOT 'project-panel'
   AND json_extract(body,'$.status')='completed'`;
 export function isProjectResult(record){
-  return !!(record.sourceEdition||record.artifact?.sourceEdition||
+  return !!(record.imageEdit===true||record.sourceEdition||record.artifact?.sourceEdition||
     ['project_handoff','project_edition','project_experiment'].includes(record.operation));
 }
 export class Operations {
@@ -31,6 +32,10 @@ export class Operations {
     this.workspace=realpathSync(workspace);this.events=events;this.getRequestId=getRequestId;
     this.db=new DatabaseSync(join(home,'bridge.sqlite'));
     this.db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, kind TEXT NOT NULL, body TEXT NOT NULL)');
+    // Replace stale scope expressions once, including on an existing workbench.
+    const scopeIndex=this.db.prepare("SELECT sql FROM sqlite_master WHERE name='operation_recent'").get();
+    if(scopeIndex&&!scopeIndex.sql.includes('$.imageEdit'))
+      this.db.exec('DROP INDEX IF EXISTS operation_recent; DROP INDEX IF EXISTS operation_outstanding');
     // Expression indexes also cover records written before this version.
     this.db.exec(`CREATE INDEX IF NOT EXISTS records_routing_requests ON records(kind) WHERE ${routingRequest};
       CREATE INDEX IF NOT EXISTS operation_recent ON records(${operationScope},${operationTime},kind DESC) WHERE ${operationKinds};
@@ -42,6 +47,8 @@ export class Operations {
       CREATE INDEX IF NOT EXISTS project_document_artifacts ON records(json_extract(body,'$.projectId')) WHERE kind='document_artifact'`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS project_delivery_operations ON records(json_extract(body,'$.projectId'),coalesce(json_extract(body,'$.finishedAt'),json_extract(body,'$.deliveredAt'),json_extract(body,'$.createdAt'),0))
       WHERE kind IN ('tool','task_media') AND json_extract(body,'$.operation') IN ('image_generate','gif_generate','media_export','document_generate');
+      CREATE INDEX IF NOT EXISTS project_music_operations ON records(json_extract(body,'$.projectId'),json_extract(body,'$.finishedAt'))
+      WHERE kind='music_job';
       CREATE INDEX IF NOT EXISTS project_delivery_editions ON records(json_extract(body,'$.projectId'),json_extract(body,'$.createdAt'))
       WHERE kind IN ('project_handoff_edition','experiment_run')`);
     initChatImages(this.db);

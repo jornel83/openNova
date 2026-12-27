@@ -78,6 +78,8 @@ def _failure(exit_code, stderr):
 
 
 def run_ssh(hostname, command, *, body=None, output=None):
+    if os.environ.get('OPENNOVA_SPARK_API_ONLY') == '1':
+        raise SparkError('spark_api_legacy_denied', before_dispatch=True)
     if not isinstance(hostname, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9@._-]{0,250}", hostname):
         raise SparkError("spark_invalid_host", before_dispatch=True)
     timeout = _remaining()

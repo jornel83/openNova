@@ -24,6 +24,7 @@ const viewFile=join(dir,'view.cjs');
 const bundle=await build({
   stdin:{contents:[
     "export {RecastStoryboardContext,RecastStoryboardSession} from './recast-storyboard.jsx';",
+    "export {FilmProduction} from './film-production.jsx';",
     "export {api} from './workbench-data.mjs';",
   ].join('\n'),resolveDir:join(root,'services/bot/web')},
   platform:'node',format:'cjs',bundle:true,write:false,jsx:'automatic',loader:{'.css':'empty'},
@@ -32,13 +33,13 @@ const bundle=await build({
   }}],
 });
 writeFileSync(viewFile,bundle.outputFiles[0].text);
-const {RecastStoryboardContext,RecastStoryboardSession,api}=require(viewFile);
+const {RecastStoryboardContext,RecastStoryboardSession,FilmProduction,api}=require(viewFile);
 afterEach(()=>cleanup());
 after(()=>{dom.window.close();rmSync(dir,{recursive:true,force:true});});
 
 const expectedProject={projectId:'demo',revision:3};
 const current={taskId:'second',version:'v2',outputSha256:'a'.repeat(64)};
-const previous={taskId:'first',version:'v1',outputSha256:'b'.repeat(64)};
+const previous={taskId:'first',version:'v1',outputSha256:'b'.repeat(64),videoModel:'happywan-prime'};
 const shots=[
   {id:'S01',label:'片头',template:true,templateStart:0,templateFrames:20,frames:20,caption:'旧字幕',overlay:true},
   {id:'S02',label:'侧脸',canMotion:true,templateStart:20,templateFrames:30,frames:30},
@@ -71,6 +72,114 @@ function setup(t,initial,call) {
   const refresh=next=>act(async()=>{board=next;window.dispatchEvent(new window.Event('focus'));});
   return {view,calls,button,click,change,refresh,show};
 }
+
+test('only an explicit storyboard choice submits cloud video and a double click cannot submit twice',async t=>{
+  const gate=Promise.withResolvers();
+  const {view,calls,button,change,refresh}=setup(t,revised,async(name,body,setBoard)=>{
+    assert.equal(name,'recast-storyboard-confirm');
+    await gate.promise;
+    const next={...original,version:revised.version,manifestSha256:revised.manifestSha256,videoModel:body.videoModel};
+    setBoard(next);
+    return next;
+  });
+  const model=await view.findByRole('combobox',{name:'人物镜头生成模型'});
+  assert.equal(model.value,'minimax-h3-veda');
+  assert.deepEqual([...model.options].map(option=>option.value),['minimax-h3-veda','happywan','happywan-prime']);
+  assert.equal(view.queryByText(/可能产生费用/),null);
+  change('人物镜头生成模型','happywan');
+  assert.match(view.getByRole('status').textContent,/本版需生成视频的镜头首帧和提示词上传至阿里云百炼.*可能产生费用/);
+  change('人物镜头生成模型','happywan-prime');
+  await refresh({...revised});
+  assert.equal(model.value,'happywan-prime');
+  assert.equal(calls.length,0);
+  fireEvent.click(view.getByRole('checkbox'));
+  const confirm=button(/确认分镜，上传至百炼/);
+  fireEvent.click(confirm);fireEvent.click(confirm);
+  assert.ok(model.disabled&&confirm.disabled);
+  assert.deepEqual(calls,[{name:'recast-storyboard-confirm',body:{expectedProject,manifestSha256:revised.manifestSha256,
+    videoModel:'happywan-prime',reviewFrames:true}}]);
+  await act(async()=>gate.resolve());
+  await view.findByText(/本版视频模型 · HappyWan 优速版/);
+  assert.equal(view.queryByRole('combobox'),null);
+  assert.equal(view.queryByText(/可能产生费用/),null);
+});
+
+test('failed cloud confirmation stays editable, while a new manifest and another window’s planner cannot select cloud',async t=>{
+  const {view,calls,click,change,refresh}=setup(t,revised,()=>{throw Error('bailian_credentials_unavailable');});
+  const model=await view.findByRole('combobox',{name:'人物镜头生成模型'});
+  change('人物镜头生成模型','happywan');
+  await click(/确认分镜，上传至百炼/);
+  assert.equal(calls[0].body.videoModel,'happywan');
+  assert.match(view.getByRole('alert').textContent,/阿里云百炼.*API Key/);
+  assert.equal(model.disabled,false);
+  assert.equal(model.value,'happywan');
+  const next={...revised,version:'v4',manifestSha256:'e'.repeat(64)};
+  await refresh(next);
+  assert.equal(model.value,'minimax-h3-veda');
+  assert.equal(view.queryByRole('alert'),null);
+  const planning={running:true,completed:0,videoModel:'happywan-prime'};
+  await refresh({...next,planning});
+  assert.ok(model.disabled);
+  assert.equal(model.value,'happywan-prime');
+  assert.match(view.getByRole('region',{name:'制作进度'}).textContent,/HappyWan 优速版/);
+  await refresh({...next,planning:{...planning,running:false}});
+  assert.equal(model.disabled,false);
+  assert.equal(model.value,'minimax-h3-veda');
+  assert.equal(calls.length,1);
+});
+
+test('planning retries preserve the chosen video model and stop on another model’s saved progress',async t=>{
+  let attempt=0;
+  const old={...revised,planning:{running:false,completed:1,videoModel:'minimax-h3-veda'}};
+  const {view,calls,change,click}=setup(t,old,(name,body,setBoard)=>{
+    assert.equal(name,'recast-storyboard-confirm');
+    setBoard({...revised,planning:{running:false,completed:1,videoModel:++attempt===1?'happywan':'happywan-prime'}});
+    throw Object.assign(Error('timeout'),{code:'recast_motion_timeout'});
+  });
+  await view.findByRole('combobox',{name:'人物镜头生成模型'});
+  change('人物镜头生成模型','happywan');
+  await click(/确认分镜，上传至百炼/);
+  assert.equal(calls.length,2);
+  assert.equal(calls[0].body.videoModel,'happywan');
+  assert.deepEqual(calls[1],calls[0]);
+  assert.match(view.getByRole('alert').textContent,/视频模型与当前选择不一致/);
+});
+
+test('cloud production progress and retry retain the confirmed model without suggesting a Spark upload',async t=>{
+  const shot={id:'S02',kind:'generate',route:'hybrid',status:'running'};
+  const production={...original.production,aestheticVideoModel:'happywan',taskStatus:'running',shots:[shot],
+    controls:{canPause:true,canCancel:true},progress:{shotId:shot.id,label:'生成中'}};
+  const {view,click,calls,refresh}=setup(t,{...original,production},()=>{throw Error('recast_retry_stale');});
+  const progress=await view.findByRole('region',{name:'制作进度'});
+  assert.match(progress.textContent,/HappyWan 标准版.*本地叠加.*百炼任务可能继续运行并产生费用/);
+  assert.doesNotMatch(progress.textContent,/Spark|Veda/);
+  await refresh({...original,production:{...production,taskStatus:'failed',controls:{},shots:[{...shot,status:'failed'}]},
+    retry:{shotId:shot.id,mode:'preflight',runId:production.runId,filmRevision:production.revision}});
+  const card=view.getByRole('region',{name:'本地制作分镜'});
+  assert.match(card.textContent,/本版视频模型 · HappyWan 标准版.*检查素材和百炼配置.*沿用本版模型.*可能产生费用/);
+  assert.equal(view.queryByRole('combobox'),null);
+  await click('复检并继续 S02');
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].name,'recast-storyboard-retry');
+  assert.equal(calls[0].body.videoModel,undefined);
+});
+
+test('task details retain the model on failed cloud shots and distinguish local graphics',()=>{
+  const model='happywan';
+  const production={...original.production,manifestSha256:original.manifestSha256,aestheticVideoModel:model,taskStatus:'failed',
+    shots:[{id:'S01',kind:'generate',route:'local',status:'planned',model},
+      {id:'S02',kind:'generate',route:'veda',status:'failed',model,failureMessage:'本镜云端生成失败。'}],
+    retakes:[{shotId:'S02',failed:true,recordId:'sample',feedback:'缩小转头幅度。'}]};
+  const view=render(React.createElement(FilmProduction,{api,production,task:{id:current.taskId,projectId:expectedProject.projectId},
+    projects:{state:{focus:'work',...expectedProject}}}));
+  const [local,cloud]=view.getAllByRole('listitem');
+  assert.match(local.textContent,/本地图形处理/);
+  assert.doesNotMatch(local.textContent,/HappyWan/);
+  assert.match(cloud.textContent,/HappyWan 标准版.*云端生成失败/);
+  assert.doesNotMatch(view.container.textContent,/Spark|Veda|选择其他模型/);
+  fireEvent.click(view.getByRole('button',{name:'重试生成 S02 视频'}));
+  assert.match(view.getByRole('dialog').textContent,/沿用 HappyWan 标准版.*可能产生费用/);
+});
 
 test('a new cut submits only requested shots and retains the separate video confirmation',async t=>{
   const {view,calls,button,click,change,refresh}=setup(t,original,(name,body,setBoard)=>{
@@ -133,6 +242,7 @@ test('selecting a previous export reloads its scope and safely discarding an unp
   });
   await view.findByText('历史版本');
   await click('历史版本');
+  assert.match(view.getByRole('dialog').textContent,/v1 · HappyWan 优速版/);
   await click('预览 v1');
   assert.deepEqual(calls.at(-1).body,{id:'first',expectedProject,sha256:previous.outputSha256});
   await act(async()=>fireEvent.click(view.getAllByText('以此版修订')[1]));

@@ -1,0 +1,15 @@
+[Unit]
+Description=OpenNova serial Spark image, video and music dispatcher
+After=opennova-spark-api.service
+
+[Service]
+WorkingDirectory=%h/opennova-api/current
+Environment=OPENNOVA_SPARK_DATA=%h/opennova-api/data
+ExecStart=/usr/bin/python3 -EsB worker.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

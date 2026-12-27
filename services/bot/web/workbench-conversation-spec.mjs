@@ -4,7 +4,7 @@ import { deliveryTime, filmExports, filmReply } from './film-playback.mjs';
 import { feedbackRetake } from '../recast-activity.mjs';
 import { computerReport, requestFailure, requestStatusLabel } from './request-view.mjs';
 import { canContinueProjectRequest } from '../projects/continuation.mjs';
-import { filmReportText, filmTaskSummary, projectTaskStatusLabel } from './task-view.mjs';
+import { filmReportText, filmTaskSummary, projectTaskStatusLabel, taskUnavailable } from './task-view.mjs';
 import { errorText } from './api.mjs';
 import { arkCredentialNotice, operationLabel, operationStatus } from './operation-view.mjs';
 import { documentReadFailure, readOperationReceipt } from './file-state.mjs';
@@ -255,7 +255,7 @@ function taskResultCard(task, { projectFilm = false } = {}){
       taskId: task.id,
       ...(projectFilm ? { repeated: true } : {}),
       title: (projectFilm ? '项目影片 · ' : '') + (task.title || task.id),
-      statusLabel: task.filmProduction ? (task.filmProduction.progress?.label || '查看制作进度') : projectTaskStatusLabel(task.status),
+      statusLabel: task.filmProduction ? (task.filmProduction.progress?.label || '查看制作进度') : projectTaskStatusLabel(task),
       summary: filmTaskSummary(task),
       ...(task.filmProduction?.progress ? { filmProgress: true } : {}),
       obsolete: false,
@@ -435,7 +435,11 @@ export function buildConversationSpec({
       props: {
         title: project.name || '新项目',
         sceneLabel,
-        goal: project.goal || '可直接通过下方输入框继续推进这个项目，或在侧栏「⋮」查看项目资料与关联任务。',
+        goal: project.sceneId === 'development' && project.directory
+          ? [project.directory, project.goal || (project.selfDevelopment
+              ? '直接描述要改进的 OpenNova 工作台功能。验收通过后，由你确认是否应用源码修改。'
+              : '可以先让 Nova 梳理项目结构，或直接描述想实现的功能。')].join('\n')
+          : project.goal || '可直接通过下方输入框继续推进这个项目，或在侧栏「⋮」查看项目资料与关联任务。',
       },
       ...(introChildren.length ? { children: introChildren } : {}),
     };
@@ -477,6 +481,13 @@ export function buildConversationSpec({
         [...byId.values()].filter(item=>item.taskId===message.taskId && item.createdAt<=message.createdAt &&
           item.source?.type!=='film' && (message.reportId ? item.source?.reportId===message.reportId ||
             item.source?.reportIds?.includes(message.reportId) : item.source?.runId && item.source.runId===message.runId)) : [];
+      // A late review notice should not scroll the user past the movie or
+      // expand its engineering files into a second list of links.
+      const lastTurn=root.children.at(-1);
+      const lastCard=elements[elements[lastTurn]?.children?.[0]];
+      const adjacentMovie=lastCard?.type==='DeliveryGroup' && !message.notificationObsolete &&
+        related.some(item=>item.deliveryRole==='primary' && item.kind==='video' &&
+          item.status==='ready' && lastCard.props.ids.includes(item.id));
       const handled = message.notificationResolution === 'handled';
       if (message.notificationObsolete && !handled) {
         const noticeId = `${base}-obsolete`;
@@ -514,6 +525,13 @@ export function buildConversationSpec({
       if (message.taskId) {
         const cardId = `${base}-task`;
         const latest = !messages.slice(i + 1).some(m => m.kind === 'task_notification' && m.taskId === message.taskId);
+        const development = latest && activeProjectId && message.projectId === activeProjectId &&
+          !handled && !message.notificationObsolete && message.notificationStatus === 'accepted' &&
+          message.runId && message.reportId && tasks.find(t => t.id === message.taskId &&
+            t.projectId === activeProjectId && t.selfDevelopment === true && t.kind === 'agent' &&
+            t.status === 'completed' && t.reviewStatus === 'accepted' && !taskUnavailable(t) &&
+            t.runId === message.runId && t.reportId === message.reportId &&
+            t.reviewVersion === message.reviewId && (t.assignmentVersion ?? 1) === (message.assignmentVersion ?? 1));
         const filmTask = latest && tasks.find(t => t.id === message.taskId && t.filmProduction && t.projectId === activeProjectId);
         const links = new Set();
         if (latest && message.projectId === activeProjectId && !handled && !message.notificationObsolete) {
@@ -535,12 +553,13 @@ export function buildConversationSpec({
           }
         }
         if (latest && !message.notificationObsolete && related.length) {
-          for (const item of related) {
+          for (const item of partitionDeliveries(related).primary) {
+            if (adjacentMovie && lastCard.props.ids.includes(item.id)) continue;
             const linkId = cardId + '-delivery-' + item.id;
             elements[linkId] = {type:'DeliveryLink',props:{id:item.id,title:item.title}};
             turnChildren.push(linkId);
           }
-        } else if (!links.size) {
+        } else if (!links.size && !development) {
           elements[cardId] = filmTask && filmTask.id !== workflow?.taskId ? taskResultCard(filmTask) : {
             type: 'TaskResultCard',
             props: {
@@ -554,6 +573,14 @@ export function buildConversationSpec({
           };
           turnChildren.push(cardId);
         }
+        // A host-only control below the report, including reports with file links.
+        // Embedded cards cannot supply this node or an upgrade action.
+        if (development) {
+          const id = cardId + '-release';
+          elements[id] = {type:'DevelopmentRelease', props:{taskId:development.id,
+            disabled:!online || busy || messageLocked || loading || project.status === 'archived'}};
+          turnChildren.push(id);
+        }
       }
 
       elements[`${base}-nova`] = {
@@ -566,7 +593,8 @@ export function buildConversationSpec({
         },
         children: turnChildren,
       };
-      root.children.push(`${base}-nova`);
+      if (adjacentMovie) root.children.splice(-1,0,`${base}-nova`);
+      else root.children.push(`${base}-nova`);
       continue;
     }
 
@@ -576,6 +604,8 @@ export function buildConversationSpec({
       if (isBoardNote(message)) workflowTurns.add(userId);
       const images=(message.images??[]).filter(image=>activeProjectId&&image.projectId===activeProjectId)
         .map(({id,name})=>({id,name}));
+      const assets=(message.assets??[]).filter(file=>activeProjectId&&file.projectId===activeProjectId)
+        .map(({id,name,path})=>({id,name,path}));
       elements[userId] = {
         type: 'UserTurn',
         props: {
@@ -585,7 +615,8 @@ export function buildConversationSpec({
             {feedbackId:message.deliveryRef.id} : {}),
           ...(message.filmShot && deliveredFilm.has(filmReviewKey(message.filmShot)) ?
             {feedbackId:deliveredFilm.get(filmReviewKey(message.filmShot)).id} : {}),
-          sourceLabel: images.length ? '图片 · '+images.length+' 张' : sourceLabelOf(message.source),
+          ...(assets.length?{assets}:{}),
+          sourceLabel: assets.length ? '附件 · '+(assets.length+images.length)+' 件' : images.length ? '图片 · '+images.length+' 张' : sourceLabelOf(message.source),
           ...(images.length?{images,projectId:activeProjectId}:{}),
           timeLabel,
         },

@@ -4,12 +4,14 @@ import {mkdirSync,readFileSync,writeFileSync,rmSync,existsSync,realpathSync,lsta
 import {join,resolve,relative,isAbsolute,dirname} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {readJson,saveJson} from './agent-files.mjs';
+import {withoutInheritedGit} from '../../runtime/git-environment.mjs';
 const exec=promisify(execFile);
 export const digest=value=>createHash('sha256').update(value).digest('hex');
 // Keep the original task directory and branch for the first assignment.
 export const assignmentWorkspaceId=(taskId,version=1)=>digest(taskId+(version>1?'\0assignment:'+version:''));
 export async function git(cwd,args,extra={}){
-  const {stdout}=await exec('git',['-c','core.hooksPath=/dev/null',...args],{cwd,maxBuffer:16*1024*1024,timeout:120000,...extra,env:{...process.env,GIT_TERMINAL_PROMPT:'0',...extra.env}});
+  const env={...withoutInheritedGit(),GIT_TERMINAL_PROMPT:'0',...extra.env};
+  const {stdout}=await exec('git',['-c','core.hooksPath=/dev/null',...args],{cwd,maxBuffer:16*1024*1024,timeout:120000,...extra,env});
   return stdout;
 }
 export function inside(root,path){const rel=relative(root,path);return rel!== '..'&&!rel.startsWith('../')&&!isAbsolute(rel);}
@@ -42,7 +44,7 @@ export async function prepareWorkspace({source,home,taskId,mode,assignmentVersio
     saveJson(join(home,'workspace.json'),intent);return intent;
   }
   const head=(await git(source,['rev-parse','HEAD'])).trim(),index=join(home,'snapshot-index');
-  const env={...process.env,GIT_INDEX_FILE:index,GIT_AUTHOR_NAME:'OpenNova',GIT_AUTHOR_EMAIL:'opennova@localhost',GIT_COMMITTER_NAME:'OpenNova',GIT_COMMITTER_EMAIL:'opennova@localhost'};
+  const env={GIT_INDEX_FILE:index,GIT_AUTHOR_NAME:'OpenNova',GIT_AUTHOR_EMAIL:'opennova@localhost',GIT_COMMITTER_NAME:'OpenNova',GIT_COMMITTER_EMAIL:'opennova@localhost'};
   let tree;
   try{
     await git(source,['read-tree',head],{env});await git(source,['add','-A','--','.'],{env});
@@ -62,20 +64,22 @@ export function workspaceBase(home,workspace){
   const applied=Object.values(readJson(join(home,'applications.json'),{})).filter(r=>r.status==='applied');
   return applied.at(-1)?.tree??workspace.base;
 }
-async function workspacePatch(home){
+async function workspacePatch(home,{candidate=false}={}){
   const workspace=readJson(join(home,'workspace.json'));if(!workspace)throw Error('task_workspace_not_ready');
   await git(workspace.path,['add','-A','--','.']);
   const base=workspaceBase(home,workspace);
   const tree=(await git(workspace.path,['write-tree'])).trim();
   const diff=['--no-renames','--no-ext-diff','--no-textconv',base,tree,'--','.'];
-  const bytes=await git(workspace.path,['diff','--binary',...diff],{encoding:'buffer'});
+  // The candidate report uses full object IDs. Preserve existing revisions for
+  // ordinary workspaces and use identical Git formatting for reviewed features.
+  const bytes=await git(workspace.path,['diff','--binary',...candidate?['--full-index']:[],...diff],{encoding:'buffer'});
   const names=await git(workspace.path,['diff','--name-only','-z',...diff],{encoding:'buffer'});
   const files=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(names).split('\0').filter(Boolean);
   const revision=createHash('sha256').update(base+'\0'+tree+'\0').update(bytes).digest('hex');
   return {workspace,base,tree,bytes,revision,patchSha256:digest(bytes),files,empty:bytes.length===0};
 }
-export async function workspaceDiff(home){
-  const {bytes,...diff}=await workspacePatch(home);
+export async function workspaceDiff(home,options){
+  const {bytes,...diff}=await workspacePatch(home,options);
   // The UI preview can be lossy. Never use it to identify or reconstruct a patch.
   return {...diff,patch:bytes.toString('utf8')};
 }
@@ -89,12 +93,13 @@ function workspaceFile(root,name){
   }catch(error){if(error.code!=='ENOENT')throw error;return null;}
 }
 /** Apply exactly the reviewed patch; keep a receipt for interrupted dispatches. */
-export async function applyWorkspace(home,{revision,actionId}){
+export async function applyWorkspace(home,{revision,actionId},expectedPatch){
   const path=join(home,'applications.json'),applications=readJson(path,{}),old=applications[actionId];
   if(old){if(old.revision!==revision)throw Error('task_id_conflict');return old;}
-  const diff=await workspacePatch(home);
+  const diff=await workspacePatch(home,{candidate:!!expectedPatch});
   if(diff.revision!==revision)throw Error('task_diff_changed');
   if(diff.empty)throw Error('task_diff_empty');
+  if(expectedPatch&&diff.patchSha256!==expectedPatch)throw Error('task_diff_changed');
   if(Object.values(applications).some(r=>r.status==='applying'||r.status==='unknown'))throw Error('task_apply_unknown');
   if(Object.values(applications).some(r=>r.status==='applied'&&r.revision===revision))return Object.values(applications).find(r=>r.status==='applied'&&r.revision===revision);
   const patchPath=join(home,'apply-'+randomUUID()+'.patch');
@@ -123,6 +128,9 @@ export async function applyWorkspace(home,{revision,actionId}){
       const current=workspaceFile(diff.workspace.source,name);
       if(current?.mode!==next?.mode||current?.sha256!==next?.sha256)throw Error('task_apply_unknown');
     }
+    // Keep the exact applied file digests. An application receipt by itself
+    // never proves that the running workbench contains those files.
+    if(expectedPatch)record.files=[...expected].map(([path,file])=>({path,sha256:file?.sha256??null}));
     applications[actionId]={...record,status:'applied',finishedAt:Date.now()};saveJson(path,applications);return applications[actionId];
   }catch(error){
     if(applications[actionId]){applications[actionId]={...record,status:'unknown'};saveJson(path,applications);}

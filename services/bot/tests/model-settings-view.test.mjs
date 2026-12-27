@@ -5,6 +5,7 @@ import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {build} from 'esbuild';
+import {bailianCredentials, mediaCredentialControl} from '../images/ark-credentials.mjs';
 
 const root = resolve(import.meta.dirname, '../../..');
 const require = createRequire(join(root, 'engine/harness/packages/client/ui-primitives/package.json'));
@@ -40,10 +41,37 @@ const chatgpt = {id:'chatgpt', name:'ChatGPT', model:'gpt-test', authType:'oauth
 const snapshot = {activeProvider:custom.id, providers:[chatgpt, custom]};
 const open = () => render(React.createElement(WorkbenchSettings, {theme:'light', onClose:()=>{}, onThemeChange:()=>{}}));
 
+test('general settings display the packaged day without timezone shifts and copy only the public version', async t => {
+  const version = '26.0109.85';
+  t.mock.method(api, 'call', async name => {
+    assert.equal(name, 'app-version');
+    return {version, releaseDate:'2026-01-09'};
+  });
+  const copies = [];
+  Object.defineProperty(window.navigator, 'clipboard', {configurable:true, value:{writeText:async value => copies.push(value)}});
+  t.after(() => { delete window.navigator.clipboard; });
+  const view = render(React.createElement(WorkbenchSettings, {initialSection:'general', onClose:()=>{}}));
+  await view.findByText('版本 26.0109.85');
+  assert.equal(view.getByText('发布于 2026年1月9日').getAttribute('datetime'), '2026-01-09');
+  assert.doesNotMatch(view.container.textContent, /Build|0\.1\.0/);
+  await act(async () => fireEvent.click(view.getByRole('button', {name:'复制版本号'})));
+  assert.deepEqual(copies, [version]);
+  assert.ok(view.getByText('已复制'));
+});
+
+test('missing release data never fabricates a version or date', async t => {
+  t.mock.method(api, 'call', async () => ({}));
+  const view = render(React.createElement(WorkbenchSettings, {initialSection:'general', onClose:()=>{}}));
+  await view.findByText('暂无正式版信息');
+  assert.doesNotMatch(view.container.textContent, /发布于|复制版本号|Build/);
+});
+
 test('media settings can open directly, save a masked Ark key and show only its local status when reopened', async t => {
   let status = 'missing';
   const calls = [];
   t.mock.method(api, 'call', async (name, body) => {
+    if (name === 'app-version') return {};
+    if (['spark','bailian'].includes(body?.provider)) return {status:'missing', configured:false, managed:false};
     calls.push(name);
     if (name === 'media-credential-save') {
       assert.deepEqual(body, {apiKey:'test-ark-key'});
@@ -52,14 +80,15 @@ test('media settings can open directly, save a masked Ark key and show only its 
     return {status, configured:status === 'configured'};
   });
   const view = render(React.createElement(WorkbenchSettings, {initialSection:'media', onClose:()=>{}}));
-  await view.findByText('尚未配置');
-  const input = view.getByLabelText('方舟 API Key');
-  const save = view.getByRole('button', {name:'保存凭据'});
+  const ark = within(view.getByRole('article', {name:'火山方舟 Ark'}));
+  await ark.findByText('尚未配置');
+  const input = ark.getByLabelText('方舟 API Key');
+  const save = ark.getByRole('button', {name:'保存凭据'});
   assert.equal(input.type, 'password');
   assert.ok(save.disabled);
   fireEvent.change(input, {target:{value:'test-ark-key'}});
   await act(async () => fireEvent.click(save));
-  assert.ok(view.getByText('本机已配置'));
+  assert.ok(ark.getByText('本机已配置'));
   assert.equal(input.value, '');
   assert.ok(save.disabled);
   fireEvent.click(view.getByRole('button', {name:'通用设置'}));
@@ -67,6 +96,49 @@ test('media settings can open directly, save a masked Ark key and show only its 
   await view.findByText('本机已配置');
   assert.equal(view.getByLabelText('方舟 API Key').value, '');
   assert.deepEqual(calls, ['media-credentials', 'media-credential-save', 'media-credentials']);
+});
+
+test('the single Bailian save action replaces only its own local key without remote checks', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'nova-bailian-settings-'));
+  t.after(() => rmSync(home, {recursive:true,force:true}));
+  const transport = t.mock.fn(async () => { throw Error('unexpected remote lookup'); });
+  t.mock.method(api, 'call', async (name, body) => mediaCredentialControl('/' + name, body, {HOME:home}, home, transport));
+  const view = render(React.createElement(WorkbenchSettings, {initialSection:'media', onClose:()=>{}}));
+  const card = within(view.getByRole('article', {name:'阿里云百炼'}));
+  const key = await card.findByLabelText('百炼 API Key');
+  assert.equal(key.type, 'password');
+  for (const value of ['offline-key', 'replacement-key']) {
+    const save = card.getByRole('button');
+    assert.equal(save.textContent, '保存凭据');
+    assert.ok(save.disabled);
+    fireEvent.change(key, {target:{value}});
+    await act(async () => fireEvent.click(save));
+    assert.equal(bailianCredentials(home, {}).read(), value);
+    assert.equal(key.value, '');
+    assert.ok(card.getByText('本机已配置'));
+    assert.ok(within(view.getByRole('article', {name:'火山方舟 Ark'})).getByText('尚未配置'));
+    assert.doesNotMatch(view.container.innerHTML, /offline-key|replacement-key/);
+  }
+  assert.equal(transport.mock.callCount(), 0);
+});
+
+test('environment-managed Bailian keys show status only and reject local overwrites', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'nova-managed-settings-'));
+  t.after(() => rmSync(home, {recursive:true,force:true}));
+  const env = {HOME:home, DASHSCOPE_API_KEY:'managed-test-key'};
+  const transport = t.mock.fn(async () => { throw Error('unexpected remote lookup'); });
+  t.mock.method(api, 'call', async (name, body) => mediaCredentialControl('/' + name, body, env, home, transport));
+  const view = render(React.createElement(WorkbenchSettings, {initialSection:'media', onClose:()=>{}}));
+  const card = within(view.getByRole('article', {name:'阿里云百炼'}));
+  await card.findByText(/DASHSCOPE_API_KEY/);
+  assert.equal(card.queryByLabelText('百炼 API Key'), null);
+  assert.ok(card.getByText('本机已配置'));
+  assert.equal(card.queryByRole('button'), null);
+  assert.doesNotMatch(view.container.innerHTML, /managed-test-key/);
+  assert.equal(transport.mock.callCount(), 0);
+  assert.throws(() => mediaCredentialControl('/media-credential-save',
+    {provider:'bailian', apiKey:'attempted-overwrite'}, env, home, transport), /invalid_media_credential/);
+  assert.equal(bailianCredentials(home, {}).read(), undefined);
 });
 
 const google = {id:'google', name:'Google Gemini', model:'google/gemini-3.5-flash', authType:'oauth', configured:true, connected:true};
@@ -350,3 +422,660 @@ for (const isDefault of [true, false]) {
     assert.deepEqual(removes, [isDefault ? {id:custom.id, fallbackProvider:'chatgpt'} : {id:custom.id}]);
   });
 }
+
+function assertPrivateCollapsed(card) {
+  assert.equal(card.getByRole('button',{name:'高级连接设置'}).getAttribute('aria-expanded'),'false');
+  for (const name of ['私网地址','访问令牌']) assert.equal(card.queryByLabelText(name),null);
+  assert.equal(card.queryByRole('button',{name:'断开并清除令牌'}),null);
+}
+
+function assertInviteDefault(card) {
+  assertPrivateCollapsed(card);
+  assert.ok(card.getByText('使用邀请码'));
+  const input = card.getByLabelText('一次性邀请码');
+  assert.equal(input.type,'password');
+  assert.equal(input.value,'');
+  assert.equal(card.queryByRole('checkbox',{name:/已核对机主/}),null);
+  assert.equal(card.queryByRole('button',{name:'测试连接'}),null);
+  assert.ok(card.getByRole('button',{name:'激活并连接'}).disabled);
+}
+
+test('Spark connection is tested before activation, forgets the token on save and invalidates tests after editing',async t=>{
+  const calls=[];
+  const endpoint='https://spark.example.ts.net:9443',secret='a'.repeat(64);
+  t.mock.method(api,'call',async(name,body)=>{
+    if(body.provider!=='spark')return {configured:false,status:'missing'};
+    calls.push([name,body]);
+    if(name==='media-credentials')return {configured:false,status:'missing'};
+    if(name==='media-credential-clear')return {configured:false,status:'disconnected'};
+    const configured=name==='media-credential-save';
+    return {configured,endpoint:configured?endpoint:undefined,status:configured?'configured':'missing',check:'ok',queued:3,running:1,
+      models:['minimax-h3-image','minimax-h3-veda'],vedaMemoryGiB:64};
+  });
+  const view=render(React.createElement(WorkbenchSettings,{initialSection:'media',onClose:()=>{}}));
+  const card=within(view.getByRole('article',{name:'Spark'}));
+  const button=name=>card.getByRole('button',{name});
+  await card.findByText('使用邀请码');
+  assertInviteDefault(card);
+  fireEvent.click(button('高级连接设置'));
+  const url=card.getByLabelText('私网地址'),token=card.getByLabelText('访问令牌');
+  assert.equal(token.type,'password');
+  fireEvent.change(url,{target:{value:endpoint}});
+  fireEvent.change(token,{target:{value:secret}});
+  assert.equal(button('启用直连').disabled,true);
+  await act(async()=>fireEvent.click(button('测试连接')));
+  assert.match(card.getByRole('status').textContent,/GPU 使用中.*3 个任务/);
+  assert.match(card.getByRole('status').textContent,/H3 Image、H3 Veda（64 GiB） 可用/);
+  assert.equal(button('启用直连').disabled,false);
+  fireEvent.change(token,{target:{value:secret.slice(1)}});
+  assert.equal(button('启用直连').disabled,true);
+  fireEvent.change(token,{target:{value:secret}});
+  await act(async()=>fireEvent.click(button('测试连接')));
+  await act(async()=>fireEvent.click(button('启用直连')));
+  assert.deepEqual(calls.at(-1),['media-credential-save',{provider:'spark',endpoint,token:secret}]);
+  assertPrivateCollapsed(card);
+  assert.ok(card.getByText('直连已启用'));
+  assert.equal(view.container.innerHTML.includes(secret),false);
+  fireEvent.click(button('高级连接设置'));
+  assert.equal(card.getByLabelText('访问令牌').value,'');
+  assert.equal(card.getByLabelText('私网地址').value,endpoint);
+  fireEvent.change(card.getByLabelText('私网地址'),{target:{value:'https://other.example.ts.net:9443'}});
+  assert.equal(button('测试连接').disabled,true);
+  await act(async()=>fireEvent.click(button('断开并清除令牌')));
+  assert.ok(card.getByText('已断开'));
+  assertInviteDefault(card);
+  fireEvent.click(button('高级连接设置'));
+  assert.equal(card.getByLabelText('私网地址').value,'');
+  assert.deepEqual(calls.at(-1),['media-credential-clear',{provider:'spark'}]);
+});
+
+const sparkQuota = {daily:5, active:1, storageMiB:256, uploadMiBPerMinute:60};
+const sparkUser = () => ({
+  id:'guest_'+'c'.repeat(32), label:'小船', revision:1, models:['ace-music-v1-flash'],
+  expiresAt:Math.floor(Date.now()/1000)+7*86400, quota:{...sparkQuota},
+  usage:{daily:3, active:0, storageMiB:8}, devices:[{label:'电脑',id:'d'.repeat(32)}],
+});
+const ownerBinding = 'b'.repeat(64);
+async function sparkPanel(t, access, probe = {}) {
+  const endpoint = 'https://spark.example.ts.net:9443';
+  const calls = [];
+  t.mock.method(api,'call',async(name,body) => {
+    if (name === 'spark-access') {
+      calls.push(body);
+      assert.equal(body.binding,ownerBinding);
+      return access(body);
+    }
+    if (body.provider !== 'spark') return {configured:false, status:'missing'};
+    const profile = {configured:true,status:'configured',endpoint};
+    if (name === 'media-credentials') return profile;
+    assert.equal(name,'media-credential-check');
+    return {...profile,check:'ok',role:'owner',binding:ownerBinding,queued:0,running:0,
+      models:['minimax-h3-image','minimax-h3-veda','ace-music-v1-flash'],vedaMemoryGiB:64,...probe};
+  });
+  const view = render(React.createElement(WorkbenchSettings,{initialSection:'media', onClose:()=>{}}));
+  const card = within(view.getByRole('article',{name:'Spark'}));
+  await card.findByText('直连已启用');
+  assertPrivateCollapsed(card);
+  assert.equal(card.queryByLabelText('一次性邀请码'),null);
+  const button = name => card.getByRole('button',{name});
+  const click = name => act(async () => fireEvent.click(button(name)));
+  const fill = (label,value) => fireEvent.change(card.getByLabelText(label),{target:{value}});
+  const check = name => fireEvent.click(card.getByRole('checkbox',{name}));
+  function confirm() { check(/已核实此账号/); check(/已核实所选模型/); }
+  assert.equal(card.queryByText('管理受邀用户'),null);
+  await click('测试连接');
+  assert.equal(calls.length,0);
+  return {view,card,calls,button,click,fill,check,confirm};
+}
+
+test('an invited Spark user sees only personal limits and the checked models, never the owner panel', async t => {
+  const {card, calls, fill, click} = await sparkPanel(t,null,{role:'guest',...sparkUser()});
+  const usage = within(card.getByRole('region',{name:'我的受邀配额'}));
+  assert.ok(usage.getByText('3 / 5'));
+  assert.ok(usage.getByText('0 / 1'));
+  assert.ok(usage.getByText('8 / 256'));
+  assert.ok(usage.getByText(/每分钟可上传 60 MiB/));
+  assert.ok(usage.getByText(/到期 ·/));
+  assert.ok(card.getByText('ACE Music 可用'));
+  assert.equal(card.queryByText(/H3 Image|H3 Veda|管理受邀用户/),null);
+  await click('高级连接设置');
+  fill('访问令牌','9'.repeat(64));
+  assert.equal(card.queryByRole('region',{name:'我的受邀配额'}),null);
+  assert.equal(calls.length,0);
+});
+
+test('Spark invitations require explicit network and model confirmation, bounded quotas and one-time credential display', async t => {
+  const user = sparkUser(), token = 'a'.repeat(64);
+  const {view,card,calls,click,button,fill,check,confirm} = await sparkPanel(t, input =>
+    input.action === 'list' ? {members:[]} : {members:[user],token});
+  await click('管理受邀用户');
+  await click('邀请用户');
+  assert.deepEqual(calls,[{action:'list',binding:ownerBinding}]);
+  assert.equal(card.getAllByRole('checkbox').some(input => input.checked),false);
+  fill('用户备注',' 小船 ');
+  fill('Tailscale 登录邮箱','guest@example.org');
+  fill('设备名称','电脑');
+  const submit = button('签发设备令牌');
+  assert.ok(submit.disabled);
+  check('ACE Music');
+  confirm();
+  assert.equal(submit.disabled,false);
+  check('H3 Image');
+  assert.ok(submit.disabled);
+  check('H3 Image');
+  check(/已核实所选模型/);
+  fill('Tailscale 登录邮箱','@');
+  assert.ok(submit.disabled);
+  fill('Tailscale 登录邮箱','guest@example.org');
+  assert.ok(submit.disabled);
+  confirm();
+  for (const [field,invalid,value] of [['每日用量（份）','1.2','5'],['同时排队和运行（项）','17','1'],
+      ['上传存储（MiB）','31','256'],['每分钟上传（MiB）','0','60']]) {
+    fill(field,invalid);
+    assert.ok(submit.disabled);
+    fill(field,value);
+  }
+  const expiry = card.getByLabelText('到期时间（本地时间）').value;
+  fill('到期时间（本地时间）','2001-01-01T01:00');
+  assert.ok(submit.disabled);
+  fill('到期时间（本地时间）',expiry);
+  assert.equal(submit.disabled,false);
+  await click('签发设备令牌');
+  assert.deepEqual(calls[1],{action:'invite',binding:ownerBinding,label:'小船',login:'guest@example.org',
+    deviceLabel:'电脑',expiresAt:Date.parse(expiry)/1000,quota:sparkQuota,models:['ace-music-v1-flash'],confirmed:true});
+  assert.doesNotMatch(view.container.innerHTML,/guest@example.org|a{64}/);
+  await click('显示令牌');
+  assert.equal(card.getByLabelText('新设备令牌').value, token);
+  await click('隐藏令牌');
+  assert.equal(view.container.innerHTML.includes(token),false);
+  await click('完成并关闭');
+  assert.equal(card.queryByText('显示令牌'),null);
+  await click('高级连接设置');
+  assert.equal(card.getByLabelText('访问令牌').value,'');
+  assert.equal(calls.length,2);
+  fill('私网地址','https://elsewhere.example.ts.net:9443');
+  assert.equal(card.queryByText('邀请用户'),null);
+});
+
+test('Spark owner edits one member by revision, adds and revokes one device, then revokes the member', async t => {
+  const user = sparkUser(), extra = {id:'e'.repeat(32),label:'平板'};
+  const {card,calls,click,fill,check,confirm} = await sparkPanel(t, input => {
+    if (input.action === 'revoke') return {members:[]};
+    if (input.action === 'update') Object.assign(user,{models:input.models, quota:input.quota});
+    if (input.action === 'addDevice') user.devices.push(extra);
+    if (input.action === 'revokeDevice') user.devices.pop();
+    if (input.action !== 'list') user.revision++;
+    return {members:[structuredClone(user)], ...(input.action === 'addDevice' ? {token:'9'.repeat(64)} : {})};
+  });
+  await click('管理受邀用户');
+  await click(/管理 小船/);
+  await click('修改权限与配额');
+  check('H3 Veda');
+  fill('每日用量（份）','9');
+  confirm();
+  await click('保存权限与配额');
+  assert.deepEqual(calls[1],{action:'update',binding:ownerBinding,id:user.id,revision:1,confirmed:true,
+    expiresAt:user.expiresAt,models:['ace-music-v1-flash','minimax-h3-veda'],quota:{...sparkQuota,daily:9}});
+  assert.ok(card.getByText('3 / 9'));
+  await click('添加设备');
+  fill('设备名称','平板');
+  confirm();
+  await click('签发设备令牌');
+  assert.deepEqual(calls[2],{action:'addDevice',binding:ownerBinding,id:user.id,revision:2,confirmed:true,deviceLabel:'平板'});
+  await click('完成并关闭');
+  await click(/管理 小船/);
+  await click(/撤销设备 平板/);
+  await click('取消');
+  assert.equal(calls.length,3);
+  await click(/撤销设备 平板/);
+  await click('确认撤销');
+  assert.deepEqual(calls[3],{action:'revokeDevice',binding:ownerBinding,id:user.id,revision:3,deviceId:extra.id});
+  assert.equal(card.queryByRole('button',{name:/撤销设备 平板/}),null);
+  await click('撤销用户访问');
+  assert.equal(calls.length,4);
+  await click('确认撤销');
+  assert.deepEqual(calls[4],{action:'revoke',binding:ownerBinding,id:user.id,revision:4});
+  assert.ok(card.getByText('暂无受邀用户。'));
+});
+
+test('expired Spark access cannot be extended and stale revocations require an explicit refresh', async t => {
+  const user = {...sparkUser(),expiresAt:1};
+  const {card,calls,click} = await sparkPanel(t, input => {
+    if (input.action === 'list') return {members:[user]};
+    throw Object.assign(Error('do-not-render'), {code:'spark_api_access_conflict'});
+  });
+  await click('管理受邀用户');
+  await click(/管理 小船/);
+  assert.equal(card.queryByText(/添加设备|修改权限与配额/),null);
+  await click(/撤销设备 电脑/);
+  assert.ok(card.getByText(/最后一台设备/));
+  await click('确认撤销');
+  const alert = card.getByRole('alert');
+  assert.match(alert.textContent,/刷新/);
+  assert.doesNotMatch(alert.textContent,/do-not-render/);
+  assert.equal(card.queryByText('确认撤销'),null);
+  assert.equal(card.queryByText('邀请用户'),null);
+  assert.equal(calls.length,2);
+  await click('刷新列表');
+  assert.ok(card.getByRole('button',{name:/管理 小船/}));
+  assert.deepEqual(calls.map(x=>x.action),['list','revokeDevice','list']);
+});
+
+test('an unsaved Spark owner probe cannot open or continue account administration', async t => {
+  const {card, calls, fill, click} = await sparkPanel(t,null,{binding:undefined});
+  assert.equal(card.queryByText('管理受邀用户'),null);
+  await click('高级连接设置');
+  fill('私网地址','https://another.example.ts.net:9443');
+  fill('访问令牌','3'.repeat(64));
+  await click('测试连接');
+  assert.equal(card.queryByText('管理受邀用户'),null);
+  assert.equal(calls.length,0);
+});
+
+test('Spark grants cannot include a missing model or extend it to another device', async t => {
+  const user = sparkUser();
+  const {card, calls, click, button, fill, confirm} = await sparkPanel(t,
+    () => ({members:[user]}),{models:['minimax-h3-veda']});
+  await click('管理受邀用户');
+  assert.ok(button('批量创建邀请码').disabled);
+  await click('邀请用户');
+  assert.equal(card.queryByRole('checkbox',{name:'H3 Image'}),null);
+  assert.equal(card.queryByRole('checkbox',{name:'ACE Music'}),null);
+  assert.ok(card.getByRole('checkbox',{name:'H3 Veda'}));
+  await click('取消');
+  await click(/管理 小船/);
+  await click('添加设备');
+  fill('设备名称','新电脑');
+  confirm();
+  assert.ok(button('签发设备令牌').disabled);
+  assert.ok(card.getByText(/原授权包含不可用模型/));
+  assert.equal(calls.length,1);
+});
+
+test('issuing a Spark token blocks duplicate actions and uncertain writes do not auto-retry', async t => {
+  let reject;
+  const {card, calls, click, button, fill, check, confirm} = await sparkPanel(t,
+    input => input.action === 'list' ? {members:[]} : new Promise((_,fail) => { reject = fail; }));
+  await click('管理受邀用户');
+  await click('邀请用户');
+  fill('用户备注','小船');
+  fill('Tailscale 登录邮箱','guest@example.org');
+  fill('设备名称','笔记本');
+  check('H3 Veda');
+  confirm();
+  const issue = button('签发设备令牌');
+  fireEvent.click(issue);
+  fireEvent.click(issue);
+  assert.equal(calls.length,2);
+  assert.ok(button('高级连接设置').matches(':disabled'));
+  assert.ok(button('测试连接').matches(':disabled'));
+  await act(async () => reject(Object.assign(Error('never visible'),{code:'spark_api_access_uncertain'})));
+  assert.match(card.getByRole('alert').textContent,/撤销未收到令牌/);
+  assert.equal(card.queryByText('显示令牌'),null);
+  assert.equal(calls.length,2);
+});
+
+const inviteCode = 'ON6.spark.example.ts.net.'+'3'.repeat(32)+'.'+'f'.repeat(64);
+const betaMember = index => ({
+  ...sparkUser(), id:'guest_'+String(index).padStart(32,'0'),label:'内测 abcd1234-'+String(index).padStart(2,'0'),
+  beta:true,channel:'funnel',models:['minimax-h3-image','minimax-h3-veda','ace-music-v1-flash'],
+  quota:{...sparkQuota,daily:null},
+});
+
+test('Spark beta batch only needs count and expiry, copies codes in order and forgets them on close', async t => {
+  const existing = [sparkUser()];
+  const created = [betaMember(1),betaMember(2)];
+  for (const member of created) member.devices = [{id:'a'.repeat(32),label:'设备 1',pending:true,codeExpiresAt:member.expiresAt}];
+  const inviteCodes = created.map(({id,label},i) => ({id,label,inviteCode:i ? inviteCode.replaceAll('3','4') : inviteCode}));
+  const copies = [];
+  window.navigator.clipboard = {writeText:async value => { copies.push(value); }};
+  t.after(() => { delete window.navigator.clipboard; });
+  const {view,card,calls,button,click,fill} = await sparkPanel(t,input =>
+    input.action === 'list' ? {members:existing} : {members:[...existing,...created],inviteCodes});
+  await click('管理受邀用户');
+  await click('批量创建邀请码');
+  const form = card.getByLabelText('受邀访问');
+  assert.equal(form.querySelectorAll('input').length,2);
+  assert.equal(card.getByLabelText('数量').min,'1');
+  assert.equal(card.getByLabelText('数量').max,'23');
+  assert.match(form.textContent,/全部本地 Spark 模型.*用量不限.*H3 Image、H3 Veda、ACE Music.*合计 1 项.*256 MiB.*60 MiB/);
+  assert.doesNotMatch(form.textContent,/24 小时|扣 1 份|最长 60 秒/);
+  for (const invalid of ['','0','1.2','24']) {
+    fill('数量',invalid);
+    assert.ok(button('生成邀请码').disabled);
+  }
+  fill('数量','2');
+  const expiry = card.getByLabelText('到期时间（本地时间）').value;
+  for (const invalid of ['','2001-01-01T01:00','2099-01-01T01:00']) {
+    fill('到期时间（本地时间）',invalid);
+    assert.ok(button('生成邀请码').disabled);
+  }
+  fill('到期时间（本地时间）',expiry);
+  await click('生成邀请码');
+  assert.deepEqual(calls[1],{action:'batchCodes',binding:ownerBinding,count:2,expiresAt:Date.parse(expiry)/1000});
+  assert.ok(card.getByText('已生成 2 个邀请码'));
+  assert.doesNotMatch(view.container.innerHTML,/ON6\.|24 小时/);
+  await click('复制全部邀请码');
+  await click('复制邀请码 '+created[1].label);
+  assert.deepEqual(copies,[inviteCodes.map(item => item.inviteCode).join('\n'),inviteCodes[1].inviteCode]);
+  assert.doesNotMatch(view.container.innerHTML,/ON6\./);
+  await click('显示邀请码 '+created[0].label);
+  assert.equal(card.getByLabelText('一次性邀请码 '+created[0].label).value,inviteCode);
+  await click('显示邀请码 '+created[1].label);
+  assert.equal(view.container.innerHTML.includes(inviteCode),false);
+  await click('完成并关闭');
+  assert.doesNotMatch(view.container.innerHTML,/ON6\./);
+  assert.equal(card.queryByText('复制全部邀请码'),null);
+  assert.equal(card.getAllByText(/内测邀请码.*待激活.*今日已用 3 份 · 不限量/).length,2);
+  assert.equal(calls.length,2);
+});
+
+test('Spark beta issuance blocks double submission and requires list refresh after an uncertain write', async t => {
+  let reject;
+  const {view,card,click,calls,button} = await sparkPanel(t,input =>
+    input.action === 'list' ? {members:[]} : new Promise((_,fail) => { reject = fail; }));
+  await click('管理受邀用户');
+  await click('批量创建邀请码');
+  const submit = button('生成邀请码');
+  fireEvent.click(submit);
+  fireEvent.click(submit);
+  assert.ok(submit.matches(':disabled'));
+  await act(async () => reject(Object.assign(Error(inviteCode),{code:'spark_api_access_uncertain'})));
+  assert.match(card.getByRole('alert').textContent,/刷新/);
+  assert.equal(card.queryByText('批量创建邀请码'),null);
+  assert.equal(view.container.innerHTML.includes(inviteCode),false);
+  await click('刷新列表');
+  assert.deepEqual(calls.map(item => item.action),['list','batchCodes','list']);
+});
+
+test('Spark beta capacity counts expired users and prevents issuing when all slots are occupied', async t => {
+  const members = Array.from({length:24},(_,i) => ({...betaMember(i+1),expiresAt:1}));
+  const {button,click,calls} = await sparkPanel(t,() => ({members}));
+  await click('管理受邀用户');
+  for (const name of ['批量创建邀请码','创建邀请码','邀请用户']) assert.ok(button(name).disabled);
+  assert.equal(calls.length,1);
+});
+
+test('Spark beta members can change granted models, set a daily quota and return to unlimited usage', async t => {
+  const member = betaMember(1);
+  const {card,click,fill,check,calls,button} = await sparkPanel(t,input => {
+    if (input.action === 'update') Object.assign(member,{quota:input.quota,models:input.models,revision:member.revision+1});
+    return {members:[structuredClone(member)],...(input.action === 'addCode' ? {inviteCode} : {})};
+  });
+  await click('管理受邀用户');
+  await click(/管理 内测/);
+  assert.equal(card.getByText('3 / 不限').classList.contains('sa-full'),false);
+  await click('修改权限与配额');
+  assert.equal(card.queryByLabelText('每日用量（份）'),null);
+  check('每日用量不限');
+  check('H3 Image');
+  check(/已核实受邀人/);
+  check(/已核实所选模型/);
+  fill('每日用量（份）','0');
+  assert.ok(button('保存权限与配额').disabled);
+  fill('每日用量（份）','20');
+  await click('保存权限与配额');
+  assert.deepEqual(calls[1].quota,{...sparkQuota,daily:20});
+  assert.deepEqual(calls[1].models,['minimax-h3-veda','ace-music-v1-flash']);
+  assert.ok(card.getByText('3 / 20'));
+  assert.equal(card.queryByText(/最长 60 秒/),null);
+  await click('修改权限与配额');
+  check('每日用量不限');
+  check(/已核实受邀人/);
+  check(/已核实所选模型/);
+  await click('保存权限与配额');
+  assert.deepEqual(calls[2].quota,{...sparkQuota,daily:null});
+  assert.ok(card.getByText('3 / 不限'));
+  await click('添加设备');
+  assert.equal(card.queryByText(/24 小时/),null);
+  fill('设备名称','电脑二');
+  check(/已核实受邀人/);
+  check(/已核实所选模型/);
+  await click('签发邀请码');
+  assert.equal(card.queryByText(/24 小时/),null);
+  assert.ok(card.getByText(/账号到期前打开/));
+});
+
+test('owner creates a one-time public invitation without sharing a private device, then manages pending devices', async t => {
+  const device = {id:'d'.repeat(32),label:'电脑',pending:true,codeExpiresAt:Math.floor(Date.now()/1000)+100};
+  const user = {...sparkUser(),channel:'funnel',devices:[device]};
+  const {card,view,calls,click,button,fill,check} = await sparkPanel(t,input => {
+    if (input.action === 'list' || input.action === 'revoke') return {members:[]};
+    return {members:[user],inviteCode};
+  });
+  await click('管理受邀用户');
+  await click('创建邀请码');
+  fill('用户备注','小船');
+  fill('受邀人邮箱','guest@example.org');
+  fill('设备名称','电脑');
+  check('ACE Music');
+  check(/已核实所选模型/);
+  assert.ok(button('签发邀请码').disabled);
+  check(/已核实受邀人身份/);
+  await click('签发邀请码');
+  assert.equal(calls[1].action,'inviteCode');
+  assert.equal(calls[1].login,'guest@example.org');
+  assert.equal(calls[1].confirmed,true);
+  assert.doesNotMatch(view.container.innerHTML,/guest@example.org|f{64}/);
+  await click('显示邀请码');
+  assert.equal(card.getByLabelText('一次性邀请码').value,inviteCode);
+  await click('完成并关闭');
+  assert.equal(view.container.innerHTML.includes(inviteCode),false);
+  await click(/管理 小船/);
+  assert.ok(card.getByText(/待激活/));
+  await click('添加设备');
+  fill('设备名称','平板');
+  check(/已核实所选模型/);
+  check(/已核实受邀人身份/);
+  await click('签发邀请码');
+  assert.equal(calls[2].action,'addCode');
+  assert.equal(calls[2].id,user.id);
+  await click('完成并关闭');
+  await click(/管理 小船/);
+  await click('撤销用户访问');
+  assert.equal(card.queryByText(/同时在 Tailscale/),null);
+  await click('确认撤销');
+  assert.ok(card.getByText(/用户及其邀请码均已撤销/));
+});
+
+const activated = {configured:true,status:'configured',channel:'funnel',endpoint:'https://spark.example.ts.net:8443'};
+async function invitationPanel(t, call) {
+  const calls = [];
+  t.mock.method(api,'call',async(name,body) => {
+    if (name !== 'spark-quick' && body.provider !== 'spark') return {configured:false,status:'missing'};
+    calls.push([name,body]);
+    return call(name,body);
+  });
+  const view = render(React.createElement(WorkbenchSettings,{initialSection:'media', onClose:()=>{}}));
+  const card = within(view.getByRole('article',{name:'Spark'}));
+  const button = name => card.getByRole('button',{name});
+  const click = name => act(async () => fireEvent.click(button(name)));
+  const fill = (label,value) => fireEvent.change(card.getByLabelText(label),{target:{value}});
+  const confirm = () => fireEvent.click(card.getByRole('checkbox',{name:/已核对机主/}));
+  await card.findByText(/未连接|邀请码已激活|配置不可用|直连已启用/);
+  return {view,card,calls,button,click,fill,confirm};
+}
+
+test('switching between invitation and advanced Spark settings discards drafts and private test results', async t => {
+  const endpoint = 'https://private.example.ts.net:9443', token = '6'.repeat(64);
+  const {card,calls,button,click,fill,confirm} = await invitationPanel(t,name => {
+    if (name === 'media-credentials') return {configured:false,status:'missing'};
+    return {configured:false,status:'missing',check:'ok',models:['minimax-h3-image'],queued:0,running:0};
+  });
+  assertInviteDefault(card);
+  fill('一次性邀请码',inviteCode);
+  confirm();
+  assert.equal(button('激活并连接').disabled,false);
+  await click('高级连接设置');
+  assert.equal(button('高级连接设置').getAttribute('aria-expanded'),'true');
+  assert.equal(card.queryByLabelText('一次性邀请码'),null);
+  assert.equal(card.queryByText('spark.example.ts.net'),null);
+  assert.equal(card.getByLabelText('访问令牌').value,'');
+  assert.equal(calls.length,1);
+  fill('私网地址',endpoint);
+  fill('访问令牌',token);
+  await click('测试连接');
+  assert.equal(button('启用直连').disabled,false);
+  await click('高级连接设置');
+  assertInviteDefault(card);
+  assert.equal(card.queryByText(/H3 Image 可用/),null);
+  await click('高级连接设置');
+  assert.equal(card.getByLabelText('私网地址').value,'');
+  assert.equal(card.getByLabelText('访问令牌').value,'');
+  assert.ok(button('测试连接').disabled);
+  await click('返回使用邀请码');
+  assertInviteDefault(card);
+  assert.deepEqual(calls,[['media-credentials',{provider:'spark'}],['media-credential-check',{provider:'spark',endpoint,token}]]);
+});
+
+test('collapsing edited Spark settings restores the saved private connection for testing', async t => {
+  const profile = {endpoint:'https://private.example.ts.net:9443',configured:true,status:'configured'};
+  const {card,calls,click,fill} = await invitationPanel(t,name => name === 'media-credentials' ? profile :
+    {...profile,check:'ok',models:['minimax-h3-image'],queued:0,running:0,role:'owner',binding:ownerBinding});
+  await click('高级连接设置');
+  fill('私网地址','https://other.example.ts.net:9443');
+  fill('访问令牌','8'.repeat(64));
+  await click('高级连接设置');
+  assertPrivateCollapsed(card);
+  await click('测试连接');
+  assert.deepEqual(calls.at(-1),['media-credential-check',{provider:'spark',endpoint:profile.endpoint}]);
+  assert.ok(card.getByText('管理受邀用户'));
+});
+
+test('invalid Spark configuration needs explicit clearing before returning to the invite form', async t => {
+  const {card,calls,click} = await invitationPanel(t,name => name === 'media-credentials' ?
+    {configured:false,status:'invalid'} : {configured:false,status:'disconnected'});
+  assert.equal(card.queryByLabelText('一次性邀请码'),null);
+  assert.equal(card.queryByText('高级连接设置'),null);
+  await click('清除无效配置');
+  await click('取消');
+  assert.equal(calls.length,1);
+  await click('清除无效配置');
+  await click('确认断开');
+  assert.deepEqual(calls.at(-1),['media-credential-clear',{provider:'spark'}]);
+  assertInviteDefault(card);
+});
+
+test('invite activation reviews the domain and consent, shows only granted media, and refresh never exposes the secret', async t => {
+  const {view,card,calls,button,click,fill,confirm} = await invitationPanel(t,(name) => {
+    if (name === 'media-credentials') return {configured:false,status:'missing'};
+    if (name === 'media-credential-clear') return {configured:false,status:'disconnected'};
+    if (name === 'spark-quick') return {binding:ownerBinding,job:null};
+    return {...activated,check:'ok',role:'guest',queued:0,running:0,...sparkUser()};
+  });
+  assertInviteDefault(card);
+  fill('一次性邀请码',inviteCode+'.invalid');
+  assert.ok(button('激活并连接').disabled);
+  assert.equal(card.queryByRole('checkbox',{name:/已核对机主/}),null);
+  fill('一次性邀请码',inviteCode);
+  assert.ok(card.getByText('spark.example.ts.net'));
+  assert.ok(button('激活并连接').disabled);
+  confirm();
+  fill('一次性邀请码',' '+inviteCode);
+  assert.ok(button('激活并连接').disabled);
+  confirm();
+  assert.equal(calls.length,1);
+  await click('激活并连接');
+  assert.deepEqual(calls[1],['media-credential-save',{provider:'spark',inviteCode}]);
+  assert.equal(view.container.innerHTML.includes(inviteCode),false);
+  assert.equal(card.queryByLabelText('访问令牌'),null);
+  assert.equal(card.queryByText('高级连接设置'),null);
+  assert.equal(card.queryByText('管理受邀用户'),null);
+  assert.ok(card.getByText(/每首最长 60 秒/));
+  assert.ok(button('纯音乐 · 30 秒'));
+  assert.equal(card.queryByText('图片'),null);
+  await click('测试连接');
+  assert.deepEqual(calls.at(-1),['media-credential-check',{provider:'spark'}]);
+  await click('断开并清除令牌');
+  assert.ok(card.getByText(/需要机主签发/));
+  await click('确认断开');
+  assertInviteDefault(card);
+});
+
+test('lost activation response reloads local status without retry or leaking submitted invite', async t => {
+  let pending = false, reject;
+  const {view,card,button,click,fill,confirm,calls} = await invitationPanel(t,name => {
+    if (name === 'media-credentials') return pending ? {...activated,configured:false,status:'pending'} : {configured:false,status:'missing'};
+    if (name === 'media-credential-clear') return {configured:false,status:'disconnected'};
+    pending = true;
+    return new Promise((_,fail) => { reject = fail; });
+  });
+  fill('一次性邀请码',inviteCode);
+  confirm();
+  fireEvent.click(button('激活并连接'));
+  assert.ok(button('高级连接设置').disabled);
+  assert.ok(card.getByLabelText('一次性邀请码').matches(':disabled'));
+  fireEvent.click(button('高级连接设置'));
+  assert.equal(card.queryByLabelText('私网地址'),null);
+  await act(async () => reject(Error(inviteCode)));
+  assert.ok(card.getByText('激活待确认'));
+  assert.ok(card.getByText('清除待确认的激活'));
+  assert.equal(card.queryByText('测试连接'),null);
+  assert.equal(view.container.innerHTML.includes(inviteCode),false);
+  assert.ok(card.getByText(/继续激活/));
+  assert.equal(card.queryByText('高级连接设置'),null);
+  assert.equal(card.getByLabelText('一次性邀请码').value,'');
+  await click('清除待确认的激活');
+  assert.equal(card.queryByLabelText('一次性邀请码'),null);
+  await click('取消');
+  assert.ok(card.getByText('继续激活'));
+  assert.equal(card.getByLabelText('一次性邀请码').value,'');
+  assert.deepEqual(calls.map(c=>c[0]),['media-credentials','media-credential-save','media-credentials']);
+  await click('清除待确认的激活');
+  await click('确认断开');
+  assert.deepEqual(calls.at(-1),['media-credential-clear',{provider:'spark'}]);
+  assertInviteDefault(card);
+});
+
+test('beta guest sees usage without deductions or old duration limits, including quick submission and retry', async t => {
+  const {card,button,click,fill} = await invitationPanel(t,(name,body) => {
+    if (name === 'media-credentials') return activated;
+    if (name === 'media-credential-check') return {...activated,...betaMember(1),role:'guest',check:'ok',
+      running:0,queued:0,vedaMemoryGiB:64};
+    if (body.action === 'state') return {binding:ownerBinding,job:null};
+    return {binding:ownerBinding,job:{kind:'video',id:'beta-video',status:'missing'}};
+  });
+  await card.findByText(/获取当前可用的模型/);
+  await click('测试连接');
+  assert.ok(card.getByText('3 / 不限'));
+  assert.ok(card.getByText(/每分钟可上传 60 MiB/));
+  assert.ok(button('图片'));
+  assert.ok(button('纯音乐 · 30 秒'));
+  assert.equal(card.queryByText(/扣 1 份|最长 60 秒|每天最多生成|管理受邀用户/),null);
+  await click('视频 · 4 秒');
+  fill('创作提示词','测试');
+  await click('开始生成');
+  assert.ok(button('按原编号重试').disabled);
+  assert.equal(card.queryByText(/接单后计入配额/),null);
+});
+
+test('Spark quick creation loads the original receipt and requires explicit refresh, same-id retry and download', async t => {
+  const job = {kind:'video',id:'test-video'};
+  const {card,button,click,fill,calls} = await invitationPanel(t,(name,body) => {
+    if (name === 'media-credentials') return activated;
+    if (name === 'media-credential-check') return {...activated,...sparkUser(),role:'guest',check:'ok',
+      models:['minimax-h3-veda','minimax-h3-image','ace-music-v1-flash'],running:0,queued:0,vedaMemoryGiB:64};
+    if (body.action === 'state') return {binding:ownerBinding,job:null};
+    const status = {start:'uncertain',refresh:'missing',retry:'succeeded',download:'saved'}[body.action];
+    return {binding:ownerBinding,job:{...job,status,path:status === 'saved' ? '/Downloads/example.mp4' : undefined}};
+  });
+  await card.findByText(/获取当前可用的模型/);
+  await click('测试连接');
+  assert.ok(button('图片'));
+  assert.ok(button('纯音乐 · 30 秒'));
+  await click('视频 · 4 秒');
+  assert.ok(button('开始生成').disabled);
+  fill('创作提示词',' 小船 ');
+  await click('开始生成');
+  assert.deepEqual(calls.at(-1),['spark-quick',{action:'start',kind:'video',binding:ownerBinding,prompt:'小船'}]);
+  assert.equal(card.queryByText('开始生成'),null);
+  await click('刷新进度');
+  assert.ok(button('按原编号重试').disabled);
+  fireEvent.click(card.getByRole('checkbox',{name:/已核对原任务/}));
+  await click('按原编号重试');
+  assert.deepEqual(calls.at(-1),['spark-quick',{action:'retry',id:job.id,confirmed:true}]);
+  await click('保存到下载目录');
+  assert.deepEqual(calls.at(-1),['spark-quick',{action:'download',id:job.id}]);
+  assert.ok(card.getByText('/Downloads/example.mp4'));
+  assert.equal(calls.filter(([,body]) => body.action === 'start').length,1);
+});

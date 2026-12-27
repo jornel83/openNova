@@ -1,10 +1,41 @@
 import AppKit
+import Darwin
 import Foundation
 
 private let nativeWindows = Bundle.main.object(forInfoDictionaryKey: "OpenNovaNativeWindows") as? Bool == true
 private let bundleID = Bundle.main.bundleIdentifier ?? ""
 private let trial = bundleID == "local.opennova.workbench-trial"
 private let edition = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "OpenNova"
+
+// Probe before AppKit creates a window or a controller. The directory can stay
+// on disk indefinitely. Only the driver's live kernel lock blocks a launch.
+enum UpgradeLaunchGate {
+    static func blocked(at directory: URL) throws -> Bool {
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_SHLOCK)
+        if fd >= 0 { close(fd); return false }
+        let code = errno
+        if code == ENOENT { return false }
+        if code == EWOULDBLOCK { return true }
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+    }
+
+    @MainActor static func redirectIfNeeded() -> Bool {
+        guard bundleID == "local.opennova.workbench-candidate" else { return false }
+        let gate = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/OpenNova Workbench Candidate/feature-upgrades/.launch-lock")
+        do {
+            guard try blocked(at: gate) else { return false }
+            DistributedNotificationCenter.default().postNotificationName(
+                Notification.Name("com.opennova.upgrade.showProgress"), object: nil, userInfo: nil, deliverImmediately: true)
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "无法检查 OpenNova 升级状态"
+            alert.informativeText = "请检查升级目录的访问权限后再打开工作台。\n" + error.localizedDescription
+            alert.runModal()
+        }
+        return true
+    }
+}
 
 private func runnerArguments(_ runner: URL, diagnose: Bool = false) -> [String] {
     var arguments = [runner.path]
@@ -18,6 +49,7 @@ private func runnerArguments(_ runner: URL, diagnose: Bool = false) -> [String] 
 
 final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow!
+    private var aboutWindow: NSWindow?
     private var product: ProductWindows?
     private let statusLabel = NSTextField(wrappingLabelWithString: "正在准备 OpenNova…")
     private let asrKey = NSSecureTextField()
@@ -26,7 +58,11 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private let logView = NSTextView()
     private var controller: Process?
     private var controllerInput: FileHandle?
-    private var stdoutBuffer = Data()
+    private let controllerDeadline = StartupDeadline<Process>()
+    private var controllerIssue: String?
+    private var retryOnExit = false
+    private final class ControllerOutput { var buffer = Data() }
+    private var currentOutput: ControllerOutput?
     private let outputQueue = DispatchQueue(label: "local.opennova.controller-output")
     private var pendingTermination = false
     private var logsURL: URL?
@@ -64,6 +100,8 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let menu = NSMenu()
         let root = NSMenuItem()
         let app = NSMenu()
+        app.addItem(withTitle: "关于 " + edition, action: #selector(showAbout), keyEquivalent: "").target = self
+        app.addItem(NSMenuItem.separator())
         app.addItem(withTitle: nativeWindows ? "设置与诊断…" : "显示 OpenNova 控制面板", action: #selector(showWindow), keyEquivalent: nativeWindows ? "," : "0").target = self
         app.addItem(NSMenuItem.separator())
         app.addItem(withTitle: "隐藏 OpenNova", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -102,10 +140,61 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             statusMenu.addItem(withTitle: "打开 OpenNova 工作台", action: #selector(openWorkbench), keyEquivalent: "").target = self
         }
         statusMenu.addItem(withTitle: "打开 OpenNova 对话", action: #selector(openChat), keyEquivalent: "").target = self
+        statusMenu.addItem(withTitle: "关于 " + edition, action: #selector(showAbout), keyEquivalent: "").target = self
         statusMenu.addItem(withTitle: nativeWindows ? "设置与诊断…" : "显示控制面板", action: #selector(showWindow), keyEquivalent: "").target = self
         statusMenu.addItem(NSMenuItem.separator())
         statusMenu.addItem(withTitle: "退出 OpenNova", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         statusItem?.menu = statusMenu
+    }
+
+    @objc private func showAbout() {
+        if aboutWindow == nil {
+            let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 208),
+                                 styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+                                 backing: .buffered, defer: false)
+            panel.title = "关于 " + edition
+            panel.titleVisibility = .hidden
+            panel.titlebarAppearsTransparent = true
+            panel.isReleasedWhenClosed = false
+            panel.isMovableByWindowBackground = true
+            let icon = NSImageView(image: NSApp.applicationIconImage)
+            icon.imageScaling = .scaleProportionallyUpOrDown
+            let name = NSTextField(labelWithString: edition)
+            name.font = .systemFont(ofSize: 16, weight: .semibold)
+            let stack = NSStackView(views: [icon, name])
+            stack.orientation = .vertical
+            stack.alignment = .centerX
+            stack.spacing = 2
+            stack.setCustomSpacing(7, after: icon)
+            stack.setCustomSpacing(11, after: name)
+            func addLine(_ text: String) {
+                let label = NSTextField(labelWithString: text)
+                label.font = .systemFont(ofSize: 12)
+                label.isSelectable = true
+                label.focusRingType = .none
+                stack.addArrangedSubview(label)
+            }
+            if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                addLine("版本 " + version)
+            }
+            if let day = Bundle.main.object(forInfoDictionaryKey: "OpenNovaReleaseDate") as? String {
+                let parts = day.split(separator: "-").compactMap { Int($0) }
+                if parts.count == 3 { addLine("发布于 \(parts[0])年\(parts[1])月\(parts[2])日") }
+            }
+            let content = panel.contentView!
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(stack)
+            NSLayoutConstraint.activate([
+                icon.widthAnchor.constraint(equalToConstant: 62),
+                icon.heightAnchor.constraint(equalToConstant: 62),
+                stack.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+                stack.centerYAnchor.constraint(equalTo: content.centerYAnchor, constant: 9)
+            ])
+            panel.center()
+            aboutWindow = panel
+        }
+        aboutWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func button(_ title: String, _ action: Selector) -> NSButton {
@@ -205,13 +294,19 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func launchController() {
+        guard !pendingTermination else { return }
+        controllerIssue = nil
+        retryOnExit = false
+        product?.serviceStatus("starting", text: "正在启动 OpenNova…")
         guard FileManager.default.isExecutableFile(atPath: nodeURL.path), FileManager.default.fileExists(atPath: runnerURL.path) else {
             statusLabel.stringValue = "安装文件不完整，请重新复制 OpenNova.app。"
-            product?.unavailable(statusLabel.stringValue, canRetry: true)
+            product?.serviceStatus("failed", text: statusLabel.stringValue)
             return
         }
         let process = Process()
         let input = Pipe(), output = Pipe(), errors = Pipe()
+        let stream = ControllerOutput()
+        currentOutput = stream
         process.executableURL = nodeURL
         process.arguments = runnerArguments(runnerURL)
         process.standardInput = input
@@ -222,7 +317,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             guard !data.isEmpty else { handle.readabilityHandler = nil; return }
-            self?.outputQueue.async { [weak self] in self?.consume(data) }
+            self?.outputQueue.async { [weak self] in self?.consume(data, from: stream) }
         }
         errors.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -232,13 +327,15 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         process.terminationHandler = { [weak self] child in
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self, self.controller === child else { return }
+                self.controllerDeadline.cancel()
                 self.controller = nil
                 self.controllerInput = nil
                 if self.pendingTermination { NSApp.reply(toApplicationShouldTerminate: true) }
+                else if self.retryOnExit { self.launchController() }
                 else {
-                    self.statusLabel.stringValue = "应用控制器已退出（\(child.terminationStatus)）。"
-                    self.product?.unavailable(self.statusLabel.stringValue, canRetry: true)
+                    self.statusLabel.stringValue = self.controllerIssue ?? "应用控制器已退出（\(child.terminationStatus)）。请重试或打开「设置与诊断」。"
+                    self.product?.serviceStatus("failed", text: self.statusLabel.stringValue)
                 }
             }
         }
@@ -246,39 +343,59 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             try process.run()
             controller = process
             controllerInput = input.fileHandleForWriting
+            // Until the first status arrives, the runner may not yet have armed
+            // its own Bot deadline. Only retry this child on explicit user action.
+            if nativeWindows {
+                controllerDeadline.begin(process, seconds: 15) { [weak self] in
+                    guard let self, !self.pendingTermination else { return }
+                    let message = "应用控制器启动超时。请重试或打开「设置与诊断」。"
+                    self.controllerIssue = message
+                    self.statusLabel.stringValue = message
+                    self.appendLog(message)
+                    self.product?.serviceStatus("failed", text: message)
+                }
+            }
         } catch {
             statusLabel.stringValue = "无法启动 OpenNova。"
-            product?.unavailable(statusLabel.stringValue, canRetry: true)
+            product?.serviceStatus("failed", text: statusLabel.stringValue)
             appendLog(error.localizedDescription)
         }
     }
 
-    private func consume(_ data: Data) {
-        stdoutBuffer.append(data)
-        while let newline = stdoutBuffer.firstIndex(of: 10) {
-            let line = Data(stdoutBuffer[..<newline])
-            stdoutBuffer.removeSubrange(...newline)
+    private func consume(_ data: Data, from stream: ControllerOutput) {
+        stream.buffer.append(data)
+        while let newline = stream.buffer.firstIndex(of: 10) {
+            let line = Data(stream.buffer[..<newline])
+            stream.buffer.removeSubrange(...newline)
             if let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
-                DispatchQueue.main.async { [weak self] in self?.receive(event) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.currentOutput === stream, !self.retryOnExit else { return }
+                    // A startup error can be delivered just after child termination.
+                    if self.controller != nil { self.receive(event) }
+                    else if event["type"] as? String == "error", let text = event["text"] as? String {
+                        self.appendLog(text)
+                        self.product?.serviceStatus("failed", text: text)
+                    }
+                }
             } else if !line.isEmpty {
                 let text = String(decoding: line, as: UTF8.self)
                 DispatchQueue.main.async { [weak self] in self?.appendLog(text) }
             }
         }
-        if stdoutBuffer.count > 1_000_000 { stdoutBuffer.removeAll() }
+        if stream.buffer.count > 1_000_000 { stream.buffer.removeAll() }
     }
 
     private func receive(_ event: [String: Any]) {
         switch event["type"] as? String {
         case "status":
+            controllerDeadline.cancel()
+            controllerIssue = nil
+            let state = event["state"] as? String ?? "failed"
             statusLabel.stringValue = event["text"] as? String ?? ""
-            statusLabel.textColor = (event["state"] as? String == "ready") ? .systemGreen : .secondaryLabelColor
-            if event["state"] as? String == "ready", let raw = event["url"] as? String,
-               let url = URL(string: raw), let runtime = event["runtimeId"] as? String {
-                product?.connect(url: url, runtime: runtime)
-            } else {
-                product?.unavailable(statusLabel.stringValue, canRetry: event["state"] as? String != "starting")
-            }
+            statusLabel.textColor = state == "ready" ? .systemGreen : .secondaryLabelColor
+            product?.serviceStatus(state, text: statusLabel.stringValue,
+                                   url: (event["url"] as? String).flatMap { URL(string: $0) },
+                                   runtime: event["runtimeId"] as? String)
         case "settings":
             proxyField.stringValue = event["proxy"] as? String ?? ""
             asrKey.placeholderString = (event["hasAsrKey"] as? Bool == true) ? "已保存；留空保留" : "豆包 ASR API Key"
@@ -295,6 +412,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             appendLog(event["text"] as? String ?? "")
         case "error":
             let message = event["text"] as? String ?? "操作未完成。"
+            if controllerDeadline.isWaiting { controllerIssue = message }
             appendLog(message)
             statusLabel.stringValue = message
             statusLabel.textColor = .systemOrange
@@ -352,7 +470,12 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     @objc private func showWindow() { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
     @objc private func startService() {
-        if nativeWindows && controller == nil { launchController() } else { send("start") }
+        guard !pendingTermination, !retryOnExit else { return }
+        if nativeWindows, controller == nil { launchController() }
+        else if nativeWindows, controllerIssue != nil, let controller {
+            retryOnExit = true
+            if controller.isRunning { controller.terminate() }
+        } else { send("start") }
     }
     @objc private func openChat() {
         if nativeWindows { product?.showChat(); NSApp.activate(ignoringOtherApps: true) } else { send("open") }
@@ -370,6 +493,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if UpgradeLaunchGate.redirectIfNeeded() { return false }
         if let product { product.reopen() } else { showWindow() }
         return true
     }
@@ -388,10 +512,12 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 }
 
+#if !UPGRADE_GATE_TEST
 @main
 enum OpenNovaApplication {
     @MainActor static func main() {
         if CommandLine.arguments.contains("--diagnose") { diagnose(); return }
+        if UpgradeLaunchGate.redirectIfNeeded() { return }
         let app = NSApplication.shared
         let delegate = OpenNovaDelegate()
         app.delegate = delegate
@@ -410,3 +536,4 @@ enum OpenNovaApplication {
         catch { FileHandle.standardError.write(Data("OpenNova 安装文件不完整：\(error.localizedDescription)\n".utf8)); exit(1) }
     }
 }
+#endif

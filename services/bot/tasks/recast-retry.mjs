@@ -1,7 +1,8 @@
 import {lstatSync} from 'node:fs';
 import {isDeepStrictEqual} from 'node:util';
+import {isHappyWanModel,recastTaskModel,sparkVeda} from '../aesthetic-video-models.mjs';
 import {filmEditionConfirmation} from '../film-edition-confirmation.mjs';
-import {vedaMemoryGiB} from '../skills/veda.mjs';
+import {checkVedaMemory} from '../skills/video-spark.mjs';
 import {bindFilmEditionConfirmation} from './film-compose.mjs';
 import {prepareFilmEdit} from './film-edit-plan.mjs';
 import {filmPlanFingerprint,filmProjectPath,firstSubmissionAvailable,retryDirectory,unsubmittedDestination,updateFilmScope} from './film-production.mjs';
@@ -26,7 +27,8 @@ export function recastRetryInfo(tasks,task,production,{plan,recipes,workspace,ti
   if(!run.recastGeneration||run.taskId!==task.id||run.status!==task.status||run.assignmentVersion!==task.assignmentVersion||
       job.status!==task.status||job.cleanupConfirmed!==true)return blocked;
   const mode=failed.status==='planned'?'preflight':failed.recoveryCode?'resume':null;
-  if(failed.recoveryCode==='spark_upload_conflict')return blocked;
+  if(failed.recoveryCode==='spark_upload_conflict'||
+      (failed.recoveryCode?.startsWith('spark_upload_')&&failed.model!==sparkVeda.id))return blocked;
   const uploadResume=['spark_upload_interrupted','spark_upload_memory_changed'].includes(failed.recoveryCode);
   if(mode==='preflight'){
     if(production.preflightShotId!==failed.id||
@@ -81,20 +83,29 @@ export async function retryRecastStoryboard(tasks,input,readBoard){
   }
   const initial=current();
   if(initial.replay)return initial.board;
+  const model=recastTaskModel(initial.task);
+  const shot=initial.board.production.shots.find(s=>s.id===shotId);
+  // A completed hybrid download only needs the local renderer. Keep its
+  // recovery available even if cloud credentials have since been removed.
+  if(isHappyWanModel(model)&&shot.route!=='local'){
+    const localPass=initial.board.retry.mode==='resume'&&shot.route==='hybrid'&&
+      tasks.video.get('remote',shot.recordId)?.overlayBase;
+    if(!localPass)await tasks.video.key('video_generate','bailian');
+  }
   const local=await prepareFilmEdit(initial.task,initial.task.filmProduction,{beforeGeneration:true});
   // Re-read the project, manifest and receipts after async media inspection.
   // One transaction covers the fresh path, retained attempt, approval and run.
   const created=tasks.atomic(()=>{
     const {board,task,replay}=current();
     if(replay)return;
-    if(local.timelineSha256!==board.timelineSha256||!isDeepStrictEqual(local.inputs,task.recastStoryboard.localInputs)||
+    if(recastTaskModel(task)!==model||local.timelineSha256!==board.timelineSha256||!isDeepStrictEqual(local.inputs,task.recastStoryboard.localInputs)||
         !isDeepStrictEqual(board.retry,initial.board.retry))throw Error('recast_storyboard_changed');
     const previous=tasks.row('run',runId);
-    const needsVeda=board.production.shots.find(s=>s.id===shotId)?.route!=='local';
+    const needsVeda=model===sparkVeda.id&&shot.route!=='local';
     if(board.retry.mode){
       const {mode,recordId,remoteTaskId,uploadResume}=board.retry;
       const resume=mode==='resume';
-      if((!resume||uploadResume)&&needsVeda)vedaMemoryGiB();
+      if((!resume||uploadResume)&&needsVeda)checkVedaMemory(tasks.home,uploadResume?tasks.video.get('remote',recordId):undefined);
       const action={id,kind:'recastRetry',mode,runId,shotId,revision:task.filmRevision,at:Date.now()};
       if(uploadResume)action.uploadResume=true;
       (task.filmActions??=[]).push(action);
@@ -108,13 +119,13 @@ export async function retryRecastStoryboard(tasks,input,readBoard){
       tasks.put('task',task);
       return task;
     }
-    if(needsVeda)vedaMemoryGiB();
+    if(needsVeda)checkVedaMemory(tasks.home);
     const outputDir=retryDirectory(tasks.db,task,shotId);
     if(!outputDir)throw Error('recast_retry_unavailable');
     const {version,generateShots,timelineSha256}=board;
     const scope={generateShots,allowEdit:true,retries:[{shotId,outputDir}]};
     updateFilmScope(tasks.db,task,scope,filmRevision,previous);
-    bindFilmEditionConfirmation(task,filmEditionConfirmation({version,generateShots,timelineSha256},task.recastStoryboard.motions));
+    bindFilmEditionConfirmation(task,filmEditionConfirmation({version,generateShots,timelineSha256,videoModel:model},task.recastStoryboard.motions));
     task.followSubmittedFilmVideo=true;
     const action={id,kind:'recastRetry',runId,revision:task.filmRevision,scope,timelineSha256,at:Date.now()};
     (task.filmActions??=[]).push(action);

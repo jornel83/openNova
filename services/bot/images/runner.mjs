@@ -1,30 +1,60 @@
 /** A trusted local tool process. Only its structured receipt crosses the bridge. */
 import {observeSpark} from '../spark-connection.mjs';
 import {spawn} from 'node:child_process';
-import {accessSync,constants} from 'node:fs';
+import {accessSync,constants,readFileSync,realpathSync,statSync} from 'node:fs';
 import {join,isAbsolute} from 'node:path';
 import {ROOT} from '../../runtime/sources.mjs';
 import {usesSparkImage} from './providers.mjs';
+import {sparkGuestOnly,sparkImageConnection} from './spark-api.mjs';
 import {imageRuntimeEnv,legacyImagePython,pinImageRuntime} from './runtime.mjs';
 
 export {pinImageRuntime} from './runtime.mjs';
 
-export function runImageGenerator(envelope,{signal,recoverOnly=false,snapshot,onSparkProgress}={}){
+// A series follower may have no journal of its own yet. Only a previously
+// accepted SSH job can use the legacy channel after switching to the API.
+function legacyReceipt({stateDir,operationId,sparkSeries}){
+  const id=sparkSeries?.leaderOperationId??operationId;
+  if(typeof id!=='string'||!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(id))return false;
+  try{
+    const file=join(stateDir,id,'operation.json');
+    if(realpathSync(file)!==file||statSync(file).size>1024*1024)return false;
+    const saved=JSON.parse(readFileSync(file,'utf8'));
+    return saved.operationId===id&&saved.tool==='image_generate'&&saved.generation?.provider==='spark'&&
+      saved.generation.transport!=='api'&&!saved.sparkApi&&!!saved.sparkHost&&!!saved.generation.taskId;
+  }catch{return false;}
+}
+
+export function runImageGenerator(envelope,{home,signal,recoverOnly=false,snapshot,onSparkProgress}={}){
   signal?.throwIfAborted();
   const spark=envelope.tool==='image_generate'&&usesSparkImage(envelope.arguments);
   const credentials=envelope.tool!=='media_export'&&!spark;
   const pin=snapshot?pinImageRuntime(snapshot,{credentials,spark}):undefined;
+  const legacy=spark&&recoverOnly&&legacyReceipt(envelope.context);
+  if(legacy&&sparkGuestOnly(home))throw Error('spark_api_legacy_denied');
+  const api=spark&&!legacy&&sparkImageConnection(home);
+  if(api&&!pin?.api)throw Error('spark_api_upgrade_required');
   const python=pin?.python??legacyImagePython();
   try{
     if(!isAbsolute(python))throw Error();
     accessSync(python,constants.X_OK);
   }catch{throw Error('image_python_unavailable');}
   const env=pin?.env??imageRuntimeEnv({credentials,spark}),root=pin?.archiveRoot??ROOT;
+  if(api){
+    delete env.OPENNOVA_SPARK_SSH_HOST;
+    delete env.SSH_AUTH_SOCK;
+    env.OPENNOVA_SPARK_API_FD='3';
+    env.OPENNOVA_SPARK_API_ONLY='1';
+  }
   const complete=result=>pin?{...result,runtime:{...result.runtime,...pin.runtime}}:result;
   return new Promise((resolve,reject)=>{
     const args=['-I','-B',join(root,'tools/image/tool.py'),'--request','-',...(recoverOnly?['--recover-only']:[])];
     const child=spawn(python,args,{cwd:root,env:spark?{...env,OPENNOVA_SPARK_BRIDGE:'1'}:env,
-      stdio:['pipe','pipe',spark?'pipe':'ignore']});
+      stdio:['pipe','pipe',spark?'pipe':'ignore',...(api?['pipe']:[])]});
+    if(api){
+      // A separate, one-use pipe keeps the token out of argv, env, stdin and the operation journal.
+      child.stdio[3].on('error',()=>{});
+      child.stdio[3].end(JSON.stringify(api));
+    }
     if(spark)observeSpark(child.stderr,onSparkProgress);
     let bytes=0,buffers=[],stopReason;
     const stop=reason=>{stopReason??=reason;child.kill('SIGKILL');};

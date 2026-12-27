@@ -37,7 +37,7 @@ export async function runAntigravityChat({ops, record, active, memory, recent}) 
   const {binding} = record;
   if (record.images?.length) throw Error('chat_image_model_unsupported');
   if (!['work','daily'].includes(binding.focus) || record.continuationOf || active.networkResume ||
-      record.filmShot || record.deliveryRef || binding.documentDecision) {
+      record.assets?.length || record.filmShot || record.deliveryRef || binding.documentDecision) {
     throw Error('antigravity_host_tools_unsupported');
   }
   const context = {

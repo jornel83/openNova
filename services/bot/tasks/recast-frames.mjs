@@ -6,7 +6,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {promisify} from 'node:util';
 import {ROOT} from '../../runtime/sources.mjs';
 import {recastMedia} from '../aesthetic-video-models.mjs';
-import {hasSparkImageJob, sparkImageModel} from '../images/providers.mjs';
+import {hasSparkImageJob, sparkImageModel, sparkApiPaused} from '../images/providers.mjs';
 import {runImageGenerator} from '../images/runner.mjs';
 import {readJson, saveJson} from './agent-files.mjs';
 import {filmProjectPath} from './film-production.mjs';
@@ -185,7 +185,7 @@ export function createRecastFrames({home, readNative, getRuntime, runner = runIm
     // must be allowed to finish its receipt without receiving a kill signal.
     const pollSignal=followSignal ? AbortSignal.any([followSignal,signal].filter(Boolean)) : signal;
     if(options.edition && revision && !recovery)
-      guard??=editionGuard({check,signal:pollSignal,onProgress,waitMs,readNative,readMemory,sleep,now});
+      guard??=editionGuard({home,check,signal:pollSignal,onProgress,waitMs,readNative,readMemory,sleep,now});
     const still = geometry === 'still';
     const {shotId, frameIndex, portrait, purpose} = shot;
     const path = value => filmProjectPath({sourceWorkspace:root}, value);
@@ -295,7 +295,7 @@ export function createRecastFrames({home, readNative, getRuntime, runner = runIm
       if (firstPoll) onProgress?.(recoverOnly?'checking':'submitting');
       firstPoll=false;
       let result;
-      try { result = await runner(envelope, {signal, snapshot, recoverOnly,
+      try { result = await runner(envelope, {home,signal, snapshot, recoverOnly,
           onSparkProgress:phase=>{if(!pollSignal?.aborted)onProgress?.(phase);}}); }
       catch (error) {
         if (recoverOnly && ['image_operation_state_missing','image_recovery_not_submitted'].includes(error.message))
@@ -328,7 +328,8 @@ export function createRecastFrames({home, readNative, getRuntime, runner = runIm
         taskId=result.generation.taskId;
         remember();
         onProgress?.(pendingPhase(result));
-        unavailable = ['spark_image_submit_unconfirmed','spark_image_status_unavailable','spark_image_download_pending']
+        if(sparkApiPaused(result.error?.code))throw Error(result.error.code);
+        unavailable = ['spark_image_submit_unconfirmed','spark_image_status_unavailable','spark_image_download_pending','spark_api_unavailable']
           .includes(result.error?.code) ? unavailable+1 : 0;
         if (unavailable>=3) throw Error('recast_image_disconnected');
         const remaining=deadline-now();

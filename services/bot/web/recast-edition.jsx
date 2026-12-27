@@ -1,5 +1,6 @@
 import React, {useLayoutEffect, useRef, useState} from 'react';
 import {editionRetryCount,recastProgress} from '../recast-activity.mjs';
+import {recastVideoModelLabel} from '../aesthetic-video-models.mjs';
 import {editionErrorText} from './api.mjs';
 import {Icon} from './icons.jsx';
 import {VideoPreview} from './skills.jsx';
@@ -277,8 +278,8 @@ export function RecastEdition({api,board,expectedProject,Preview,disabled,reques
       </> : panel==='history' && (draft || past) ? <section className="jr-edition-history">
         {draft && <p>切换到其他成片修订时，当前未提交的调整将丢失。</p>}
         {!(draft?.base.history ?? past).length && <p>暂无可预览的历史成片。</p>}
-        {(draft?.base.history ?? past).map(({taskId,version,outputSha256})=><div key={taskId}>
-          <strong>{version}{taskId===board.taskId && ' · 当前版'}</strong>
+        {(draft?.base.history ?? past).map(({taskId,version,outputSha256,videoModel})=><div key={taskId}>
+          <strong>{version}{taskId===board.taskId && ' · 当前版'}{videoModel && ' · '+recastVideoModelLabel(videoModel)}</strong>
           <VideoPreview api={api} taskId={taskId} sha256={outputSha256} projectId={expectedProject.projectId}
             revision={expectedProject.revision} disabled={busy} label={'预览 '+version}/>
           {draft && <button type="button" className="wb-btn-secondary" disabled={blocked} onClick={()=>show('edit',taskId)}>

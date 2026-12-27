@@ -4,33 +4,52 @@ import { sceneMeta } from './workbench-workflows.mjs';
 import { ComposerModelSelect } from './composer-model-select.jsx';
 import { api } from './workbench-data.mjs';
 import { CHAT_IMAGE_ACCEPT, CHAT_IMAGE_MAX_BYTES, CHAT_IMAGE_MAX_COUNT, CHAT_IMAGE_TOTAL_BYTES } from '../chat-image-spec.mjs';
+import { CHAT_FILE_MAX_COUNT, CHAT_FILE_TOTAL_BYTES } from '../chat-file-spec.mjs';
+import { PROJECT_FILE_ACCEPT, isChatImage, isProjectAudio, projectFileError } from './workbench-attachments.mjs';
 
-const orderedScenes = ['general', 'film', 'social'];
+const orderedScenes = ['general', 'film', 'social', 'development'];
 const noImages = [];
 const mib = 1024 * 1024;
 
-function ImageDraftItem({ file, onRemove, disabled }) {
+function AttachmentDraftItem({ file, onRemove, disabled }) {
+  const picture = isChatImage(file);
+  const audio = !picture && isProjectAudio(file);
   const [url, setUrl] = useState('');
   useEffect(() => {
+    if (!picture && !audio) return;
     const url = window.URL.createObjectURL?.(file);
     if (!url) return;
     setUrl(url);
     return () => window.URL.revokeObjectURL(url);
-  }, [file]);
-  return <li className="wb-draft-image">
-    {url && <img src={url} alt={file.name} />}
+  }, [file, picture, audio]);
+  return <li className={picture ? 'wb-draft-image' : 'wb-draft-file'}>
+    {picture ? (url && <img src={url} alt={file.name} />) :
+      <small><Icon name="file" width="15" height="15"/>{file.name.split('.').pop().toUpperCase()} · {
+        file.size >= mib ? (file.size / mib).toFixed(1) + ' MB' : Math.ceil(file.size / 1024) + ' KB'
+      }</small>}
     <span title={file.name}>{file.name}</span>
+    {audio && url && <audio controls preload="metadata" aria-label={'试听 ' + file.name} src={url}/>}
     <button type="button" className="wb-image-control wb-image-remove" disabled={disabled}
       aria-label={'移除 ' + file.name} onClick={onRemove}><Icon name="close" width="12" height="12"/></button>
   </li>;
 }
 
-function AddImageMenu({ disabled, onFiles }) {
+function AttachmentMenu({ disabled, onFiles, allowProjectFiles }) {
   const [open, setOpen] = useState(false);
   const wrap = useRef(null);
   const toggle = useRef(null);
   const item = useRef(null);
   const picker = useRef(null);
+  const filePicker = useRef(null);
+  function choose(ref) {
+    ref.current?.click();
+    setOpen(false);
+    toggle.current?.focus();
+  }
+  function picked(e) {
+    onFiles(Array.from(e.currentTarget.files || []));
+    e.currentTarget.value = '';
+  }
   useEffect(() => {
     if (!open) return;
     item.current?.focus();
@@ -55,19 +74,16 @@ function AddImageMenu({ disabled, onFiles }) {
       onKeyDown={e => { if (e.key === 'ArrowDown') { e.preventDefault(); setOpen(true); } }}>
       <Icon name="plus" width="17" height="17"/>
     </button>
-    {open && <div className="wb-image-menu" role="menu" aria-label="添加附件">
+    {open && <div className="wb-image-menu" role="menu" aria-label="添加附件" onMouseDown={e => e.preventDefault()}>
       <button type="button" role="menuitem" ref={item} className="wb-image-control wb-image-menu-item"
-        disabled={disabled} onClick={() => {
-          picker.current?.click();
-          setOpen(false);
-          toggle.current?.focus();
-        }}><Icon name="clip" width="17" height="17"/>添加图片</button>
+        disabled={disabled} onClick={() => choose(picker)}><Icon name="clip" width="17" height="17"/>添加图片</button>
+      {allowProjectFiles && <button type="button" role="menuitem" className="wb-image-control wb-image-menu-item"
+        disabled={disabled} onClick={() => choose(filePicker)}><Icon name="file" width="17" height="17"/>添加音频、视频或文档</button>}
     </div>}
     <input type="file" multiple hidden ref={picker} aria-label="选择参考图片" disabled={disabled}
-      accept={CHAT_IMAGE_ACCEPT} onChange={e => {
-        onFiles(Array.from(e.currentTarget.files || []));
-        e.currentTarget.value = '';
-      }}/>
+      accept={CHAT_IMAGE_ACCEPT} onChange={picked}/>
+    {allowProjectFiles && <input type="file" multiple hidden ref={filePicker} aria-label="选择项目附件"
+      disabled={disabled} accept={PROJECT_FILE_ACCEPT} onChange={picked}/>}
   </div>;
 }
 
@@ -87,6 +103,7 @@ export function WorkbenchComposer({
   leftAction = null,
   images = noImages,
   onImagesChange = null,
+  allowProjectFiles = false,
 }) {
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState('');
@@ -99,22 +116,34 @@ export function WorkbenchComposer({
   const hasImages = Boolean(onImagesChange && images.length);
   const canSend = !disabled && !pending && !switchingModel && !onStop && Boolean(value.trim() || hasImages);
 
-  function addImages(files) {
+  function addFiles(files) {
     if (!onImagesChange || disabled || !files.length) return;
     const next = [...images];
     const errors = [];
-    let total = images.reduce((bytes, f) => bytes + f.size, 0);
+    const pictures = images.filter(isChatImage);
+    let count = pictures.length;
+    let total = pictures.reduce((bytes, f) => bytes + f.size, 0);
+    let fileCount = images.length - count;
+    let fileBytes = images.reduce((bytes, f) => bytes + f.size, 0) - total;
     for (const file of files) {
-      if (!CHAT_IMAGE_ACCEPT.split(',').includes(file.type.toLowerCase())) {
-        errors.push(file.name + ' 格式不支持，可添加 PNG、JPEG 或 WebP。');
+      if (!isChatImage(file)) {
+        const error = allowProjectFiles ? projectFileError(file) : file.name + ' 格式不支持，可添加 PNG、JPEG 或 WebP。';
+        if (error) errors.push(error);
+        else if (fileCount >= CHAT_FILE_MAX_COUNT) errors.push('每条消息最多添加 ' + CHAT_FILE_MAX_COUNT + ' 个文件，图片另计。');
+        else if (fileBytes + file.size > CHAT_FILE_TOTAL_BYTES) errors.push('所选文件总大小超过 ' + CHAT_FILE_TOTAL_BYTES / mib + ' MB，图片另计。');
+        else {
+          fileCount++;
+          fileBytes += file.size;
+          next.push(file);
+        }
       } else if (!file.size || file.size > CHAT_IMAGE_MAX_BYTES) {
         errors.push(file.name + (file.size ? ' 超过单张 ' + CHAT_IMAGE_MAX_BYTES / mib + ' MB 限制。' : ' 是空文件。'));
-      } else if (next.length >= CHAT_IMAGE_MAX_COUNT) {
+      } else if (count >= CHAT_IMAGE_MAX_COUNT) {
         errors.push('每条消息最多添加 ' + CHAT_IMAGE_MAX_COUNT + ' 张图片。');
-        break;
       } else if (total + file.size > CHAT_IMAGE_TOTAL_BYTES) {
         errors.push('所选图片总大小超过 ' + CHAT_IMAGE_TOTAL_BYTES / mib + ' MB。');
       } else {
+        count++;
         total += file.size;
         next.push(file);
       }
@@ -170,11 +199,11 @@ export function WorkbenchComposer({
       onDrop={e => {
         if (onImagesChange && e.dataTransfer.files?.length) {
           e.preventDefault();
-          addImages(Array.from(e.dataTransfer.files));
+          addFiles(Array.from(e.dataTransfer.files));
         }
       }}>
-      {hasImages && <ul className="wb-draft-images" aria-label="待发送参考图">
-        {images.map((file, i) => <ImageDraftItem key={i} file={file} disabled={disabled} onRemove={() => {
+      {hasImages && <ul className="wb-draft-images" aria-label={images.every(isChatImage) ? '待发送参考图' : '待发送附件'}>
+        {images.map((file, i) => <AttachmentDraftItem key={i} file={file} disabled={disabled} onRemove={() => {
           setImageError('');
           onImagesChange(images.filter((_, index) => index !== i));
           inputRef.current?.focus();
@@ -196,7 +225,7 @@ export function WorkbenchComposer({
           const files = Array.from(e.clipboardData?.files || []);
           if (files.length) {
             e.preventDefault();
-            addImages(files);
+            addFiles(files);
           }
         }}
         onKeyDown={(e) => {
@@ -208,12 +237,13 @@ export function WorkbenchComposer({
       />
       <div className="wb-composer-bar">
         <div className="wb-bar-left">
-          {onImagesChange && <AddImageMenu disabled={disabled} onFiles={addImages}/>}
+          {onImagesChange && <AttachmentMenu disabled={disabled} onFiles={addFiles} allowProjectFiles={allowProjectFiles}/>}
           {activeScene && onSceneChange && (
             <div className="wb-scene-picker" ref={wrapRef}>
               <button
                 type="button"
                 className="wb-scene-trigger"
+                disabled={disabled}
                 aria-haspopup="listbox"
                 aria-expanded={open}
                 onClick={(e) => {

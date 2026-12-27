@@ -47,7 +47,7 @@ export async function lifecycleHost(t,{provider='task-provider.mjs',foregroundPr
     return until(async()=>{if(child.exitCode!==null||child.signalCode!==null)throw Error('fixture host stopped\n'+logs);try{const health=await api('/health');return health.ready&&health;}catch{return false;}});
   }
   async function employee(name='资料员'){
-    const team=await api('/team-member',{action:'create',actionId:'create-employee-'+(++sequence),name,role:'资料整理员',instructions:'核对输入与用户答复，保留来源。',taskTypes:[]});
+    const team=await api('/team-member',{action:'create',actionId:'create-employee-'+(++sequence),name,role:'资料整理员',instructions:'核对输入与用户答复，保留来源。'});
     return team.members.find(member=>member.name===name);
   }
   async function foreground(id,name,args){

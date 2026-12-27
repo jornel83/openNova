@@ -16,7 +16,7 @@ function fixture(t){
   const tasks=new TaskManager({ops,home,workspace});tasks.foregroundBusy=()=>true;
   const state={mainBotIds:['chief'],bots:{chief:{id:'chief',name:'总管'},employee:{id:'employee',name:'资料员'}}};
   tasks.team=new TeamRegistry({rt:{home:join(home,'bots'),state,botOf:id=>state.bots[id]},db:ops.db,workspace});tasks.team.tasks=tasks;
-  tasks.team.put('bot:employee',{enabled:true,revision:1,taskTypes:[]});
+  tasks.team.put('bot:employee',{enabled:true,revision:1});
   tasks.supervisor=new TeamSupervisor({tasks,reports:tasks.reports,createManagementTask:()=>{throw Error('unexpected management task');}});
   t.after(async()=>{await tasks.close();ops.close();rmSync(home,{recursive:true,force:true});});
   const create=(id='work')=>tasks.create({id,kind:'agent',title:id,goal:'整理资料并生成成果。',assignedBotId:'employee',managementEnabled:false});

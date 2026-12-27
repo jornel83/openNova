@@ -10,11 +10,23 @@ import { menus, staffViews, taskViews, workbenchRoute } from './workbench-naviga
 import { useDeliveryInbox } from './delivery-inbox.mjs';
 import { api, useWorkbenchRead } from './workbench-data.mjs';
 import { errorText } from './api.mjs';
-import { NewProject, ProjectHome, ProjectNav, ProjectPage, ReadState } from './workbench-projects.jsx';
+import { forgetProjectDrafts, NewProject, ProjectHome, ProjectNav, ProjectPage, ReadState } from './workbench-projects.jsx';
+import { ProjectDeleteDialog } from './project-delete.jsx';
 import { workflowModes } from './workbench-workflows.mjs';
 import { TeamPanel } from './team.jsx';
+import { BoardDirectory, TeamBoard, useTeamBoard } from './team-board.jsx';
+import { BoardPreviewContext } from './feature-preview.jsx';
+import { createBoardView } from './team-board-view.mjs';
+import { StaffDirectory, StaffHub, useStaffHub } from './staff-hub.jsx';
 import { TaskPanel } from './tasks.jsx';
 import './workbench.css';
+import './social-home.css';
+import './social-image-studio.css';
+import './project-delete.css';
+import './team-board.css';
+import './team-board-card.css';
+import './feature-preview.css';
+import './staff-hub.css';
 
 const defaults = { work: '#/work', staff: '#/staff/roster', tasks: '#/tasks/all' };
 const railIcons = { work: 'grid', staff: 'staff', tasks: 'tasks' };
@@ -41,13 +53,16 @@ function openingHash() {
   return typeof saved === 'string' && saved.startsWith('#/') ? saved : defaults.work;
 }
 
-function StaffArea({ onTask }) {
+function StaffArea({ onTask, addMember }) {
   const team = useWorkbenchRead('team');
   return (
     <div className="wb-content">
-      <h1>员工名册</h1>
+      <div className="plan-heading">
+        <h1>员工名册</h1>
+        <a className="wb-btn-secondary" href="#/staff/board"><Icon name="board" />团队看板</a>
+      </div>
       <ReadState read={team} />
-      <TeamPanel api={api} team={team.value} disabled={!!team.error} onSelect={onTask} onRefresh={team.reload} />
+      {team.value && <TeamPanel api={api} team={team.value} disabled={!!team.error} onSelect={onTask} onRefresh={team.reload} createOnMount={addMember} />}
     </div>
   );
 }
@@ -108,7 +123,7 @@ function ProjectScope({ catalog }) {
   );
 }
 
-function SearchModal({ open, onClose, projects, onOpenProject, onOpenStaff, onOpenTasks }) {
+function SearchModal({ open, onClose, projects, board, onOpenBoard, onOpenProject, onOpenStaff, onOpenTasks }) {
   const [q, setQ] = useState('');
   const inputRef = useRef(null);
 
@@ -121,6 +136,7 @@ function SearchModal({ open, onClose, projects, onOpenProject, onOpenStaff, onOp
 
   if (!open) return null;
   const query = q.trim().toLowerCase();
+  const owners = new Map(board.members.map(member => [member.id, member.name]));
   const entries = [
     ...projects.map((p) => ({
       key: 'p:' + p.id,
@@ -129,6 +145,18 @@ function SearchModal({ open, onClose, projects, onOpenProject, onOpenStaff, onOp
       act: () => onOpenProject(p.id),
     })),
     { key: 'staff:roster', label: '员工名册', sub: '员工中心', act: onOpenStaff },
+    { key: 'staff:board', label: '团队看板', sub: '员工分工', act: () => onOpenBoard() },
+    ...['skills','watch'].map(key => ({
+      key:'staff:'+key, label:staffViews[key], sub:'员工中心', act:() => { location.hash = '#/staff/'+key; },
+    })),
+    ...board.members.map(m => ({
+      key: 'staff:' + m.id, label: m.name, sub: '员工 · ' + (m.chief ? '总管' : m.role),
+      act: () => onOpenBoard({ ownerId:m.id }),
+    })),
+    ...board.items.map(item => ({
+      key: 'plan:' + item.id, label: item.title, sub: '看板事项 · ' + owners.get(item.ownerId),
+      act: () => onOpenBoard({ itemId:item.id }),
+    })),
     { key: 'tasks:all', label: '全部后台任务', sub: '任务视图', act: onOpenTasks },
   ].filter((item) => !query || item.label.toLowerCase().includes(query) || item.sub.toLowerCase().includes(query));
 
@@ -143,7 +171,7 @@ function SearchModal({ open, onClose, projects, onOpenProject, onOpenStaff, onOp
             type="text"
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            placeholder="搜索项目名称、员工或任务…"
+            placeholder="搜索项目、员工、看板事项或任务…"
             autoComplete="off"
           />
           <span className="wb-kbd">ESC</span>
@@ -175,12 +203,20 @@ function Workbench() {
   const [drawer, setDrawer] = useState(false);
   const [collapsed, setCollapsed] = useState(() => preference('collapsed', false) === true);
   const [searchOpen, setSearchOpen] = useState(false);
+  const isBoard = route.menu === 'staff' && route.view === 'board';
+  const hub = useStaffHub(route.menu === 'staff' ? route.view : null);
+  const board = useTeamBoard(isBoard || searchOpen);
+  const [boardView, setBoardView] = useState(createBoardView);
+  const [destination, setDestination] = useState(null);
+  const [addMember, setAddMember] = useState(false);
   const [settingsSection, setSettingsSection] = useState(null);
   const [draftScene, setDraftScene] = useState('general');
   const [drafts, setDrafts] = useState({ general: '', film: '', social: '' });
   const projectDrafts = useRef(new Map());
   const [shotFeedback, setShotFeedback] = useState(null);
   const [projectPanel, setProjectPanel] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [deletedIds, setDeletedIds] = useState(() => new Set());
   const [toast, setToast] = useState('');
   const [pins, setPins] = useState(() => {
     const ids = preference('pins', []);
@@ -192,7 +228,8 @@ function Workbench() {
 
   const snapshot = useWorkbenchRead(route.menu === 'tasks' ? 'snapshot' : 'projects', route.menu === 'tasks' ? { limit: 20 } : {});
   const catalog = route.menu === 'tasks' ? { ...snapshot, value: snapshot.value?.projects } : snapshot;
-  const projects = (catalog.value?.projects || []).filter((p) => p.status === 'active');
+  // A refresh can briefly return the cached list from before a confirmed move.
+  const projects = (catalog.value?.projects || []).filter((p) => p.status === 'active' && !deletedIds.has(p.id));
   const unreadDeliveries = useDeliveryInbox(route.menu === 'work' && route.view === 'project' ? route.id : null);
   const activeProject = projects.find((p) => p.id === route.id);
   const sidebar = compact ? drawer : !collapsed;
@@ -238,6 +275,10 @@ function Workbench() {
 
   useEffect(() => {
     const changed = () => {
+      const next = workbenchRoute(location.hash);
+      if (next.menu === 'work' && next.view === 'project' && deletedIds.has(next.id)) {
+        history.replaceState(null, '', defaults.work);
+      }
       setHash(location.hash || defaults.work);
       setDrawer(false);
     };
@@ -246,6 +287,7 @@ function Workbench() {
       setDrawer(false);
     };
     const onKey = (e) => {
+      if (document.querySelector('.wb-delete-dialog[open]')) return;
       if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
         setSearchOpen(false);
@@ -268,10 +310,12 @@ function Workbench() {
       narrow.removeEventListener('change', resize);
       window.removeEventListener('keydown', onKey);
     };
-  }, []);
+  }, [deletedIds]);
 
   useEffect(() => {
     links.current[route.menu] = hash;
+    if (route.view !== 'roster') setAddMember(false);
+    if (route.view !== 'board') setDestination(null);
     try { sessionStorage.setItem('opennova.workbench.route', hash); } catch {}
     storePreference('lastRoute', hash);
     storePreference('sections', { ...savedSections(), [route.menu]: hash });
@@ -326,6 +370,27 @@ function Workbench() {
     }
   }
 
+  function projectDeleted({id, name}) {
+    setDeleteTarget(null);
+    setDeletedIds(old => new Set(old).add(id));
+    if (pins.includes(id)) {
+      const next = pins.filter(pin => pin !== id);
+      setPins(next);
+      storePreference('pins', next);
+    }
+    setProjectPanel(panel => panel?.id === id ? null : panel);
+    setShotFeedback(shot => shot?.projectId === id ? null : shot);
+    forgetProjectDrafts(id, projectDrafts.current);
+    const viewing = workbenchRoute(location.hash);
+    if (viewing.menu === 'work' && viewing.view === 'project' && viewing.id === id) {
+      history.replaceState(null, '', defaults.work);
+      setHash(defaults.work);
+      setDrawer(false);
+    }
+    catalog.reload();
+    notify(`项目「${name}」已移至废纸篓`);
+  }
+
   let crumbs = [{ label: menus[route.menu], href: defaults[route.menu] }];
   if (route.menu === 'work') {
     if (route.view === 'home') {
@@ -338,7 +403,7 @@ function Workbench() {
           { label: workflowModes[route.mode].title },
         ];
       } else if (route.scene) {
-        crumbs = [{ label: projectScenes[route.scene], href: `#/work/new/${route.scene}` }, { label: '新建项目' }];
+        crumbs = [{ label: projectScenes[route.scene], href: `#/work/new/${route.scene}` }, { label: route.scene === 'development' ? '打开项目' : '新建项目' }];
       } else {
         crumbs = [{ label: '工作台', href: '#/work' }, { label: '新项目' }];
       }
@@ -421,7 +486,7 @@ function Workbench() {
         {route.menu === 'staff' && (
           <button type="button" className="wb-search-trigger" style={{ marginTop: 0 }} onClick={() => setSearchOpen(true)}>
             <Icon name="search" width="14" height="14" />
-            <span>搜索员工…</span>
+            <span>搜索员工和事项…</span>
             <span className="wb-kbd">⌘K</span>
           </button>
         )}
@@ -435,6 +500,7 @@ function Workbench() {
               pins={pins}
               onTogglePin={togglePin}
               onArchive={(p) => void archiveProject(p)}
+              onDelete={setDeleteTarget}
               onInspectInfo={(id) => {
                 setProjectPanel({id, view:'info'});
                 setDrawer(false);
@@ -451,10 +517,17 @@ function Workbench() {
           {route.menu === 'staff' && (
             <>
               <p className="wb-nav-label">团队</p>
-              <a className="wb-section-link" href="#/staff/roster" aria-current="page">
-                <Icon name="users" width="15" height="15" />
-                <span className="title">员工名册</span>
-              </a>
+              {Object.entries(staffViews).map(([key, label]) => (
+                <a className="wb-section-link" key={key} href={'#/staff/' + key} aria-current={route.view === key ? 'page' : undefined}>
+                  <Icon name={{board:'board',skills:'library',watch:'bell'}[key] || 'users'} width="15" height="15" />
+                  <span className="title">{label}</span>
+                  {key === 'watch' && hub.unseen > 0 && <span className="staff-count">{hub.unseen}</span>}
+                </a>
+              ))}
+              {hub.active && <StaffDirectory hub={hub} onSelect={() => setDrawer(false)} />}
+              {isBoard && <BoardDirectory board={board}
+                onLocate={ownerId => { setDestination({ ownerId }); setDrawer(false); }}
+                onAdd={() => { setAddMember(true); location.hash = '#/staff/roster'; }} />}
             </>
           )}
 
@@ -476,7 +549,7 @@ function Workbench() {
           )}
         </div>
 
-        {route.menu !== 'work' && <ProjectScope catalog={catalog} />}
+        {route.menu !== 'work' && !isBoard && !hub.active && <ProjectScope catalog={catalog} />}
       </nav>
 
       {/* 3. Inset Floating Main Canvas */}
@@ -582,7 +655,10 @@ function Workbench() {
               </>
             )}
 
-            {route.menu === 'staff' && <StaffArea onTask={onTask} />}
+            {hub.active && <StaffHub key={route.view} hub={hub} projects={projects} onTask={onTask} />}
+            {route.menu === 'staff' && route.view === 'roster' && <StaffArea onTask={onTask} addMember={addMember} />}
+            {isBoard && <TeamBoard board={board} catalog={catalog} view={boardView} onView={setBoardView}
+              destination={destination} onArrived={() => setDestination(null)} notify={notify} />}
             {route.menu === 'tasks' && <TasksArea route={route} snapshot={snapshot} onRequestShotChange={openShotFeedback} />}
           </div>
 
@@ -590,10 +666,24 @@ function Workbench() {
         </main>
       </div>
 
+      {deleteTarget && <ProjectDeleteDialog
+        key={deleteTarget.id}
+        project={deleteTarget}
+        current={projects.find(project => project.id === deleteTarget.id)}
+        onClose={() => setDeleteTarget(null)}
+        onRefresh={catalog.reload}
+        onDeleted={projectDeleted}
+      />}
       <SearchModal
         open={searchOpen}
         onClose={() => setSearchOpen(false)}
         projects={projects}
+        board={board}
+        onOpenBoard={target => {
+          setDestination(target || null);
+          setDrawer(false);
+          location.hash = '#/staff/board';
+        }}
         onOpenProject={(id) => { location.hash = '#/work/project/' + id; }}
         onOpenStaff={() => { location.hash = '#/staff/roster'; }}
         onOpenTasks={() => { location.hash = '#/tasks/all'; }}
@@ -607,6 +697,6 @@ function Workbench() {
 // A verified delivery can supply a narrower per-file action in a nested provider.
 createRoot(document.getElementById('root')).render(
   <MarkdownDelegateProvider resolveFileAction={() => undefined}>
-    <Workbench />
+    <BoardPreviewContext.Provider value={TeamBoard}><Workbench /></BoardPreviewContext.Provider>
   </MarkdownDelegateProvider>
 );

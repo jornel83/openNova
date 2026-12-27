@@ -1,4 +1,5 @@
 import {sparkPhases} from './spark-messages.mjs';
+import {recastVideoModelLabel,sparkVeda} from './aesthetic-video-models.mjs';
 
 // The chat composer and native host agree on which stages own the project.
 // A remote job may still exist when local follow-up is explicitly paused.
@@ -45,10 +46,15 @@ export function editionRetryCount({retryAttempt,retryLimit}){
     return retryAttempt+'/'+retryLimit;
 }
 
-export function recastRouteLabel(route){
+// Historical storyboards predate the model field and ran on Spark.
+export function recastBoardVideoModel(board){
+  return board?.videoModel??board?.production?.aestheticVideoModel??sparkVeda.id;
+}
+
+export function recastRouteLabel(route,videoModel=sparkVeda.id){
   if(route==='local')return '本地图形处理';
-  if(route==='hybrid')return 'MiniMax H3 Veda（本地 Spark）＋本地叠加';
-  if(route==='veda')return 'MiniMax H3 Veda（本地 Spark）';
+  if(route==='hybrid')return recastVideoModelLabel(videoModel)+'＋本地叠加';
+  if(route==='veda')return recastVideoModelLabel(videoModel);
 }
 
 // Only return observable progress, never infer a GPU percentage or completion
@@ -84,7 +90,8 @@ export function recastProgress(board){
   if(dispatching==='revise')return {kind:'revision',busy,stage:'revising',label:'正在核对修改素材'};
   if(planning?.running||dispatching){
     return {kind:'planning',busy,stage:'planning',label:planning?.running?'正在拟写镜头动作':dispatching==='retake'?'正在准备单镜重做':dispatching==='compose'?'正在核对合成素材':'正在核对制作素材',
-      ...(planning?.running?{completed:planning.completed,total:board.generateShots.length}:{})};
+      ...(planning?.running?{completed:planning.completed,total:board.generateShots.length,
+        model:recastVideoModelLabel(planning.videoModel??sparkVeda.id)}:{})};
   }
   if(production){
     const {controls,progress,taskStatus}=production;
@@ -93,12 +100,13 @@ export function recastProgress(board){
       (kind!=='retake'||!production.scope?.generateShots?.length||production.scope.generateShots.includes(s.id)));
     const current=shots.find(s=>s.id===progress?.shotId)??shots.find(s=>s.status!=='succeeded');
     const route=current?.route??(!current&&shots.every(s=>s.route===shots[0].route)?shots[0]?.route:undefined);
+    const videoModel=current?.model??board.videoModel??production.aestheticVideoModel;
     const completed=shots.filter(s=>s.status==='succeeded'&&s.fileStatus==='available').length;
     const label=({paused:'制作已暂停',cancelled:'本轮制作已取消',pausing:'正在暂停制作',cancelling:'正在取消制作'})[taskStatus]
       ??(production.restoredShot?'已用回上一版':progress?.label??'正在核对制作回执');
     return {kind,busy,stage:taskStatus,label,completed,total:shots.length,shotId:progress?.shotId,
       ...(kind!=='compose'&&shots.length&&(current||shots.every(s=>s.route===shots[0].route))?
-        route?{route,model:recastRouteLabel(route)}:{model:'MiniMax H3 Veda'}:{}),outputStatus:production.outputStatus};
+        route?{route,model:recastRouteLabel(route,videoModel)}:{model:videoModel?recastVideoModelLabel(videoModel):'MiniMax H3 Veda'}:{}),outputStatus:production.outputStatus};
   }
   if(board.stage==='ready')return {kind:'review',stage:'ready',busy:false,label:'分镜已就绪，等待用户确认',shots:board.previews.length,dynamic:board.generateShots.length};
   return {kind:'setup',stage:board.stage,busy,label:board.needsAnalysis?'等待分析模板':'等待准备分镜'};

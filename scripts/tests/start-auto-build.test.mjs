@@ -23,7 +23,8 @@ function checkout(t) {
     writeFileSync(join(root,path),contents);
   }
   for(const path of ['start.command','upstream.lock.json','scripts/project.mjs','scripts/build-record.mjs',
-    'scripts/team-soak-lock.mjs','services/runtime/sources.mjs','services/runtime/paths.mjs','services/bot/images/runtime-path.mjs',
+    'scripts/team-soak-lock.mjs','services/runtime/sources.mjs','services/runtime/paths.mjs','services/runtime/git-environment.mjs',
+    'services/bot/images/runtime-path.mjs',
     'services/bot/launch.mjs','services/bot/host-command.mjs','services/bot/launch-environment.mjs','services/bot/setup.mjs',
     'services/bot/start-options.mjs','services/bot/settings.mjs','services/agent/settings.mjs']) {
     mkdirSync(dirname(join(root,path)),{recursive:true});

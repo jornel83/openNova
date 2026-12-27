@@ -152,7 +152,7 @@ export async function runTeamSoak(options){
     const patch=runtimePatch({bot:b,agent:{harnessRoot:sources.harnessRoot},webAssets:join(ROOT,'output/bot/web'),desktop:false});
     const plugins=patch.find(row=>row.insert).insert;plugins.find(row=>row.id==='opennova-chatgpt').name=join(ROOT,'services/bot/tests/fixtures/mock-provider.mjs');plugins.find(row=>row.id==='opennova-bot').config.agentProviderModule=join(ROOT,'services/bot/tests/fixtures/management-provider.mjs');
     saveJson(join(home,'patch.json'),patch);state.url=b.url;sample();timer=setInterval(tickSample,options.sampleMs);await start();
-    const team=await api('/team-member',{action:'create',actionId:'soak-employee',name:'Soak employee',role:'验证报告交付',instructions:'按任务要求完成工作。',taskTypes:[]});chiefId=team.chiefBotId;employeeId=team.members.find(member=>!member.chief).id;await api('/skill-action',{action:'save',actionId:'soak-save-skill',name:'soak-report',description:'整理并核验报告的完整结论。',content:'# 报告\n读取本次输入，生成报告并检查所需结论，缺少时补齐。'});
+    const team=await api('/team-member',{action:'create',actionId:'soak-employee',name:'Soak employee',role:'验证报告交付',instructions:'按任务要求完成工作。'});chiefId=team.chiefBotId;employeeId=team.members.find(member=>!member.chief).id;await api('/skill-action',{action:'save',actionId:'soak-save-skill',name:'soak-report',description:'整理并核验报告的完整结论。',content:'# 报告\n读取本次输入，生成报告并检查所需结论，缺少时补齐。'});
     const binding=(await api('/skills',{botId:employeeId})).assignment;
     await api('/skill-action',{action:'assign',actionId:'soak-assign-skill',botId:employeeId,names:['soak-report'],revision:binding.revision});
     state.status='running';publish();

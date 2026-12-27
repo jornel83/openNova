@@ -6,15 +6,16 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {build} from 'esbuild';
 import {skillSelection,runSkills,reportCandidates,candidateSourceCurrent} from '../web/skill-view.mjs';
+import {errorText} from '../web/api.mjs';
 
 const root=resolve(import.meta.dirname,'../../..'),require=createRequire(join(root,'engine/harness/packages/client/ui-primitives/package.json'));
 const {JSDOM}=require('jsdom'),dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'http://localhost/'});
 globalThis.window=dom.window;globalThis.document=dom.window.document;globalThis.HTMLElement=dom.window.HTMLElement;globalThis.IS_REACT_ACT_ENVIRONMENT=true;
 const React=require('react'),{render,fireEvent,act,cleanup,waitFor,within}=require('@testing-library/react');
 const directory=mkdtempSync(join(tmpdir(),'nova-skills-view-'));
-const bundle=await build({stdin:{contents:"export * from './services/bot/web/skills.jsx';export {FilmProduction} from './services/bot/web/film-production.jsx';export {AgentTaskForm} from './services/bot/web/agent-tasks.jsx';",resolveDir:root},bundle:true,write:false,platform:'node',format:'cjs',jsx:'automatic',plugins:[{name:'shared-react',setup(builder){builder.onResolve({filter:/^react(?:\/.*)?$/},args=>({path:require.resolve(args.path),external:true}));}}]});
+const bundle=await build({stdin:{contents:"export * from './services/bot/web/skills.jsx';export {StaffSkills} from './services/bot/web/staff-skills.jsx';export {TaskPanel} from './services/bot/web/tasks.jsx';export {StaffWatch} from './services/bot/web/staff-watch.jsx';export {api as staffApi} from './services/bot/web/workbench-data.mjs';export {TeamPanel} from './services/bot/web/team.jsx';export {FilmProduction} from './services/bot/web/film-production.jsx';export {AgentTaskForm} from './services/bot/web/agent-tasks.jsx';",resolveDir:root},bundle:true,write:false,platform:'node',format:'cjs',jsx:'automatic',plugins:[{name:'shared-react',setup(builder){builder.onResolve({filter:/^react(?:\/.*)?$/},args=>({path:require.resolve(args.path),external:true}));}}]});
 writeFileSync(join(directory,'views.cjs'),bundle.outputFiles[0].text);
-const {EmployeeSkills,SkillLibrary,ResultSkills,SkillCandidate,TaskSkillUsage,TaskVideoProgress,AgentTaskForm,SkillCatalogProblems,FilmProduction}=require(join(directory,'views.cjs'));
+const {StaffSkills,StaffWatch,TaskPanel,staffApi,TeamPanel,EmployeeSkills,SkillLibrary,ResultSkills,SkillCandidate,TaskSkillUsage,TaskVideoProgress,AgentTaskForm,SkillCatalogProblems,FilmProduction}=require(join(directory,'views.cjs'));
 afterEach(()=>cleanup());after(()=>{dom.window.close();rmSync(directory,{recursive:true,force:true});});
 const skill={name:'video-production',description:'按分镜生成并剪辑视频',version:'v1-original',revision:3,enabled:true,source:'bundled',assignedBotIds:['employee']};
 const catalog={skills:[skill],candidates:[],bindings:[{botId:'employee',names:['video-production'],revision:4}],policy:{revision:2,autoCandidate:true,autoEnable:false}};
@@ -24,6 +25,31 @@ async function open(view,selector='details'){
   await act(async()=>{const details=view.container.querySelector(selector);details.open=true;fireEvent(details,new dom.window.Event('toggle'));});
 }
 
+test('the roster edits responsibilities and availability without displaying or submitting retired labels',async()=>{
+  const sent=[],api={call:async(route,body)=>{sent.push({route,body});}};
+  const existing={...member,role:'资料研究',instructions:'保留来源',enabled:true,tasks:[],revision:3,status:'idle',taskTypes:['documents']};
+  const view=render(React.createElement(TeamPanel,{team:{enabled:true,members:[existing]},api}));
+  assert.doesNotMatch(view.container.textContent,/擅长|通用工作/);
+  assert.ok(view.getByText('技能配置'));
+  for(const action of ['create','update']){
+    fireEvent.click(view.getByRole('button',{name:action==='create'?'添加员工':'编辑员工'}));
+    const form=within(view.container.querySelector('form'));
+    assert.equal(form.getAllByRole('checkbox').length,1);
+    assert.equal(form.getByLabelText('允许承接任务').checked,true);
+    assert.equal(form.getByLabelText('职责名称').value,action==='create'?'':existing.role);
+    change(form,'姓名','研究员');change(form,'职责名称','硬件研究');change(form,'工作要求','核对规格');
+    if(action==='update')fireEvent.click(form.getByLabelText('允许承接任务'));
+    await act(async()=>fireEvent.click(form.getByRole('button',{name:'保存员工'})));
+    const {route,body}=sent.at(-1);
+    assert.equal(route,'team-member');
+    const {actionId,...payload}=body;
+    assert.ok(actionId);
+    assert.deepEqual(payload,{action,name:'研究员',role:'硬件研究',instructions:'核对规格',enabled:action==='create',
+      ...(action==='update'?{id:existing.id,revision:existing.revision}:{})});
+  }
+  assert.equal(sent.length,2);
+});
+
 test('auto, explicit and none remain distinct and historical runs never borrow current skills',()=>{
   assert.deepEqual(skillSelection('auto',['video-production']),{});
   assert.deepEqual(skillSelection('none',['video-production']),{skillNames:[]});
@@ -32,6 +58,78 @@ test('auto, explicit and none remain distinct and historical runs never borrow c
   assert.deepEqual(runSkills(detail,{id:'old'}),[]);assert.deepEqual(runSkills(detail,{id:'new',skills:[]}),[]);
   const view=render(React.createElement(TaskSkillUsage,{detail,currentRun:{id:'old',skills:[{...skill,version:'old-version'}]}}));
   assert.match(view.container.textContent,/old-versio/);assert.doesNotMatch(view.container.textContent,/v1-origina/);
+});
+
+test('task details distinguish pinned, loaded, unmodified and edited program execution with same-run evidence',()=>{
+  const file={name:'beat.py',path:'skill-work/beat/beat.py',sha256:'a'.repeat(64),size:123};
+  const load={id:'s',tool:'skill',status:'completed',arguments:{name:skill.name},runId:'r',
+    skillPrograms:{name:skill.name,version:skill.version,directory:'skill-work/beat',files:[file]}};
+  const input={path:file.path,sha256:file.sha256,size:file.size,skillStepId:'s'};
+  const command={tool:'task_command',status:'completed',exitCode:0,runId:'r',programInputs:[input]};
+  const usage=jobs=>React.createElement(TaskSkillUsage,{detail:{},currentRun:{id:'r',skills:[skill],jobs}});
+  const view=render(usage([]));
+  assert.match(view.container.textContent,/仅固定版本/);
+  for(const stale of [{...load,status:'failed'},{...load,runId:'old'},{...load,skillPrograms:{...load.skillPrograms,version:'old'}}]){
+    view.rerender(usage([stale,command]));assert.match(view.container.textContent,/仅固定版本/);
+  }
+  const unlinked=[
+    {...command,status:'failed'}, {...command,exitCode:1}, {...command,runId:'old'},
+    ...[{path:'elsewhere.py'},{skillStepId:'another-step'},{sha256:null},{size:0}].map(change=>({...command,programInputs:[{...input,...change}]})),
+  ];
+  view.rerender(usage([command,load,...unlinked]));
+  assert.match(view.container.textContent,/已加载/);assert.doesNotMatch(view.container.textContent,/已复用原程序|修改副本后使用/);
+  view.rerender(usage([load,command]));assert.match(view.container.textContent,/已复用原程序 · beat.py/);
+  view.rerender(usage([load,{...command,programInputs:[{...input,sha256:'b'.repeat(64)}]}]));
+  assert.match(view.container.textContent,/修改副本后使用 · beat.py/);assert.doesNotMatch(view.container.textContent,/已复用原程序/);
+  view.rerender(usage([{...load,skillPrograms:undefined},command]));
+  assert.match(view.container.textContent,/已加载/);assert.doesNotMatch(view.container.textContent,/已复用原程序|修改副本后使用/);
+});
+
+test('source verification fills legacy candidate metadata by ID without letting the browser supply program bytes',async()=>{
+  const candidate={id:'c',name:'beat',content:'重算起音',description:'新音乐',source:{taskId:'t',runId:'r',reportId:'p',reviewId:'v'},status:'ready'};
+  const file={name:'beat.py',sha256:'a'.repeat(64),size:123,change:'added'};
+  const detail={...acceptedSource(candidate.source),skillCandidates:[
+    {...candidate,id:'other',programFiles:[{...file,name:'wrong.py'}]},
+    {...candidate,programFiles:[file]},
+  ]};
+  const sent=[],api={call:async(name,body)=>{if(name==='background-task')return detail;if(name==='skill-action')sent.push(body);return catalog;}};
+  const view=render(React.createElement(SkillCandidate,{api,candidate}));
+  await act(async()=>fireEvent.click(view.getByText('保存为技能')));
+  assert.match(view.container.textContent,/将随技能保存的源码.*beat.py.*新增.*123 字节.*重新验证/);
+  assert.doesNotMatch(view.container.textContent,/wrong.py/);
+  await act(async()=>fireEvent.submit(view.container.querySelector('form')));
+  assert.equal(sent.length,1);assert.equal(sent[0].candidateId,candidate.id);assert.ok(sent[0].enabled);
+  assert.equal(Object.hasOwn(sent[0],'programFiles'),false);assert.equal(Object.hasOwn(sent[0],'baseSkill'),false);
+});
+
+test('an improved program candidate highlights its base and permits saving a new name if the version moved',async()=>{
+  const candidate={id:'c',name:skill.name,content:'调整参数',description:'新音乐',source:{taskId:'t',runId:'r',reportId:'p',reviewId:'v'},status:'ready',
+    baseSkill:{name:skill.name,version:'older'},programFiles:[{name:'beat.py',sha256:'a'.repeat(64),size:123,change:'modified'}]};
+  const sent=[],api={call:async(name,body)=>{if(name==='background-task')return acceptedSource(candidate.source);if(name==='skill-action')sent.push(body);return catalog;}};
+  const view=render(React.createElement(SkillCandidate,{api,candidate}));
+  assert.match(view.container.textContent,/基于 video-production · older.*beat.py.*已修改/);
+  await act(async()=>fireEvent.click(view.getByText('保存为技能')));
+  assert.match(view.getByRole('alert').textContent,/不能覆盖/);assert.equal(view.getByText('保存技能').disabled,true);
+  await act(async()=>fireEvent.submit(view.container.querySelector('form')));assert.equal(sent.length,0);
+  change(view,'技能名称','new-method');
+  assert.equal(view.getByText('保存技能').disabled,false);
+  await act(async()=>fireEvent.submit(view.container.querySelector('form')));
+  assert.equal(sent.length,1);assert.equal(sent[0].name,'new-method');assert.equal(sent[0].revision,undefined);
+  assert.match(errorText({code:'skill_program_evidence_changed'}),/验证记录已变化/);
+  assert.match(errorText({code:'skill_program_conflict'}),/程序文件.*冲突/);
+});
+
+test('skill library and history show the files that belong to each version',async()=>{
+  const file={name:'stage.cpp',sha256:'1'.repeat(64),size:606,change:'unchanged'};
+  const current={...skill,programFiles:[file]},older={...skill,version:'old',programFiles:[{...file,name:'old.cpp',sha256:'2'.repeat(64)}]};
+  const api={call:async name=>name==='skill-history'?{versions:[current,older]}:{...catalog,skills:[current]}};
+  const view=render(React.createElement(SkillLibrary,{api}));await open(view);
+  await waitFor(()=>assert.ok(view.getByText('版本记录')));
+  assert.match(view.container.textContent,/随版本保存的源码.*stage.cpp.*沿用.*1111111111/);
+  assert.doesNotMatch(view.container.textContent,/old.cpp/);
+  await act(async()=>fireEvent.click(view.getByText('版本记录')));
+  const history=view.container.querySelector('.skill-history').textContent;
+  assert.match(history,/当前版本.*stage.cpp.*1111111111.*old.cpp.*2222222222/);
 });
 
 test('employee skill assignment is one versioned action and empty selection explicitly removes skills',async()=>{
@@ -397,4 +495,394 @@ test('a lost policy response retries the original request after catalog revision
   fireEvent.click(view.getByLabelText('允许自动启用符合条件的新技能'));await act(async()=>fireEvent.submit(view.container.querySelector('.skill-policy form')));
   await act(async()=>fireEvent.click(view.getByText('刷新技能')));await waitFor(()=>assert.equal(view.getByLabelText('允许自动启用符合条件的新技能').checked,true));
   await act(async()=>fireEvent.click(view.getByText('重试保存设置')));assert.equal(sent.length,2);assert.deepEqual(sent[1],sent[0]);assert.equal(sent[1].revision,2);
+});
+
+const upgrade={id:'improved',revision:7,status:'ready',name:skill.name,description:'使用新程序',
+  source:{taskId:'track',runId:'run',reportId:'report',reviewId:'review'},
+  baseSkill:{name:skill.name,version:skill.version},programVersion:'v2-candidate',evaluationSupported:true};
+const comparison={id:'eval',name:skill.name,candidateId:upgrade.id,baseVersion:skill.version,programVersion:upgrade.programVersion,
+  status:'running',createdAt:1,cases:[{label:'样本一',baseline:{passed:true,metrics:{frames:450}},candidate:{passed:false,reason:'帧数不符'}},{label:'样本二'}]};
+test('only supported improvements of an enabled current skill offer evaluation and only the candidate revision is submitted',async()=>{
+  const sent=[];
+  for(const [head,candidate] of [[skill,{...upgrade,evaluationSupported:false}],[{...skill,enabled:false},upgrade],[{...skill,version:'v3'},upgrade],[skill,{...upgrade,status:'promoted'}]]){
+    const view=render(React.createElement(SkillLibrary,{api:{call:async()=>({...catalog,skills:[head],candidates:[candidate]})},initiallyOpen:true}));
+    await waitFor(()=>assert.ok(view.getByText('使用新程序')));
+    assert.equal(view.queryByText('开始回归评估'),null);cleanup();
+  }
+  const api={call:async(name,body)=>{
+    if(name==='skill-action')sent.push(body);
+    return {...catalog,candidates:[upgrade],evaluations:sent.length?[comparison]:[]};
+  }};
+  const view=render(React.createElement(SkillLibrary,{api,initiallyOpen:true}));
+  await waitFor(()=>assert.equal(view.getByLabelText(/本次回归通过/).checked,false));
+  await act(async()=>fireEvent.click(view.getByText('开始回归评估')));
+  assert.ok(sent[0].actionId);
+  assert.deepEqual({...sent[0],actionId:undefined},{actionId:undefined,action:'evaluate',candidateId:upgrade.id,revision:7,autoPromote:false});
+  await waitFor(()=>assert.equal(view.queryByText('开始回归评估'),null));
+  assert.equal(view.getByText('保存为技能').disabled,true);
+  const candidate=view.container.querySelector('.skill-candidate');
+  assert.match(candidate.textContent,/已完成 1\/2 组/);
+  assert.match(candidate.textContent,/样本一.*原版 · 通过.*成片 450 帧.*草稿 · 未通过.*帧数不符/s);
+});
+
+test('accepted result can opt into promotion for one run and retry its exact lost request',async()=>{
+  const sent=[],detail={task:{id:'track',runId:'run'},skillCandidates:[{...upgrade,evaluationSupported:undefined}]};
+  const api={call:async(name,body)=>{
+    if(name==='skill-action'){
+      sent.push(body);
+      if(sent.length===1)throw Object.assign(Error('network'),{code:'network'});
+    }
+    return {...catalog,candidates:[upgrade],evaluations:sent.length?[{...comparison,status:'completed',decision:'promote',gate:'回归存在失败样本',reason:'需要复查历史输入'}]:[]};
+  }};
+  const view=render(React.createElement(ResultSkills,{api,detail,report:{id:'report',runId:'run'},review:{id:'review',status:'accepted'},latest:true}));
+  await open(view,'.result-skills');
+  await waitFor(()=>assert.ok(view.getByText('开始回归评估')));
+  fireEvent.click(view.getByLabelText(/本次回归通过/));
+  await act(async()=>fireEvent.click(view.getByText('评估并择优升级')));
+  await act(async()=>fireEvent.click(view.getByText('重试提交评估')));
+  assert.equal(sent[0].autoPromote,true);assert.deepEqual(sent[1],sent[0]);
+  await waitFor(()=>assert.match(view.container.textContent,/总管建议升级.*本次未自动升级.*需要复查历史输入.*回归存在失败样本/s));
+  assert.equal(view.getByLabelText(/本次回归通过/).checked,false);
+});
+
+test('history distinguishes an actual switch, a failed test and a later recheck and binds a rollback to the current version',async()=>{
+  const sent=[];
+  const published={...comparison,status:'completed',decision:'promote',promoted:true};
+  const api={call:async(name,body)=>{
+    if(name==='skill-action')sent.push(body);
+    return {...catalog,skills:[{...skill,version:sent.length?skill.version:upgrade.programVersion,revision:9}],
+      evaluations:[...(sent.length?[{...comparison,id:'recheck',status:'completed',recheck:true,rolledBack:true,decision:'keep'}]:[]),
+        { ...comparison,id:'failed',status:'failed',error:'skill_evaluation_input_changed'},published]};
+  }};
+  const view=render(React.createElement(SkillLibrary,{api,initiallyOpen:true}));
+  await waitFor(()=>assert.ok(view.getByText('回退至评估前版本')));
+  assert.match(view.container.textContent,/评估未完成.*历史样本已变更.*已升级为默认版/s);
+  await act(async()=>fireEvent.click(view.getByText('回退至评估前版本')));
+  assert.deepEqual({...sent[0],actionId:undefined},{actionId:undefined,action:'rollback',name:skill.name,revision:9,version:skill.version});
+  assert.match(view.container.textContent,/总管建议回退.*已自动回退.*曾升级，现已切换版本/s);
+  assert.equal(view.queryByText('回退至评估前版本'),null);
+});
+
+test('auto promotion is opt-in, depends on evaluation, and does not change activation of new skills',async()=>{
+  const sent=[];
+  const api={call:async(name,body)=>{if(name==='skill-action')sent.push(body);return catalog;}};
+  const view=render(React.createElement(SkillLibrary,{api,initiallyOpen:true}));
+  await waitFor(()=>assert.ok(view.getByLabelText('自动评估新整理的改进草稿')));
+  const evaluate=view.getByLabelText('自动评估新整理的改进草稿'),promote=view.getByLabelText(/自动替换默认版/);
+  assert.equal(evaluate.checked,false);assert.equal(promote.disabled,true);
+  fireEvent.click(evaluate);fireEvent.click(promote);
+  await act(async()=>fireEvent.submit(view.container.querySelector('.skill-policy form')));
+  assert.equal(sent[0].autoEvaluate,true);assert.equal(sent[0].autoPromote,true);assert.equal(sent[0].autoEnable,false);
+  fireEvent.click(evaluate);
+  assert.equal(promote.checked,false);assert.equal(promote.disabled,true);
+  await act(async()=>fireEvent.submit(view.container.querySelector('.skill-policy form')));
+  assert.equal(sent[1].autoEvaluate,false);assert.equal(sent[1].autoPromote,false);
+});
+
+test('results can evaluate an older improvement outside the latest candidate page',async()=>{
+  const programFiles=['music.py','show.cpp','verify.py'].map(name=>({name,sha256:'e'.repeat(64),size:42}));
+  const older={...upgrade,ready:true,evaluationSupported:undefined,programFiles};
+  const detail={task:{id:'track',runId:'run'},skillCandidates:[older]};
+  const api={call:async name=>({...catalog,candidates:[],skills:[{...skill,programFiles}],evaluations:name==='skill-action'?[comparison]:[]})};
+  const view=render(React.createElement(ResultSkills,{api,detail,report:{id:'report',runId:'run'},review:{id:'review',status:'accepted'},latest:true}));
+  await open(view,'.result-skills');
+  await waitFor(()=>assert.ok(view.getByText('开始回归评估')));
+  await act(async()=>fireEvent.click(view.getByText('开始回归评估')));
+  assert.match(view.container.textContent,/已完成 1\/2 组/);
+});
+
+const rejected={...comparison,status:'completed',canRepair:true,decision:'keep'};
+const repairing={...comparison,id:'repair-1',repairOf:comparison.id,attempt:1,maxAttempts:3,fromVersion:upgrade.programVersion,
+  status:'repairing',createdAt:2,cases:[]};
+const retesting={...repairing,candidateId:'draft-1',programVersion:'v3-try',repairSummary:'支持新曲目',changedFiles:['music.py'],
+  status:'running',cases:[{label:'样本一',baseline:{passed:true},candidate:{passed:true,metrics:{beatHitRate:.91667}}},{label:'样本二'},{label:'样本三'}]};
+
+test('history starts a repair from an eligible failed assessment only, without granting publication',async()=>{
+  const sent=[];
+  const api={call:async(name,body)=>{
+    if(name==='skill-action')sent.push(body);
+    const evaluations=sent.length?[repairing,rejected]:[rejected,{...rejected,id:'older',canRepair:false},
+      {...rejected,id:'stale',baseVersion:'earlier'},{...rejected,id:'recheck',recheck:true}];
+    return {...catalog,evaluations};
+  }};
+  const view=render(React.createElement(SkillLibrary,{api,initiallyOpen:true}));
+  const start=await view.findByText('自主修复并重新评估');
+  assert.equal(view.getByLabelText(/本次回归通过/).checked,false);
+  await act(async()=>fireEvent.click(start));
+  assert.ok(sent[0].actionId);
+  assert.deepEqual({...sent[0],actionId:undefined},{action:'repair',actionId:undefined,evaluationId:rejected.id,autoPromote:false});
+  assert.match(view.container.textContent,/第 1\/3 次修复.*正在自主修复.*不自动升级/s);
+  assert.equal(view.queryByText('自主修复并重新评估'),null);
+});
+
+test('lost repair request retries with the same evaluation and explicit one-shot promotion choice',async()=>{
+  const sent=[];
+  const api={call:async(name,body)=>{
+    if(name==='skill-action'){
+      sent.push(body);
+      if(sent.length===1)throw Object.assign(Error('network'),{code:'network'});
+    }
+    return {...catalog,evaluations:sent.length?[{...repairing,autoPromote:true},rejected]:[rejected]};
+  }};
+  const view=render(React.createElement(SkillLibrary,{api,initiallyOpen:true}));
+  fireEvent.click(await view.findByLabelText(/本次回归通过/));
+  await act(async()=>fireEvent.click(view.getByText('修复复测并择优升级')));
+  await act(async()=>fireEvent.click(view.getByText('刷新技能')));
+  await act(async()=>fireEvent.click(view.getByText('重试提交修复')));
+  assert.deepEqual(sent[0],sent[1]);assert.equal(sent[0].autoPromote,true);
+  assert.ok(view.queryByText(/允许通过后自动升级/));
+});
+
+test('source tracks successive versions without offering an unverified repair for manual activation',async()=>{
+  let evaluations=[retesting,rejected];
+  const api={call:async()=>({...catalog,candidates:[upgrade],evaluations})};
+  const view=render(React.createElement(SkillLibrary,{api,initiallyOpen:true}));
+  const candidate=(await view.findByText('使用新程序')).closest('.skill-candidate');
+  assert.match(candidate.textContent,/第 1\/3 次修复.*复测.*1\/3 组.*修复前 v2-candida.*修复版 v3-try.*支持新曲目.*music.py.*强起音匹配率 91.7%/s);
+  assert.equal(view.getByText('保存为技能').disabled,true);
+  assert.equal(view.queryByText('保存修复版为技能'),null);
+  evaluations=[{...repairing,id:'repair-2',candidateId:'draft-1',repairOf:retesting.id,fromVersion:'v3-try',
+    programVersion:'v3-try',attempt:2,createdAt:3},{...retesting,status:'completed',draftReady:false},rejected];
+  await act(async()=>fireEvent.click(view.getByText('刷新技能')));
+  assert.match(candidate.textContent,/第 2\/3 次修复.*正在自主修复/s);
+  evaluations=[{...evaluations[0],status:'failed',error:'skill_repair_incomplete'},...evaluations.slice(1)];
+  await act(async()=>fireEvent.click(view.getByText('刷新技能')));
+  assert.match(candidate.textContent,/修复与复测未完成.*修复结果不完整.*原草稿/s);
+  assert.equal(view.queryByText('保存修复版为技能'),null);
+});
+
+test('a completed repair appears in the original task and a manual save uses only the repaired candidate',async()=>{
+  const sent=[],updated={...upgrade,id:retesting.candidateId,programVersion:retesting.programVersion,revision:1,repair:{rootId:upgrade.id},
+    content:'修复后的工作方法',description:'新修复草稿'};
+  const complete={...retesting,status:'completed',decision:'promote',draftReady:true,reason:'原曲和历史输入均通过'};
+  const detail={...acceptedSource(upgrade.source),skillCandidates:[upgrade]};
+  const api={call:async(name,body)=>{
+    if(name==='background-task')return {...detail,skillCandidates:[upgrade,updated]};
+    if(name==='skill-action')sent.push(body);
+    return {...catalog,candidates:sent.length?[{...updated,status:sent.length>1?'promoted':'ready'},upgrade,
+      {...updated,id:'other',description:'不相关的修复',source:{...updated.source,reportId:'other'}}]:[upgrade],
+      evaluations:sent.length?[complete,{...rejected,canRepair:false}]:[rejected]};
+  }};
+  const view=render(React.createElement(ResultSkills,{api,detail,report:detail.teamReview.current,review:detail.teamReview.currentReview,latest:true}));
+  await open(view,'.result-skills');
+  await act(async()=>fireEvent.click(await view.findByText('自主修复并重新评估')));
+  assert.equal(sent[0].action,'repair');assert.equal(sent[0].autoPromote,false);
+  assert.equal(view.queryByText('不相关的修复'),null);
+  assert.match(view.container.textContent,/修复版.*v3-try.*总管建议升级.*本次未自动升级/s);
+  await act(async()=>fireEvent.click(view.getByText('保存修复版为技能')));
+  await waitFor(()=>assert.ok(view.getByLabelText('保存后启用')));
+  await act(async()=>fireEvent.submit(view.container.querySelector('form')));
+  assert.equal(sent[1].action,'promote');assert.equal(sent[1].candidateId,updated.id);
+  assert.equal(sent[1].content,updated.content);assert.equal(sent[1].revision,skill.revision);
+  assert.equal(Object.hasOwn(sent[1],'programFiles'),false);
+});
+
+test('automatic repair is opt-in, requires automatic evaluation and is independent of publication',async()=>{
+  const sent=[];
+  const api={call:async(name,body)=>{if(name==='skill-action')sent.push(body);return catalog;}};
+  const view=render(React.createElement(SkillLibrary,{api,initiallyOpen:true}));
+  const repair=await view.findByLabelText('回归失败或质量退化超限时自动修复并重新评估');
+  assert.match(view.container.textContent,/修复与优化合计最多 3 次/);
+  assert.equal(repair.checked,false);assert.equal(repair.disabled,true);
+  const evaluate=view.getByLabelText('自动评估新整理的改进草稿');
+  fireEvent.click(evaluate);fireEvent.click(repair);
+  assert.equal(view.getByLabelText(/自动替换默认版/).checked,false);
+  await act(async()=>fireEvent.submit(view.container.querySelector('.skill-policy form')));
+  assert.equal(sent[0].autoEvaluate,true);assert.equal(sent[0].autoRepair,true);assert.equal(sent[0].autoPromote,false);
+  fireEvent.click(evaluate);assert.equal(repair.disabled,true);assert.equal(repair.checked,false);
+  await act(async()=>fireEvent.submit(view.container.querySelector('.skill-policy form')));
+  assert.equal(sent[1].autoRepair,false);
+  for(const code of ['skill_repair_unavailable','skill_repair_incomplete','skill_repair_changed'])assert.doesNotMatch(errorText({message:code}),/skill_repair/);
+});
+
+test('a blocked replay can rerun the original repair without edits or upgrade permission',async()=>{
+  const sent=[],blocked={...retesting,status:'completed',decision:'inconclusive',canRetest:true};
+  const api={call:async(name,body)=>{
+    if(name==='skill-action')sent.push(body);
+    return {...catalog,evaluations:sent.length?[{...retesting,id:'retest-1',retestOf:blocked.id},{...blocked,canRetest:false}]:[blocked]};
+  }};
+  const view=render(React.createElement(SkillLibrary,{api,initiallyOpen:true}));
+  const button=await view.findByText('仅重新复测');
+  assert.match(view.container.textContent,/执行环境阻止了上次复测/);
+  assert.equal(view.queryByLabelText(/本次回归通过/),null);
+  await act(async()=>fireEvent.click(button));
+  assert.ok(sent[0].actionId);
+  assert.deepEqual({...sent[0],actionId:undefined},{action:'retest',evaluationId:blocked.id,actionId:undefined});
+  assert.match(view.container.textContent,/第 1\/3 次修复.*原修复版复测.*不自动升级/s);
+  assert.equal(view.queryByText('仅重新复测'),null);
+});
+
+const qualityReview={...retesting,id:'retest-1',retestOf:retesting.id,status:'completed',decision:'promote',
+  eligible:false,draftReady:true,canRepair:true,createdAt:3,
+  cases:['光潮','星轨','深蓝'].map(label=>({label,baseline:{passed:label!=='深蓝'},candidate:{status:'passed',passed:true}})),
+  qualityIssues:[{caseId:'case-1',label:'光潮',metric:'lightCorrelation',baseline:.67095,candidate:.599,drop:.07195,limit:.05}]};
+
+test('quality regression on a completed replay shows the host threshold and submits only the review ID and publication choice',async()=>{
+  const sent=[],next={...repairing,id:'quality-2',repairMode:'quality',attempt:2,repairOf:qualityReview.id,
+    candidateId:qualityReview.candidateId,programVersion:qualityReview.programVersion,fromVersion:qualityReview.programVersion,createdAt:4};
+  const api={call:async(name,body)=>{
+    if(name==='skill-action')sent.push(body);
+    return {...catalog,evaluations:sent.length?[next,{...qualityReview,canRepair:false}]:[qualityReview]};
+  }};
+  const view=render(React.createElement(SkillLibrary,{api,initiallyOpen:true}));
+  const start=await view.findByText('自主优化并重新评估');
+  assert.match(view.container.textContent,/总管建议升级 · 未达到升级指标 · 本次未自动升级/);
+  assert.match(view.container.textContent,/光潮 · 灯光相关系数 0\.67095 → 0\.599，下降 0\.07195，允许下降 0\.05/);
+  assert.match(view.container.textContent,/还可修复或优化 2 次/);
+  await act(async()=>fireEvent.click(start));
+  assert.ok(sent[0].actionId);
+  assert.deepEqual({...sent[0],actionId:undefined},{action:'repair',actionId:undefined,evaluationId:qualityReview.id,autoPromote:false});
+  assert.match(view.container.textContent,/第 2\/3 轮 · 质量优化.*正在根据退化指标自主优化.*不自动升级/s);
+  assert.equal(view.queryByText('自主优化并重新评估'),null);
+});
+
+test('quality decisions distinguish percentage points, a capped series, and an eligible version that was never promoted',async()=>{
+  const last={...qualityReview,repairMode:'quality',attempt:3,canRepair:false,qualityIssues:[
+    {caseId:'case-2',label:'星轨',metric:'beatHitRate',baseline:.93,candidate:.84,drop:.09,limit:.08},
+    {caseId:'case-2',label:'星轨',metric:'audioCorrelation',baseline:.999,candidate:.996,drop:.003,limit:.002}
+  ]};
+  let evaluations=[last];
+  const view=render(React.createElement(SkillLibrary,{api:{call:async()=>({...catalog,evaluations})},initiallyOpen:true}));
+  await view.findByText(/已达到 3 次修复与优化上限/);
+  assert.match(view.container.textContent,/星轨 · 强起音匹配率 93% → 84%，下降 9 个百分点，允许下降 8 个百分点/);
+  assert.match(view.container.textContent,/原声相关系数 0\.999 → 0\.996，下降 0\.003，允许下降 0\.002/);
+  assert.equal(view.queryByText('自主优化并重新评估'),null);
+  evaluations=[{...last,decision:'keep',qualityIssues:[],eligible:true}];
+  await act(async()=>fireEvent.click(view.getByText('刷新技能')));
+  assert.match(view.container.textContent,/总管建议保留原版 · 达到升级指标 · 本次未自动升级/);
+  assert.doesNotMatch(view.container.textContent,/允许下降|已达到 3 次修复与优化上限/);
+});
+
+function staffFixture(t,value){
+  const employee={...member,enabled:true,avatarIndex:0},proto=window.HTMLDialogElement.prototype;
+  const call=staffApi.call;
+  if(!proto.showModal){
+    proto.showModal=function(){this.setAttribute('open','');};
+    proto.close=function(){this.removeAttribute('open');};
+    t.after(()=>{delete proto.showModal;delete proto.close;});
+  }
+  t.after(()=>{staffApi.call=call;});
+  return {members:[employee],byId:new Map([[employee.id,employee]]),ownerField:['owner','员工',[[employee.id,employee.name]]],
+    filters:{},tab:0,read:{value},reload(){}};
+}
+
+test('staff library exposes deletion only for learned skills in both menu and details',async t=>{
+  const hub=staffFixture(t,{...catalog,evaluations:[]});
+  for(const source of ['personal','bundled','private','unknown','learned']){
+    const row={...skill,source,versions:[skill],relatedIds:[]};
+    hub.read.value.skills=[row];
+    staffApi.call=async()=>({versions:[row],revision:row.revision});
+    const view=render(React.createElement(StaffSkills,{hub}));
+    const click=async name=>act(async()=>fireEvent.click(view.getByRole('button',{name})));
+    await click(row.name+'的更多操作');
+    const check=()=>assert.equal(!!within(view.getByRole('dialog')).queryByRole('button',{name:'删除技能'}),source==='learned',source);
+    check();
+    await click('技能详情');
+    check();
+    if(source==='learned'){
+      await click('删除技能');
+      hub.read.value.skills=[{...row,source:'personal',revision:row.revision+1}];
+      view.rerender(React.createElement(StaffSkills,{hub}));
+      assert.equal(view.queryByRole('button',{name:'确认删除'}),null);
+    }
+    view.unmount();
+  }
+});
+
+test('staff library confirms scope before delete, retries a lost response with the same receipt and offers undo',async t=>{
+  const hub=staffFixture(t,{...catalog,evaluations:[],skills:[{...skill,source:'learned',relatedIds:['draft'],versions:[skill]}]});
+  const calls=[];
+  staffApi.call=async(route,body)=>{
+    calls.push({route,body});
+    if(calls.length===1)throw Object.assign(Error('lost'),{code:'network'});
+    return {result:{revision:4}};
+  };
+  const view=render(React.createElement(StaffSkills,{hub}));
+  const click=async label=>act(async()=>fireEvent.click(view.getByRole('button',{name:label})));
+  const open=async()=>{await click(skill.name+'的更多操作');await click('删除技能');};
+  await open();
+  assert.match(view.getByRole('dialog').textContent,/全部 1 个版本.*1 条关联的改进候选.*资料员/);
+  await click('取消');assert.equal(calls.length,0);
+  await open();await click('确认删除');await click('重试上次操作');
+  assert.equal(calls[0].route,'skill-action');assert.deepEqual(calls[0],calls[1]);
+  assert.deepEqual(calls[0].body.previous,['employee']);
+  assert.deepEqual(calls[0].body.relatedIds,['draft']);
+  assert.equal(calls[0].body.revision,3);
+  await click('撤销');
+  assert.equal(calls[2].body.action,'restore');
+  assert.equal(calls[2].body.deletionId,calls[0].body.actionId);
+  assert.equal(calls[2].body.revision,4);
+});
+
+test('staff watch acknowledgement and undo send only the watched run and its receipt',async t=>{
+  const task={id:'task1',title:'核对交付',status:'running',ownerId:'employee',projectId:'a',dueAt:3000};
+  const alert={id:'alert1',type:'overdue',title:task.title,ownerId:'employee',taskId:task.id,runId:'run',assignmentVersion:2,ackRevision:4,dueAt:3000,createdAt:3001};
+  const hub=staffFixture(t,{watch:{policy:{enabled:true},alerts:[alert],observedAt:5000},tasks:[task]});
+  const calls=[];
+  staffApi.call=async(route,body)=>{calls.push({route,body});return {};};
+  const view=render(React.createElement(StaffWatch,{hub,projects:[{id:'a',name:'测试项目'}]}));
+  assert.match(view.container.textContent,/测试项目/);
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:'知晓提醒 · 核对交付'})));
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:'撤销'})));
+  assert.deepEqual(calls.map(c=>c.route),['team-watch-ack','team-watch-ack']);
+  assert.equal(calls[0].body.ackRevision,4);
+  assert.equal(calls[1].body.undoOf,calls[0].body.actionId);
+  assert.equal(calls[1].body.assignmentVersion,2);
+  assert.equal(calls[1].body.runId,'run');
+});
+
+test('a blocked watch alert opens task details with pending, delivered and legacy messages without acknowledging or resubmitting',async t=>{
+  const task={id:'video-task',runId:'run',kind:'agent',title:'核对模拟视频',ownerId:'employee',assignedBotId:'employee',
+    workspaceMode:'general',status:'waiting_event',priority:'normal',needsAttention:1,policyVersion:2};
+  const alert={id:'blocked',type:'blocked',ownerId:'employee',taskId:task.id,runId:task.runId,title:task.title,observedSince:0,createdAt:1000};
+  const hub=staffFixture(t,{watch:{policy:{enabled:true},observedAt:3000000,alerts:[alert]},tasks:[task]});
+  const messages=['pending','sending','delivered','unknown',null,'unrecognized'].map((status,i)=>({
+    id:'message-'+i,text:'补充要求 '+i,...status?{delivery:{status}}:{}
+  }));
+  const detail={task,messages,runs:[{id:'run',number:1,status:task.status,job:{},jobs:[]}]};
+  const calls=[];
+  staffApi.call=async name=>{
+    calls.push(name);
+    return {'background-task':detail,'background-task-log':{offset:0,text:''},'background-tasks':{tasks:[task]}}[name];
+  };
+  function Route(){
+    const [selectedId,select]=React.useState(null);
+    return selectedId?React.createElement(TaskPanel,{api:staffApi,workbenchSection:'all',team:{members:hub.members},
+      selectedId,onSelect:select,online:true}):React.createElement(StaffWatch,{hub,projects:[],onTask:select});
+  }
+  const view=render(React.createElement(Route));
+  const click=async name=>act(async()=>fireEvent.click(view.getByRole('button',{name})));
+  await click('查看任务 · '+task.title);
+  assert.match(view.getByRole('dialog').textContent,/等待事件/);
+  await click('打开任务');
+  await view.findByText('补充记录（6）');
+  const labels=[...view.container.querySelectorAll('.task-command p strong')].map(n=>n.textContent);
+  assert.deepEqual(labels,['待处理','正在提交','已接收','接收情况待核对','接收情况待核对','接收情况待核对']);
+  await click('返回列表');
+  await click(/待我处理/);
+  await click(/核对模拟视频.*等待事件/);
+  await view.findByText('补充记录（6）');
+  assert.ok(calls.every(name=>['background-task','background-task-log','background-tasks'].includes(name)));
+});
+
+test('a task rendering error retains navigation and a retry only reads the record',async()=>{
+  const task={id:'old-task',kind:'agent',runId:'run',workspaceMode:'general',title:'历史任务',status:'waiting_event'};
+  let detail={task,messages:[{id:'m',text:{bad:'legacy'}}],runs:[{id:'run',status:task.status,number:1,job:{},jobs:[]}]};
+  const calls=[],captured=[];
+  const api={call:async name=>{
+    calls.push(name);
+    return {'background-task':detail,'background-task-log':{text:'',offset:0},'background-tasks':{tasks:[task]}}[name];
+  }};
+  const view=render(React.createElement(TaskPanel,{api,selectedId:task.id,onSelect:()=>{},online:true,workbenchSection:'all'}),
+    {onCaughtError:e=>captured.push(e)});
+  await view.findByText(/任务详情暂时无法显示/);
+  assert.ok(view.getByRole('button',{name:'返回列表'}));
+  assert.ok(captured.length);
+  const before=calls.filter(name=>name==='background-task').length;
+  detail={...detail,messages:[{id:'m',text:'校验要求'}]};
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:'重试'})));
+  await view.findByText('补充记录（1）');
+  assert.ok(!view.queryByText(/任务详情暂时无法显示/));
+  assert.ok(calls.filter(name=>name==='background-task').length>before);
+  assert.ok(calls.every(name=>['background-task','background-task-log','background-tasks'].includes(name)));
 });

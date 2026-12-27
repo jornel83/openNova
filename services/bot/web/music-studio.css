@@ -1,0 +1,70 @@
+.music-card { font-size: 13px; color: var(--ink-body); }
+.music-card .wb-gen-head { flex-wrap: wrap; }
+.music-card .wb-gen-body { grid-template-columns: minmax(0,1fr); }
+.music-card small { font-size: 12px; color: var(--ink-secondary); font-weight: 450; line-height: 1.6; overflow-wrap: anywhere; }
+.music-card .wb-error { margin: 0; overflow-wrap: anywhere; }
+.music-row, .music-actions, .music-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.music-row { justify-content: space-between; gap: 12px; }
+.music-actions { justify-content: flex-end; }
+.music-picker select { width: auto; max-width: 100%; }
+.music-form, .music-form fieldset, .music-version {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 14px;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.music-form label {
+  display: grid;
+  gap: 6px;
+  color: var(--ink-strong);
+  font-weight: 550;
+}
+.music-form .wb-field-control { font-weight: 400; font-size: 14px; }
+.music-form textarea.wb-field-control { resize: vertical; line-height: 1.65; min-height: 76px; }
+.music-modes {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 12px;
+  background: var(--pill-track);
+}
+.music-modes .wb-btn-secondary { background: transparent; color: var(--ink-secondary); border: 0; }
+.music-modes .wb-btn-secondary[aria-pressed="true"] {
+  background: var(--pill-active-bg);
+  box-shadow: var(--pill-active-shadow);
+  color: var(--accent-ink);
+}
+.music-numbers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,178px),1fr));
+  gap: 12px;
+}
+.music-version {
+  gap: 9px;
+  background: var(--surface-soft);
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--line-soft);
+}
+.music-description, .music-version details p {
+  max-height: 10em;
+  overflow: auto;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.music-version details p { margin: 6px 0 0; }
+.music-version summary { cursor: pointer; color: var(--accent-ink); }
+.music-version audio { display: block; width: 100%; max-width: 100%; min-width: 0; }
+.music-status { color: var(--accent-ink); font-weight: 550; font-size: 12px; }
+.music-status[data-state="succeeded"] { color: var(--emerald-ink); }
+.music-status[data-state="paused"] { color: var(--amber-ink); }
+.music-status[data-state="failed"], .music-limit[data-exceeded="true"] { color: var(--danger-ink); }

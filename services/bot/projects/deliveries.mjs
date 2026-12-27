@@ -6,6 +6,7 @@ import {readJson} from '../tasks/agent-files.mjs';
 import {basename, extname, isAbsolute, join, relative, sep} from 'node:path';
 import {filmArtifactFileStatus, filmNativeSpecChoice, filmStatus} from '../tasks/film-production.mjs';
 import {reportReadiness} from '../team/report-readiness.mjs';
+import {analysisSupportIds,isAnalysisCandidate} from '../team/analysis-support.mjs';
 import {readExperimentSource} from '../experiments/service.mjs';
 import {deliveryDecisions} from './delivery-decisions.mjs';
 import {validDeliveryId, validWorkbenchId} from './delivery-destination.mjs';
@@ -17,17 +18,24 @@ const deliveryId = (project, identity, version) => 'delivery-' + hash([project, 
 const text = (s, limit = 3000) => typeof s === 'string' ? s.trim().slice(0, limit) : '';
 const caps = (values = {}) => ({preview:false, open:false, accept:false, feedback:false, ...values});
 const compare = (a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+// Attachments from one report share a timestamp. Keep a finished movie on
+// the first page even when there are enough source files to fill that page.
+const rank = item => item.deliveryRole === 'primary' ? -1 : item.deliveryRole === 'supporting' ? 1 : 0;
+const pageOrder = (a,b) => b.createdAt - a.createdAt || rank(a) - rank(b) || compare(a,b);
 const fileCaches = new WeakMap();
 const inside = (root, path) => {
   if (!isAbsolute(root || '') || !isAbsolute(path || '')) return false;
   const name = relative(root,path);
   return !!name && name !== '..' && !name.startsWith('..' + sep) && !isAbsolute(name);
 };
-const supportedPreview = new Set('png jpg jpeg webp gif mp4 webm mov pdf docx xlsx csv tsv md txt patch diff json js jsx ts tsx py css html yml yaml xml sh mjs cjs'.split(' '));
+const audioFormats = new Set(['mp3','wav','m4a','aac','flac','ogg']);
+const supportedPreview = new Set([...audioFormats, ...'png jpg jpeg webp gif mp4 m4v webm mov pdf docx xlsx csv tsv md txt patch diff json js jsx ts tsx py css html yml yaml xml sh mjs cjs'.split(' ')]);
+export const maxDeliveryMediaBytes = 512 * 1024 * 1024;
 
 function fileKind(format) {
   if (['png','jpeg','jpg','webp','bmp','tiff','avif'].includes(format)) return 'image';
   if (format === 'gif') return 'gif';
+  if (audioFormats.has(format)) return 'audio';
   if (['mp4','mov','m4v','webm','mkv','avi'].includes(format)) return 'video';
   if (['csv','tsv','xlsx','xls','ods'].includes(format)) return 'table';
   if (['pdf','docx','doc','txt','md','rtf','odt'].includes(format)) return 'document';
@@ -234,6 +242,16 @@ function projectReceipts({ops, tasks, projects}, projectId, after) {
   const operations = read(`SELECT body FROM records WHERE kind IN ('tool','task_media')
     AND json_extract(body,'$.projectId')=? AND json_extract(body,'$.operation') IN ('image_generate','gif_generate','media_export','document_generate')
     AND coalesce(json_extract(body,'$.finishedAt'),json_extract(body,'$.deliveredAt'),json_extract(body,'$.createdAt'),0)>?`, projectId, after);
+  // The music journal contains private inputs. Project deliveries only need
+  // the completed version's artifact, without the prompt or lyrics.
+  for(const entry of read(`SELECT json_object('id',id,'artifact',json_extract(body,'$.artifact'),
+      'version',json_extract(body,'$.version'),'finishedAt',json_extract(body,'$.finishedAt')) AS body
+    FROM records WHERE kind='music_job' AND json_extract(body,'$.projectId')=?
+      AND json_extract(body,'$.operation')='music_generate' AND json_extract(body,'$.status')='succeeded'
+      AND json_extract(body,'$.finishedAt')>?`,projectId,after)){
+    file({source:{type:'operation',operationId:entry.id},identity:['operation',entry.id],
+      at:entry.finishedAt,status:'ready',title:'音乐生成 · 第 '+entry.version+' 版'}, entry.artifact, {defaultKind:'audio'});
+  }
   for (const r of operations) {
     const background = r.kind === 'task_media';
     const owner = r.taskId && owners.get(r.taskId);
@@ -300,6 +318,15 @@ function projectReceipts({ops, tasks, projects}, projectId, after) {
     for (const r of rows) {
       const owner = owners.get(r.taskId);
       if (!owner) continue;
+      // Older reports predate analysis sidecars. Fetch the full command trail
+      // only for unclassified candidates, never for ordinary inbox listings.
+      if (r.evidence?.commandVideos?.length && r.artifacts?.some(isAnalysisCandidate)) {
+        const original = read('SELECT body FROM team_report WHERE id=?', r.id)[0];
+        if (original) {
+          const support = analysisSupportIds(original);
+          for (const artifact of r.artifacts) if (support.has(artifact.id)) artifact.deliveryRole = 'supporting';
+        }
+      }
       const runKey = JSON.stringify([owner.id,r.runId]);
       reportedRuns.add(runKey);
       const source = {type:'report', taskId:owner.id, reportId:r.id, runId:r.runId, assignmentVersion:r.assignmentVersion ?? 1};
@@ -348,8 +375,17 @@ function projectReceipts({ops, tasks, projects}, projectId, after) {
           r.runId === owner.runId && (r.assignmentVersion ?? 1) === (owner.assignmentVersion ?? 1) && r.codeChangeCount > 0 &&
           !a.sourcePath && /^changes(?:-\d+)?\.patch$/.test(a.name || '') ? r.runId : undefined;
         const attachment = file({...common, source:{...source,artifactId:a.id,...(patchRunId ? {patchRunId} : {})}, identity:['attachment',owner.id,origin,a.id],
+          ...(['primary','supporting'].includes(a.deliveryRole) ? {deliveryRole:a.deliveryRole} : {}),
           lineage:a.sourcePath ? JSON.stringify(['attachment',owner.id,a.sourcePath]) : undefined, status:'ready'}, a, {fileStatus:a.status,
           currentPath:a.sourcePath, archiveOnly:true, defaultTitle:'交付附件'});
+        if (a.deliveryRole === 'primary' && Array.isArray(r.evidence?.commandVideos)) {
+          const video = r.evidence.commandVideos.find(v => v?.artifactId === a.id && v.sha256 === a.sha256 &&
+            v.runId === r.runId && v.taskId === owner.id && v.size === a.size);
+          if (video && [video.width,video.height].every(n => Number.isSafeInteger(n) && n > 0) &&
+              Number.isFinite(video.duration) && video.duration > 0) {
+            attachment.item.videoInfo = {width:video.width,height:video.height,duration:video.duration,hasAudio:!!video.audioCodec};
+          }
+        }
         remember(a,attachment);
       }
       if (tasks?.agentHome && attachments.length > 1) {
@@ -433,7 +469,7 @@ function finish(entry, {decisions, fileCache, tasks}) {
     if (links.length) item.fileLinks = links;
   }
   let artifact = entry.artifact;
-  if (entry.artifact || entry.fileStatus || ['image','gif','video','document','table','file','patch'].includes(item.kind) && item.status === 'ready') {
+  if (entry.artifact || entry.fileStatus || ['image','gif','video','audio','document','table','file','patch'].includes(item.kind) && item.status === 'ready') {
     let state = entry.fileStatus && entry.fileStatus !== 'available' ? entry.fileStatus : artifact ? availableFile(artifact,fileCache) : 'unverified';
     let original = state;
     if (entry.archiveOnly && entry.currentPath && artifact) original = availableFile({...artifact,path:entry.currentPath},fileCache);
@@ -444,7 +480,8 @@ function finish(entry, {decisions, fileCache, tasks}) {
       const historical = original !== 'available' || !!item.supersededBy || source.historical === true;
       if (historical) item.archived = true;
       if (original !== 'available') item.summary = '可查看交付时保存的版本。' + (fileReasons[original] ?? '');
-      item.capabilities = caps({preview:supportedPreview.has(item.format) && (item.size <= 64*1024*1024 || source.type === 'film'),
+      const previewLimit = ['audio','video'].includes(item.kind) ? maxDeliveryMediaBytes : 64*1024*1024;
+      item.capabilities = caps({preview:supportedPreview.has(item.format) && (item.size <= previewLimit || source.type === 'film'),
         open:true, feedback:!historical, accept:!historical && item.status === 'ready' && entry.selectable === true,
         ...(source.patchRunId && !historical ? {apply:true} : {})});
       if (source.patchRunId && tasks?.agentHome) {
@@ -486,8 +523,9 @@ export function listProjectDeliveries(deps, {projectId, limit = 50, after = -1, 
   if (!validWorkbenchId(projectId) || !Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isFinite(after) || id !== undefined && !validDeliveryId(id) || operationId !== undefined && (!validWorkbenchId(operationId) || id !== undefined)) throw Error('invalid_delivery_query');
   const end = cursor != null && parseCursor(cursor,projectId);
   const records = projectReceipts(deps,projectId,after);
+  if (end) end.deliveryRole = records.get(end.id)?.item.deliveryRole;
   const options = {tasks:deps.tasks, decisions:deliveryDecisions(deps.ops.db,projectId), fileCache:context(deps.ops)};
-  const entries = id ? (records.has(id) ? [records.get(id)] : []) : [...records.values()].filter(({item}) => item.createdAt > after && (!operationId || item.source.operationId === operationId) && (!end || compare(item,end) > 0)).sort((a,b) => compare(a.item,b.item));
+  const entries = id ? (records.has(id) ? [records.get(id)] : []) : [...records.values()].filter(({item}) => item.createdAt > after && (!operationId || item.source.operationId === operationId) && (!end || pageOrder(item,end) > 0)).sort((a,b) => pageOrder(a.item,b.item));
   const page = entries.slice(0,limit), last = page.at(-1)?.item;
   // A long production can push the original film out of the first page of samples.
   // Preserve cursor semantics and include only export receipts, never media bytes.

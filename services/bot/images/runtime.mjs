@@ -4,7 +4,7 @@ import {accessSync,constants,existsSync,readFileSync,readdirSync,realpathSync} f
 import {isAbsolute,join,posix} from 'node:path';
 import {ROOT} from '../../runtime/sources.mjs';
 import {runtimePaths} from '../../runtime/paths.mjs';
-import {digest,IMAGE_EXECUTOR_RESOURCES,LEGACY_IMAGE_EXECUTOR_RESOURCES,LEGACY_SPARK_IMAGE_EXECUTOR_RESOURCES,
+import {digest,IMAGE_EXECUTOR_RESOURCES,LEGACY_IMAGE_EXECUTOR_RESOURCES,LEGACY_SPARK_IMAGE_EXECUTOR_RESOURCES,SSH_IMAGE_EXECUTOR_RESOURCES,
   usesSparkTransport,verifySkillSnapshot} from '../skills/bundle.mjs';
 import {imageLockName as lockName,installedImagePython} from './runtime-path.mjs';
 import {absoluteArkPath} from './ark-credentials.mjs';
@@ -41,9 +41,12 @@ function inventory(snapshot){
   const imageSchema=definitions.find(entry=>entry.function?.name==='image_generate')?.function.parameters;
   if(!imageSchema)throw Error('invalid_image_executor_snapshot');
   const supportsSpark=imageSchema.properties?.provider?.enum?.includes('spark')===true;
-  const shared=usesSparkTransport(snapshot,files,['tools/image/providers/spark_provider.py','tools/image/generation.py']);
-  if(shared&&!supportsSpark)throw Error('invalid_image_executor_snapshot');
-  const required=!supportsSpark?LEGACY_IMAGE_EXECUTOR_RESOURCES:shared?IMAGE_EXECUTOR_RESOURCES:LEGACY_SPARK_IMAGE_EXECUTOR_RESOURCES;
+  const modules=['tools/image/providers/spark_provider.py','tools/image/generation.py'];
+  const shared=usesSparkTransport(snapshot,files,modules);
+  const api=modules.some(path=>files.has(path)&&/\bspark_api\b/.test(readFileSync(join(snapshot.archiveRoot,path),'utf8')));
+  if((shared&&!supportsSpark)||(api&&!shared))throw Error('invalid_image_executor_snapshot');
+  const required=!supportsSpark?LEGACY_IMAGE_EXECUTOR_RESOURCES:api?IMAGE_EXECUTOR_RESOURCES:
+    shared?SSH_IMAGE_EXECUTOR_RESOURCES:LEGACY_SPARK_IMAGE_EXECUTOR_RESOURCES;
   if(files.size!==snapshot.resources.length||required.some(path=>!files.has(path))||
       [...files].some(path=>typeof path!=='string'||path.includes('\\')||path.split('/').some(part=>!part||part==='.'||part==='..')||
         (!path.startsWith('skills/image-production/')&&!required.includes(path))))
@@ -58,13 +61,13 @@ function inventory(snapshot){
     }
   }
   scan(snapshot.archiveRoot);
-  return supportsSpark;
+  return {supportsSpark,api};
 }
 
 export function pinImageRuntime(snapshot,{credentials=true,spark=false}={}){
   if(snapshot?.name!=='image-production')throw Error('invalid_image_executor_snapshot');
   verifySkillSnapshot(snapshot);
-  const supportsSpark=inventory(snapshot);
+  const {supportsSpark,api}=inventory(snapshot);
   if(spark&&!supportsSpark)throw Error('image_snapshot_model_unavailable');
   const archiveRoot=realpathSync(snapshot.archiveRoot);
   const lock=readFileSync(join(archiveRoot,lockName));
@@ -81,5 +84,5 @@ export function pinImageRuntime(snapshot,{credentials=true,spark=false}={}){
   let actual;
   if(result.status===0)try{actual=JSON.parse(result.stdout);}catch{}
   if(!/^3\.11\.\d+$/.test(actual?.python??'')||actual.pillow!==expected)throw Error('image_runtime_incompatible');
-  return {python,archiveRoot,env:imageRuntimeEnv({credentials,spark}),runtime:{python:actual.python,pillow:actual.pillow,skillVersion:snapshot.version,requirementsSha256:digest(lock)}};
+  return {python,archiveRoot,api,env:imageRuntimeEnv({credentials,spark}),runtime:{python:actual.python,pillow:actual.pillow,skillVersion:snapshot.version,requirementsSha256:digest(lock)}};
 }

@@ -1,4 +1,6 @@
 import React,{useState} from 'react';
+import {isHappyWanModel} from '../aesthetic-video-models.mjs';
+import {recastBoardVideoModel} from '../recast-activity.mjs';
 import {Icon} from './icons.jsx';
 
 const reasons={
@@ -27,6 +29,9 @@ export function RecastProgress({value,info,disabled,onAction,docked=false,openTa
   const local=info.route==='local'||kind==='compose';
   const revision=kind==='revision';
   const image=revision||kind==='frames';
+  const cloud=!image&&isHappyWanModel(recastBoardVideoModel(value));
+  const service=cloud?'百炼':'Spark';
+  const warning=cloud?'已提交的百炼任务可能继续运行并产生费用。':'正在上传的镜头仍可能启动生成，已提交的 Spark 任务可能继续运行。';
   const controlId=(revision?value.revisionRequest:value)?.controlId;
   const p=value.production;
   const actions=p?.controls;
@@ -65,14 +70,14 @@ export function RecastProgress({value,info,disabled,onAction,docked=false,openTa
   const reason = reasons[actions?.reason] && <small role="status">{reasons[actions.reason]}</small>;
   const details = <>
     <div className="jr-recast-line">
-      {model && <small>{model}{!info.route&&' · 本地 Spark'}</small>}
+      {model && <small>{model}{image&&' · 本地 Spark'}</small>}
       {kind==='planning' && <small>核对通过后自动继续</small>}
       {image && !paused && !cancelled && <small>{revision?'原分镜保留，完成后请核对修改。':'首帧全部就绪后，请在分镜卡核对或提修改意见。'}</small>}
       {paused && revision && <small>继续修改或取消本次修改后，再确认分镜。</small>}
-      {(paused||cancelled) && <small>已保留原有文件。{!local&&'已提交的 Spark 任务可能仍在运行。'}</small>}
+      {(paused||cancelled) && <small>已保留原有文件。{!local&&'已提交的 '+service+' 任务可能仍在运行。'}</small>}
     </div>
     {confirming ? <div className="jr-recast-line">
-      <span>取消本轮本地跟进和后续安排？{!local&&'正在上传的镜头仍可能启动生成，已提交的 Spark 任务可能继续运行。'}已有文件会保留。</span>
+      <span>取消本轮本地跟进和后续安排？{!local&&warning}已有文件会保留。</span>
       <button type="button" className="wb-btn-secondary" disabled={disabled} onClick={()=>setCancelTarget(null)}>返回</button>
       <button type="button" className="wb-btn-secondary" disabled={disabled} onClick={()=>act('cancel')}>确认取消本轮</button>
     </div> : (canPause||canResume||canCancel||canRestart||docked) ? <div className="jr-recast-line">
@@ -80,7 +85,7 @@ export function RecastProgress({value,info,disabled,onAction,docked=false,openTa
       {docked && openTask && value.taskId && <button type="button" className="wb-btn-secondary"
         onClick={()=>openTask(value.taskId)}>查看完整任务</button>}
       {canCancel && <button type="button" className="wb-btn-secondary" disabled={disabled} onClick={()=>setCancelTarget(target)}>{revision?'取消本次修改':'取消本轮制作'}</button>}
-      {canPause && !local && <small>暂停本地跟进后，正在上传的镜头仍可能启动生成，已提交的 Spark 任务可能继续运行。</small>}
+      {canPause && !local && <small>暂停本地跟进后，{warning}</small>}
     </div> : null}
   </>;
   if(!docked)return <section className="jr-recast-progress" aria-label="制作进度">
@@ -99,7 +104,7 @@ export function RecastProgress({value,info,disabled,onAction,docked=false,openTa
     </div>
     {upload}{reason}
     {!expanded && !local && (canPause||paused) && <small>
-      {paused?'已暂停本地跟进，Spark 任务可能仍在运行。':'暂停只影响本地跟进，已提交的 Spark 任务可能继续运行。'}
+      {paused?'已暂停本地跟进，'+service+' 任务可能仍在运行。':'暂停只影响本地跟进，已提交的 '+service+' 任务可能继续运行。'}
     </small>}
     {expanded && <div className="wb-production-details">{details}</div>}
   </section>;

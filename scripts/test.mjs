@@ -35,6 +35,7 @@ export function testPlan({root=ROOT,env=process.env,platform=process.platform,sc
     };
     node('product',product);
     for(const dir of pythonGroups)suite(dir,runtimes[dir]);
+    suite('deploy/spark/tests',python,true);
   }
   if(platform==='darwin'&&scope!=='legacy-sdk'){
     node('packaging/macos/tests',['packaging/macos/tests']);

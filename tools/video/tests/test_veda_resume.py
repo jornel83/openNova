@@ -80,7 +80,7 @@ exec /bin/sh -c "$2"
         fake.chmod(0o700)
         cli = self.root / 'tools/video'
         cli.mkdir(parents=True)
-        for name in ('tool.py', 'aesthetic_edit.py', 'spark_h3.py', 'spark_veda.py', 'veda_upload.py', 'veda_workflow.json'):
+        for name in ('tool.py', 'aesthetic_edit.py', 'happywan.py', 'spark_h3.py', 'spark_veda.py', 'veda_upload.py', 'veda_workflow.json'):
             shutil.copyfile(Path(tool.__file__).parent / name, cli / name)
         shutil.copyfile(spark_h3.transport.__file__, cli.parent / 'spark_transport.py')
         (cli / 'veda_worker.py').write_text("""import json,sys

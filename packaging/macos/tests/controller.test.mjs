@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import {spawn,spawnSync} from 'node:child_process';
 import {once} from 'node:events';
 import {createServer} from 'node:net';
+import {createServer as createHttpServer} from 'node:http';
 import {createInterface} from 'node:readline';
 import {mkdtempSync,readFileSync,rmSync,existsSync,mkdirSync,writeFileSync,constants,openSync,closeSync,readdirSync,copyFileSync,symlinkSync,realpathSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 
 const runner=fileURLToPath(new URL('../runner.mjs',import.meta.url));
@@ -39,7 +41,7 @@ test('headless controller initializes isolated state, handles settings and exits
   assert.ok(!JSON.stringify(c.events).includes('fake-controller'));
   assert.ok(!c.stderr().includes('fake-controller'));
 });
-test('after enabling voice the controller handles save, stop, restart and quit exactly once',{timeout:20000},async t=>{
+async function launchFixture(t,{startupMs}={}){
   const home=realpathSync(mkdtempSync(join(tmpdir(),'opennova voice controller-')));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
   const app=join(home,'app'),data=join(home,'profile'),entry=join(app,'packaging/macos/runner.mjs');
@@ -63,6 +65,22 @@ test('after enabling voice the controller handles save, stop, restart and quit e
     setTimeout(()=>process.exit(1),15000).unref();
     ${body}
   `,{mode:0o700});
+  const ports=[];
+  const env={};
+  try{
+    for(const key of ['OPENNOVA_BOT_PORT','OPENNOVA_BOT_WEB_PORT']){
+      const socket=createServer().listen(0,'127.0.0.1');
+      ports.push(socket);await once(socket,'listening');
+      env[key]=String(socket.address().port);
+    }
+  }finally{for(const socket of ports)socket.close();}
+  const wrapped=join(app,'packaging/macos/test.mjs');
+  if(startupMs)writeFileSync(wrapped,`import {main} from './runner.mjs';await main([],{startupMs:${startupMs}});`);
+  return {data,entry:startupMs?wrapped:entry,env,script};
+}
+
+test('after enabling voice the controller handles save, stop, restart and quit exactly once',{timeout:20000},async t=>{
+  const {data,entry,env,script}=await launchFixture(t);
   script('bot/run.command',`
     record('bot');
     fs.writeFileSync(env.OPENNOVA_BOT_HOME+'/client.token','fixture');
@@ -88,15 +106,6 @@ test('after enabling voice the controller handles save, stop, restart and quit e
     record('voice');
     console.log(JSON.stringify({type:'fixture-voice-ready'}));
   `);
-  const ports=[];
-  const env={};
-  try{
-    for(const key of ['OPENNOVA_BOT_PORT','OPENNOVA_BOT_WEB_PORT']){
-      const socket=createServer().listen(0,'127.0.0.1');
-      ports.push(socket);await once(socket,'listening');
-      env[key]=String(socket.address().port);
-    }
-  }finally{for(const socket of ports)socket.close();}
   const c=controller(t,data,entry,env);
   await c.wait(event=>event.state==='stopped');
   const lock=join(data,'bot/voice-launch.lock');
@@ -120,6 +129,140 @@ test('after enabling voice the controller handles save, stop, restart and quit e
   assert.equal(c.events.filter(event=>event.type==='notice').length,2);
   assert.deepEqual(c.events.filter(event=>event.type==='error'),[]);
   assert.equal(existsSync(join(data,'application.lock')),false);
+});
+test('a stalled Bot is reaped before a queued retry and a healthy voice standby survives the deadline',{timeout:15000},async t=>{
+  const startupMs=1600;
+  const {data,entry,env,script}=await launchFixture(t,{startupMs});
+  script('bot/run.command',`
+    if(!fs.existsSync(env.OPENNOVA_APP_DATA+'/calls')){
+      record('stalled');
+      process.on('SIGTERM',()=>setTimeout(()=>{record('cleaned');process.exit(0);},200));
+      setInterval(()=>{},1000);
+    }else{
+      record('retried');
+      fs.writeFileSync(env.OPENNOVA_BOT_HOME+'/client.token','fixture');
+      const server=require('node:http').createServer((req,res)=>{
+        req.resume();
+        let result={};
+        if(req.url==='/health')result={ready:true,workspace:env.OPENNOVA_WORKSPACE,runtimeId:'retry'};
+        if(req.url==='/voice-device-settings')result={revision:1,selection:{input:null,output:null}};
+        if(req.url==='/shutdown'){record('shutdown');server.close();}
+        res.end(JSON.stringify(result));
+      });
+      server.listen(+env.OPENNOVA_BOT_PORT,'127.0.0.1');
+    }
+  `);
+  const c=controller(t,data,entry,env);
+  await c.wait(e=>e.state==='stopped');
+  c.send({action:'start'});
+  const failure=await c.wait(e=>e.state==='failed');
+  assert.match(failure.text,/启动超时.*重试.*设置与诊断.*bot\.log/);
+  assert.ok(failure.text.includes(env.OPENNOVA_BOT_PORT));
+  c.send({action:'start'});c.send({action:'start'});
+  await c.wait(e=>e.state==='ready'&&e.runtimeId==='retry');
+  await delay(startupMs+100);
+  assert.deepEqual(c.events.filter(e=>e.type==='status').map(e=>e.state),['stopped','starting','failed','starting','ready']);
+  assert.ok(existsSync(join(data,'bot/voice-launch.lock')));
+  c.send({action:'quit'});
+  assert.deepEqual(await c.exited,{code:0,signal:null});
+  assert.equal(existsSync(join(data,'bot/voice-launch.lock')),false);
+  assert.deepEqual(readFileSync(join(data,'calls'),'utf8').trim().split('\n'),['stalled','cleaned','retried','shutdown']);
+});
+test('a conflicting listener remains untouched on failed start, retry and quit',{timeout:10000},async t=>{
+  const {data,entry,env}=await launchFixture(t);
+  const paths=[];
+  const other=createHttpServer((req,res)=>{
+    req.resume();paths.push(req.url);
+    res.end(JSON.stringify({ready:false,workspace:join(data,'Workspace'),runtimeId:'other'}));
+  }).listen(0,'127.0.0.1');
+  t.after(()=>{other.close();other.closeAllConnections();});
+  await once(other,'listening');
+  env.OPENNOVA_BOT_PORT=String(other.address().port);
+  mkdirSync(join(data,'bot'),{recursive:true});
+  writeFileSync(join(data,'bot/client.token'),'fixture');
+  const c=controller(t,data,entry,env);
+  await c.wait(e=>e.state==='stopped');
+  for(let i=0;i<2;i++){
+    const from=c.events.length;
+    c.send({action:'start'});
+    assert.match((await c.wait(e=>e.state==='failed',from)).text,/已占用.*重试/);
+  }
+  c.send({action:'quit'});
+  assert.deepEqual(await c.exited,{code:0,signal:null});
+  assert.ok(other.listening&&paths.length>=2&&paths.every(path=>path==='/health'));
+});
+test('controller coalesces probes, tolerates transient failures and distinguishes a persistent outage from stop',{timeout:18000},async t=>{
+  const data=realpathSync(mkdtempSync(join(tmpdir(),'opennova-controller-health-')));
+  t.after(()=>rmSync(data,{recursive:true,force:true}));
+  mkdirSync(join(data,'bot'));
+  writeFileSync(join(data,'bot/client.token'),'fixture');
+  const app=join(data,'app'),entry=join(app,'packaging/macos/runner.mjs');
+  for(const dir of ['packaging/macos','tools/voice'])mkdirSync(join(app,dir),{recursive:true});
+  copyFileSync(runner,entry);
+  symlinkSync(fileURLToPath(new URL('../../../services',import.meta.url)),join(app,'services'),'dir');
+  writeFileSync(join(app,'tools/voice/start.mjs'),"export function launch(){throw Error('health_timeout')}");
+  let id=null,pending=0,peak=0,misses=0,hold=false;
+  const server=createHttpServer((req,res)=>{
+    req.resume();
+    peak=Math.max(peak,++pending);
+    res.once('close',()=>pending--);
+    if(hold)return;
+    if(!id)misses++;
+    res.end(JSON.stringify({ready:id!==null,runtimeId:id,workspace:join(data,'Workspace')}));
+  }).listen(0,'127.0.0.1');
+  t.after(()=>{server.close();server.closeAllConnections();});
+  await once(server,'listening');
+  const c=controller(t,data,entry,{OPENNOVA_BOT_PORT:String(server.address().port)});
+  await c.wait(e=>e.state==='stopped');
+  c.send({action:'start'});
+  await c.wait(e=>e.state==='failed');
+  assert.ok(c.events.some(e=>e.type==='log'&&e.text.includes('health_timeout')));
+  const probe=async()=>{
+    const request=once(server,'request');
+    c.send({action:'status'});
+    const [,res]=await request;
+    if(!res.closed)await once(res,'close');
+  };
+  const ready=e=>e.state==='ready';
+  id='first';
+  await probe();
+  assert.equal((await c.wait(ready)).runtimeId,id);
+  const from=c.events.length;
+  hold=true;
+  const first=probe();
+  await once(server,'request');
+  for(let i=0;i<5;i++)c.send({action:'status'});
+  await first; // The real 2.5 s request timeout overlaps a 2 s poll tick.
+  hold=false;
+  assert.equal(peak,1);
+  await probe();
+  id=''; // A response without an identity cannot replace the connected runtime.
+  await probe();
+  id='first';
+  await probe();
+  assert.deepEqual(c.events.slice(from).filter(e=>e.type==='status'),[]);
+  id=null;misses=0;
+  await probe();await probe();await probe();
+  assert.equal((await c.wait(e=>e.state==='unavailable',from)).runtimeId,'first');
+  assert.ok(misses>=3);
+  assert.deepEqual(c.events.slice(from).filter(e=>e.type==='status').map(e=>e.state),['unavailable']);
+  id='first';
+  await probe();
+  assert.equal((await c.wait(ready,from)).runtimeId,'first');
+  id='second';
+  await probe();
+  await c.wait(e=>ready(e)&&e.runtimeId==='second',from);
+  id=null;
+  hold=true;
+  const stale=once(server,'request');
+  c.send({action:'status'});
+  const [,old]=await stale;
+  hold=false;
+  c.send({action:'stop'});
+  await c.wait(e=>e.state==='stopped',from);
+  assert.ok(old.closed,'explicit stop aborts any outstanding status probe');
+  c.send({action:'quit'});
+  assert.deepEqual(await c.exited,{code:0,signal:null});
 });
 test('a duplicate controller leaves the original instance and lock intact',async t=>{
   const data=mkdtempSync(join(tmpdir(),'opennova-controller-lock-'));

@@ -11,6 +11,7 @@ import {filmStatus,filmWaitingReceipt,updateFilmScope} from '../tasks/film-produ
 import {VideoService,VIDEO_TOOL_NAMES,videoToolDefinitions,createVideoTransport} from '../skills/video.mjs';
 import {ROOT} from '../../runtime/sources.mjs';
 import {archiveBundle,captureBundle,skillDocument} from '../skills/bundle.mjs';
+import {offlineSparkVideo} from './fixtures/spark-video-api.mjs';
 
 const deferred=()=>{let resolveDone;const promise=new Promise(r=>{resolveDone=r;});return {promise,resolve:resolveDone};};
 const portraitConfig=(extra={})=>({prompt:'A calm portrait with natural blinking.',model:'doubao-seedance-2-0-fast-260128',first_frame:'asset://asset-portrait-test',duration:4,resolution:'480p',generate_audio:false,...extra});
@@ -439,6 +440,12 @@ test('Veda validation works in the bundled executor and requires a Veda-capable 
   const result=await f.execute('video_validate',{config});
   assert.equal(result.settings.model,'minimax-h3-veda');assert.equal(result.settings.generated_sparsity,'90%');
   assert.equal(result.settings.frames,107);assert.equal(result.first_frame,join(f.workspace,'image.png'));
+  assert.deepEqual([result.settings.width,result.settings.height],[576,1024]);
+  for(const first_frame_path of [undefined,'image.png']){
+    const wide={model:config.model,prompt:config.prompt,ratio:'16:9',...first_frame_path?{first_frame_path}:{}};
+    const clip=await f.execute('video_validate',{config:wide},first_frame_path?'wide-frame':'wide-text');
+    assert.deepEqual([clip.settings.width,clip.settings.height],[1024,576]);
+  }
   await assert.rejects(f.execute('video_submit',{config:{...config,duration:16}},'long'),/invalid_video_arguments/);
   f.run.skills.push('aesthetic-video-workflow');
   const seedance=await f.execute('video_validate',{config:{prompt:'Blink.',first_frame:'asset://asset-example'}},'real-default');
@@ -476,6 +483,7 @@ test('legacy aesthetic runs retain Seedance defaults and explicit Veda selection
   assert.equal(replay.task_id,shot.task_id);assert.equal(replay.alreadySubmitted,true);assert.equal(f.calls.length,2);
   await assert.rejects(f.execute('video_submit',{config:{...config,model:''}},'empty-model'),/invalid_video_arguments/);
   const beforeVeda=keyReads;
+  await assert.rejects(f.execute('video_validate',{config:{model:'minimax-h3-veda',prompt:config.prompt,ratio:'16:9'}},'legacy-wide'),/invalid_video_arguments/);
   const veda=await f.execute('video_submit',{config:{model:'minimax-h3-veda',prompt:config.prompt,first_frame_path:'portrait.png'}},'local-shot');
   assert.notEqual(veda.output_dir,shot.output_dir);assert.equal(f.calls.at(-1).args.config.model,'minimax-h3-veda');
   assert.equal(f.service.view(f.task.id).records[0].provider,'minimax-h3-veda');assert.equal(keyReads,beforeVeda);
@@ -494,6 +502,7 @@ test('new aesthetic tasks use Veda for inline and file configs and reject other 
   assert.equal(f.calls.at(-1).args.config.model,'minimax-h3-veda');
   const replay=await f.execute('video_submit',{config:{...config,model:'minimax-h3-veda'}},'replay');
   assert.equal(replay.task_id,shot.task_id);
+  await assert.rejects(f.execute('video_generate',{config:{...config,ratio:'16:9'}},'recast-wide'),/invalid_video_arguments/);
   for(const model of ['doubao-seedance-2-0-fast-260128','minimax-h3-spark','custom-model']){
     await assert.rejects(f.execute('video_generate',{config:{...config,model}},'reject-'+model),/aesthetic_video_requires_minimax_h3_veda/);
   }
@@ -564,6 +573,141 @@ test('video_generate can adopt a submitted Seedance job or check once without st
   await assert.rejects(f.execute('video_generate',{config:portraitConfig(),task_id:'ark-1'},'mixed'),/invalid_video_arguments/);
 });
 
+test('Veda API text generation survives restart, pauses on revocation and resumes only its original identity',async t=>{
+  const api=offlineSparkVideo(),deliveries=[];
+  const f=fixture(t,{transport:undefined,spawn:api.spawn,onReady:r=>{deliveries.push(r);return true;},
+    credential:()=>assert.fail('unexpected cloud credential')});
+  f.run.skills=[api.setup(f)];
+  const first=await f.execute('video_generate',{config:{model:'minimax-h3-veda',prompt:'A river.',duration:4}});
+  assert.equal(first.status,'running',JSON.stringify(first));
+  assert.match(first.task_id,/^veda_[0-9a-f]{32}$/);
+  assert.equal(first.waitingForVideo,true);
+  const args={task_id:first.task_id,output_dir:first.output_dir};
+  const file=join(first.output_dir,'task.json'),saved=JSON.parse(readFileSync(file));
+  assert.equal(saved.transport,'api');
+  assert.equal(saved.memory_limit_gib,64);
+  assert.equal(saved.host,undefined);
+  assert.ok(f.service.get('remote',first.videoRecordId).sparkApiDigest);
+  await f.service.close();
+  const next=new VideoService(f.config);f.instances.push(next);
+  api.setMode('revoked');f.waiting();
+  for(let i=0;i<4;i++){f.advance(1001);await next.tick();}
+  assert.equal(deliveries.length,1);
+  assert.equal(deliveries[0].resumeCode,'spark_api_unauthorized');
+  assert.equal(deliveries[0].remoteTaskId,first.task_id);
+  const count=api.calls().length;
+  api.setMode('running');
+  f.task.status=f.run.status='running';
+  const follow=stepId=>next.execute({taskId:f.task.id,runId:f.run.id,name:'video_generate',args,stepId});
+  api.profile({disabled:true});
+  assert.equal((await follow('disconnected')).error,'spark_api_disconnected');
+  api.profile({userId:'other'});
+  assert.equal((await follow('other')).error,'spark_api_identity_changed');
+  api.profile();
+  writeFileSync(file,JSON.stringify({id:saved.id,provider:saved.provider,host:'agent-gpu'}));
+  assert.equal((await follow('downgrade')).error,'video_receipt_invalid');
+  assert.equal(api.calls().length,count);
+  writeFileSync(file,JSON.stringify(saved));
+  const resumed=await follow('restored');
+  assert.equal(resumed.waitingForVideo,true);
+  assert.equal(api.calls().filter(call=>call.startsWith('PUT jobs/')).length,1);
+  assert.equal(api.calls().at(-1),'GET jobs/'+first.task_id);
+  assert.equal(existsSync(join(f.workspace,'forbidden')),false);
+  const publicData=JSON.stringify([first,resumed,next.view(f.task.id),next.evidence(f.task.id,f.run.id)]);
+  for(const sensitive of [api.connection.token,api.connection.endpoint,'sparkApiDigest'])assert.ok(!publicData.includes(sensitive));
+  for(const name of ['task.json','generate.json','request.json','config.json'])
+    assert.equal(readFileSync(join(first.output_dir,name),'utf8').includes(api.connection.token),false);
+});
+
+test('Veda API binds a landscape first-frame file request to its original job through polling',async t=>{
+  const api=offlineSparkVideo(),f=fixture(t,{transport:undefined,spawn:api.spawn});
+  f.run.skills=[api.setup(f)];
+  api.setMode('landscape');
+  const config={model:'minimax-h3-veda',prompt:'A coastline.',first_frame_path:'frame.png',ratio:'16:9'};
+  writeFileSync(join(f.workspace,'frame.png'),Buffer.from('89504e470d0a1a0a','hex'));
+  writeFileSync(join(f.workspace,'shot.json'),JSON.stringify(config));
+  const first=await f.execute('video_submit',{config_path:'shot.json'},'wide');
+  assert.equal(first.status,'submitted',JSON.stringify(first));
+  const again=await f.execute('video_submit',{config},'same-wide');
+  assert.equal(again.alreadySubmitted,true);assert.equal(again.task_id,first.task_id);
+  await assert.rejects(f.execute('video_submit',{config:{...config,ratio:'9:16'},output_dir:first.output_dir},'same-dir'),/video_output_config_conflict/);
+  const next=await f.execute('video_status',{task_id:first.task_id,output_dir:first.output_dir},'status');
+  assert.equal(next.status,'running');
+  assert.equal(JSON.parse(readFileSync(join(first.output_dir,'task.json'))).ratio,'16:9');
+  assert.equal(api.calls().filter(call=>call.startsWith('PUT jobs/')).length,1);
+  assert.equal(api.calls().filter(call=>call.startsWith('PUT uploads/')).length,1);
+  assert.equal(existsSync(join(f.workspace,'forbidden')),false);
+});
+
+test('a portrait-only Spark service rejects Veda landscape before any upload or job PUT',async t=>{
+  const api=offlineSparkVideo(),f=fixture(t,{transport:undefined,spawn:api.spawn});
+  f.run.skills=[api.setup(f)];
+  writeFileSync(join(f.workspace,'frame.png'),Buffer.from('89504e470d0a1a0a','hex'));
+  const config={model:'minimax-h3-veda',prompt:'A coastline.',first_frame_path:'frame.png',ratio:'16:9'};
+  const result=await f.execute('video_submit',{config});
+  assert.equal(result.status,'failed',JSON.stringify(result));
+  assert.equal(result.error,'spark_api_landscape_unsupported');
+  assert.deepEqual(api.calls(),['GET capabilities']);
+});
+
+test('Veda API split tools take the archived path, reject new P2 jobs and stop before dispatch for old skills',async t=>{
+  const api=offlineSparkVideo(),f=fixture(t,{transport:undefined,spawn:api.spawn});
+  const current=api.setup(f);
+  f.run.skills=[current];
+  writeFileSync(join(f.workspace,'frame.png'),Buffer.from('89504e470d0a1a0a','hex'));
+  const config={model:'minimax-h3-veda',prompt:'Snowfall.',duration:4,first_frame_path:'frame.png'};
+  const p2=await f.execute('video_submit',{config:{...config,model:'minimax-h3-spark'}},'p2');
+  assert.equal(p2.error,'spark_api_model_unsupported');
+  const prior=captureBundle(join(ROOT,'skills/video-production'),{root:ROOT,source:'bundled'});
+  prior.files.delete('tools/spark_api.py');
+  prior.files.set('tools/video/spark_veda.py',Buffer.from('# old SSH archive\n'));
+  prior.files.set('tools/video/tool.py',Buffer.from('# old SSH archive\n'));
+  f.run.skills=[archiveBundle(f.home,prior)];
+  const old=await f.execute('video_generate',{config},'old');
+  assert.equal(old.error,'spark_api_upgrade_required');
+  assert.equal(f.service.view(f.task.id).records.length,0);
+  assert.deepEqual(api.calls(),[]);
+  f.run.skills=[current];
+  const first=await f.execute('video_submit',{config},'submit');
+  assert.equal(first.status,'submitted',JSON.stringify(first));
+  for(const name of ['video_status','video_wait']){
+    const result=await f.execute(name,{task_id:first.task_id,output_dir:first.output_dir},name);
+    assert.equal(result.status,'running');
+    assert.equal(result.task_id,first.task_id);
+  }
+  assert.equal(api.calls().filter(call=>call.startsWith('PUT uploads/')).length,1);
+  assert.equal(api.calls().filter(call=>call.startsWith('PUT jobs/')).length,1);
+  assert.equal(api.calls().filter(call=>call.startsWith('GET jobs/')).length,2);
+  assert.equal(existsSync(join(f.workspace,'forbidden')),false);
+});
+
+test('only a matching legacy Spark task can reach the SSH launcher after API activation',async t=>{
+  const api=offlineSparkVideo(),f=fixture(t),envs=[];
+  api.setup(f);
+  const run=createVideoTransport({home:f.home,spawn:(_,args,options)=>{
+    envs.push({env:options.env,stdio:options.stdio});
+    throw Error('offline');
+  }});
+  const file=join(f.workspace,'task.json'),id='veda_'+'c'.repeat(32),provider='minimax-h3-veda';
+  const follow=()=>run({workspace:f.workspace,name:'video_status',provider,args:{task_id:id,output_dir:f.workspace}});
+  for(const bad of [null,{id,provider},{id,provider,host:'agent-gpu',sparkApi:null},
+    {id:'other',provider,host:'agent-gpu'},{id,provider,host:'agent-gpu',transport:'api'}]){
+    if(bad)writeFileSync(file,JSON.stringify(bad));
+    await assert.rejects(follow(),/video_receipt_invalid/);
+  }
+  assert.equal(envs.length,0);
+  writeFileSync(file,JSON.stringify({id,provider,host:'agent-gpu'}));
+  await assert.rejects(follow(),/video_process_unavailable/);
+  api.profile({disabled:true});
+  await assert.rejects(follow(),/video_process_unavailable/);
+  assert.equal(envs.length,2);
+  for(const {env,stdio} of envs){
+    assert.equal(env.OPENNOVA_SPARK_API_FD,undefined);
+    assert.equal(env.OPENNOVA_SPARK_API_ONLY,undefined);
+    assert.equal(stdio.length,3);
+  }
+});
+
 test('current catalog exposes text and strict first-frame modes on both providers',async t=>{
   const f=fixture(t,{transport:createVideoTransport({root:ROOT,python:'python3.11'})});
   writeFileSync(join(f.workspace,'frame.png'),Buffer.from('89504e470d0a1a0a','hex'));
@@ -604,10 +748,34 @@ test('the Spark gateway accepts 4 through 15 seconds for text and first-frame H3
   await assert.rejects(f.execute('video_validate',{config:{model:p2.model,prompt:p2.prompt}},'p2-text'),/invalid_video_arguments/);
 });
 
-test('a frozen H3 catalog retains its text and first-frame durations after a gateway upgrade',async t=>{
+test('only standalone Veda accepts landscape on all three generation tools, including first frames',async t=>{
+  const f=fixture(t);
+  // A general task can have the aesthetic skill available without selecting it.
+  f.task.aestheticVideoModel=null;
+  f.run.skills.push('aesthetic-video-workflow');
+  writeFileSync(join(f.workspace,'frame.png'),Buffer.from('89504e470d0a1a0a','hex'));
+  for(const name of ['video_validate','video_submit','video_generate']){
+    for(const mode of ['text','frame']){
+      const config={model:'minimax-h3-veda',prompt:'A coastline.',ratio:'16:9',...mode==='frame'?{first_frame_path:'frame.png'}:{}};
+      const step=name+'-'+mode;
+      const args={config,...name!=='video_validate'?{output_dir:step}:{},...name==='video_generate'?{timeout_seconds:0}:{}};
+      await f.execute(name,args,step);
+      assert.equal(f.calls.at(-1).args.config.ratio,'16:9');
+      for(const ratio of ['adaptive','1:1','4:3']){
+        await assert.rejects(f.execute(name,{config:{...config,ratio}},step+'-bad-ratio'),/invalid_video_arguments/);
+      }
+      if(mode==='frame')await assert.rejects(f.execute(name,{config:{...config,model:'minimax-h3-spark'}},step+'-p2'),/invalid_video_arguments/);
+    }
+  }
+  assert.equal(f.calls.length,6);
+});
+
+test('a frozen H3 catalog retains its portrait and duration limits after a gateway upgrade',async t=>{
   const f=fixture(t),bundle=captureBundle(join(ROOT,'skills/video-production'),{root:ROOT,source:'bundled'});
   const definitions=JSON.parse(bundle.files.get('tools/video/tool-definitions.json'));
   for(const {function:tool} of definitions){
+    const common=tool.parameters.properties.config?.allOf?.find(item=>item.if?.properties?.model?.enum?.includes('minimax-h3-veda'));
+    if(common)common.then.properties={ratio:{const:'9:16'}};
     const rule=tool.parameters.properties.config?.allOf?.find(item=>item.if?.properties?.model?.const==='minimax-h3-veda');
     if(rule)rule.then={properties:{duration:{enum:[4,6]}},if:{required:['first_frame_path']},then:{properties:{duration:{const:4}}}};
   }
@@ -618,6 +786,8 @@ test('a frozen H3 catalog retains its text and first-frame durations after a gat
   assert.equal((await f.execute('video_validate',{config:{...frame,duration:4}},'frame-four')).status,'validated');
   await assert.rejects(f.execute('video_submit',{config:{...text,duration:5}},'text-five'),/invalid_video_arguments/);
   await assert.rejects(f.execute('video_generate',{config:{...frame,duration:6}},'frame-six'),/invalid_video_arguments/);
+  await assert.rejects(f.execute('video_generate',{config:{...frame,ratio:'16:9'}},'frame-wide'),/invalid_video_arguments/);
+  await assert.rejects(f.execute('video_submit',{config:{...text,ratio:'16:9'}},'text-wide'),/invalid_video_arguments/);
   assert.equal(f.calls.length,2);
 });
 
@@ -927,4 +1097,127 @@ test('direct Veda submit keeps an explicit terminal connection failure even with
   assert.equal(saved.remoteStatus,'failed');
   assert.equal(saved.following,false);
   assert.equal(saved.lastError,'spark_connection_timeout');
+});
+
+test('HappyWan validates offline in the frozen skill and needs its own credential to submit',async t=>{
+  const f=fixture(t,{transport:createVideoTransport({root:ROOT,python:'python3.11'}),bailianCredential:()=>''});
+  const bundle=captureBundle(join(ROOT,'skills/video-production'),{root:ROOT,source:'bundled'});
+  f.run.skills=[archiveBundle(f.home,bundle)];
+  const config={model:'happywan-prime',prompt:'Camera rises.',duration:45,resolution:'4K',ratio:'UHD',dynamic_range:'hdr'};
+  const result=await f.execute('video_validate',{config});
+  assert.equal(result.status,'validated');assert.equal(result.settings.model,config.model);
+  assert.equal(result.settings.dynamic_range,'hdr');assert.equal(result.generation_mode,'text');
+  await assert.rejects(f.execute('video_generate',{config},'no-key'),/bailian_credentials_unavailable/);
+  assert.deepEqual(f.service.view(f.task.id).records,[]);
+  const catalog='tools/video/tool-definitions.json',list=JSON.parse(bundle.files.get(catalog));
+  for(const entry of list){
+    const schema=entry.function.parameters.properties.config;
+    if(schema?.allOf)schema.allOf=schema.allOf.filter(rule=>!rule.if?.properties?.model?.enum?.includes('happywan'));
+  }
+  bundle.files.set(catalog,Buffer.from(JSON.stringify(list)));
+  f.run.skills=[archiveBundle(f.home,bundle)];
+  await assert.rejects(f.execute('video_validate',{config},'legacy'),/video_schema_unavailable/);
+});
+
+test('HappyWan never broadens other provider limits or sends unsupported options to Ark',async t=>{
+  const f=fixture(t);
+  for(const [i,fields] of [
+    {model:'happywan-test'},{duration:2},{duration:31},{resolution:'4K'},{ratio:'UHD'},
+    {last_frame_path:'end.png'},{reference_audios:['sound.mp3']},{reference_images:Array(31).fill('i.png')},
+    {model:'happywan',seed:7},{model:'happywan',duration:0},{model:'happywan',first_frame:'asset://asset-test'},
+    {model:'happywan',reference_task_type:'edit',reference_videos:['a.mp4'],duration:6},
+    {model:'happywan',reference_task_type:'extend',reference_videos:['a.mp4'],reference_images:['i.png']},
+    {model:'happywan',last_frame_path:'end.png',reference_audios:['a.wav']},
+    {model:'happywan',reference_audios:['https://example.invalid/file.wav']},
+    {model:'happywan',resolution:'4K'},{model:'happywan-prime',dynamic_range:'hdr'},
+  ].entries())await assert.rejects(f.execute('video_submit',{config:{prompt:'Move',...fields}},'bad-'+i),/invalid_video_arguments/);
+  assert.equal(f.calls.length,0);
+});
+
+test('Bailian edit follows one remote job through restart, checking file identity and re-reading the selected key',async t=>{
+  let key='bailian-first';
+  const f=fixture(t,{credential:()=>assert.fail('Ark credential lookup'),bailianCredential:()=>key});
+  const directory=join(f.workspace,'clips');mkdirSync(directory);
+  const config={model:'happywan',prompt:'Follow the dance.',duration:-1,reference_task_type:'edit',
+    reference_images:['figure.png'],reference_videos:['dance.mp4'],reference_audios:['music.wav']};
+  for(const name of ['figure.png','dance.mp4','music.wav'])writeFileSync(join(directory,name),'media fixture');
+  writeFileSync(join(directory,'config.json'),JSON.stringify(config));
+  const args={config_path:'clips/config.json'};
+  const pending=await f.execute('video_generate',args);
+  assert.equal(pending.waitingForVideo,true);assert.equal(f.calls[0].credential,key);
+  assert.equal(f.calls[0].args.config.reference_audios[0],join(directory,'music.wav'));
+  assert.equal(f.service.view(f.task.id).records[0].provider,'bailian');
+  writeFileSync(join(directory,'music.wav'),'changed audio');
+  await assert.rejects(f.execute('video_generate',args,'audio-changed'),/video_output_config_conflict/);
+  key='bailian-rotated';f.waiting();await f.service.close();
+  const restored=new VideoService(f.config);f.instances.push(restored);f.advance(1200000);await restored.tick();
+  assert.equal(f.calls.length,2);assert.ok(f.calls.every(c=>c.provider==='bailian'));
+  assert.equal(f.calls[1].args.task_id,'remote-1');assert.equal(f.calls[1].credential,key);
+  assert.equal(f.calls[1].args.config,undefined);
+  assert.equal(restored.view(f.task.id).records[0].following,true);
+  assert.doesNotMatch(JSON.stringify(restored.view(f.task.id)),/bailian-first|bailian-rotated/);
+});
+
+test('Bailian split tools follow the saved provider without model arguments',async t=>{
+  const f=fixture(t,{credential:()=>assert.fail('Ark credential lookup'),bailianCredential:()=> 'bailian-test'});
+  const config={model:'happywan-prime',prompt:'Wave.',first_frame_path:'start.png',last_frame_path:'end.png',duration:2};
+  const job=await f.execute('video_submit',{config});
+  assert.equal(f.calls[0].args.config.last_frame_path,join(f.workspace,'end.png'));
+  await assert.rejects(f.execute('video_submit',{config:{...config,model:'happywan'},output_dir:job.output_dir},'switch-model'),/video_output_config_conflict/);
+  for(const name of ['video_status','video_wait','video_download'])await f.execute(name,{output_dir:job.output_dir},name);
+  assert.deepEqual(f.calls.map(c=>c.name),['video_submit','video_status','video_status','video_download']);
+  assert.ok(f.calls.every(c=>c.provider==='bailian'&&c.credential==='bailian-test'));
+});
+
+test('the bundled child receives exactly the selected credential for a resumed task',async t=>{
+  const envs=[],workspace=realpathSync(mkdtempSync(join(tmpdir(),'nova-video-env-')));
+  t.after(()=>rmSync(workspace,{recursive:true,force:true}));
+  const transport=createVideoTransport({spawn:(_python,_args,options)=>{
+    envs.push(options.env);
+    return spawn(process.execPath,['-e','process.stdin.resume();process.stdin.on("end",()=>console.log(JSON.stringify({ok:true,result:{status:"running"}})))'],options);
+  }});
+  const prior={ARK_API_KEY:process.env.ARK_API_KEY,DASHSCOPE_API_KEY:process.env.DASHSCOPE_API_KEY};
+  try{
+    process.env.ARK_API_KEY='parent-ark';process.env.DASHSCOPE_API_KEY='parent-bailian';
+    for(const provider of ['bailian','ark','minimax-h3-veda'])await transport({workspace,name:'video_status',provider,
+      args:{task_id:'existing',output_dir:workspace},credential:provider+'-child'});
+  }finally{
+    for(const [key,value] of Object.entries(prior))if(value===undefined)delete process.env[key];else process.env[key]=value;
+  }
+  assert.deepEqual(envs.map(e=>[e.ARK_API_KEY,e.DASHSCOPE_API_KEY]),[[undefined,'bailian-child'],['ark-child',undefined],[undefined,undefined]]);
+});
+
+test('Bailian stops on a conflicting receipt and retains the original task for explicit recovery',async t=>{
+  const deliveries=[],calls=[];
+  const f=fixture(t,{bailianCredential:()=> 'bailian-test',
+    onReady:async record=>{deliveries.push(record);return true;},
+    transport:async ({args})=>{
+      calls.push(args);
+      if(calls.length===2)throw Object.assign(Error('conflicting response'),{resumeCode:'happywan_invalid_response'});
+      return {task_id:'first-job',status:'running'};
+    }});
+  const pending=await f.execute('video_generate',{config:{model:'happywan',prompt:'Wave.'}});
+  f.waiting();
+  for(let i=0;i<3;i++){f.advance(1001);await f.service.tick();}
+  assert.equal(calls.length,2);assert.equal(deliveries.length,1);
+  assert.equal(deliveries[0].resumeCode,'happywan_invalid_response');
+  assert.equal(deliveries[0].remoteTaskId,'first-job');
+  f.task.status=f.run.status='running';
+  const retry=await f.execute('video_generate',{output_dir:pending.output_dir,task_id:'first-job'},'recover');
+  assert.equal(retry.waitingForVideo,true);
+  assert.equal(calls[2].config,undefined);assert.equal(calls[2].task_id,'first-job');
+});
+
+test('a swapped Bailian model receipt cannot be adopted after a restart',async t=>{
+  const f=fixture(t,{bailianCredential:()=> 'test-bailian'});
+  const job=await f.execute('video_generate',{config:{model:'happywan',prompt:'Blink.'}});
+  mkdirSync(job.output_dir,{recursive:true});
+  writeFileSync(join(job.output_dir,'task.json'),JSON.stringify({id:job.task_id,provider:'bailian',model:'happywan-prime'}));
+  f.waiting();await f.service.close();
+  const restored=new VideoService(f.config);f.instances.push(restored);
+  f.advance(1001);await restored.tick();
+  const record=restored.get('remote',job.videoRecordId);
+  assert.equal(record.remoteTaskId,job.task_id);
+  assert.equal(record.resumeCode,'video_receipt_invalid');
+  assert.equal(f.calls.length,1);
 });

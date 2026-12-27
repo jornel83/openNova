@@ -15,6 +15,31 @@ function nodeOfType(elements, type) {
   return Object.values(elements).find(node => node.type === type);
 }
 
+test('release actions follow only the latest matching accepted host notification and keep delivery links',()=>{
+  const task={id:'dev',projectId:'p',selfDevelopment:true,kind:'agent',reportId:'report',runId:'run',reviewVersion:'v',
+    status:'completed',reviewStatus:'accepted',assignmentVersion:1,canContinue:true};
+  const notice={kind:'task_notification',id:'n',taskId:'dev',projectId:'p',notificationStatus:'accepted',createdAt:100,
+    runId:'run',reportId:'report',reviewId:'v',assignmentVersion:1,text:'验收完成'};
+  const file={id:'file',version:'v',projectId:'p',taskId:'dev',source:{type:'report',reportId:'report',runId:'run'},
+    title:'changes.patch',kind:'file',status:'ready',createdAt:80};
+  const spec=(t={},m={},next=[])=>buildConversationSpec({project:{id:'p'},tasks:[{...task,...t}],
+    messages:[{...notice,...m},...next],deliveries:[file]}).elements;
+  const release=(...args)=>nodeOfType(spec(...args),'DevelopmentRelease');
+  const node=release();
+  assert.equal(node.props.taskId,task.id);
+  assert.equal(validateEmbeddedSpec({root:'x',elements:{x:node}}),null);
+  const elements=spec();
+  const turn=children(elements).find(t=>t.props.badge==='任务汇报');
+  assert.deepEqual(children(elements,turn).map(t=>t.type).slice(-2),['DeliveryLink','DevelopmentRelease']);
+  for(const old of [{selfDevelopment:false},{projectId:'other'},{reviewStatus:'stale'},{status:'running'},
+    {closure:{status:'closed'}},{parentClosure:{status:'closing'}},{reviewVersion:'older'},{assignmentVersion:2}]){
+    assert.equal(release(old),undefined);
+  }
+  for(const old of [{notificationStatus:'needs_user'},{runId:'other'},{reportId:'other'},{notificationObsolete:true},
+    {projectId:'other'},{notificationResolution:'handled'}])assert.equal(release({},old),undefined);
+  assert.equal(release({},{},[{...notice,id:'later',notificationStatus:'needs_user'}]),undefined);
+});
+
 test('the project continuation button belongs to the latest work request and ignores task notifications',()=>{
   const project={id:'p'}, failed={id:'old',kind:'request',status:'failed',projectId:project.id,input:'检查模板',
     entryProject:{projectId:project.id,focus:'work'},binding:{projectId:project.id,focus:'work'},source:'web',

@@ -9,7 +9,7 @@ CLI requests use `{"action":"submit", ...arguments}`.
 |---|---|---|---|
 | video_generate | config or config_path for a new shot, task_id for resume, output_dir, optional filename and timeout_seconds | pending task ID or succeeded MP4 path, metadata, size_bytes, sha256 | Submit once, follow and download |
 | video_validate | config or config_path | validated settings and reference_count | Local read |
-| video_submit | config or config_path, output_dir | task_id and submitted status | One Ark API submission or one local Spark GPU job |
+| video_submit | config or config_path, output_dir | task_id and submitted status | One Bailian, Ark or Spark job |
 | video_status | output_dir, optional task_id | provider task and current status | API read and local task record update |
 | video_wait | status inputs, poll_seconds, timeout_seconds | current task, timed_out when still pending | Bounded polling |
 | video_download | status inputs, optional filename | local path and size_bytes | Download succeeded task, no overwrite |
@@ -45,7 +45,47 @@ Keep the original filename if you overrode the default `video.mp4`.
 The task gateway can infer the directory from the task ID. By default it
 releases the worker during generation and resumes with a local MP4 receipt.
 
-Generation configuration:
+### HappyWan on Bailian
+
+Select `happywan` or `happywan-prime`. The host provides the Beijing key.
+Standalone executors read `DASHSCOPE_API_KEY`. Use these arguments with
+`video_validate`, then with `video_generate` after approval.
+
+```json
+{
+  "config": {
+    "model": "happywan",
+    "reference_task_type": "edit",
+    "reference_videos": ["dance.mp4"],
+    "reference_images": ["character.png"],
+    "prompt": "只保留参考图中的一个角色，保持源视频的舞步、节奏和镜头运动，最后一帧双眼看向镜头。",
+    "duration": -1,
+    "ratio": "adaptive",
+    "resolution": "720p",
+    "generate_audio": false
+  }
+}
+```
+
+- For text or frames, omit reference arrays. Optionally set `first_frame_path`,
+  `last_frame_path` or both. The default mode is `auto`.
+- With references, the default is `reference`. Use up to 50 images (30 MiB
+  each), 10 MP4/MOV videos (200 MiB each) and 10 MP3/WAV tracks
+  (`reference_audios`, 15 MiB each). Video and audio each have a combined
+  duration limit of 45 seconds. Paths are local and relative to the config
+  file or workspace.
+- Editing requires video, adaptive ratio and automatic duration. Extension
+  uses `extend` with videos alone and adaptive ratio.
+- Choose `duration` of 2–45 seconds or -1 for automatic timing. Defaults are
+  5 seconds (automatic for edits), 720p, adaptive ratio, audio on and watermark
+  off. Both models accept 480p, 720p and 1080p. Prime supports 4K with optional
+  `dynamic_range: "hdr"`. UHD and DCI require 4K without frame inputs.
+- Reuse the original output directory and task ID. The default follow-up
+  window for HappyWan is 3600 seconds. A timeout leaves the remote task
+  intact. If submission acknowledgement is missing, check the original
+  task history before attempting another submission.
+
+### Ark generation configuration
 
 ```json
 {
@@ -199,6 +239,7 @@ generation-time `watermark` controls the provider mark.
 
 ### 原生医美任务
 
+- 分镜卡的「人物镜头生成模型」默认选本地 Spark。用户也可以选择百炼 HappyWan 标准版或优速版。确认后，主任务按这一版的选择生成、查询和重拍。原生换角只向百炼传输需要生成人物动态的当前镜头首帧和视觉提示词。使用静音 720p 竖屏视频，4 到 15 秒。图形叠加和整片导出由本机完成。
 - 新任务按 `film_edit_v1` 解析为 `config.clips`。`inFrame` 含起点、`outFrame` 不含终点，各段从零连续排列。总帧数等于末段 `outFrame` 和 `round(target.duration × target.fps)`。转场不缩短总长，导出后核对实测帧数。
 - 上下拼接可用 `topCrop: "top"` 与 `bottomCrop: "bottom"` 从两份完整画面截取对应区域。左右拼接用 `right.path` 和 `leftWidth`。两种布局互斥。分层镜按清单使用独立首帧，保留旧清单原有路径。
 - 字幕覆层在时间线中绑定 `{path,sha256}`，宿主校验后传 `clips[i].overlay` 为 `{"path":"overlays/shot.png"}`。使用与输出同尺寸的 8 位 RGBA PNG，FFmpeg 在转场前叠加到该镜。普通单行文字可用 `caption`，同一字幕只加一次。
@@ -251,7 +292,7 @@ Official API reference:
 
 ## Spark H3 first-frame mode
 
-New aesthetic productions generate character shots on Spark using MiniMax H3 Veda.
+The default storyboard selection for character shots is MiniMax H3 Veda on Spark. The native storyboard also supports HappyWan and HappyWan Prime when explicitly selected.
 Send a `video_validate` request with this `config`, then pass the
 same configuration to `video_generate` with a fresh `output_dir`.
 
@@ -268,18 +309,22 @@ same configuration to `video_generate` with a fresh `output_dir`.
 
 | Model ID | Spark runtime | Request duration | Native image and sampling |
 |---|---|---|---|
-| `minimax-h3-veda` | ComfyUI FL2VA with Veda | 4–15 whole seconds for both text-to-video and first-frame generation | 576×1024, 24 fps, 4 steps, 90% sparsity for generated and reference frames |
+| `minimax-h3-veda` | ComfyUI FL2VA with Veda | 4–15 whole seconds for both text-to-video and first-frame generation | 576×1024 portrait or 1024×576 landscape, 24 fps, 4 steps, 90% sparsity for generated and reference frames |
 | `minimax-h3-spark` | P2 Turbo on vLLM-Omni | 4, 5 or 6 s | 768×1344, 24 fps, 5 steps |
 
 For first-frame generation, supply a prompt and one local PNG/JPEG (up to 30 MiB). Minimax H3 also accepts a prompt alone.
-`duration`, `ratio` and `seed` default to 4, `9:16` and 1101. The accepted
-seed range is 0–2147483647. Both profiles return native MP4 with audio.
+`duration`, `ratio` and `seed` default to 4, `9:16` and 1101. For a standalone Veda landscape shot
+set `ratio` to `16:9`. This applies to both text and first-frame generation.
+Use a new output directory when changing the ratio. P2 only accepts `9:16`.
+The accepted seed range is 0–2147483647. Both profiles return native MP4 with audio.
 For Minimax H3, the workflow uses the smallest frame count of the form
 `17k + 5` that covers the requested duration. A 15-second request generates
 362 native frames. `video_generate` delivers 360 frames at 24 fps, and
 `video_download` preserves all 362 native frames.
 
-Both profiles use the executor's noninteractive SSH connection to
+Paired Veda jobs use the private Spark API. Landscape requires `16:9` in
+`vedaRatios`. Keep the original transport when resuming a job.
+Unpaired profiles use the executor's noninteractive SSH connection to
 `OPENNOVA_SPARK_SSH_HOST` (default `agent-gpu`). Veda starts a job from the
 deployed ComfyUI image, weights and profile. Its worker waits for the shared
 GPU lock and reports a failure if another application still occupies the GPU.

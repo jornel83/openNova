@@ -2,12 +2,26 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { deliveryHash } from '../projects/delivery-destination.mjs';
 import { PROJECT_CONTINUATION_TEXT } from '../projects/continuation.mjs';
 import { isRecastProductionBusy, isRecastTaskBusy } from '../recast-activity.mjs';
-import { projectScenes } from '../projects/scenes.mjs';
+import { visibleBriefFields } from '../projects/social-brief.mjs';
+import { projectScenes, supportsChatAttachments } from '../projects/scenes.mjs';
+import { DevelopmentHome, pickProjectDirectory } from './development-home.jsx';
 import { Icon } from './icons.jsx';
 import { errorText } from './api.mjs';
 import { api, useProjectConversation, useWorkbenchRead } from './workbench-data.mjs';
 import { ProjectSummary } from './project-summary.jsx';
+import { canDeleteProject } from './project-delete.jsx';
 import { WorkbenchComposer } from './workbench-composer.jsx';
+import { isChatImage } from './workbench-attachments.mjs';
+import { ImageEditStudio } from './image-edit-studio.jsx';
+import { ImageEditConversation, readVerifiedImage, useImageEdit } from './image-edit-conversation.jsx';
+import { AiEditStudio } from './ai-edit-studio.jsx';
+import { AiEditConversation, useAiEdit } from './ai-edit-conversation.jsx';
+import { BeautyStudio } from './beauty-studio.jsx';
+import { BeautyConversation, useBeauty } from './beauty-conversation.jsx';
+import { ShortVideoStudio, ShortVideoProject } from './short-video-studio.jsx';
+import { SocialImageStudio, SocialImageProject } from './social-image-studio.jsx';
+import { BriefFields, SocialBriefCard } from './social-brief-card.jsx';
+import { MusicCard, MusicStudio } from './music-studio.jsx';
 import { ImageGenerationCardView, ProjectConversationStream } from './workbench-conversation.jsx';
 import { useProjectDeliveries } from './use-project-deliveries.mjs';
 import { imageGenerationCard } from './workbench-conversation-spec.mjs';
@@ -26,12 +40,46 @@ import {
   workflowModes,
 } from './workbench-workflows.mjs';
 
-const orderedSceneIds = ['film', 'social', 'general'];
+const orderedSceneIds = Object.keys(projectScenes);
 const projectLink = (id) => '#/work/project/' + id;
 
-// Preserve unsent card form drafts when navigating back to the 4-card grid.
+// Preserve unsent card form drafts when navigating back to the workflow grid.
 const briefDraftCache = new Map();
 let recastDraftCache = null;
+
+async function openBeautyRecast(workflow, round, candidate) {
+  const {projectId,base,revision}=workflow;
+  const origin=window.location.hash;
+  const files=await Promise.all([base,candidate].map(piece=>readVerifiedImage(projectId,piece)));
+  const {workflow:latest}=await api.call('beauty-state',{projectId});
+  if (window.location.hash!==origin) return;
+  if (latest?.projectId!==projectId || latest.revision!==revision || latest.status!=='ready' ||
+      latest.final?.version!==round.version || latest.final.index!==candidate.index ||
+      latest.base.sha256!==base.sha256 || latest.rounds[round.version-1]?.candidates[candidate.index]?.sha256!==candidate.sha256)
+    throw Error('ai_edit_changed');
+  const source='角色美化 · 第 '+round.version+' 版 · 图 '+(candidate.index+1)+'（AI 演绎）· '+base.name;
+  openRecastDraft(workflow,base,files,{projectId,source,before:base,after:candidate});
+}
+
+function openRecastDraft(workflow, group, files, beauty) {
+  const old = recastDraftCache;
+  if (old && (old.title || old.source || old.directory || Object.keys(old.assets).length) &&
+      !window.confirm('已有未提交的换角草稿，是否用本组图片新建草稿并替换原草稿？')) return;
+  if (old) clearSessionMedia(old.pool);
+  const pool = 'pool-' + crypto.randomUUID();
+  const assets = {};
+  files.forEach((file, i) => {
+    const key = i ? 'after' : 'before';
+    setSessionMedia(pool, key, URL.createObjectURL(file), file);
+    assets[key] = file.name;
+  });
+  recastDraftCache = {
+    pool, assets, directory:workflow.directory, rights:false, beauty,
+    title:group.name.replace(/\.[^.]+$/, '').slice(0, 140) + ' · 参考片换角色',
+    source:(beauty?.source ?? `图片编辑 · 第 ${group.index + 1} 组 · ${group.name}`).slice(0, 120),
+  };
+  window.location.hash = '#/work/new/film/recast';
+}
 
 export function ReadState({ read }) {
   if (read.error) {
@@ -46,9 +94,14 @@ export function ReadState({ read }) {
 }
 
 /* ================= SIDEBAR PROJECT TREE WITH INLINE HOVER ACTIONS ================= */
-function ProjectRow({ project, unread, active, pinned, isPinSection, openMenuId, setOpenMenuId, onTogglePin, onArchive, onInspectInfo, onOpenTasks }) {
+function ProjectRow({ project, unread, active, pinned, isPinSection, openMenuId, setOpenMenuId, onTogglePin, onArchive, onDelete, onInspectInfo, onOpenTasks }) {
   const menuOpen = openMenuId === (isPinSection ? 'pin:' : 'row:') + project.id;
   const menuKey = (isPinSection ? 'pin:' : 'row:') + project.id;
+  const menu = useRef(null);
+  const trigger = useRef(null);
+  useLayoutEffect(() => {
+    if (menuOpen) menu.current?.scrollIntoView?.({block:'nearest'});
+  }, [menuOpen]);
 
   return (
     <div
@@ -99,6 +152,8 @@ function ProjectRow({ project, unread, active, pinned, isPinSection, openMenuId,
           className="wb-row-act"
           title="更多操作"
           aria-label="更多操作"
+          aria-expanded={menuOpen}
+          ref={trigger}
           onClick={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -109,7 +164,7 @@ function ProjectRow({ project, unread, active, pinned, isPinSection, openMenuId,
         </button>
       </div>
       {menuOpen && (
-        <div className="wb-row-menu" onClick={(e) => e.stopPropagation()}>
+        <div ref={menu} className="wb-row-menu" role="group" aria-label={`项目「${project.name}」的操作`} onClick={(e) => e.stopPropagation()}>
           <button
             type="button"
             className="wb-row-menu-item"
@@ -132,14 +187,25 @@ function ProjectRow({ project, unread, active, pinned, isPinSection, openMenuId,
             <Icon name="tasks" width="14" height="14" />
             <span>查看关联任务</span>
           </button>
+          {onDelete && canDeleteProject(project) && (
+            <button type="button" className="wb-row-menu-item wb-project-delete" aria-haspopup="dialog"
+              onClick={() => {
+                trigger.current?.focus();
+                setOpenMenuId(null);
+                onDelete(project);
+              }}>
+              <Icon name="trash" width="14" height="14" />
+              <span>删除</span>
+            </button>
+          )}
         </div>
       )}
     </div>
   );
 }
 
-export function ProjectNav({ route, projects, unreadDeliveries = [], pins, onTogglePin, onArchive, onInspectInfo, onOpenTasks }) {
-  const [expanded, setExpanded] = useState({ film: true, social: true, general: true, other: true });
+export function ProjectNav({ route, projects, unreadDeliveries = [], pins, onTogglePin, onArchive, onDelete, onInspectInfo, onOpenTasks }) {
+  const [expanded, setExpanded] = useState({ film: true, social: true, development: true, general: true, other: true });
   const [openMenuId, setOpenMenuId] = useState(null);
   const selected = projects.find((p) => p.id === route.id);
   const currentScene = route.scene || selected?.sceneId;
@@ -177,6 +243,7 @@ export function ProjectNav({ route, projects, unreadDeliveries = [], pins, onTog
               setOpenMenuId={setOpenMenuId}
               onTogglePin={onTogglePin}
               onArchive={onArchive}
+              onDelete={onDelete}
               onInspectInfo={onInspectInfo}
               onOpenTasks={onOpenTasks}
             />
@@ -205,13 +272,16 @@ export function ProjectNav({ route, projects, unreadDeliveries = [], pins, onTog
                 className="wb-icon-btn"
                 data-active={creatingHere ? 'true' : 'false'}
                 href={sceneId === 'general' ? '#/work/new' : '#/work/new/' + sceneId}
-                title={`在「${label}」新建项目`}
-                aria-label={`在「${label}」新建项目`}
+                title={sceneId === 'development' ? '在「软件开发」打开项目' : `在「${label}」新建项目`}
+                aria-label={sceneId === 'development' ? '在「软件开发」打开项目' : `在「${label}」新建项目`}
               >
                 <Icon name="plus" width="15" height="15" />
               </a>
             </div>
             <div id={'projects-' + sceneId} className="wb-projects" hidden={!expanded[sceneId]}>
+              {sceneId === 'development' && !items.length && (
+                <a className="wb-dev-start" href="#/work/new/development"><Icon name="folder" width="15" height="15" />打开开发项目</a>
+              )}
               {items.map((p) => (
                 <ProjectRow
                   key={p.id}
@@ -224,6 +294,7 @@ export function ProjectNav({ route, projects, unreadDeliveries = [], pins, onTog
                   setOpenMenuId={setOpenMenuId}
                   onTogglePin={onTogglePin}
                   onArchive={onArchive}
+                  onDelete={onDelete}
                   onInspectInfo={onInspectInfo}
                   onOpenTasks={onOpenTasks}
                 />
@@ -250,6 +321,7 @@ export function ProjectNav({ route, projects, unreadDeliveries = [], pins, onTog
                   setOpenMenuId={setOpenMenuId}
                   onTogglePin={onTogglePin}
                   onArchive={onArchive}
+                  onDelete={onDelete}
                   onInspectInfo={onInspectInfo}
                   onOpenTasks={onOpenTasks}
                 />
@@ -306,6 +378,13 @@ function saveKickoff(projectId, request) {
   } catch {}
 }
 
+export function forgetProjectDrafts(projectId, drafts) {
+  saveKickoff(projectId, null);
+  // ProjectPage and interactive cards use JSON arrays beginning with the project ID.
+  const prefix = '[' + JSON.stringify(projectId);
+  for (const key of drafts.keys()) if (key.startsWith(prefix)) drafts.delete(key);
+}
+
 async function selectProjectForMessage(projectId, state, onSelect) {
   if (!Number.isSafeInteger(state?.revision)) throw Error('project_state_changed');
   if (state.projectId === projectId && state.focus === 'work') return { projectId, revision:state.revision };
@@ -322,8 +401,43 @@ async function selectProjectForMessage(projectId, state, onSelect) {
   return { projectId, revision:selected.state.revision };
 }
 
-async function sendProjectKickoff({ projectId, text, initialState, requestId = crypto.randomUUID(), expectedProject }, canSend) {
-  const request = { text, requestId, projectScoped:true };
+// Chat attachments belong to the selected project. Keep successful uploads
+// across retries, and never submit the text alone after a partial upload.
+async function uploadMessageAttachments(projectId, text, files, uploaded, canSend) {
+  const ids = new Set();
+  const assets = new Set();
+  for (const file of files) {
+    if (canSend && !canSend()) return null;
+    let entry = uploaded.get(file);
+    if (!entry) {
+      // Keep the action ID even if an upload succeeds but its response is lost.
+      entry = {projectId, actionId:crypto.randomUUID()};
+      uploaded.set(file, entry);
+    }
+    if (entry.projectId !== projectId) throw Error('project_state_changed');
+    if (isChatImage(file)) {
+      if (!entry.imageId) {
+        const image = await api.uploadProjectChatImage({projectId, file});
+        if (!image?.id || (image.projectId && image.projectId !== projectId)) throw Error('chat_image_not_found');
+        entry.imageId = image.id;
+      }
+      ids.add(entry.imageId);
+    } else {
+      if (!entry.assetId) {
+        const asset = await api.uploadProjectAsset({projectId, slot:'asset', file, actionId:entry.actionId});
+        if (asset?.projectId !== projectId || !asset.reference?.id ||
+            (asset.reference.projectId && asset.reference.projectId !== projectId)) throw Error('invalid_project_attachments');
+        entry.assetId = asset.reference.id;
+      }
+      assets.add(entry.assetId);
+    }
+  }
+  return {text, ...(ids.size ? {imageIds:[...ids]} : {}), ...(assets.size ? {assetIds:[...assets]} : {})};
+}
+
+async function sendProjectKickoff({ projectId, text, initialState, requestId = crypto.randomUUID(), expectedProject, imageIds, assetIds }, canSend) {
+  const attachments = { ...(imageIds?.length && {imageIds}), ...(assetIds?.length && {assetIds}) };
+  const request = { text, requestId, projectScoped:true, ...attachments };
   if (expectedProject?.projectId === projectId && Number.isSafeInteger(expectedProject.revision)) {
     request.expectedProject = expectedProject;
   }
@@ -337,7 +451,7 @@ async function sendProjectKickoff({ projectId, text, initialState, requestId = c
     }
     if (canSend && !canSend()) throw Object.assign(Error('recast_production_busy'),{code:'recast_production_busy'});
     submitting = true;
-    await api.call('ask', { id: requestId, text, source: 'web', projectScoped:true, expectedProject:request.expectedProject });
+    await api.call('ask', { id: requestId, text, source: 'web', projectScoped:true, expectedProject:request.expectedProject, ...attachments });
   } catch (error) {
     if (!readPendingKickoff(projectId)) return null;
     const unconfirmed = submitting && (!error.code || error.code === 'network');
@@ -350,63 +464,111 @@ async function sendProjectKickoff({ projectId, text, initialState, requestId = c
   return null;
 }
 
-async function createAndAskProject({ sceneId, text, catalogState }) {
-  const firstLine = text.split(/\r?\n/)[0].trim();
+async function createAndAskProject({ sceneId, text, catalogState, images, attempt }) {
+  const firstLine = text.split(/\r?\n/)[0].trim() || images[0]?.name.replace(/\.[^.]+$/, '') || '';
   const name = Array.from(firstLine).slice(0, 26).join('') + (Array.from(firstLine).length > 26 ? '…' : '');
-  const created = await api.call('project-action', {
+  attempt.creation ??= {
     action: 'create',
     actionId: crypto.randomUUID(),
     sceneId,
     name: name || '新项目',
     goal: text.slice(0, 1950),
-  });
-  const projectId = created.result.id;
-  await sendProjectKickoff({ projectId, text, initialState: created.state ?? catalogState });
+  };
+  let initialState = catalogState;
+  if (!attempt.projectId) {
+    const created = await api.call('project-action', attempt.creation);
+    attempt.projectId = created.result.id;
+    initialState = created.state ?? catalogState;
+  } else {
+    initialState = (await api.call('projects', {})).state;
+  }
+  const {projectId} = attempt;
+  if (images.length) {
+    const state = initialState ?? (await api.call('projects', {})).state;
+    const expectedProject = await selectProjectForMessage(projectId, state);
+    const message = await uploadMessageAttachments(projectId, text, images, attempt.uploaded);
+    await sendProjectKickoff({projectId, expectedProject, ...message});
+  } else {
+    await sendProjectKickoff({projectId, text, initialState});
+  }
   return projectId;
 }
 
-export function ProjectHome({ catalogState, draftScene, setDraftScene, drafts, setDrafts, onCreated, onToast }) {
-  const [pending, setPending] = useState(false);
+// Both home routes share each scene's draft in memory. Files must never leak into
+// another scene or be serialized into the pending first-message receipt.
+function SceneComposer({ cfg, catalogState, drafts, setDrafts, onCreated, onToast, onSceneChange }) {
+  const attachmentsEnabled = cfg.id === 'film' || cfg.id === 'general';
+  const filesKey = cfg.id + 'Images';
+  const attemptKey = cfg.id + 'Attempt';
+  const images = attachmentsEnabled ? drafts[filesKey] ?? [] : [];
+  const pending = !!drafts.sendingScene;
+  const sending = useRef(false);
   const [error, setError] = useState('');
-  const cfg = sceneMeta[draftScene] || sceneMeta.general;
-  const currentDraft = drafts[cfg.id] || '';
+
+  function update(text, files) {
+    setError('');
+    setDrafts(old => ({
+      ...old, [cfg.id]:text,
+      ...(attachmentsEnabled && {[filesKey]:files, [attemptKey]:text || files.length ? old[attemptKey] : null}),
+    }));
+  }
 
   async function handleSubmit(text) {
-    setPending(true);
+    if (pending || sending.current) return;
+    sending.current = true;
+    const attempt = drafts[attemptKey] ? {...drafts[attemptKey]} : {uploaded:new WeakMap()};
+    setDrafts(old => ({ ...old, sendingScene:cfg.id }));
     setError('');
     try {
-      const id = await createAndAskProject({ sceneId: cfg.id, text, catalogState });
-      setDrafts((old) => ({ ...old, [cfg.id]: '' }));
+      const id = await createAndAskProject({sceneId:cfg.id, text, catalogState, images, attempt});
+      setDrafts(old => ({ ...old, [cfg.id]:'', sendingScene:null, ...(attachmentsEnabled && {[filesKey]:[], [attemptKey]:null}) }));
       onToast?.(`已在「${cfg.name}」创建新项目`);
       onCreated(id);
     } catch (e) {
+      setDrafts(old => ({ ...old, sendingScene:null, ...(attachmentsEnabled && images.length > 0 && {[attemptKey]:attempt}) }));
       setError(errorText(e));
     } finally {
-      setPending(false);
+      sending.current = false;
     }
   }
 
+  return <>
+    {error && <p className="wb-error" role="alert" style={{marginBottom:10}}>{error}</p>}
+    <WorkbenchComposer
+      value={drafts[cfg.id] || ''}
+      onChange={val => update(val, images)}
+      images={images}
+      onImagesChange={attachmentsEnabled ? files => update(drafts[cfg.id] || '', files) : null}
+      allowProjectFiles={cfg.id === 'general'}
+      onSubmit={handleSubmit}
+      placeholder={cfg.id === 'general' ? '描述你想做的事，也可以拖入音频、视频、图片或文档…' : cfg.placeholder}
+      disabled={pending}
+      sceneId={cfg.id}
+      onSceneChange={onSceneChange}
+    />
+  </>;
+}
+
+export function ProjectHome({ catalogState, draftScene, setDraftScene, drafts, setDrafts, onCreated, onToast }) {
+  const cfg = sceneMeta[draftScene] || sceneMeta.general;
+  if (cfg.id === 'development') return <DevelopmentHome {...{catalogState, onCreated, onToast}} />;
   return (
     <section className="wb-hero">
       <div className="wb-hero-inner">
         <NovaOpticalHalo />
         <h1 className="wb-hero-title">你想和 Nova 一起做什么项目？</h1>
-        {error && <p className="wb-error" role="alert" style={{ marginTop: 12, marginBottom: 12 }}>{error}</p>}
-        <WorkbenchComposer
-          value={currentDraft}
-          onChange={(val) => setDrafts((old) => ({ ...old, [cfg.id]: val }))}
-          onSubmit={handleSubmit}
-          placeholder={cfg.placeholder}
-          pending={pending}
-          sceneId={cfg.id}
-          onSceneChange={(nextScene) => setDraftScene(nextScene)}
-        />
+        <SceneComposer key={cfg.id} cfg={cfg} catalogState={catalogState} drafts={drafts} setDrafts={setDrafts}
+          onCreated={onCreated} onToast={onToast} onSceneChange={id => {
+            if (id === 'development' || id === 'social') window.location.hash = '#/work/new/' + id;
+            else setDraftScene(id);
+          }}/>
         <div className="wb-starters">
           {cfg.starters.map((s) => (
             <button
               key={s}
               type="button"
               className="wb-starter-chip"
+              disabled={!!drafts.sendingScene}
               onClick={() => setDrafts((old) => ({ ...old, [cfg.id]: s }))}
             >
               <Icon name="arrowUpRight" width="13" height="13" />
@@ -466,6 +628,9 @@ function RecastStudioForm({ onCreated, onToast }) {
     delete uploadedMapRef.current[slotCfg.key];
     patchDraft({
       assets: { ...draft.assets, [slotCfg.key]: file.name },
+      ...(draft.beauty && slotCfg.key!=='template' && {
+        beauty:{...draft.beauty,[slotCfg.key]:null}, source:'',
+      }),
       rights: false,
     });
   }
@@ -475,10 +640,7 @@ function RecastStudioForm({ onCreated, onToast }) {
     setPickingDir(true);
     setError('');
     try {
-      const nativePicker = window.webkit?.messageHandlers?.openNovaDirectoryPicker;
-      const res = nativePicker
-        ? await nativePicker.postMessage({})
-        : await api.call('project-directory-pick', {});
+      const res = await pickProjectDirectory();
       if (res?.directory) {
         patchDraft({ directory: res.directory });
         onToast?.(`已选择本地目录：${res.directory}`);
@@ -519,6 +681,12 @@ function RecastStudioForm({ onCreated, onToast }) {
     try {
       let id = createdIdRef.current;
       let latestState = null;
+      // Pin the chosen pair to the draft. Later selections in the source project
+      // cannot change it. A replaced source file requires a fresh selection.
+      if (draft.beauty) {
+        const {projectId,before,after}=draft.beauty;
+        await Promise.all([before,after].filter(Boolean).map(piece=>readVerifiedImage(projectId,piece)));
+      }
       if (!id) {
         const response = await api.call('project-action', submissionRef.current);
         id = response.result.id;
@@ -577,7 +745,7 @@ function RecastStudioForm({ onCreated, onToast }) {
         <a className="wb-back" href="#/work/new/film">‹ 返回</a>
         <div>
           <h1 className="wb-page-title">参考片换角色</h1>
-          <p className="wb-page-desc">上传模板视频和人物前后状态图。需要换场景、换装或重建特殊造型时，系统用本地 Spark 的 MiniMax H3 Image 制作首帧。确认一次整版分镜后自动出片。</p>
+          <p className="wb-page-desc">上传模板视频和人物前后状态图。需要换场景、换装或重建特殊造型时，系统用本地 Spark 的 MiniMax H3 Image 制作首帧。在分镜卡选择本地 Spark 或阿里云百炼 HappyWan 生成视频，确认整版后自动出片。</p>
         </div>
 
         {/* 1. Optical Media Trio Bench */}
@@ -784,6 +952,7 @@ function RecastStudioForm({ onCreated, onToast }) {
 
 function WorkflowBriefForm({ scene, modeKey, onCreated, onToast }) {
   const mode = workflowModes[modeKey];
+  const social = scene === 'social';
   const [form, setForm] = useState(() => {
     const saved = briefDraftCache.get(modeKey) || { brief: '' };
     const init = { brief: saved.brief || '' };
@@ -794,7 +963,8 @@ function WorkflowBriefForm({ scene, modeKey, onCreated, onToast }) {
   });
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
-  const submissionRef = useRef(null);
+  const submissionRef = useRef(briefDraftCache.get(modeKey)?.submission);
+  const locked = pending || !!submissionRef.current;
 
   function updateField(key, val) {
     setForm((prev) => {
@@ -809,11 +979,7 @@ function WorkflowBriefForm({ scene, modeKey, onCreated, onToast }) {
     const brief = form.brief.trim();
     if (!brief || pending) return;
 
-    const visibleChoices = {};
-    for (const spec of mode.fields || []) {
-      const hidden = Boolean(spec.when && form[spec.when[0]] !== spec.when[1]);
-      if (!hidden) visibleChoices[spec.key] = form[spec.key];
-    }
+    const visibleChoices = Object.fromEntries(visibleBriefFields(mode, form).map(f => [f.key, form[f.key]]));
 
     const firstLine = brief.split(/\r?\n/)[0].trim();
     const title = Array.from(firstLine).slice(0, 24).join('') + (Array.from(firstLine).length > 24 ? '…' : '');
@@ -823,28 +989,34 @@ function WorkflowBriefForm({ scene, modeKey, onCreated, onToast }) {
       sceneId: scene,
       name: title || mode.title,
       goal: composeProductionGoal(modeKey, brief, visibleChoices),
+      ...(social && { socialBrief: { mode:modeKey, brief, choices:visibleChoices, done:[], onlyPending:false } }),
     };
+    // Reuse the action ID even after leaving and reopening a draft with an unknown result.
+    briefDraftCache.set(modeKey, { ...form, submission:submissionRef.current });
     setPending(true);
     setError('');
     try {
       const response = await api.call('project-action', submissionRef.current);
       const id = response.result.id;
       const kickoffPrompt = composeBriefKickoffPrompt(modeKey, brief, visibleChoices);
-      const pendingKickoff = await sendProjectKickoff({ projectId: id, text: kickoffPrompt, initialState: response.state });
+      const pendingKickoff = await sendProjectKickoff({ projectId: id, text: kickoffPrompt, initialState: response.state, requestId:submissionRef.current.actionId });
       briefDraftCache.delete(modeKey);
       submissionRef.current = null;
       onToast?.(pendingKickoff ? `已创建「${mode.title}」项目` : `已创建「${mode.title}」项目并提交首条消息`);
       onCreated(id);
     } catch (failure) {
       setError(errorText(failure));
-      if (failure.code !== 'network') submissionRef.current = null;
+      if (failure.code && failure.code !== 'network') {
+        submissionRef.current = null;
+        briefDraftCache.set(modeKey, form);
+      }
     } finally {
       setPending(false);
     }
   }
 
   return (
-    <section className="wb-page">
+    <section className={social ? 'wb-page wb-social-brief' : 'wb-page'}>
       <div className="wf-form-shell">
         <a className="wb-back" href={`#/work/new/${scene}`}>‹ 返回</a>
         <div>
@@ -862,51 +1034,17 @@ function WorkflowBriefForm({ scene, modeKey, onCreated, onToast }) {
                 autoFocus
                 placeholder={mode.example}
                 value={form.brief}
-                disabled={pending}
+                disabled={locked}
                 onChange={(e) => updateField('brief', e.target.value)}
               />
             </label>
-            <div className="wb-form-row-2">
-              {(mode.fields || []).map((spec) => {
-                const hidden = Boolean(spec.when && form[spec.when[0]] !== spec.when[1]);
-                if (hidden) return null;
-                return (
-                  <label
-                    key={spec.key}
-                    className="wb-field-label"
-                    style={spec.values ? undefined : { gridColumn: '1 / -1' }}
-                  >
-                    <span>{spec.name}</span>
-                    {spec.values ? (
-                      <select
-                        className="wb-field-control"
-                        value={form[spec.key] || spec.values[0]}
-                        disabled={pending}
-                        onChange={(e) => updateField(spec.key, e.target.value)}
-                      >
-                        {spec.values.map((v) => <option key={v} value={v}>{v}</option>)}
-                      </select>
-                    ) : (
-                      <input
-                        className="wb-field-control"
-                        type="text"
-                        maxLength={400}
-                        placeholder={spec.placeholder || ''}
-                        value={form[spec.key] || ''}
-                        disabled={pending}
-                        onChange={(e) => updateField(spec.key, e.target.value)}
-                      />
-                    )}
-                  </label>
-                );
-              })}
-            </div>
+            <BriefFields mode={mode} values={form} disabled={locked} onChange={updateField}/>
             {error && <p className="wb-error" role="alert" style={{ margin: 0 }}>{error}</p>}
           </div>
           <div className="rc-launch-bar">
-            <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>创建后将由 Nova 直接推理分析并生成交互方案卡</span>
+            <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>{social ? '创建项目并发送需求，仅生成文字建议与检查清单，不采集数据或制作媒体。' : '创建后将由 Nova 直接推理分析并生成交互方案卡'}</span>
             <button type="submit" className="wb-btn-primary" disabled={pending || !form.brief.trim()}>
-              {pending ? '正在创建…' : submissionRef.current ? '重试创建 →' : '创建项目 →'}
+              {pending ? '正在创建…' : submissionRef.current ? '重试创建' : '创建项目'}
             </button>
           </div>
         </form>
@@ -916,9 +1054,7 @@ function WorkflowBriefForm({ scene, modeKey, onCreated, onToast }) {
 }
 
 export function NewProject({ scene, mode, catalogState, draftScene, setDraftScene, drafts, setDrafts, onCreated, onToast }) {
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState('');
-
+  if (scene === 'development') return <DevelopmentHome {...{catalogState, onCreated, onToast}} />;
   if (!scene || scene === 'general') {
     return (
       <ProjectHome
@@ -933,68 +1069,71 @@ export function NewProject({ scene, mode, catalogState, draftScene, setDraftScen
     );
   }
 
-  if (mode === 'recast') {
+  if (mode === 'recast' && scene === 'film') {
     return <RecastStudioForm onCreated={onCreated} onToast={onToast} />;
   }
 
-  if (mode && workflowModes[mode]) {
-    return <WorkflowBriefForm scene={scene} modeKey={mode} onCreated={onCreated} onToast={onToast} />;
+  if (mode === 'beauty' && scene === 'film') {
+    return <BeautyStudio onCreated={onCreated} selectProject={selectProjectForMessage}/>;
+  }
+  if (mode === 'ai-edit' && scene === 'film') {
+    return <AiEditStudio onCreated={onCreated} selectProject={selectProjectForMessage}/>;
+  }
+  if (mode === 'image-edit' && scene === 'film') {
+    return <ImageEditStudio onCreated={onCreated} selectProject={selectProjectForMessage}/>;
+  }
+  if (scene === 'social' && (mode === 'write' || mode === 'cover')) {
+    return <SocialImageStudio key={mode} mode={mode} onCreated={onCreated} selectProject={selectProjectForMessage}/>;
+  }
+  if (mode === 'short-video' && scene === 'social') {
+    return <ShortVideoStudio onCreated={onCreated} selectProject={selectProjectForMessage}/>;
+  }
+  if (mode === 'music' && scene === 'social') {
+    return <MusicStudio onCreated={onCreated} selectProject={selectProjectForMessage}/>;
+  }
+
+  if (mode && workflowModes[mode]?.scene === scene && !workflowModes[mode].pending) {
+    return <WorkflowBriefForm key={mode} scene={scene} modeKey={mode} onCreated={onCreated} onToast={onToast} />;
   }
 
   const cfg = sceneMeta[scene];
-  const currentDraft = drafts[scene] || '';
-
-  async function handleQuickSubmit(text) {
-    setPending(true);
-    setError('');
-    try {
-      const id = await createAndAskProject({ sceneId: scene, text, catalogState });
-      setDrafts((old) => ({ ...old, [scene]: '' }));
-      onToast?.(`已在「${cfg.name}」创建新项目`);
-      onCreated(id);
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      setPending(false);
-    }
-  }
+  const social = scene === 'social';
 
   return (
-    <section className="wb-hero">
+    <section className={social ? 'wb-hero wb-social-home' : 'wb-hero'}>
       <div className="wb-hero-inner">
         <div className="wb-hero-eyebrow">{cfg.name}</div>
-        <h1 className="wb-hero-title">你想从哪一步开始？</h1>
+        <h1 className="wb-hero-title">{social ? '你想创作什么？' : '你想从哪一步开始？'}</h1>
         <div className="wb-wf-grid">
           {(cfg.cardKeys || []).map((key) => {
             const m = workflowModes[key];
+            const icon = <Icon name={m.icon} width="17" height="17" />;
             return (
               <a
                 key={key}
                 className="wb-photo-card"
                 data-workflow-mode={key}
-                href={`#/work/new/${scene}/${key}`}
-                aria-label={`${m.title}，${m.caption}`}
+                href={m.pending ? undefined : `#/work/new/${scene}/${key}`}
+                aria-disabled={m.pending}
+                aria-label={`${m.title}，${m.pending ? '待开放' : m.caption}`}
               >
+                {m.pending && <span className="wb-photo-pending">待开放</span>}
+                {key === 'music' && <span className="wb-social-record" aria-hidden="true"/>}
+                {key === 'short-video-recast' && <span className="wb-social-art wb-social-pair" aria-hidden="true"/>}
                 <span className="wb-photo-copy">
-                  <Icon name={m.icon} width="17" height="17" />
-                  <strong>{m.title}</strong>
+                  {!social && icon}
+                  <strong>{social && icon}{m.title}</strong>
                   <small>{m.caption}</small>
                 </span>
               </a>
             );
           })}
         </div>
-        {error && <p className="wb-error" role="alert" style={{ marginBottom: 10 }}>{error}</p>}
-        <WorkbenchComposer
-          value={currentDraft}
-          onChange={(val) => setDrafts((old) => ({ ...old, [scene]: val }))}
-          onSubmit={handleQuickSubmit}
-          placeholder={cfg.placeholder}
-          pending={pending}
-          sceneId={scene}
+        <SceneComposer key={scene} cfg={cfg} catalogState={catalogState} drafts={drafts} setDrafts={setDrafts}
+          onCreated={onCreated} onToast={onToast}
           onSceneChange={(nextScene) => {
-            setDraftScene(nextScene);
-            location.hash = nextScene === 'general' ? '#/work/new' : `#/work/new/${nextScene}`;
+            if (nextScene !== 'development') setDraftScene(nextScene);
+            window.location.hash = nextScene === 'general' ? '#/work/new' : `#/work/new/${nextScene}`;
           }}
         />
       </div>
@@ -1046,12 +1185,37 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
   const shot = feedback?.projectId === id ? feedback : null;
   const [deliveryTarget,setDeliveryTarget] = useState(null);
   const activeShot = deliveryTarget ? null : shot;
+  const editor = useImageEdit({
+    projectId:id, enabled:selected?.sceneId === 'film' && !selected.recastMode,
+    selectProject:selectProjectForMessage, onChange, onRecast:openRecastDraft,
+  });
+  const imageEditing = !!editor.workflow && !deliveryTarget && !activeShot;
+  const aiEditor = useAiEdit({
+    projectId:id, enabled:selected?.sceneId === 'film' && !selected.recastMode,
+    directory:editor.workflow?.directory, selectProject:selectProjectForMessage, onChange,
+  });
+  const aiEditing = !!aiEditor.workflow && !deliveryTarget && !activeShot;
+  const beauty = useBeauty({
+    projectId:id, enabled:selected?.sceneId === 'film' && !selected.recastMode,
+    selectProject:selectProjectForMessage, onChange, onRecast:openBeautyRecast,
+  });
+  const beautifying = !!beauty.workflow && !deliveryTarget && !activeShot;
+  const social = selected?.id === id && selected.sceneId === 'social';
+  const socialMedia = social && !selected.socialBrief;
+  const imageRead = useWorkbenchRead(socialMedia ? 'social-image-state' : null, {projectId:id}, 3000);
+  // A first request may fail after project creation, before a workflow exists.
+  const hasImageStudio = socialMedia && (selected.socialImage === true || imageRead.value?.workflow?.projectId === id);
+  const otherMedia = socialMedia && !hasImageStudio;
+  const videoRead = useWorkbenchRead(otherMedia ? 'short-video-state' : null, {projectId:id}, 3000);
+  const [regularChat, setRegularChat] = useState(null);
+  const shortVideo = social && videoRead.value?.workflow;
+  const music = useWorkbenchRead(otherMedia ? 'music-state' : null, {projectId:id}, 4000);
   const normalKey = JSON.stringify([id]);
   const deliveryDraftKey = item => JSON.stringify([id,'delivery',item.id,item.version]);
   const draftKey = deliveryTarget ? deliveryDraftKey(deliveryTarget) :
     activeShot ? JSON.stringify([id,activeShot.taskId,activeShot.shotId,activeShot.sha256]) : normalKey;
   const [draftEntry, setDraftEntry] = useState(() => drafts.get(draftKey) ?? {text:''});
-  const {text:draft, images=[]} = draftEntry;
+  const {text:draft, images=[], editGroup=null} = draftEntry;
   function openDeliveryFeedback(item) {
     if (sendingRequest.current) return;
     setError('');
@@ -1067,9 +1231,9 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
   const mounted = useRef(false);
   useEffect(() => { mounted.current=true; return () => { mounted.current=false; }; }, []);
   const canSendMessage = () => mounted.current && !productionLock.current;
-  function updateDraft(text,files) {
-    const entry={text,images:files,uploaded:draftEntry.uploaded??new WeakMap()};
-    if (text || files.length) drafts.set(draftKey, entry);
+  function updateDraft(text,files,group=editGroup) {
+    const entry={text,images:files,uploaded:draftEntry.uploaded??new WeakMap(),...(group !== null && {editGroup:group})};
+    if (text || files.length || group !== null) drafts.set(draftKey, entry);
     else drafts.delete(draftKey);
     setDraftEntry(entry);
   }
@@ -1090,6 +1254,48 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
 
   const delivery = useProjectDeliveries({projectId:id,page:conv.value?.deliveries,deliveryId,scrollRef,stickBottom,
     rendered:!!project,showInfo});
+
+  async function adjustImages(brief) {
+    const done = await editor.perform('adjust', {brief, ...(editGroup !== null && {index:editGroup})});
+    if (done && mounted.current) {
+      updateDraft('', [], null);
+      stickBottom.current = true;
+      delivery.pinToEnd();
+    }
+  }
+
+  function editSplit(group,piece) {
+    const base = piece === -1 ? group : group.pieces[piece];
+    const {groups,revision,brief,directory} = editor.workflow;
+    const assets = groups.flatMap(g=>[g,...g.pieces]).filter(file=>file.sha256);
+    const opened=aiEditor.openDraft({base, assets, directory,
+      brief:group.status==='edit'?brief:group.followup && group.followup.label===base.label?group.followup.brief:'',
+      source:{kind:'split',index:group.index,piece,revision}});
+    if (opened && editGroup!==null) updateDraft(draft,images,null);
+  }
+
+  // A combined instruction prepares a confirmation card only. Reopening a
+  // project or cancelling the card can never dispatch a generation.
+  const proposedEdit = useRef(null);
+  useEffect(() => {
+    const split=editor.workflow;
+    if(!imageEditing || split?.status!=='ready' || aiEditor.locked || aiEditor.workflow || editor.pending || draft || images.length ||
+       split.groups.length!==1 || proposedEdit.current===id) return;
+    const [group]=split.groups;
+    const piece=group.pieces.findIndex(p=>p.label===group.followup?.label);
+    if (group.status==='edit'||(group.status==='ready'&&piece>=0)) {
+      proposedEdit.current=id;
+      editSplit(group,piece);
+    }
+  },[id,imageEditing,editor.workflow,editor.pending,aiEditor.locked,aiEditor.workflow,draft,images.length]);
+
+  const continueAi = aiEditing && editGroup===null;
+  const attachedChat = images.length > 0 && (imageEditing || aiEditing || beautifying);
+  function submitEdit(brief) {
+    if (continueAi) {
+      if(aiEditor.submitBrief(brief))updateDraft('',[],null);
+    } else void adjustImages(brief);
+  }
 
   async function classifyScene(sceneId) {
     if (!sceneId || saving || !project) return;
@@ -1144,20 +1350,11 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
         if (!canSendMessage()) throw Error('recast_production_busy');
         if ((target || deliveryRef) && (state?.projectId !== id || state.focus !== 'work')) throw Error('project_state_changed');
         const expectedProject = await selectProjectForMessage(id, state, onChange);
-        const imageIds = [];
-        for (const file of files) {
-          if (!canSendMessage()) return;
-          let image = entry.uploaded.get(file);
-          if (!image) {
-            image = await api.uploadProjectChatImage({projectId:id, file});
-            entry.uploaded.set(file,image);
-          }
-          if (!imageIds.includes(image.id)) imageIds.push(image.id);
-        }
+        const message = await uploadMessageAttachments(id, clean, files, entry.uploaded, canSendMessage);
+        if (!message) return;
         entry.submission = {
-          id:entry.requestId, text:clean, source:'web', projectScoped:true, expectedProject,
+          id:entry.requestId, ...message, source:'web', projectScoped:true, expectedProject,
           ...(continuationOf ? {continuationOf} : {}),
-          ...(imageIds.length ? {imageIds} : {}),
           ...(deliveryRef ? {deliveryRef} : {}),
           ...(target ? {filmShot:{taskId:target.taskId, version:target.version, shotId:target.shotId, sha256:target.sha256}} : {}),
         };
@@ -1185,7 +1382,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
       }
       if (e.code && e.code !== 'network') delete entry.submission;
       if (e.code === 'chat_image_not_found') {
-        for (const file of files) entry.uploaded.delete(file);
+        for (const file of files.filter(isChatImage)) entry.uploaded.delete(file);
       }
       if (mounted.current) setError(errorText(e));
       if (e.code === 'project_continuation_unavailable') conv.reload();
@@ -1304,6 +1501,15 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
     if (showInfo && scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [showInfo, id]);
 
+  const openStudio = regularChat !== id && !deliveryId && !showInfo && !deliveryTarget && !activeShot;
+  if (openStudio && hasImageStudio) {
+    return <SocialImageProject key={id} projectId={id} read={imageRead} drafts={drafts}
+      selectProject={selectProjectForMessage} onChange={onChange} onBack={()=>setRegularChat(id)}/>;
+  }
+  if (shortVideo && openStudio) {
+    return <ShortVideoProject key={id} read={videoRead} selectProject={selectProjectForMessage}
+      onChange={onChange} onChat={()=>setRegularChat(id)}/>;
+  }
   return (
     <section className="wb-chat-view">
       <div className="wb-chat-scroll" ref={scrollRef} onScroll={event=>delivery.scrolled(event.currentTarget)}>
@@ -1390,8 +1596,16 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
           {delivery.cursor && !showInfo && <button type="button" className="wb-btn-secondary jr-delivery-history"
             disabled={delivery.pending} onClick={delivery.older}>{delivery.pending?'正在读取…':'查看更早交付'}</button>}
           {delivery.error && <p role="alert" className="wb-error">{delivery.error}</p>}
-          <ProjectConversationStream
-            deliveries={delivery.items}
+          {editor.workflow && <ImageEditConversation editor={{...editor,locked:editor.locked||aiEditor.locked}}
+            onEdit={imageEditing && !aiEditor.locked ? editSplit : null} onAdjust={!imageEditing ? null : index => {
+            updateDraft(draft, images, index);
+            scrollRef.current?.parentElement.querySelector('.wb-composer-input')?.focus();
+          }}/>}
+          {(aiEditor.workflow || aiEditor.draft || aiEditor.error) && <AiEditConversation editor={aiEditor}/>}
+          {beauty.workflow && <BeautyConversation editor={beauty}/>}
+          {((!editor.loading && !aiEditor.loading && !beauty.loading && !editor.workflow && !aiEditor.workflow && !beauty.workflow) || messages.length > 0 || !!deliveryId ||
+            delivery.items.some(item => !item.source?.operationId?.match(/^(ai|crop)-/))) && <ProjectConversationStream
+            deliveries={delivery.items.filter(item => !item.source?.operationId?.match(/^(ai|crop)-/) || item.id === deliveryId)}
             onDeliveryFeedback={openDeliveryFeedback}
             onFocusDelivery={delivery.focus}
             project={project}
@@ -1441,7 +1655,15 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
             onRefresh={conv.reload}
             onApproveOperation={(approvalId) => void decideOperation('approve', approvalId)}
             onRejectOperation={(approvalId) => void decideOperation('reject', approvalId)}
-          />
+          />}
+          {social && project?.socialBrief && !showInfo && !deliveryId && <SocialBriefCard key={id} project={project}
+            reload={detail.reload} onChange={onChange}/>}
+          {hasImageStudio && <button className="wb-btn-secondary" onClick={()=>setRegularChat(null)}>返回图片创作</button>}
+          {social && imageRead.error && !hasImageStudio && <button className="wb-btn-secondary" onClick={imageRead.reload}>重新读取图片项目</button>}
+          {shortVideo && <button className="wb-btn-secondary" onClick={()=>setRegularChat(null)}>返回短视频创作</button>}
+          {otherMedia && videoRead.error && <button className="wb-btn-secondary" onClick={videoRead.reload}>重新读取短视频项目</button>}
+          {otherMedia && <MusicCard key={id} projectId={id} read={music} drafts={drafts} selectProject={selectProjectForMessage}
+            onChange={onChange} compact={!!deliveryId || !!showInfo}/>}
         </div>
       </div>
 
@@ -1458,25 +1680,48 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
             <button type="button" className="wb-btn-secondary" disabled={sending} onClick={onEndFeedback}>返回普通对话</button>
           </div>}
           {error && <p className="wb-error" role="alert">{error}</p>}
+          {editor.readError && <div className="wb-alert" role="alert">
+            <span>{editor.readError}</span>
+            <button className="wb-btn-secondary" onClick={editor.reload}>重新读取</button>
+          </div>}
+          {editor.error && <p className="wb-error" role="alert">{editor.error}</p>}
+          {aiEditor.readError && <div className="wb-alert" role="alert">
+            <span>{aiEditor.readError}</span>
+            <button className="wb-btn-secondary" onClick={aiEditor.reload}>重新读取改图结果</button>
+          </div>}
+          {beauty.readError && <div className="wb-alert" role="alert">
+            <span>{beauty.readError}</span>
+            <button className="wb-btn-secondary" onClick={beauty.reload}>重新读取美化结果</button>
+          </div>}
+          {attachedChat && !aiEditor.draft && <div className="ie-context ie-soft" role="status">
+            图片将随消息发送给 Nova，{beautifying ? '不会替换原照。' : continueAi ? '不会替换改图底图。' : '不会替换当前分组。'}
+          </div>}
+          {imageEditing && !continueAi && !aiEditor.draft && !attachedChat && <div className="ie-context ie-line">
+            {editGroup !== null && <button className="wb-btn-secondary" disabled={editor.pending}
+              onClick={() => updateDraft(draft, images, null)} aria-label="取消指定分组">第 {editGroup + 1} 组 ×</button>}
+            <span className="ie-soft">调整裁切或重新识别时，会将相关图片和要求发送给当前视觉模型。</span>
+          </div>}
           {project?.recastMode === 'fixed-template' && <div className="wb-production-slot" ref={setProgressSlot}/>}
           {productionBusy && <div role="status" className={'wb-shot-feedback-context'+(!draft && !images.length ? ' wb-production-hint' : '')}>
             <span>正在制作，当前项目暂时不能发送消息。{draft || images.length ? '已保留草稿，' : ''}本轮结束后可继续输入。</span>
           </div>}
-          <WorkbenchComposer
+          {!aiEditor.draft && <WorkbenchComposer
             value={draft}
             onChange={(text)=>updateDraft(text,images)}
             images={images}
-            onImagesChange={(files)=>updateDraft(draft,files)}
-            onSubmit={(text) => void sendProjectMessage(text, true)}
+            onImagesChange={files=>updateDraft(draft,files)}
+            allowProjectFiles={supportsChatAttachments(selected?.sceneId)}
+            onSubmit={!images.length && (imageEditing || aiEditing) ? submitEdit : text => void sendProjectMessage(text, true)}
             key={draftKey}
-            focusOnMount={Boolean(activeShot || deliveryTarget)}
+            focusOnMount={Boolean(activeShot || deliveryTarget || selected?.sceneId === 'development')}
             onStop={activeRequestId && conv.online ? () => void cancelProjectRequest(activeRequestId) : null}
             stopping={stopping}
-            placeholder={productionBusy ? '制作中，请稍候…' : deliveryTarget ? '你希望这一版怎么修改？' : activeShot ? '哪一处画面需要改？你希望改成什么样？' : '继续围绕当前项目提要求…'}
-            inputLocked={productionBusy}
+            placeholder={attachedChat ? '告诉 Nova 你想了解这些图片的哪些细节…' : continueAi ? '描述想怎么修改当前图片，确认设置后生成…' : imageEditing ? (editGroup === null ? '继续调整，例如，第 2 组前后反了…' : '告诉 Nova 这一组怎么调整…') : productionBusy ? '制作中，请稍候…' : deliveryTarget ? '你希望这一版怎么修改？' : activeShot ? '哪一处画面需要改？你希望改成什么样？' : '继续围绕当前项目提要求…'}
+            inputLocked={productionBusy || editor.loading || !!editor.readError || aiEditor.loading || !!aiEditor.readError || beauty.loading || !!beauty.readError ||
+              (imageEditing && editor.locked) || (aiEditing && aiEditor.locked) || (beautifying && beauty.busy)}
             disabled={sending}
             pending={sending || busy}
-          />
+          />}
         </div>
       </div>
     </section>

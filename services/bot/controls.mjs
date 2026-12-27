@@ -2,6 +2,8 @@
 import {isFixedRecast} from './fixed-recast-policy.mjs';
 import {computerRetryOffer} from './desktop/computer-retry.mjs';
 import {createDeliveryInbox} from './projects/delivery-inbox.mjs';
+import {ProjectTrash} from './projects/trash.mjs';
+import {createTeamBoard} from './team/board.mjs';
 import {listProjectDeliveries} from './projects/deliveries.mjs';
 import {validDesktopDestination} from './projects/delivery-destination.mjs';
 import {randomUUID,createHash} from 'node:crypto';
@@ -11,13 +13,16 @@ import {readDocumentProposal} from './documents/proposals.mjs';
 import {documentUndoChoices} from './documents/decision-tool.mjs';
 import {readProjectEdition,readProjectEditionArtifact} from './projects/edition-export.mjs';
 import {readChatImage,requestChatImages,uploadChatImage} from './projects/chat-images.mjs';
-import {uploadProjectAsset,readProjectMediaPreview} from './projects/assets.mjs';
+import {uploadProjectAsset,readProjectMediaPreview,requestProjectAssets} from './projects/assets.mjs';
 import {experimentControl} from './experiments/service.mjs';
 import {isProjectResult} from './operations.mjs';
 import {modelSettingsRoutes} from './model-settings-controls.mjs';
+import {appVersion} from './tasks/feature-release.mjs';
 import {mediaCredentialControl,mediaCredentialRoutes} from './images/ark-credentials.mjs';
+import {sparkAccessControl} from './images/spark-api.mjs';
+import {sparkQuickControl} from './spark-quick.mjs';
 import {acceptFilmArtifact,filmShotFeedback,previewFilmArtifact} from './tasks/film-production-evidence.mjs';
-import {deliveryControl,prepareDeliveryFeedback} from './projects/delivery-actions.mjs';
+import {deliveryControl,prepareDeliveryFeedback,resolveDeliveryMedia} from './projects/delivery-actions.mjs';
 import {composeFilm} from './tasks/film-compose.mjs';
 import {prepareRecastStoryboard} from './tasks/recast-preparation.mjs';
 import {assertRecastChatAllowed,trackDispatch} from './tasks/recast-session.mjs';
@@ -26,6 +31,7 @@ import {recastStoryboard} from './tasks/recast-storyboard.mjs';
 import {reviseRecastStoryboard} from './tasks/recast-revision.mjs';
 import {createEdition,discardEdition,editionOptions} from './tasks/recast-edition.mjs';
 import {PROJECT_CONTINUATION_TEXT} from './projects/continuation.mjs';
+import {openDevelopmentProject} from './projects/development.mjs';
 
 function approvalPreview(record) {
   if(record.kind==='tool'||record.operation!=='file')return record;
@@ -62,30 +68,87 @@ function requestConversation(ops,limit,{projectId,unclassified,includeProjectEnt
   return {messages:messages.reverse(),hasMore:false};
 }
 
-export function createControls({ops,requests,tasks,team,skills,notifications,memory,projects,health,memoryView,shutdown,desktopOpen,pickDirectory,context,documents,documentGenerator,events,voice,voiceDevices,research,replyStream,modelSettings,activeModelProvider,validateChatImage,browserState=()=>({connected:false}),voiceState=()=>({connected:false})}) {
-  let deliveryInbox;
+export function createControls({home,ops,requests,tasks,team,skills,notifications,memory,projects,health,memoryView,shutdown,desktopOpen,pickDirectory,context,documents,documentGenerator,imageEdit,aiEdit,music,socialImage,shortVideo,events,voice,voiceDevices,research,replyStream,modelSettings,activeModelProvider,validateChatImage,browserState=()=>({connected:false}),voiceState=()=>({connected:false}),trash=new ProjectTrash({projects,tasks})}) {
+  let deliveryInbox, teamBoard;
   return async(path,body,interactiveWeb=false)=>{
+    if(path==='/spark-quick'){
+      if(interactiveWeb!==true)throw Error('spark_api_forbidden');
+      return sparkQuickControl(body,home);
+    }
+    if(path==='/spark-access'){
+      // The one-time guest credential must never be issued to tools or the CLI.
+      if(interactiveWeb!==true)throw Error('spark_api_owner_required');
+      return sparkAccessControl(body,home);
+    }
+    if(['/short-video-state','/short-video-action','/short-video-media'].includes(path)){
+      if(interactiveWeb!==true||!shortVideo)throw Error('short_video_unavailable');
+      if(path==='/short-video-state')return shortVideo.state(body);
+      if(path==='/short-video-media')return shortVideo.media(body);
+      return trash.writing(body,()=>shortVideo.action(body));
+    }
+    if(['/social-image-config','/social-image-state','/social-image-action','/social-image-media','/social-image-save'].includes(path)){
+      if(interactiveWeb!==true||!socialImage)throw Error('social_image_unavailable');
+      if(path==='/social-image-config')return socialImage.config();
+      if(path==='/social-image-state')return socialImage.state(body);
+      if(path==='/social-image-media')return socialImage.media(body);
+      if(path==='/social-image-save')return trash.writing(body,()=>socialImage.saveCopy(body,pickDirectory));
+      return trash.writing(body,()=>socialImage.action(body));
+    }
+    if(['/music-state','/music-action','/music-media'].includes(path)){
+      if(!interactiveWeb||!music)throw Error('music_unavailable');
+      if(path==='/music-state')return music.state(body);
+      if(path==='/music-media')return music.media(body);
+      return trash.writing(body,()=>music.action(body,pickDirectory));
+    }
     if(path==='/project-delivery-inbox'||path==='/project-delivery-seen'){
       deliveryInbox??=createDeliveryInbox({ops,tasks,projects},listProjectDeliveries);
       return path==='/project-delivery-inbox'?deliveryInbox.read():deliveryInbox.seen(body);
     }
     if(modelSettingsRoutes.includes(path.slice(1)))return modelSettings(path,body);
-    if(mediaCredentialRoutes.includes(path.slice(1)))return mediaCredentialControl(path,body);
+    if(mediaCredentialRoutes.includes(path.slice(1))){
+      if(body?.provider==='spark'&&Object.hasOwn(body,'inviteCode')&&interactiveWeb!==true)throw Error('spark_api_forbidden');
+      return mediaCredentialControl(path,body,process.env,home);
+    }
     if(path==='/projects')return projects.view();
     if(path==='/project-deliveries'){
       projects.store.get(body.projectId);
       return listProjectDeliveries({ops,tasks,projects},body);
     }
     if(path==='/project-detail')return projects.detail(body.projectId??body.id);
-    if(path==='/project-action')return requests.exclusive(()=>projects.action(body));
-    if(path==='/project-reference')return requests.exclusive(()=>projects.reference(body));
+    if(path==='/project-action'){
+      if(['prepare-delete','delete'].includes(body?.action)){
+        if(interactiveWeb!==true)throw Error('project_delete_unavailable');
+        return requests.exclusive(()=>trash.action(body));
+      }
+      return requests.exclusive(()=>projects.action(body));
+    }
+    if(path==='/project-development-open')return requests.exclusive(()=>openDevelopmentProject(projects,body));
+    if(path==='/project-reference'){
+      if(['image_edit_upload','chat_upload','short_video_upload','social_image_upload'].includes(body.source?.kind))throw Error('invalid_project_reference_source');
+      return requests.exclusive(()=>projects.reference(body));
+    }
+    if(['/ai-edit-state','/ai-edit-action','/ai-edit-config','/beauty-state','/beauty-action'].includes(path)){
+      if(!aiEdit)throw Error('ai_edit_unavailable');
+      if(path==='/beauty-state')return aiEdit.beautyState(body);
+      if(path==='/beauty-action')return trash.writing(body,()=>aiEdit.beautyAction(body,documents));
+      if(path==='/ai-edit-config')return aiEdit.config(body);
+      return path==='/ai-edit-state'?aiEdit.state(body):trash.writing(body,()=>aiEdit.action(body,documents));
+    }
+    if(path==='/image-edit-state'||path==='/image-edit-action'){
+      if(!imageEdit)throw Error('image_edit_unavailable');
+      if(path==='/image-edit-action'&&body.action==='start'&&body.expectedProject?.projectId&&
+         aiEdit?.beautyState?.({projectId:body.expectedProject.projectId}).workflow)throw Error('image_edit_changed');
+      return path==='/image-edit-state'?imageEdit.state(body):trash.writing(body,()=>imageEdit.action(body,documents));
+    }
     if(path==='/project-record')return requests.exclusive(()=>projects.record(body));
-    if(path==='/project-chat-image-upload')return uploadChatImage(ops,projects,body,validateChatImage);
+    if(path==='/project-chat-image-upload')return trash.writing(body,()=>uploadChatImage(ops,projects,body,validateChatImage));
     if(path==='/project-chat-image-preview'){
       projects.store.get(body.projectId);
       return readChatImage(ops,body.projectId,body.id);
     }
-    if(path==='/project-asset-upload')return uploadProjectAsset({projects,requests},body);
+    if(path==='/project-asset-upload'&&body.slot==='social-image'&&interactiveWeb!==true)throw Error('social_image_unavailable');
+    if(path==='/project-asset-upload'&&body.slot==='short-video'&&interactiveWeb!==true)throw Error('short_video_unavailable');
+    if(path==='/project-asset-upload')return trash.writing(body,()=>uploadProjectAsset({projects,requests},body));
     if(path==='/project-media-preview')return readProjectMediaPreview({projects},body);
     if(path==='/project-directory-pick'){
       if(Object.keys(body||{}).length>0)throw Error('invalid_project_action');
@@ -108,6 +171,10 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
     if(path==='/skill-history')return skills.store.history(body.name);
     if(path==='/skill-candidate')return requests.exclusive(()=>skills.candidate(body));
     if(path==='/team')return team?.view()??null;
+    if(path==='/team-board'||path==='/team-board-item'){
+      teamBoard??=createTeamBoard({db:ops.db,team,projects,events});
+      return path==='/team-board'?teamBoard.read(body):teamBoard.mutate(body);
+    }
     if(path==='/team-member')return requests.exclusive(()=>team.mutate(body));
     if(path==='/team-overview')return team.overview.view(body);
     if(path==='/team-watch')return tasks.watch.view(body);
@@ -133,7 +200,7 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
     if(path==='/recast-storyboard-revise')return trackDispatch(tasks,body?.expectedProject?.projectId,'revise',
       ()=>reviseRecastStoryboard(tasks,projects,body));
     if(path==='/recast-storyboard-confirm')return trackDispatch(tasks,body?.expectedProject?.projectId,'confirm',
-      ()=>recastStoryboard(tasks,projects,body,{confirm:true}));
+      ()=>recastStoryboard(tasks,projects,body,{confirm:true}),body?.videoModel);
     if(path==='/recast-storyboard-retry')return trackDispatch(tasks,body?.expectedProject?.projectId,'retry',
       ()=>recastStoryboard(tasks,projects,body,{retry:true}));
     if(path==='/recast-storyboard-restore')return recastStoryboard(tasks,projects,body,{restore:true});
@@ -205,6 +272,10 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
     }
     if(path==='/background-task-diff')return tasks.diff(body);
     if(path==='/background-task-apply')return requests.exclusive(()=>tasks.applyChanges(body));
+    if(path==='/background-task-feature-upgrade'){
+      if(!interactiveWeb||!tasks.featureUpgrade)throw Error('feature_upgrade_unavailable');
+      return requests.exclusive(()=>tasks.featureUpgrade.request(body));
+    }
     if(path==='/tasks/review')return tasks.review(body,{trustedNativeSpecAnswer:true});
     if(path==='/tasks/management')return tasks.configureManagement(body);
     if(path==='/tasks/reassign')return tasks.reassign(body);
@@ -244,6 +315,7 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
       return desktopOpen(body);
     }
     if(path==='/health')return health();
+    if(path==='/app-version')return appVersion??{};
     if(path==='/stream-snapshot'){
       if(!events)throw Error('events_not_enabled');
       const {state,cursor}=events.snapshot(()=>({result:research?.refresh(ops.request(body.id))??ops.request(body.id),stream:replyStream?.snapshot(body.id)??null}));
@@ -314,6 +386,7 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
       if(!fixed){context.selectFile(file);projects.saveContext();}
       return {file};
     });
+    if(path==='/delivery-media'&&interactiveWeb===true)return resolveDeliveryMedia({ops,tasks,projects},body);
     if(path==='/delivery-apply')return requests.exclusive(()=>deliveryControl(path,{ops,tasks,projects,events},body));
     if(['/delivery-preview','/delivery-open','/delivery-accept','/delivery-answer','/delivery-cancel','/delivery-review-run'].includes(path))
       return deliveryControl(path,{ops,tasks,projects,documents,events},body);
@@ -337,15 +410,19 @@ export function createControls({ops,requests,tasks,team,skills,notifications,mem
       if(deliveryRef!==undefined&&(!projectScoped||filmShot!==undefined))throw Error('invalid_delivery_action');
       if(prior?.deliveryRef&&deliveryRef===undefined)throw Error('request_conflict');
       if(prior?.filmShot&&filmShot===undefined)throw Error('request_conflict');
+      if(body.assetIds!==undefined&&(!projectScoped||continuationOf!==undefined||filmShot!==undefined))throw Error('invalid_project_attachments');
+      if(prior?.assets&&body.assetIds===undefined)throw Error('request_conflict');
       if(prior?.images&&body.imageIds===undefined)throw Error('request_conflict');
       if(!prior&&projects?.validateExpected&&expectedProject)
         assertRecastChatAllowed(tasks,projects,projects.validateExpected(expectedProject));
       const images=body.imageIds===undefined?undefined:requestChatImages(ops,projects,expectedProject,body.imageIds,prior);
       if(images&&!prior&&activeModelProvider&&!supportsChatImages(activeModelProvider()))throw Error('chat_image_model_unsupported');
-      const input=images&&typeof body.text==='string'&&!body.text.trim()?'请分析这些参考图片。':body.text;
+      const assets=body.assetIds===undefined?undefined:requestProjectAssets(projects,expectedProject,body.assetIds,prior);
+      const input=(images||assets)&&typeof body.text==='string'&&!body.text.trim()
+        ?(assets?'请查看这些附件。':'请分析这些参考图片。'):body.text;
       const feedback=deliveryRef===undefined?null:prepareDeliveryFeedback({ops,tasks,projects},{expectedProject,deliveryRef,prior,input});
       const text=filmShot===undefined?(feedback?.text??input):filmShotFeedback({tasks,projects,prior,expectedProject,filmShot,text:input});
-      const record=requests.submit(body.id,text,body.source||'text',{expectedProject,...projectScoped?{projectScoped}:{},...continuationOf?{continuationOf}:{},...filmShot?{filmShot}:{},...feedback?{deliveryRef:feedback.ref,deliveryTitle:feedback.title,deliveryContext:feedback.context}:{},...images?{images}:{}},interactiveWeb===true);
+      const record=requests.submit(body.id,text,body.source||'text',{expectedProject,...projectScoped?{projectScoped}:{},...continuationOf?{continuationOf}:{},...filmShot?{filmShot}:{},...feedback?{deliveryRef:feedback.ref,deliveryTitle:feedback.title,deliveryContext:feedback.context}:{},...images?{images}:{},...assets?{assets}:{}},interactiveWeb===true);
       if(images){
         const retain=ops.db.prepare('UPDATE project_chat_image SET staged_at=NULL WHERE id=? AND project_id=?');
         for(const image of images)retain.run(image.id,image.projectId);

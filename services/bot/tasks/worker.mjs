@@ -2,6 +2,7 @@
 import {spawn} from 'node:child_process';
 import {appendFileSync,writeFileSync,renameSync} from 'node:fs';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {StringDecoder} from 'node:string_decoder';
 
 const directory=process.argv[2];
@@ -80,7 +81,11 @@ process.on('message',message=>{
   if(stopReason||!process.connected){stop(stopReason||'interrupted');return;}
   try{
     writeFileSync(join(directory,'output.log'),'',{mode:0o600,flag:'wx'});
-    child=spawn('/bin/sh',['-c',spec.command],{cwd:spec.cwd,env:process.env,detached:true,stdio:['ignore','pipe','pipe']});
+    // No model-provided shell text is executed for self-development tasks.
+    const verifier=fileURLToPath(new URL('../../../scripts/candidate/feature.mjs',import.meta.url));
+    child=spec.featureWorkspace
+      ?spawn(process.execPath,[verifier,spec.featureWorkspace],{cwd:spec.cwd,env:process.env,detached:true,stdio:['ignore','pipe','pipe']})
+      :spawn('/bin/sh',['-c',spec.command],{cwd:spec.cwd,env:process.env,detached:true,stdio:['ignore','pipe','pipe']});
     child.on('error',()=>{if(!rootExited){rootExited=true;stopReason??='spawn_failed';settle(null,null);}});
     child.stdout.on('data',data=>output(decoders.stdout.write(data)));
     child.stderr.on('data',data=>output(decoders.stderr.write(data)));

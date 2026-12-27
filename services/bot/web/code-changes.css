@@ -1,0 +1,14 @@
+.jr-changes { min-width: 0; padding: 6px; border-radius: 14px; border: 1px solid var(--line); background: var(--surface-elevated); color: var(--ink-strong); font-size: 13px; }
+.jr-change-head, .jr-change-file { display: flex; align-items: center; padding: 6px 10px; }
+.jr-change-head { gap: 8px; flex-wrap: wrap; }
+.jr-change-head button, .jr-change-file .jr-change-stats { margin-left: auto; }
+.jr-change-stats { display: inline-flex; gap: 6px; padding-left: 6px; font-variant-numeric: tabular-nums; color: var(--emerald-ink); }
+.jr-change-stats span + span { color: var(--danger-ink); }
+.jr-change-file, .jr-change-more { background: transparent; color: inherit; border: 0; cursor: pointer; font: inherit; border-radius: 8px; width: 100%; }
+.jr-change-file:hover, .jr-change-more:hover, .jr-change-file[aria-expanded=true] { background: var(--surface-subtle); }
+.jr-change-file > span:first-child, .jr-change-file strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.jr-change-file > span:first-child { color: var(--ink-secondary); flex-shrink: 5; }
+.jr-change-more { color: var(--ink-secondary); padding: 6px; }
+.jr-changes > pre { padding: 10px; font-size: 12px; max-height: 45vh; overflow: auto; background: var(--surface-subtle); }
+.jr-changes .jr-change-detail { border: 0; background: transparent; }
+.jr-change-detail > summary[hidden] { display: none; }

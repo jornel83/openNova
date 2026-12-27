@@ -256,3 +256,50 @@ test('context is bounded, project-scoped and tracks actual tasks rather than inv
   f.store.mutate({action:'archive',actionId:'archive',projectId:DEFAULT_PROJECT_ID,revision:f.store.get(DEFAULT_PROJECT_ID).revision});
   assert.throws(()=>f.store.context(DEFAULT_PROJECT_ID),/project_archived/);assert.equal(f.store.detail(DEFAULT_PROJECT_ID).records.length,12);
 });
+
+test('social checklists persist project-scoped choices and progress across restart and reject invalid edits',t=>{
+  const f=fixture(t);
+  const choices={scope:'指定片段',audio:'保留原声',range:'00:03 – 00:08'};
+  const brief={mode:'short-video-recast',brief:'把原片中的人物换成讲述者',choices,done:[],onlyPending:false};
+  const original=f.project({sceneId:'social',socialBrief:brief});
+  assert.match(original.goal,/00:03/);
+  assert.equal(original.recastMode,undefined);
+  const input={action:'update',actionId:'edit-params',projectId:original.id,revision:1,
+    socialBrief:{...brief,choices:{scope:'整条视频',audio:'按描述调整'},done:[0,2],onlyPending:true}};
+  const updated=f.store.mutate(input).result;
+  assert.equal(updated.revision,2);
+  assert.match(updated.goal,/整条视频/);
+  assert.doesNotMatch(updated.goal,/00:03/);
+  assert.deepEqual(f.reopen().detail(original.id).project.socialBrief,input.socialBrief);
+  assert.equal(f.store.mutate(input).replayed,true);
+  assert.throws(()=>f.store.mutate({...input,actionId:'concurrent'}),/project_changed/);
+  assert.throws(()=>f.store.mutate({...input,actionId:'wrong-mode',revision:2,socialBrief:{...brief,
+    mode:'mv',choices:{source:'我提供的音乐',visual:'叙事短片'}}}),/invalid_project_action/);
+  assert.throws(()=>f.project({sceneId:'film',socialBrief:brief}),/invalid_project_scene/);
+  for (const invalid of [{mode:'recast'},{brief:' '},{done:[0,0]},{done:[3]},{onlyPending:1},
+    {choices:{...choices,scope:'整条视频'}},{choices:{...choices,audio:'混合'}},{choices:{...choices,extra:'other'}},
+    {choices:{...choices,range:'x'.repeat(401)}},{authorized:true}]) {
+    assert.throws(()=>f.project({sceneId:'social',socialBrief:{...brief,...invalid}}),/invalid_project_action/);
+  }
+  const other=f.project({sceneId:'social'});
+  assert.throws(()=>f.store.mutate({...input,projectId:other.id,actionId:'foreign'}),/invalid_project_scene/);
+  assert.equal(f.store.get(other.id).socialBrief,undefined);
+  f.store.mutate({action:'archive',actionId:'archive',projectId:original.id,revision:2});
+  assert.throws(()=>f.store.mutate({...input,actionId:'archived',revision:3}),/project_archived/);
+  const restored=f.store.mutate({action:'restore',actionId:'restore',projectId:original.id,revision:3}).result;
+  assert.deepEqual(restored.socialBrief,input.socialBrief);
+});
+
+test('image project identity survives a rename and cannot be forged by moving another scene',t=>{
+  const f=fixture(t);
+  const image=f.project({sceneId:'social',socialImage:true});
+  f.store.mutate({action:'update',projectId:image.id,revision:1,name:'海风',goal:'修改目标',actionId:'rename'});
+  assert.equal(f.reopen().get(image.id).socialImage,true);
+  const brief={mode:'mv',brief:'街景',choices:{source:'我提供的音乐',visual:'舞蹈'},done:[],onlyPending:false};
+  assert.throws(()=>f.project({sceneId:'social',socialImage:true,socialBrief:brief}),/invalid_project_scene/);
+  assert.throws(()=>f.project({sceneId:'film',socialImage:true}),/invalid_project_scene/);
+  assert.throws(()=>f.project({sceneId:'social',socialImage:'true'}),/invalid_project_scene/);
+  const film=f.project({sceneId:'film'});
+  assert.throws(()=>f.store.mutate({action:'update',projectId:film.id,sceneId:'social',
+    revision:1,socialImage:true,actionId:'move'}),/invalid_project_scene/);
+});

@@ -22,7 +22,18 @@ export async function apply(ctx,config){
       if(prompt.includes('RESUME_ONLY')){yield* responseToolChunks({streamItems:async()=>({output:[{type:'message',id:'msg_'+randomUUID(),role:'assistant',status:'completed',content:[{type:'output_text',text:'resumed; remembered='+history.includes('REMEMBER_ALPHA'),annotations:[]}]}]})},options,config.allowedTools);return;}
       if(prompt.includes('FIXTURE_DELAY'))await delay(1200,undefined,{signal:options.signal});
       if(prompt.includes('FIXTURE_SLOW'))await delay(30000,undefined,{signal:options.signal});
-      if(prompt.includes('FIXTURE_GENERIC_PIPELINE')){
+      if(prompt.includes('FIXTURE_FEATURE')){
+        if(prompt.includes('FIXTURE_FEATURE_REUSE')&&(!prompt.includes('"name":"style-separation"')||
+           !prompt.includes('检查主题切换')||prompt.includes('PRIVATE_DRAFT_BODY')||config.allowedTools.includes('skill')))
+          throw Error('development_reference_not_isolated');
+        const actions=[
+          ['write',{file_path:'services/bot/web/sample.mjs',content:'export const value = 2;'}],
+          ['write',{file_path:'services/bot/tests/extra.test.mjs',content:"import test from 'node:test';import assert from 'node:assert/strict';import {value} from '../web/sample.mjs';test('updated behavior',()=>assert.equal(value,2));"}],
+          ...prompt.includes('FIXTURE_FEATURE_INTERRUPT')?[]:[['task_command',{command:'opennova verify-feature',timeoutMs:600000}]],
+        ];
+        [tool,args]=actions[prior]||[];
+      }
+      else if(prompt.includes('FIXTURE_GENERIC_PIPELINE')){
         const actions=[['read',{file_path:'sample.txt'}],['write',{file_path:'process.cjs',content:"const fs = require('node:fs');\nfs.writeFileSync('processed.md', fs.readFileSync('sample.txt', 'utf8').toUpperCase());\nconsole.log('processed input');\n"}],['task_command',{command:'node process.cjs'}],['read',{file_path:'processed.md'}]];
         [tool,args]=actions[prior]||[];
       }

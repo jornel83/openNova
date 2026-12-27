@@ -45,3 +45,129 @@ test('a storage failure does not poison the command queue',async()=>{
  await assert.rejects(run(cmd),/temporary/);
  assert.equal((await run({...cmd,id:'new'})).status,'completed');
 });
+
+test('video commands stay outside page tools, journal storage and command replay',async()=>{
+ const {createVideoRunner,boundedResult}=await import('../connection.mjs');
+ const secret='https://example.test/video?share=fixture';
+ const command={id:'one',method:'video.observe',args:{op:'open',url:secret},deadlineAt:2000};
+ let calls=0;
+ const runner=createCommandRunner({storage:{get:()=>assert.fail('no journal reads'),set:()=>assert.fail('no journal writes')},
+  execute:()=>assert.fail('not an ordinary browser command')});
+ assert.equal((await runner(command)).error,'unsupported_method');
+ const video={async execute(args,stop){
+   calls++;assert.equal(stop(),false);
+   if(args.op==='chunk')return {state:'ready',data:'a'.repeat(131072)};
+   if(args.op==='frame')throw Error(secret);
+   return {state:'ready'};
+ }};
+ const run=createVideoRunner({video,active:()=>true,now:()=>1000});
+ const notCancelled=()=>false;
+ assert.deepEqual(await run(command,notCancelled),{id:'one',status:'completed',video:{state:'ready'}});
+ assert.equal((await run(command,notCancelled)).error,'command_id_conflict');
+ assert.equal((await run({...command,id:'old',deadlineAt:900},notCancelled)).status,'cancelled');
+ assert.equal((await run({...command,id:'unknown',args:{op:'read'}},notCancelled)).error,'invalid_command');
+ assert.equal(calls,1);
+ const large=boundedResult(await run({...command,id:'two',args:{op:'chunk'}},notCancelled));
+ assert.equal(large.error,'result_too_large');
+ const failed=await run({...command,id:'three',args:{op:'frame'}},notCancelled);
+ assert.equal(failed.status,'failed');assert.doesNotMatch(JSON.stringify(failed),/share|example/);
+});
+
+test('a cancelled or detached video session cannot deliver a late frame',async()=>{
+ const {createVideoRunner}=await import('../connection.mjs');
+ let active=true,stopped=false,time=1000;
+ const command={id:'one',method:'video.observe',args:{op:'frame'},deadlineAt:1200};
+ for(const mode of ['cancel','detach','timeout']){
+  const gate=Promise.withResolvers();
+  const video={async execute(args,stop){
+    await gate.promise;
+    assert.equal(stop(),true);
+    return {state:'ready',data:'late image'};
+  }};
+  active=true;stopped=false;time=1000;
+  const run=createVideoRunner({video,active:()=>active,now:()=>time});
+  const pending=run(command,()=>stopped);
+  if(mode==='cancel')stopped=true;
+  if(mode==='detach')active=false;
+  if(mode==='timeout')time=1300;
+  gate.resolve();
+  const result=await pending;
+  assert.equal(result.status,'cancelled');assert.equal(result.video,undefined);
+ }
+});
+
+test('worker accepts video only on its negotiated socket, ignores observation tabs and releases the session on reconnect',async t=>{
+ // Only fake Chrome, transport and the capture provider. Load the actual MV3
+ // listener code and its regular page, window and command runners.
+ const {registerHooks}=await import('node:module');
+ const worker=new URL('../service-worker.mjs',import.meta.url);
+ const session={},sockets=[],events={},videoOps=[],local={connection:{base:'http://127.0.0.1:19000',token:'test'}};
+ let closed=0;
+ const event=name=>({addListener:fn=>{events[name]=fn;}});
+ const video={ownsTab:id=>id===71,async execute(args,cancel){
+   assert.equal(cancel(),false);videoOps.push(args.op);return {state:'ready',data:'private-frame'};
+ },async close(){closed++;}};
+ const chrome={
+  storage:{
+   local:{setAccessLevel:async()=>{},get:async()=>structuredClone(local),set:async data=>Object.assign(local,data)},
+   session:{get:async()=>structuredClone(session),set:async value=>Object.assign(session,structuredClone(value))},
+  },
+  runtime:{id:'mock',getURL:name=>'mock://'+name,onMessage:event('message'),onStartup:event('startup'),onInstalled:event('installed')},
+  alarms:{create:async()=>{},onAlarm:event('alarm')},action:{onClicked:event('action')},
+  tabs:{onActivated:event('activate'),onRemoved:event('removed'),onUpdated:event('updated')},
+  windows:{onFocusChanged:event('focus'),onRemoved:event('winremoved')},
+  webNavigation:Object.fromEntries(['onCreatedNavigationTarget','onBeforeNavigate','onCommitted','onDOMContentLoaded','onCompleted',
+   'onHistoryStateUpdated','onReferenceFragmentUpdated','onErrorOccurred'].map(k=>[k,event(k)])),
+ };
+ class MockSocket{
+  static OPEN=1;static CONNECTING=0;
+  constructor(){this.readyState=1;this.frames=[];sockets.push(this);}
+  send(value){this.frames.push(JSON.parse(value));}
+  receive(value){return this.onmessage({data:JSON.stringify(value)});}
+  close(){this.readyState=3;this.onclose();}
+ }
+ const before=globalThis.WebSocket;
+ globalThis.WebSocket=MockSocket;globalThis.chrome=chrome;globalThis.mockVideoProvider=video;
+ t.after(()=>{globalThis.WebSocket=before;delete globalThis.chrome;delete globalThis.mockVideoProvider;});
+ const hook=registerHooks({resolve(specifier,context,next){
+  if(context.parentURL===worker.href&&specifier==='./video-session.mjs'){
+   const source='export function createVideoSession(){return globalThis.mockVideoProvider;}';
+   return {shortCircuit:true,url:'data:text/javascript,'+encodeURIComponent(source)};
+  }
+  return next(specifier,context);
+ }});
+ try{await import(worker);}finally{hook.deregister();}
+ await new Promise(resolve=>setImmediate(resolve));
+ const [socket]=sockets;
+ socket.onopen();assert.equal(socket.frames[0].videoObserve,1);
+ await socket.receive({type:'ready',videoObserve:1});
+ const args={op:'open',url:'https://example.test/clip?share=private'};
+ const command={id:'open',method:'video.observe',args,deadlineAt:Date.now()+12000};
+ await socket.receive({type:'command',command});
+ assert.equal(socket.frames.at(-1).result.video.data,'private-frame');
+ const call=message=>new Promise(resolve=>events.message(message,{id:'mock',url:'mock://options.html'},resolve));
+ const control=await call({type:'local-command',method:'video.observe',args});
+ assert.equal(control.error,'unsupported_method');
+ const tab={id:71,windowId:7,url:args.url};
+ events.activate({tabId:tab.id,windowId:7});
+ events.onCommitted({tabId:tab.id,frameId:0});
+ await events.action(tab);
+ assert.equal(session.commands,undefined);assert.equal(session.binding,undefined);
+ assert.doesNotMatch(JSON.stringify(session),/private|example/);
+ await call({type:'reconnect'});
+ assert.equal(closed,1);
+ await socket.receive({type:'command',command:{...command,id:'stale'}});
+ assert.deepEqual(videoOps,['open']);
+ const next=sockets.at(-1);
+ next.onopen();await next.receive({type:'ready'});
+ await call({type:'reconnect'});
+ assert.equal(closed,2);
+ const count=sockets.length;
+ assert.equal(events.message({type:'unpair'},{id:'mock',url:'https://example.test/'},()=>assert.fail('unexpected reply')),undefined);
+ assert.ok(local.connection);
+ const unpaired=await call({type:'unpair'});
+ assert.equal(unpaired.paired,false);assert.equal(unpaired.base,'http://127.0.0.1:19760');
+ assert.equal(local.connection,null);assert.equal(closed,3);
+ await events.startup();events.alarm({name:'reconnect'});await call({type:'reconnect'});
+ assert.equal(sockets.length,count);
+});

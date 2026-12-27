@@ -12,20 +12,24 @@ import re
 import time
 import uuid
 
+from tools import spark_api
 from tools import spark_transport as transport
 from tools.image import export
 from tools.image.operations import (
     MAX_INPUT_BYTES, MAX_TOTAL_BYTES, OperationError, atomic_json, executor_runtime,
-    freeze, fsync_directory, identity, result_for, run_export, sha,
+    freeze_reference as _freeze_reference, fsync_directory, identity, result_for, run_export, sha,
     validate_snapshot, verify_artifact,
 )
 from tools.image.providers import ark_provider as ark
 from tools.image.providers import spark_provider as spark
-from tools.image.schema import ContractError, FORMATS, absolute_path, normalize
+from tools.image.schema import ContractError, FORMATS, SPARK_EDIT_MAX_INPUTS, absolute_path, normalize
 
 ROOT = Path(__file__).resolve().parents[2]
 MIN_PIXELS = 921600
 MAX_PIXELS = 4624220
+_OPERATION_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}')
+_SPARK_TASK_ID = re.compile(r'h3-image-[0-9a-f]{32}')
+_FIRST_SEED = 42
 
 
 def _size(request):
@@ -49,8 +53,8 @@ def _size(request):
     return f'{w}x{h}'
 
 
-def _request(arguments, workspace):
-    req = normalize('image_generate', arguments, workspace)
+def _request(arguments, workspace, *, spark_edit_frame=False):
+    req = normalize('image_generate', arguments, workspace, spark_edit_frame=spark_edit_frame)
     suffix = FORMATS.get(Path(req['outputPath']).suffix.lower())
     if suffix not in ('jpeg', 'png', 'webp') or req.get('outputFormat', suffix) != suffix:
         raise OperationError('output_format_mismatch')
@@ -65,7 +69,8 @@ def _request(arguments, workspace):
         sizes = (spark.SQUARE,) if req['mode'] == 'create' else (None, spark.PORTRAIT, spark.SQUARE)
         if size not in sizes:
             raise OperationError('unsupported_spark_image_size')
-        if len(req['references']) != (1 if req['mode'] == 'edit' else 0):
+        limit = SPARK_EDIT_MAX_INPUTS if spark_edit_frame is True else 1
+        if len(req['references']) > (limit if req['mode'] == 'edit' else 0):
             raise OperationError('invalid_spark_image_reference_count')
         if req.get('watermark'):
             raise OperationError('unsupported_spark_image_watermark')
@@ -108,21 +113,67 @@ def _expected_hashes(value, references, workspace):
     return result
 
 
-def _freeze_reference(path, workspace, destination):
-    # Walk from the trusted project root with no-follow opens. A directory
-    # replacement between validation and capture cannot cross into another project.
-    directories = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
-    fd = os.open(workspace, directories)
-    try:
-        parts = path.relative_to(workspace).parts
-        for part in parts[:-1]:
-            child = os.open(part, directories, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        source = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-        return freeze(path, destination, source_fd=source)
-    finally:
-        os.close(fd)
+def _seed_matches(data, key, expected):
+    # Ellipsis means the field was absent. Explicit JSON null, bool and
+    # integer-valued floats must not compare equal to an omitted or valid seed.
+    if expected is ...:
+        return key not in data
+    return type(data.get(key)) is int and data[key] == expected
+
+
+def _series_fields(series, operation_id, binding):
+    if (not isinstance(series, dict) or set(series) != {'taskId', 'count', 'index', 'leaderOperationId'}
+            or not isinstance(series['taskId'], str) or not _SPARK_TASK_ID.fullmatch(series['taskId'])
+            or type(series['count']) is not int or not 2 <= series['count'] <= 4
+            or type(series['index']) is not int or not 0 <= series['index'] < series['count']
+            or not isinstance(series['leaderOperationId'], str) or not _OPERATION_ID.fullmatch(series['leaderOperationId'])
+            or (series['leaderOperationId'] == operation_id) != (series['index'] == 0)
+            or set(binding) != {'projectId', 'requestId'} or not all(binding.values())):
+        raise OperationError('invalid_host_context')
+    return dict(taskId=series['taskId'], seriesIndex=series['index'], seriesCount=series['count'])
+
+
+def _follow_series(record, state_dir, target):
+    """Use the leader's frozen inputs and original destination, even after a restart."""
+    series = record['sparkSeries']
+    folder = state_dir / series['leaderOperationId']
+    path = folder / 'operation.json'
+    if folder.is_symlink() or path.is_symlink() or not path.is_file():
+        raise OperationError('image_operation_state_missing')
+    leader = json.loads(path.read_text())
+    generation = leader.get('generation', {})
+    if (leader.get('operationId') != series['leaderOperationId'] or leader.get('tool') != 'image_generate'
+            or leader.get('sparkSeries') != {**series, 'index': 0} or leader.get('sparkEditFrame') is not True
+            or not _seed_matches(leader, 'sparkSeed', record.get('sparkSeed', ...))
+            or leader.get('binding') != record['binding']
+            or leader.get('expectedReferenceHashes') != record['expectedReferenceHashes']
+            or {**leader['request'], 'outputPath': str(target)} != record['request']
+            or leader['request']['outputPath'] == str(target)
+            or generation.get('taskId') != series['taskId'] or generation.get('seriesIndex') != 0
+            or generation.get('seriesCount') != series['count']
+            or not _seed_matches(generation, 'seed', record.get('sparkSeed', _FIRST_SEED))):
+        raise OperationError('operation_id_conflict')
+    if (generation.get('remoteCalls') != 1 or not leader.get('sparkReferenceSha256')
+            or not (leader.get('sparkHost') or leader.get('sparkApi'))):
+        raise OperationError('image_recovery_not_submitted')
+    if identity(target.parent) != leader['parentIdentity']:
+        raise OperationError('target_parent_changed')
+    validate_snapshot(leader)
+    if len(record['request']['references']) > 1:
+        extras = leader.get('sparkAdditionalReferenceSha256')
+        if not isinstance(extras, list) or len(extras) != len(record['request']['references']) - 1:
+            raise OperationError('operation_id_conflict')
+        record['sparkAdditionalReferenceSha256'] = extras
+    record.update(stage='awaiting_provider', inputs=leader['inputs'], parentIdentity=leader['parentIdentity'],
+                  sparkReferenceSha256=leader['sparkReferenceSha256'])
+    if 'sparkApi' in leader or generation.get('transport') == 'api':
+        if not leader.get('sparkApi') or generation.get('transport') != 'api' or 'sparkHost' in leader:
+            raise OperationError('operation_id_conflict')
+        record['sparkApi'] = leader['sparkApi']
+        record['generation']['transport'] = 'api'
+    else:
+        record['sparkHost'] = leader['sparkHost']
+    record['generation']['status'] = 'submitted'
 
 
 def _prepare(record, directory, workspace, state_dir):
@@ -132,6 +183,8 @@ def _prepare(record, directory, workspace, state_dir):
         raise OperationError('media_target_exists')
     if not target.parent.is_dir():
         raise OperationError('target_parent_missing')
+    if record.get('sparkSeries', {}).get('index', 0) > 0:
+        return _follow_series(record, state_dir, target)
     inputs = []
     snapshots = directory / 'inputs'
     snapshots.mkdir(mode=0o700, exist_ok=True)
@@ -145,6 +198,8 @@ def _prepare(record, directory, workspace, state_dir):
         if snap.exists() and not snap.is_symlink():
             snap.unlink()
         item = _freeze_reference(path, workspace, snap)
+        if req['provider'] == 'spark' and i and item['bytes'] > 8 * 1024 * 1024:
+            raise OperationError('inputs_too_large', {'index': i})
         expected_hash = record.get('expectedReferenceHashes', {}).get(name)
         if expected_hash and item['sha256'] != expected_hash:
             raise OperationError('reference_version_changed', {'index': i})
@@ -177,7 +232,10 @@ def _payload(record):
 
 
 def _spark_pending(record, path, *, reason=None):
-    record.update(status='pending', stage='awaiting_provider')
+    # Before the job PUT, only hash-addressed input uploads can have happened.
+    # Keep this durable distinction even if a connection drops or the app exits.
+    uploading = record['generation'].get('status') == 'uploading'
+    record.update(status='pending', stage='submitting_spark' if uploading else 'awaiting_provider')
     if reason:
         record['error'] = {'code': reason}
     else:
@@ -186,23 +244,127 @@ def _spark_pending(record, path, *, reason=None):
     return result_for(record)
 
 
-def _spark_step(record, path, *, submit, hook=None):
-    """Reserve an ID before SSH; recovery can only inspect/download that ID."""
+def _series_output(state, series):
+    """Validate the entire published prefix before consuming any one item."""
+    count, index = series['count'], series['index']
+    outputs = state.get('outputs', [])
+    if (type(state.get('count')) is not int or state['count'] != count
+            or not isinstance(outputs, list) or len(outputs) > count
+            or (state['status'] == 'queued' and outputs)
+            or (state['status'] == 'succeeded' and len(outputs) != count)):
+        return None
+    for i, item in enumerate(outputs):
+        if (not isinstance(item, dict) or set(item) != {'index', 'seed', 'bytes', 'sha256'}
+                or type(item['index']) is not int or item['index'] != i
+                or type(item['seed']) is not int or item['seed'] != state.get('seed', _FIRST_SEED) + i
+                or type(item['bytes']) is not int or not 0 < item['bytes'] <= MAX_INPUT_BYTES
+                or not isinstance(item['sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', item['sha256'])):
+            return None
+    if index >= len(outputs):
+        return state
+    # A later interruption does not invalidate an already published slot.
+    return dict(status='succeeded', bytes=outputs[index]['bytes'], sha256=outputs[index]['sha256'])
+
+
+def _spark_inputs(record):
     req, gen = record['request'], record['generation']
+    validate_snapshot(record)
+    if not record['inputs']:
+        return []
+    reference, gen['size'] = spark.prepare_reference(
+        record['inputs'][0]['snapshotPath'], req.get('size'), frame=record.get('sparkEditFrame', False))
+    return [reference, *(spark.prepare_additional_reference(item['snapshotPath']) for item in record['inputs'][1:])]
+
+
+def _api_state(record, path, client, inputs, hook):
+    gen = record['generation']
+    task_id = gen['taskId']
+    if not isinstance(task_id, str) or not _SPARK_TASK_ID.fullmatch(task_id) or 'sparkHost' in record:
+        raise OperationError('operation_id_conflict')
+    client.check(record.get('sparkApi'), gen['model'])
+    if record['stage'] != 'submitting_spark':
+        return client.status(task_id)
+    if (gen.get('status') != 'uploading' or gen.get('seriesIndex', 0) != 0
+            or record['runtime'] != _runtime('spark')):
+        raise OperationError('image_operation_state_invalid')
+    target = Path(record['request']['outputPath'])
+    if target.exists() or target.is_symlink() or identity(target.parent) != record['parentIdentity']:
+        raise OperationError('target_changed')
+    # A restarted upload reuses the frozen files, never the editable originals.
+    if inputs is None:
+        inputs = _spark_inputs(record)
+    payload = spark.api_payload(record)
+    if [hashlib.sha256(data).hexdigest() for data in inputs] != payload['references']:
+        raise OperationError('input_snapshot_changed')
+    for digest, data in zip(payload['references'], inputs):
+        client.upload(digest, data)
+    # Once this boundary is crossed, all further invocations are GET-only.
+    # A crash here, an ambiguous PUT or even a 404 must never trigger a replay.
+    gen['status'] = 'submitted'
+    record['stage'] = 'awaiting_provider'
+    record.pop('error', None)
+    atomic_json(path, record)
+    if hook:
+        hook('after_reserve')
+    try:
+        return client.submit(task_id, payload)
+    except spark_api.ApiError as error:
+        # Only a definite refusal of this first PUT proves non-admission.
+        # Permission errors on later reads must not discard a known job.
+        if error.code in ('spark_api_quota_daily', 'spark_api_queue_full', 'spark_api_forbidden',
+                          'spark_api_unauthorized', 'spark_api_storage_full', 'spark_api_rate_limited'):
+            gen.update(status='not_submitted', remoteCalls=0)
+            raise OperationError(error.code) from None
+        raise
+
+
+def _spark_step(record, path, *, submit, hook=None):
+    """Reserve an ID and destination before the first remote write."""
+    req, gen = record['request'], record['generation']
+    series = record.get('sparkSeries')
+    client = inputs = None
     if submit:
-        validate_snapshot(record)
-        reference = None
-        if record['inputs']:
-            reference, gen['size'] = spark.prepare_reference(record['inputs'][0]['snapshotPath'], req.get('size'))
-        task_id = 'h3-image-' + uuid.uuid4().hex
-        record.update(stage='submitting_spark', sparkHost=spark.host(),
-                      sparkReferenceSha256=hashlib.sha256(reference).hexdigest() if reference else None)
-        gen.update(status='submitted', taskId=task_id, remoteCalls=1)
+        if series and series['index'] != 0:
+            raise OperationError('invalid_host_context')
+        inputs = _spark_inputs(record)
+        digests = [hashlib.sha256(data).hexdigest() for data in inputs]
+        if len(digests) > 1:
+            record['sparkAdditionalReferenceSha256'] = digests[1:]
+        task_id = series['taskId'] if series else 'h3-image-' + uuid.uuid4().hex
+        if spark_api.configured():
+            client = spark_api.Client.from_fd()
+            record['sparkApi'] = client.binding
+            gen['transport'] = 'api'
+        else:
+            record['sparkHost'] = spark.host()
+        record.update(stage='submitting_spark', sparkReferenceSha256=digests[0] if digests else None)
+        gen.update(status='uploading' if client else 'submitted', taskId=task_id, remoteCalls=1)
         atomic_json(path, record)
-        if hook:
+        if hook and not client:
             hook('after_reserve')
+    task_id = gen['taskId']
+    if 'sparkApi' in record or gen.get('transport') == 'api':
         try:
-            state = spark.submit(record['sparkHost'], task_id, req['mode'], req['prompt'], reference)
+            client = client or spark_api.Client.from_fd()
+            state = _api_state(record, path, client, inputs, hook)
+        except spark_api.ApiError as error:
+            if error.code == 'spark_api_missing':
+                return _record_unknown(record, path, reason='spark_image_submit_unconfirmed')
+            if error.code in ('spark_api_conflict', 'spark_api_expired', 'spark_api_invalid_response'):
+                return _record_unknown(record, path, reason=error.code)
+            reason = error.code
+            if reason == 'spark_api_unavailable' and gen.get('status') == 'submitted':
+                reason = 'spark_image_submit_unconfirmed'
+            return _spark_pending(record, path, reason=reason)
+    elif submit:
+        options = {'count': series['count']} if series else {}
+        if 'sparkSeed' in record:
+            options['seed'] = record['sparkSeed']
+        if len(inputs) > 1:
+            options['additional_references'] = inputs[1:]
+        try:
+            state = spark.submit(record['sparkHost'], task_id, req['mode'], req['prompt'],
+                                 inputs[0] if inputs else None, **options)
         except OSError as error:
             if isinstance(error, transport.SparkError) and error.before_dispatch:
                 # This ID remains an audit record only. A fresh user action may
@@ -211,7 +373,6 @@ def _spark_step(record, path, *, submit, hook=None):
                 raise OperationError(error.code) from None
             return _spark_pending(record, path, reason='spark_image_submit_unconfirmed')
     else:
-        task_id = gen['taskId']
         try:
             state = spark.status(record['sparkHost'], task_id)
         except OSError:
@@ -225,12 +386,26 @@ def _spark_step(record, path, *, submit, hook=None):
     if status == 'submitting':
         return _spark_pending(record, path)
     if (state.get('mode') != req['mode'] or
+            not _seed_matches(state, 'seed', record.get('sparkSeed', ...)) or
             state.get('promptSha256') != hashlib.sha256(req['prompt'].encode()).hexdigest() or
-            state.get('referenceSha256') != record['sparkReferenceSha256']):
+            state.get('referenceSha256') != record['sparkReferenceSha256'] or
+            state.get('additionalReferenceSha256', []) != record.get('sparkAdditionalReferenceSha256', [])):
         return _record_unknown(record, path, reason='spark_image_receipt_mismatch')
+    if client and status == 'cancelled':
+        gen['status'] = 'cancelled'
+        raise OperationError('media_cancelled')
     if status not in ('queued', 'running', 'succeeded', 'failed'):
         return _record_unknown(record, path, reason='invalid_spark_image_receipt')
+    if series:
+        state = _series_output(state, series)
+        if state is None:
+            return _record_unknown(record, path, reason='spark_image_receipt_mismatch')
+        status = state['status']
+    elif 'count' in state or 'outputs' in state:
+        return _record_unknown(record, path, reason='spark_image_receipt_mismatch')
     gen['status'] = status
+    if client and status == 'running' and state.get('phase') == 'manual_check':
+        return _record_unknown(record, path, reason='spark_image_submit_unconfirmed')
     if status in ('queued', 'running'):
         return _spark_pending(record, path)
     if status == 'failed':
@@ -248,19 +423,27 @@ def _spark_step(record, path, *, submit, hook=None):
         raise OperationError('invalid_generated_image')
     raw_path = path.parent / 'provider.png'
     staging = path.parent / 'spark-download.tmp'
+    keep_partial = False
     try:
         if not raw_path.exists():
             try:
-                spark.download(record['sparkHost'], task_id, staging, expected)
-            except OSError:
+                if client:
+                    client.download(task_id, series['index'] if series else 0, staging, expected)
+                else:
+                    options = {'index': series['index']} if series else {}
+                    spark.download(record['sparkHost'], task_id, staging, expected, **options)
+            except OSError as error:
+                keep_partial = client is not None and isinstance(error, spark_api.ApiError)
                 gen['status'] = 'downloading'
-                return _spark_pending(record, path, reason='spark_image_download_pending')
+                reason = error.code if keep_partial else 'spark_image_download_pending'
+                return _spark_pending(record, path, reason=reason)
             if staging.stat().st_size != expected or sha(staging) != state['sha256']:
                 raise OperationError('spark_image_output_mismatch')
             staging.replace(raw_path)
             fsync_directory(path.parent)
     finally:
-        staging.unlink(missing_ok=True)
+        if not keep_partial:
+            staging.unlink(missing_ok=True)
     if raw_path.is_symlink() or raw_path.stat().st_size != expected or sha(raw_path) != state['sha256']:
         raise OperationError('spark_image_output_mismatch')
     media = export._decode(raw_path.read_bytes(), suffix='.png', pixel_budget=2048 ** 2)
@@ -318,7 +501,7 @@ def _resume_spark_receipt(record):
     a verified local result. It can never enter the initial submission stage.
     """
     gen = record['generation']
-    if (gen.get('provider') != 'spark' or not record.get('sparkHost') or
+    if (gen.get('provider') != 'spark' or not (record.get('sparkHost') or record.get('sparkApi')) or
             not re.fullmatch(r'h3-image-[0-9a-f]{32}', str(gen.get('taskId')))):
         return False
     if record['status'] == 'unknown' or (record['status'] == 'failed' and
@@ -389,17 +572,44 @@ def _receive(record, path, credential, client_factory, hook, cancel_check):
 
 
 def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, cancel_check=None,
-              hook=None, client_factory=None, expected_reference_hashes=None, recover_only=False):
-    if not isinstance(operation_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}', operation_id):
+              hook=None, client_factory=None, expected_reference_hashes=None, recover_only=False,
+              spark_edit_frame=False, spark_series=None, spark_seed=...):
+    if not isinstance(operation_id, str) or not _OPERATION_ID.fullmatch(operation_id):
         raise OperationError('invalid_operation_id')
     workspace = Path(base_dir).resolve(strict=True)
-    req = _request(arguments, workspace)
+    req = _request(arguments, workspace, spark_edit_frame=spark_edit_frame)
     expected = _expected_hashes(expected_reference_hashes, req['references'], workspace)
     binding = binding or {}
     if (not isinstance(binding, dict) or set(binding) - {'projectId','requestId','taskId','runId'} or
             any(not isinstance(v, str) or len(v) > 200 for v in binding.values())):
         raise OperationError('invalid_host_binding')
-    fingerprint = hashlib.sha256(json.dumps([req, str(workspace), binding], sort_keys=True).encode()).hexdigest()
+    # Framing is a workbench-only instruction. Keep public arguments replayable
+    # and the original fingerprint intact for all pre-existing operations.
+    signature = [req, str(workspace), binding]
+    if spark_edit_frame is not False:
+        if (spark_edit_frame is not True or req['provider'] != 'spark' or req['mode'] != 'edit'
+                or arguments.get('size') not in spark.NATIVE_SIZES or 'width' not in req):
+            raise OperationError('invalid_host_context')
+        if len(req['references']) > 1 and (set(binding) != {'projectId', 'requestId'} or
+                not all(binding.values()) or set(req['references']) != set(expected)):
+            raise OperationError('invalid_host_context')
+        signature.append({'sparkEditFrame': True})
+    series_fields = {}
+    if spark_series is not None:
+        if not spark_edit_frame:
+            raise OperationError('invalid_host_context')
+        series_fields = _series_fields(spark_series, operation_id, binding)
+        signature.append({'sparkSeries': spark_series})
+    if spark_seed is not ...:
+        if not spark_edit_frame or not spark.valid_seed(spark_seed):
+            raise OperationError('invalid_host_context')
+        signature.append({'sparkSeed': spark_seed})
+    # Older single-image receipts have no seed. Older series used 42 + index.
+    output_seed = spark_seed
+    if spark_series:
+        output_seed = (_FIRST_SEED if spark_seed is ... else spark_seed) + spark_series['index']
+    following = series_fields.get('seriesIndex', 0) > 0
+    fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
     root = Path(state_dir).absolute()
     if root.is_symlink():
         raise OperationError('invalid_state_directory')
@@ -412,7 +622,7 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
     directory = root / operation_id
     if directory.is_symlink():
         raise OperationError('invalid_operation_directory')
-    if recover_only:
+    if recover_only and not following:
         if not directory.is_dir():
             raise OperationError('image_operation_state_missing')
         created = False
@@ -436,12 +646,27 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
                           visualReview={'status':'not_checked'},
                           generation={'provider':req['provider'],'model':req['model'],'mode':req['mode'],
                                       'size':req.get('size'),'status':'not_submitted','remoteCalls':0})
+            if spark_edit_frame:
+                record['sparkEditFrame'] = True
+            if spark_series:
+                record['sparkSeries'] = spark_series
+                record['generation'].update(series_fields)
+            if spark_seed is not ...:
+                record['sparkSeed'] = spark_seed
+            if output_seed is not ...:
+                record['generation']['seed'] = output_seed
             atomic_json(path, record)
         else:
             if path.is_symlink() or not path.is_file():
                 raise OperationError('image_operation_state_missing')
             record = json.loads(path.read_text())
             if (record.get('tool') != 'image_generate' or record.get('fingerprint') != fingerprint
+                    or ('sparkApi' in record and record.get('request') != req)
+                    or record.get('sparkEditFrame', False) is not spark_edit_frame
+                    or record.get('sparkSeries') != spark_series
+                    or not _seed_matches(record, 'sparkSeed', spark_seed)
+                    or not _seed_matches(record['generation'], 'seed', output_seed)
+                    or any(record['generation'].get(k) != v for k, v in series_fields.items())
                     or record.get('expectedReferenceHashes', {}) != expected):
                 raise OperationError('operation_id_conflict')
             if record['status'] == 'completed':
@@ -453,9 +678,12 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
             if record['status'] in ('failed','cancelled','unknown') and not (
                     recover_only and req['provider'] == 'spark' and _resume_spark_receipt(record)):
                 return result_for(record)
-            if recover_only and record['stage'] in ('created', 'prepared'):
+            if recover_only and not following and record['stage'] in ('created', 'prepared'):
                 raise OperationError('image_recovery_not_submitted')
         try:
+            if record['stage'] == 'created':
+                _prepare(record, directory, workspace, root)
+                atomic_json(path, record)
             if record['stage'] in ('submitting_spark', 'awaiting_provider'):
                 pending = _spark_step(record, path, submit=False, hook=hook)
                 if pending:
@@ -464,10 +692,9 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
                 return _record_unknown(record, path)
             if record['stage'] == 'response_received':
                 raise OperationError('generated_image_delivery_interrupted')
-            if record['stage'] == 'created':
-                _prepare(record, directory, workspace, root)
-                atomic_json(path, record)
             if record['stage'] == 'prepared':
+                if following or recover_only:
+                    raise OperationError('image_recovery_not_submitted')
                 if record['runtime'] != _runtime(req['provider']):
                     raise OperationError('media_runtime_changed')
                 if cancel_check and cancel_check():
@@ -496,6 +723,8 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
             spec = {'action':'convert_image','sourcePath':source['path'],'outputPath':str(target)}
             if 'width' in req:
                 spec.update(action='resize', width=req['width'], height=req['height'])
+                if spark_edit_frame:
+                    spec['fit'] = 'cover'
             if req['outputFormat'] == 'jpeg':
                 spec['background'] = '#FFFFFF'
             publish = 'publish' if 'publishAttempt' not in record else 'publish-' + str(record['publishAttempt'])
@@ -516,6 +745,11 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
                 raise
             return result_for(record)
         except (OSError, ContractError, export.MediaExportError, ark.ConfigurationError) as error:
+            # A local read error says nothing about the remote batch. Keep the
+            # last durable journal for read-only recovery, not a fresh retry.
+            if (following and record['stage'] == 'created') or (
+                    spark_series and record['generation']['status'] not in ('not_submitted', 'failed', 'succeeded')):
+                raise
             if record['stage'] == 'submitting' and record['generation']['status'] == 'submitting':
                 return _record_unknown(record, path)
             code = getattr(error, 'code', 'image_generation_io_error')

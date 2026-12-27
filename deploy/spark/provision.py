@@ -1,0 +1,167 @@
+"""Pair this Mac with its own preconfigured Spark. No bearer token crosses SSH."""
+import argparse
+from contextlib import closing
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import subprocess
+import time
+
+HERE = Path(__file__).resolve().parent
+IMAGE = HERE.parents[1] / 'tools/image/providers'
+VIDEO = HERE.parents[1] / 'tools/video'
+PENDING = Path.home() / '.local/share/opennova/spark-pairing/pending.json'
+CONFIG = Path.home() / 'Library/Application Support/OpenNova Workbench Candidate/bot/credentials/spark-api.json'
+SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no',
+       '-o', 'ClearAllForwardings=yes', '-o', 'ConnectTimeout=25', '-o', 'ServerAliveInterval=10', '--', 'agent-gpu']
+
+
+def check(condition, error):
+    if not condition:
+        raise RuntimeError(error)
+
+
+def identity():
+    status = json.loads(subprocess.check_output(['tailscale', 'status', '--json'], stderr=subprocess.DEVNULL))
+    local = status['Self']
+    login = status['User'][str(local['UserID'])]['LoginName'].strip().lower()
+    info = subprocess.check_output(['ssh', '-G', 'agent-gpu'], stderr=subprocess.DEVNULL, text=True)
+    addr = next(line.split()[1] for line in info.splitlines() if line.startswith('hostname '))
+    peers = [p for p in status['Peer'].values() if addr in p['TailscaleIPs']]
+    check(login and len(peers) == 1 and peers[0]['UserID'] == local['UserID'] and peers[0]['Online'],
+          'Expected a connected Spark under the same Tailscale account')
+    name = peers[0]['DNSName'].rstrip('.')
+    check(re.fullmatch(r'[a-z0-9-]+\.[a-z0-9-]+\.ts\.net', name), 'Missing MagicDNS name')
+    return 'https://' + name + ':9443', hashlib.sha256(login.encode()).hexdigest()
+
+
+def write_private(path, config):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    check(path.parent.resolve() == path.parent and not path.parent.stat().st_mode & 0o077,
+          'Private credential directory required')
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as output:
+        json.dump(config, output)
+        output.flush()
+        os.fsync(fd)
+
+
+def pairing(endpoint, stage):
+    path = CONFIG if CONFIG.exists() else PENDING
+    if not path.exists():
+        check(stage, 'Run --stage first')
+        write_private(path, dict(endpoint=endpoint, token=secrets.token_hex(32),
+                                 instanceId=secrets.token_hex(16), userId='owner'))
+    check(path.resolve() == path and path.stat().st_uid == os.getuid() and not path.stat().st_mode & 0o077,
+          'Unsafe credential file')
+    config = json.loads(path.read_text())
+    check(config.get('endpoint') == endpoint and config.get('userId') == 'owner' and
+          re.fullmatch('[a-f0-9]{64}', config.get('token', '')) and
+          re.fullmatch('[a-f0-9]{32}', config.get('instanceId', '')), 'Different or disabled pairing')
+    return config
+
+
+def bundle():
+    files = {name: (HERE / name).read_text() for name in (
+        'api.py', 'access.py', 'gateway.py', 'store.py', 'worker.py', 'music.py',
+        'opennova-spark-api.service', 'opennova-spark-worker.service', 'opennova-spark-gateway.service')}
+    for name in ('spark_worker.py', 'spark_profile/generate.py', 'spark_profile/portrait_stage.py',
+                 'spark_profile/edit_probe.py', 'spark_profile/portrait_pipeline.json'):
+        files['image/' + name] = (IMAGE / name).read_text()
+    for name in ('veda_worker.py', 'veda_workflow.json'):
+        files['video/' + name] = (VIDEO / name).read_text()
+    return files
+
+
+def auth_record(config, login_hash):
+    token_hash = hashlib.sha256(config['token'].encode()).hexdigest()
+    return dict(instanceId=config['instanceId'], tokens={token_hash: config['userId']}, loginSha256=login_hash)
+
+
+def install(config, login_hash):
+    payload = dict(files=bundle(), auth=auth_record(config, login_hash), endpoint=config['endpoint'])
+    remote_action(payload)
+
+
+def remote_action(payload):
+    remote = shlex.join(['python3', '-I', '-B', '-c', (HERE / 'install_host.py').read_text()])
+    proc = subprocess.run([*SSH, remote], input=json.dumps(payload).encode(), timeout=150)
+    check(proc.returncode == 0, 'Host installation unsuccessful. Check the services before retrying.')
+
+
+def probe(config, *, require_veda=False, require_music=False, require_access=False):
+    from urllib.parse import urlsplit
+    address = urlsplit(config['endpoint'])
+    for route, auth, expected in [('capabilities', False, 401), ('capabilities', True, 200), ('readiness', True, 200)]:
+        with closing(http.client.HTTPSConnection(address.hostname, address.port, timeout=15)) as client:
+            headers = {'Authorization': 'Bearer ' + config['token']} if auth else {}
+            client.request('GET', '/v1/' + route, headers=headers)
+            reply = client.getresponse()
+            check(reply.status == expected, f'{route}: unexpected HTTP {reply.status}')
+            if auth:
+                values = json.loads(reply.read(8192))
+                if route == 'capabilities':
+                    check(all(values.get(k) == config[k] for k in ('instanceId', 'userId')) and
+                          values['version'] == 1 and 'minimax-h3-image' in values['models'], 'Incorrect pairing')
+                    video = 'minimax-h3-veda' in values['models']
+                    check(video or not require_veda, 'Veda is missing from installed capabilities')
+                    if video:
+                        limit = values.get('vedaMemoryGiB')
+                        check(type(limit) is int and 48 <= limit <= 80, 'Invalid Veda memory policy')
+                        print('H3 Image and H3 Veda available. Veda memory limit:', limit, 'GiB')
+                    else:
+                        print('Image-only host. Update the service to enable Veda.')
+                    music = 'ace-music-v1-flash' in values['models']
+                    check(music or not require_music, 'ACE Music is missing from installed capabilities')
+                    if music:
+                        print('ACE Music V1 Flash available.')
+                    available = values.get('role') == 'owner'
+                    check(available or not require_access, 'Missing owner access management')
+                    if available:
+                        print('Owner access management available.')
+                else:
+                    check(values.get('availableKiB', 0) > 0, 'Memory probe failed')
+            print(route, 'authenticated' if auth else 'unauthenticated', reply.status)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    args = parser.add_mutually_exclusive_group(required=True)
+    args.add_argument('--stage', action='store_true', help='Install/update Spark and verify the private connection')
+    args.add_argument('--activate', action='store_true', help='Bind the verified endpoint to the idle candidate profile')
+    args.add_argument('--check', action='store_true', help='Check the active or pending pairing without generating')
+    args.add_argument('--funnel-on', action='store_true', help='Expose only the installed guest gateway on 8443')
+    args.add_argument('--funnel-off', action='store_true', help='Remove only the OpenNova guest Funnel on 8443')
+    flags = parser.parse_args()
+    os.umask(0o077)
+    endpoint, login_hash = identity()
+    if flags.funnel_off:
+        remote_action(dict(funnel=False, endpoint=endpoint))
+        return
+    config = pairing(endpoint, flags.stage)
+    if flags.stage:
+        install(config, login_hash)
+    for attempt in range(3):
+        try:
+            probe(config, require_veda=flags.stage, require_music=flags.stage, require_access=flags.stage)
+            break
+        except (OSError, http.client.HTTPException):
+            if attempt == 2:
+                raise
+            time.sleep(2)
+    if flags.activate and not CONFIG.exists():
+        check(json.loads(PENDING.read_text()) == config, 'Pending credentials changed')
+        write_private(CONFIG, config)
+        PENDING.unlink()
+        print('Activated private API for OpenNova Workbench Candidate')
+    if flags.funnel_on:
+        remote_action(dict(funnel=True, endpoint=endpoint, files=bundle()))
+
+
+if __name__ == '__main__':
+    main()

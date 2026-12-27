@@ -1,6 +1,58 @@
 import AppKit
 @preconcurrency import WebKit
 
+/// Service polling may briefly lose contact without the Bot instance changing.
+/// The existing pages already reconnect and let the user continue editing.
+struct ProductConnection {
+    enum Change: Equatable {
+        case keepPages
+        case load(URL)
+        case wait(canRetry: Bool)
+    }
+
+    private(set) var origin: URL?
+    private var runtimeID: String?
+
+    mutating func update(state: String, url: URL?, runtime: String?) -> Change {
+        if state == "ready", let url, let runtime, !runtime.isEmpty,
+           url.scheme == "http", url.host == "127.0.0.1", url.port != nil,
+           url.user == nil, url.password == nil, url.path.isEmpty || url.path == "/" {
+            guard runtimeID != runtime || origin != url else { return .keepPages }
+            origin = url
+            runtimeID = runtime
+            return .load(url)
+        }
+        if origin != nil && (state == "unavailable" || state == "starting") {
+            return .keepPages
+        }
+        origin = nil
+        runtimeID = nil
+        return .wait(canRetry: state != "starting")
+    }
+}
+
+/// Late callbacks from a timed out or superseded controller or page must not replace a retry.
+final class StartupDeadline<Attempt: AnyObject> {
+    private var current: Attempt?
+    var isWaiting: Bool { current != nil }
+
+    func begin(_ attempt: Attempt, seconds: TimeInterval, onTimeout: @escaping () -> Void) {
+        current = attempt
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self, weak attempt] in
+            guard let self, self.finish(attempt) else { return }
+            onTimeout()
+        }
+    }
+
+    func finish(_ attempt: Attempt?) -> Bool {
+        guard let attempt, current === attempt else { return false }
+        current = nil
+        return true
+    }
+
+    func cancel() { current = nil }
+}
+
 private final class DirectoryPickerHandler: NSObject, WKScriptMessageHandlerWithReply {
     weak var owner: ProductWindows?
 
@@ -38,6 +90,7 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         let retry = NSButton(title: "重试", target: nil, action: nil)
         let settings = NSButton(title: "设置与诊断", target: nil, action: nil)
         let placeholder = NSStackView()
+        let deadline = StartupDeadline<WKNavigation>()
         var url: URL?
 
         init(title: String, frame: NSRect, configuration: WKWebViewConfiguration, seamless: Bool = false, minSize: NSSize? = nil) {
@@ -85,6 +138,19 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             retry.isHidden = !canRetry
             settings.isHidden = !canRetry
         }
+        func load(_ entry: URL) {
+            deadline.cancel()
+            waiting("正在载入页面…", canRetry: false)
+            guard let navigation = web.load(URLRequest(url: entry)) else {
+                waiting("无法载入页面，请重试。", canRetry: true)
+                return
+            }
+            deadline.begin(navigation, seconds: 30) { [weak self] in
+                guard let self else { return }
+                self.web.stopLoading()
+                self.waiting("页面载入超时。请重试，或打开「设置与诊断」检查本地服务。", canRetry: true)
+            }
+        }
         func present() {
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
@@ -95,8 +161,7 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private let work: Page
     private let chat: Page
     private let directoryPicker = DirectoryPickerHandler()
-    private var origin: URL?
-    private var runtimeID: String?
+    private var connection = ProductConnection()
     private let onRetry: () -> Void
     private let onSettings: () -> Void
 
@@ -174,37 +239,34 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         else { showWorkbench() }
     }
 
-    func connect(url: URL, runtime: String) {
-        guard !runtime.isEmpty, url.scheme == "http", url.host == "127.0.0.1", url.port != nil,
-              url.user == nil, url.password == nil, url.path.isEmpty || url.path == "/" else { return }
-        guard runtimeID != runtime || origin != url else { return }
-        origin = url
-        runtimeID = runtime
-        for (page, path) in [(work, "workbench"), (chat, "")] {
-            let entry = url.appendingPathComponent(path)
-            page.url = entry
-            page.web.load(URLRequest(url: entry))
-        }
-    }
-
-    func unavailable(_ text: String, canRetry: Bool) {
-        origin = nil
-        runtimeID = nil
-        for page in [work, chat] {
-            page.url = nil
-            page.web.stopLoading()
-            page.waiting(text, canRetry: canRetry)
+    func serviceStatus(_ state: String, text: String, url: URL? = nil, runtime: String? = nil) {
+        switch connection.update(state: state, url: url, runtime: runtime) {
+        case .keepPages:
+            return
+        case .load(let origin):
+            for (page, path) in [(work, "workbench"), (chat, "")] {
+                let entry = origin.appendingPathComponent(path)
+                page.url = entry
+                page.load(entry)
+            }
+        case .wait(let canRetry):
+            for page in [work, chat] {
+                page.url = nil
+                page.deadline.cancel()
+                page.web.stopLoading()
+                page.waiting(text, canRetry: canRetry)
+            }
         }
     }
 
     @objc private func retryPage(_ button: NSButton) {
         let page = button === work.retry ? work : chat
-        if let url = page.url { page.web.load(URLRequest(url: url)) } else { onRetry() }
+        if let url = page.url { page.load(url) } else { onRetry() }
     }
     @objc private func showSettings() { onSettings() }
 
     private func local(_ url: URL) -> Bool {
-        guard let origin else { return false }
+        guard let origin = connection.origin else { return false }
         return url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port && url.user == nil && url.password == nil
     }
     func isLocalWorkbench(_ url: URL) -> Bool {
@@ -273,7 +335,8 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             guard let entry = work.url, var target = URLComponents(url: entry, resolvingAgainstBaseURL: false) else { return }
             target.fragment = fragment
             guard let destination = target.url else { return }
-            if destination != work.web.url { work.web.load(URLRequest(url: destination)) }
+            if !work.placeholder.isHidden { work.load(destination) }
+            else if destination != work.web.url { work.web.load(URLRequest(url: destination)) }
         } else if (message.body as? String) != "open" { return }
         showWorkbench()
     }
@@ -308,6 +371,11 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { decisionHandler(.cancel); return }
+        // The workbench renders a script-free, sandboxed local preview in a child frame.
+        if action.targetFrame?.isMainFrame == false && url.absoluteString == "about:srcdoc" {
+            decisionHandler(.allow)
+            return
+        }
         if local(url) && action.targetFrame != nil { decisionHandler(.allow); return }
         if action.targetFrame == nil && local(url) && (url.path == "/workbench" || url.path == "/workbench/") { showWorkbench() }
         else if action.navigationType == .linkActivated && ["https", "http"].contains(url.scheme ?? "") && !local(url) {
@@ -319,18 +387,23 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let url = webView.url, local(url) else { return }
         let page = page(for: webView)
+        guard page.deadline.finish(navigation) else { return }
         page.placeholder.isHidden = true
         page.web.isHidden = false
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if (error as NSError).code != NSURLErrorCancelled {
-            page(for: webView).waiting("页面载入失败，\(error.localizedDescription)", canRetry: true)
-        }
+        let page = page(for: webView)
+        guard (error as NSError).code != NSURLErrorCancelled,
+              page.deadline.finish(navigation) || page.placeholder.isHidden else { return }
+        page.waiting("页面载入失败，\(error.localizedDescription)", canRetry: true)
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         self.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        page(for: webView).waiting("页面进程已退出，请重新载入。", canRetry: true)
+        let page = page(for: webView)
+        guard page.url != nil else { return }
+        page.deadline.cancel()
+        page.waiting("页面进程已退出，请重新载入。", canRetry: true)
     }
 }

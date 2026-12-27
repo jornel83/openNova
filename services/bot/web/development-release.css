@@ -1,0 +1,31 @@
+.dev-release {
+  min-width: 0;
+  padding: 14px 16px;
+  background: var(--accent-soft);
+  border: 1px solid var(--surface-picked-border);
+  border-radius: 14px;
+}
+.jr-nova-body .dev-release { margin-left: 20px; }
+.task-panel .dev-release { margin: 12px 0 16px; }
+.dev-release-row, .dev-release-buttons, .dev-release-copy strong {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dev-release-row { justify-content: space-between; gap: 12px; }
+.dev-release-copy { flex: 1 1 230px; min-width: 0; overflow-wrap: anywhere; }
+.dev-release-copy strong { color: var(--accent-ink); font-size: 14px; font-weight: 600; }
+.dev-release[data-phase="failed"] strong { color: var(--danger-ink); }
+.dev-release[data-phase="installed"] strong { color: var(--emerald-ink); }
+.dev-release[data-phase="superseded"] { background: var(--surface-muted); border-color: var(--line-strong); }
+.dev-release[data-phase="superseded"] strong { color: var(--ink-secondary); }
+.dev-release-copy span, .dev-release .error {
+  display: block;
+  margin-top: 5px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.dev-release-copy span { color: var(--ink-secondary); }
+.dev-release-buttons button { justify-content: center; min-height: 34px; }
+.dev-release .error { color: var(--danger-ink); overflow-wrap: anywhere; }

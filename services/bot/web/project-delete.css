@@ -1,0 +1,49 @@
+.wb-row-menu .wb-project-delete,
+.wb-row-menu .wb-project-delete svg,
+.wb-delete-header > svg,
+.wb-delete-dialog .wb-delete-error { color: var(--danger-ink); }
+.wb-row-menu .wb-project-delete:is(:hover, :focus-visible) {
+  background: var(--danger-bg);
+  color: var(--danger-ink);
+}
+
+.wb-delete-dialog {
+  width: min(430px, calc(100vw - 32px));
+  max-height: calc(100dvh - 36px);
+  margin: auto;
+  padding: 22px;
+  border: 1px solid var(--line-strong);
+  border-radius: 18px;
+  background: var(--surface-elevated);
+  box-shadow: 0 20px 64px rgb(0 0 0 / 22%);
+  color: var(--ink-body);
+  overflow-wrap: anywhere;
+}
+.wb-delete-dialog::backdrop { background: rgb(15 23 42 / 32%); }
+.wb-delete-header { display: flex; gap: 9px; align-items: flex-start; }
+.wb-delete-header > svg { flex: none; margin-top: 2px; }
+.wb-delete-dialog h2 { font-size: 16px; line-height: 1.45; color: var(--ink-strong); margin: 0; }
+.wb-delete-dialog p { margin: 12px 0 0; font-size: 13px; line-height: 1.6; }
+.wb-delete-dialog code {
+  display: block;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--surface-subtle);
+  font: 12px/1.6 var(--font-mono);
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.wb-delete-dialog .wb-delete-note { color: var(--ink-secondary); }
+.wb-delete-dialog footer { display: flex; gap: 8px; justify-content: flex-end; margin-top: 20px; }
+.wb-delete-confirm {
+  background: #b91c1c;
+  color: white;
+  font-size: 13px;
+  font-weight: 550;
+  border-radius: 10px;
+  padding: 8px 14px;
+}
+.wb-delete-confirm:hover:not(:disabled) { background: #991b1b; }
+.wb-delete-confirm:disabled { opacity: 0.65; cursor: wait; }

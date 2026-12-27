@@ -32,9 +32,9 @@ window.URL.revokeObjectURL=url=>previewUrls.delete(url);
 afterEach(()=>{cleanup();assert.equal(previewUrls.size,0);});
 after(()=>{dom.window.close();rmSync(dir,{recursive:true,force:true});});
 
-function Draft({send=()=>{},enable=true,disabled=false,pending=false,inputLocked=false,onStop}){
+function Draft({send=()=>{},enable=true,disabled=false,pending=false,inputLocked=false,onStop,allowProjectFiles=false}){
   const [value,setValue]=React.useState(''),[images,setImages]=React.useState([]);
-  return React.createElement(WorkbenchComposer,{value,onChange:setValue,pending,disabled,inputLocked,onStop,
+  return React.createElement(WorkbenchComposer,{value,onChange:setValue,pending,disabled,inputLocked,onStop,allowProjectFiles,
     images,onImagesChange:enable?setImages:null,onSubmit:text=>send({text,images})});
 }
 const photo=(name,type='image/png',size=1)=>{
@@ -42,6 +42,37 @@ const photo=(name,type='image/png',size=1)=>{
   Object.defineProperty(file,'size',{value:size});
   return file;
 };
+
+test('general picker, drop and audio preview use a separate budget from image references',async()=>{
+  const sent=[],mib=1024*1024;
+  const view=render(React.createElement(Draft,{allowProjectFiles:true,send:msg=>sent.push(msg)}));
+  await act(async()=>{});
+  const input=view.getByRole('textbox'),picker=view.getByLabelText('选择项目附件');
+  let opened=false;
+  picker.onclick=()=>{opened=true;};
+  fireEvent.click(view.getByRole('button',{name:'添加附件'}));
+  fireEvent.click(view.getByRole('menuitem',{name:'添加音频、视频或文档'}));
+  assert.equal(opened,true);
+  const audio=photo('原声.WAV','',200*mib),video=photo('录制.mp4','video/mp4',200*mib);
+  const picture=photo('现场.png'),document=photo('分镜.pdf','application/pdf',20*mib);
+  fireEvent.change(picker,{target:{files:[audio,video]}});
+  assert.ok(previewUrls.has(view.getByLabelText('试听 原声.WAV').src));
+  const drop=(...files)=>fireEvent.drop(input,{dataTransfer:{files}});
+  drop(document,picture);
+  assert.equal(view.getAllByRole('listitem').length,4);
+  assert.equal(previewUrls.size,2);
+  drop(photo('过大.csv','',20*mib+1),photo('过大.m4a','',200*mib+1),
+    photo('过量.webm','',93*mib),photo('不支持.exe',''),photo('空文件.md','',0));
+  const message=view.getByRole('alert').textContent;
+  for(const hint of ['20 MB','200 MB','512 MB','格式不支持','空文件'])assert.ok(message.includes(hint),message);
+  fireEvent.click(view.getByRole('button',{name:'移除 原声.WAV'}));
+  assert.equal(previewUrls.size,1);
+  fireEvent.click(view.getByRole('button',{name:'发送'}));
+  assert.deepEqual(sent,[{text:'',images:[video,document,picture]}]);
+  drop(...Array.from({length:9},(_,i)=>photo(i+'.txt','text/plain')));
+  assert.match(view.getByRole('alert').textContent,/10 个文件/);
+  assert.equal(view.getAllByRole('listitem').length,11);
+});
 
 test('a production lock keeps the draft and attachments intact without removing a foreground stop action',async()=>{
   const sent=[],stops=[];

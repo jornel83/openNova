@@ -1,0 +1,377 @@
+"""Single dispatcher. Only this process and its installed runners need GPU access."""
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+import access
+import music
+from store import (Error, JOB, MAX_IMAGE, MAX_VIDEO, PART, SHA, VEDA_MEMORY_GIB, cancel, cleanup, data_root, database,
+                   VEDA_SIZES, digest, encode, frame_name, image_job, initialize, music_job, png_size, read_input,
+                   require, space, veda_job)
+
+IMAGE = Path(__file__).resolve().parent / 'image'
+TERMINAL = {'succeeded', 'failed'}
+REASONS = {'spark_image_worker_start_failed', 'spark_image_worker_interrupted', 'spark_image_gpu_reserved',
+           'spark_image_output_publish_failed', 'spark_image_deployment_unavailable', 'spark_image_memory_pressure',
+           'spark_image_generation_failed'}
+
+
+@contextmanager
+def dispatcher(root):
+    initialize(root)
+    (root / 'work').mkdir(mode=0o700, exist_ok=True)
+    with (root / 'worker.lock').open('a') as lock:
+        # This lease is independent from the GPU locks taken by the deployed profile.
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def claim(root):
+    """Commit a one-way dispatch decision before doing anything with side effects."""
+    with database(root, write=True) as db:
+        row = db.execute("SELECT * FROM jobs WHERE status='running' ORDER BY seq LIMIT 1").fetchone()
+        if row:
+            return row, False
+        while True:
+            row = db.execute("""SELECT jobs.* FROM jobs, scheduler WHERE status='queued'
+                                ORDER BY owner<=previous,owner,seq LIMIT 1""").fetchone()
+            if not row:
+                return None, False
+            if access.can_dispatch(root, db, row):
+                break
+            cancel(db, row['owner'], row['id'])
+        db.execute("UPDATE jobs SET status='running',started=? WHERE seq=?", (int(time.time()), row['seq']))
+        db.execute("UPDATE scheduler SET previous=?", (row['owner'],))
+        return row, True
+
+
+def work_dir(root, internal):
+    require(re.fullmatch(JOB, internal))
+    path = root / 'work' / internal
+    require(path.resolve() == path)
+    return path
+
+
+def prepare_veda(root, row, spec, video):
+    """Materialize the trusted workflow. The container expects its runner inside /run/job."""
+    checked = veda_job(row['internal'], spec)
+    folder = work_dir(root, row['internal'])
+    folder.mkdir(mode=0o700, exist_ok=False)
+    for directory in ('input', 'output', 'user', 'temp'):
+        (folder / directory).mkdir(mode=0o700)
+    job = dict(id=row['internal'], memory_limit_gib=VEDA_MEMORY_GIB)
+    graph = json.loads((video / 'veda_workflow.json').read_bytes())
+    conditioning = graph['conditioning']['inputs']
+    frames = checked['seconds'] * 24
+    frames += (5 - frames) % 17
+    if 'ratio' in checked:
+        job['ratio'] = checked['ratio']
+    width, height = VEDA_SIZES[checked.get('ratio', '9:16')]
+    conditioning.update(prompt=spec['prompt'], length=frames, width=width, height=height)
+    graph['summary']['inputs'].update(frames=frames, width=width, height=height)
+    graph['noise']['inputs']['noise_seed'] = checked['seed']
+    graph['sample']['inputs']['request_id'] = str(uuid.UUID(row['id'][5:]))
+    if 'first_frame_sha256' in checked:
+        key = checked['first_frame_sha256']
+        with database(root) as db:
+            data = read_input(db, row['owner'], key)
+        name = frame_name(data)
+        (folder / 'input' / name).write_bytes(data)
+        graph['first_frame']['inputs']['image'] = name
+        job['first_frame_sha256'] = key
+    else:
+        del graph['first_frame'], conditioning['first_frame']
+    shutil.copyfile(video / 'veda_worker.py', folder / 'worker.py')
+    (folder / 'job.json').write_text(encode(job))
+    (folder / 'workflow.json').write_text(encode(graph))
+
+
+def prepare(root, row, image):
+    """Build a private working directory from DB content and server-owned files only."""
+    space(root)
+    spec = json.loads(row['request'])
+    require(digest(encode(spec).encode()) == row['fingerprint'])
+    if row['internal'].startswith('veda_'):
+        return prepare_veda(root, row, spec, image.parent / 'video')
+    job = image_job(row['internal'], spec)
+    folder = work_dir(root, row['internal'])
+    folder.mkdir(mode=0o700, exist_ok=False)
+    (folder / 'profile').symlink_to((image / 'spark_profile').resolve(strict=True), target_is_directory=True)
+    (folder / 'job.json').write_text(encode(job))
+    (folder / 'prompt.txt').write_bytes(spec['prompt'].encode())
+    with database(root) as db:
+        for n, key in enumerate(spec['references'], 1):
+            data = read_input(db, row['owner'], key)
+            size = png_size(data)
+            if n == 1:
+                require(size in ((1024, 1024), (720, 1280)))
+            target = 'reference.png' if n == 1 else f'reference-{n:02d}.png'
+            (folder / target).write_bytes(data)
+
+
+def invoke(image, folder, action):
+    # Never execute a script from the writable job directory on the host.
+    runner = image.parent / 'video/veda_worker.py' if folder.name.startswith('veda_') else image / 'spark_worker.py'
+    result = subprocess.run([sys.executable, '-I', '-B', str(runner), action],
+                            cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=30, check=True)
+    return json.loads(result.stdout)
+
+
+def store_media(db, seq, path, result, *, audio=False):
+    """Validate and stream one bounded regular file in the receipt transaction."""
+    require(path.resolve() == path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as source:
+        info = os.fstat(fd)
+        size = info.st_size
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 12 <= size <= MAX_VIDEO)
+        if audio:
+            frames = music.frames(source, size)
+            source.seek(0)
+            expected = hashlib.file_digest(source, 'sha256').hexdigest()
+        else:
+            require(source.read(8)[4:] == b'ftyp')
+            expected = result['sha256']
+        source.seek(0)
+        rid = db.execute('INSERT INTO outputs VALUES(?,0,?,zeroblob(?))', (seq, expected, size)).lastrowid
+        h = hashlib.sha256()
+        with db.blobopen('outputs', 'data', rid) as blob:
+            while block := source.read(PART):
+                h.update(block)
+                blob.write(block)
+            require(blob.tell() == size and h.hexdigest() == expected)
+        result.update(bytes=size, sha256=expected)
+        if audio:
+            result['frames'] = frames
+
+
+def veda_diagnostics(state, result):
+    for field in ('exit_code', 'memory_peak_bytes'):
+        if type(state.get(field)) is int:
+            result[field] = state[field]
+    if re.fullmatch(SHA, str(state.get('container_id'))):
+        result['container_id'] = state['container_id']
+    if state['status'] != 'failed':
+        return
+    # The original runner may include private paths and excerpts from generation.log.
+    # Return only stable codes and resource diagnostics to the remote client.
+    result.update(error_code='spark_veda_failed', error='Spark Veda generation failed.')
+    if state.get('exit_code') == 137:
+        if (state.get('error_code') == 'spark_veda_oom' and state.get('oom_killed') is True
+                and state.get('oom_source') in ('docker_events', 'cgroup_memory_events')):
+            result.update(error_code='spark_veda_oom', oom_killed=True, oom_source=state['oom_source'],
+                          error=f'Spark Veda 内存不足（上限 {VEDA_MEMORY_GIB} GiB），系统已终止本次生成（退出码 137）。')
+        else:
+            result.update(error_code='spark_veda_killed', error='Spark Veda 进程被终止（退出码 137），未查到内存不足的证据。')
+
+
+def publish_veda(root, row, state):
+    spec = json.loads(row['request'])
+    result = veda_job(row['id'], spec)
+    status = state['status']
+    require(status in ('queued', 'in_progress', 'completed', 'failed') and state['id'] == row['internal']
+            and state['memory_limit_gib'] == result['memory_limit_gib']
+            and state.get('ratio', '9:16') == result.get('ratio', '9:16')
+            and state.get('first_frame_sha256') == result.get('first_frame_sha256'))
+    result['status'] = status
+    veda_diagnostics(state, result)
+    if encode(result) == row['receipt']:
+        return
+    durable_status = {'completed': 'succeeded', 'failed': 'failed'}.get(status, 'running')
+    with database(root, write=True) as db:
+        if status == 'completed':
+            require(state.get('exit_code') == 0 and re.fullmatch(SHA, state['sha256'])
+                    and state['request_id'] == str(uuid.UUID(row['id'][5:]))
+                    and re.fullmatch('sha256:' + SHA, state['image_id'])
+                    and math.isfinite(state['inference_time_s']) and state['inference_time_s'] >= 0
+                    and isinstance(state['veda_runs'], list) and len(encode(state['veda_runs'])) < 16384)
+            for field in ('request_id', 'image_id', 'inference_time_s', 'veda_runs', 'sha256'):
+                result[field] = state[field]
+            folder = work_dir(root, row['internal'])
+            store_media(db, row['seq'], folder / 'output/clip_00001_.mp4', result)
+        db.execute("""UPDATE jobs SET status=?,receipt=?,finished=? WHERE seq=? AND status='running'""",
+                   (durable_status, encode(result), int(time.time()) if durable_status in TERMINAL else None,
+                    row['seq']))
+
+
+def publish(root, row, state):
+    """Translate an internal worker ID and atomically publish each verified PNG with its receipt."""
+    spec = json.loads(row['request'])
+    job = image_job(row['internal'], spec)
+    require(isinstance(state, dict) and all(state.get(k) == v for k, v in job.items()))
+    status = state['status']
+    require(status in {'queued', 'running', *TERMINAL})
+    result = dict(job, id=row['id'], status=status)
+    if status == 'failed':
+        reason = state.get('reason')
+        result['reason'] = reason if reason in REASONS else 'spark_image_generation_failed'
+    if 'count' in job:
+        outputs = state.get('outputs', [])
+        require(isinstance(outputs, list) and len(outputs) <= job['count'])
+        require(status != 'succeeded' or len(outputs) == job['count'])
+        if outputs:
+            result['outputs'] = outputs
+    elif status == 'succeeded':
+        result.update(bytes=state['bytes'], sha256=state['sha256'])
+        outputs = [result]
+    else:
+        outputs = []
+    previous = json.loads(row['receipt'])
+    committed = previous.get('outputs', [])
+    require(outputs[:len(committed)] == committed)
+    if result == previous:
+        return
+    folder = work_dir(root, row['internal'])
+    pending = []
+    for idx, item in enumerate(outputs[len(committed):], len(committed)):
+        filename = 'output.png'
+        if 'count' in job:
+            require(set(item) == {'index', 'seed', 'bytes', 'sha256'} and item['index'] == idx
+                    and item['seed'] == job.get('seed', 42) + idx)
+            filename = f'output-{idx}.png'
+        path = folder / filename
+        require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= MAX_IMAGE)
+        data = path.read_bytes()
+        require(len(data) == item['bytes'] and digest(data) == item['sha256'])
+        png_size(data)
+        pending.append((row['seq'], idx, item['sha256'], data))
+    with database(root, write=True) as db:
+        db.executemany('INSERT INTO outputs VALUES(?,?,?,?)', pending)
+        db.execute("""UPDATE jobs SET status=?,receipt=?,finished=? WHERE seq=? AND status='running'""",
+                   (status if status in TERMINAL else 'running', encode(result),
+                    int(time.time()) if status in TERMINAL else None, row['seq']))
+
+
+def process_music(root, row, fresh):
+    # Keep the sole dispatcher lease for both phases. The API remains responsive
+    # because no database transaction spans a wait for the runner or GPU.
+    spec = json.loads(row['request'])
+    require(digest(encode(spec).encode()) == row['fingerprint'])
+    result = music_job(row['id'], spec)
+
+    def update(db, status, phase, **fields):
+        receipt = dict(result, status=status, phase=phase, **fields)
+        db.execute("""UPDATE jobs SET status=?,receipt=?,finished=? WHERE seq=? AND status='running'""",
+                   (status, encode(receipt), int(time.time()) if status in TERMINAL else None, row['seq']))
+
+    def progress(phase):
+        with database(root, write=True) as db:
+            update(db, 'running', phase)
+
+    try:
+        if fresh:
+            try:
+                space(root)
+            except Error as exc:
+                raise music.Failed(music.UNAVAILABLE, 'check') from exc
+        path = music.run(row['internal'], spec, fresh=fresh, progress=progress)
+        # Once the runner has reported both passes and cleanup, an invalid
+        # deliverable is a terminal failure, not an unknown dispatch.
+        try:
+            with database(root, write=True) as db:
+                store_media(db, row['seq'], path, result, audio=True)
+                update(db, 'succeeded', 'song')
+        except (Error, ValueError, OSError) as exc:
+            raise music.Failed(music.BAD_OUTPUT, 'song') from exc
+    except music.Failed as failure:
+        with database(root, write=True) as db:
+            update(db, 'failed', failure.phase, error_code=failure.code)
+
+
+def step(root, image=IMAGE):
+    row, fresh = claim(root)
+    if not row:
+        return False
+    veda = row['internal'].startswith('veda_')
+    song = row['internal'].startswith('music_')
+    if fresh and not song:
+        try:
+            prepare(root, row, image)
+        except (Error, ValueError, KeyError, TypeError, OSError):
+            receipt = dict(json.loads(row['receipt']), status='failed')
+            if veda:
+                receipt.update(error_code='spark_veda_failed', error='Spark Veda preparation failed.')
+            else:
+                receipt.update(reason='spark_image_deployment_unavailable')
+            with database(root, write=True) as db:
+                db.execute("UPDATE jobs SET status='failed',receipt=?,finished=? WHERE seq=?",
+                           (encode(receipt), int(time.time()), row['seq']))
+            return True
+    try:
+        if song:
+            process_music(root, row, fresh)
+            return True
+        folder = work_dir(root, row['internal'])
+        # Never replay start. If it may have run, only inspect the original supervisor.
+        state = invoke(image, folder, 'start' if fresh else 'status')
+        if veda:
+            # Veda's start acknowledgement only contains the ID, unlike the image runner.
+            if not (fresh and state == {'id': row['internal']}):
+                publish_veda(root, row, state)
+        else:
+            publish(root, row, state)
+    except (Error, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+        # Keep the dispatch fence and pause further generation until the original
+        # state can be reconciled. Status calls cannot launch another container.
+        receipt = dict(json.loads(row['receipt']), status='in_progress' if veda else 'running', phase='manual_check')
+        if encode(receipt) != row['receipt']:
+            with database(root, write=True) as db:
+                db.execute("UPDATE jobs SET receipt=? WHERE seq=? AND status='running'",
+                           (encode(receipt), row['seq']))
+            print('spark_worker_reconciliation_required', flush=True)
+    return True
+
+
+def collect(root, now):
+    for _ in range(32):
+        with database(root, write=True) as db:
+            retired, cleared = cleanup(db, now)
+        for internal in retired:
+            if internal.startswith('music_'):
+                try:
+                    music.remove(internal)
+                except (OSError, RuntimeError, ValueError):
+                    # An unexpected ACE path must not stop the shared dispatcher.
+                    print('spark_music_cleanup_requires_review', flush=True)
+                continue
+            path = work_dir(root, internal)
+            if path.exists():
+                shutil.rmtree(path)
+        if not retired and not cleared:
+            break
+
+
+def main():
+    os.umask(0o077)
+    root = data_root()
+    with dispatcher(root):
+        collected = 0
+        while True:
+            try:
+                now = int(time.time())
+                if now >= collected + 3600:
+                    collect(root, now)
+                    collected = now
+                busy = step(root)
+            except (sqlite3.Error, OSError, Error):
+                print('spark_worker_storage_unavailable', flush=True)
+                time.sleep(5)
+                continue
+            time.sleep(2 if busy else 1)
+
+
+if __name__ == '__main__':
+    main()

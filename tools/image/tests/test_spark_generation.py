@@ -15,7 +15,7 @@ from unittest.mock import patch
 from PIL import Image
 from tools import spark_transport as transport
 from tools.image.providers import ark_provider, spark_provider as spark, spark_worker
-from tools.image.schema import ContractError
+from tools.image.schema import ContractError, SEEDREAM_MODEL
 from tools.image.tool import invoke
 
 
@@ -118,6 +118,80 @@ class SparkImageTest(unittest.TestCase):
         self.assertEqual([final["artifact"][k] for k in ("format", "width", "height")], ["jpeg", 432, 768])
         self.assertEqual([final["generation"]["sourceArtifact"][k] for k in ("width", "height")], [864, 1536])
 
+    def test_workbench_frames_full_landscape_and_recovers_one_native_job_for_square_1k(self):
+        ref = self.workspace / "photo.png"
+        image = Image.new("RGB", (1280, 854), "white")
+        image.paste("red", (0, 0, 20, 854))
+        image.paste("blue", (1260, 0, 1280, 854))
+        image.save(ref)
+        original = ref.read_bytes()
+        self.args.update(mode="edit", references=[str(ref)], size=spark.SQUARE, width=1024, height=1024)
+        first = self.call(spark_edit_frame=True)
+        self.assertEqual(first["status"], "pending")
+        self.assertEqual(first["generation"]["size"], spark.SQUARE)
+        with Image.open(BytesIO(self.reference)) as prepared:
+            self.assertEqual(prepared.size, (1024, 1024))
+            self.assertEqual(prepared.getpixel((512, 0)), (128, 128, 128))
+            self.assertEqual(prepared.getpixel((512, 1023)), (128, 128, 128))
+            self.assertEqual(prepared.getpixel((0, 512)), (255, 0, 0))
+            self.assertEqual(prepared.getpixel((1023, 512)), (0, 0, 255))
+        self.assertEqual(original, ref.read_bytes())
+        with self.assertRaisesRegex(ContractError, "operation_id_conflict"):
+            self.call(recover_only=True)
+        self.finish_remote()
+        final = self.call(spark_edit_frame=True, recover_only=True)
+        self.assertEqual(final["generation"]["taskId"], first["generation"]["taskId"])
+        self.assertEqual(final["generation"]["sourceArtifact"]["width"], 2048)
+        self.assertEqual([final["artifact"][k] for k in ("width", "height")], [1024, 1024])
+        self.assertEqual(self.call(spark_edit_frame=True), final)
+        self.assertEqual((self.submits, self.polls, self.downloads), (1, 1, 1))
+        # The host replays the same command through the packaged CLI.
+        envelope = {"tool": "image_generate", "arguments": self.args, "context": {
+            "operationId": self.host["operation_id"], "binding": self.host["binding"],
+            "workspace": str(self.workspace), "stateDir": str(self.host["state_dir"]), "sparkEditFrame": True}}
+        cli = Path(__file__).resolve().parents[1] / "tool.py"
+        replay = subprocess.check_output([sys.executable, "-I", "-B", cli, "--request", "-", "--recover-only"],
+                                         input=json.dumps(envelope), text=True, timeout=5)
+        self.assertEqual(json.loads(replay)["result"], final)
+
+    def test_workbench_rotates_reference_and_center_crops_result_without_padding(self):
+        image = Image.new("RGB", (160, 80), "red")
+        image.paste("blue", (0, 40, 160, 80))
+        exif = image.getexif()
+        exif[274] = 6
+        image.save(self.workspace / "ref.png", exif=exif)
+        self.args.update(mode="edit", references=["ref.png"], size=spark.PORTRAIT, width=768, height=1024)
+        self.call(spark_edit_frame=True)
+        with Image.open(BytesIO(self.reference)) as prepared:
+            self.assertEqual(prepared.size, (720, 1280))
+            self.assertEqual(prepared.getpixel((0, 640)), (128, 128, 128))
+            self.assertEqual(prepared.getpixel((180, 640)), (0, 0, 255))
+            self.assertEqual(prepared.getpixel((540, 640)), (255, 0, 0))
+        generated = Image.new("RGB", (864, 1536), "red")
+        generated.paste("navy", (0, 160, 864, 1376))
+        output = BytesIO()
+        generated.save(output, "PNG")
+        self.image = output.getvalue()
+        self.finish_remote()
+        final = self.call(spark_edit_frame=True, recover_only=True)
+        with Image.open(final["artifact"]["path"]) as result:
+            self.assertEqual(result.size, (768, 1024))
+            self.assertEqual(result.convert("RGBA").getcolors(), [(768 * 1024, (0, 0, 128, 255))])
+
+    def test_workbench_frame_requires_trusted_flag_and_explicit_spark_edit_sizes(self):
+        args = dict(self.args, mode="edit", references=["photo.png"], size=spark.SQUARE, width=1024, height=1024)
+        for invalid in (dict(args, mode="create", references=[]), dict(args, size="2K"),
+                        dict(args, model=SEEDREAM_MODEL),
+                        {k: v for k, v in args.items() if k != "size"},
+                        {k: v for k, v in args.items() if k not in ("width", "height")}):
+            with self.subTest(arguments=invalid), self.assertRaisesRegex(ContractError, "invalid_host_context"):
+                invoke("image_generate", invalid, spark_edit_frame=True, **self.host)
+        with self.assertRaisesRegex(ContractError, "invalid_host_context"):
+            invoke("image_generate", args, spark_edit_frame=1, **self.host)
+        with self.assertRaisesRegex(ContractError, "invalid_arguments"):
+            invoke("image_generate", dict(args, sparkEditFrame=True), **self.host)
+        self.assertEqual(self.submits, 0)
+
     def test_bad_model_reference_size_and_provider_are_rejected_before_submission(self):
         bad = ({"provider": "ark"}, {"references": ["x.png"]}, {"watermark": True},
                {"size": "1K"}, {"mode": "edit", "references": ["a.png", "b.png"]})
@@ -139,7 +213,10 @@ class SparkImageTest(unittest.TestCase):
         with Image.open(BytesIO(self.reference)) as ref:
             self.assertEqual(ref.size, (1024, 1024))
         self.finish_remote()
-        stored = json.loads((self.base / "state/image-test/operation.json").read_text())["request"]
+        journal = json.loads((self.base / "state/image-test/operation.json").read_text())
+        stored = journal["request"]
+        legacy = json.dumps([stored, str(self.workspace), self.host["binding"]], sort_keys=True)
+        self.assertEqual(journal["fingerprint"], hashlib.sha256(legacy.encode()).hexdigest())
         recovered = invoke("image_generate", stored, **self.host, recover_only=True)
         self.assertEqual(recovered["artifact"]["width"], 2048)
         self.host["operation_id"] = "conflicting-square"

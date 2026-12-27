@@ -122,3 +122,21 @@ test('overview correlated report and review joins use their indexes rather than 
     assert.doesNotMatch(plan,/SCAN x\b/);
   }
 });
+
+test('watch dashboard resolves all active reminders and counts unique visible tasks without reading report evidence',t=>{
+  const f=fixture(t);
+  for(let i=0;i<104;i++)f.seed('waiting-'+i,'queued',{projectId:'project-a',dueAt:f.now-30000});
+  f.seed('management','queued',{managementReview:{},dueAt:f.now-1});
+  f.seed('hidden','queued',{closure:{status:'closed'},dueAt:f.now-1});
+  f.report(f.seed('accepted'));
+  f.report(f.seed('yesterday'));
+  f.put('team_review',{id:'review-report-yesterday',taskId:'yesterday',reportId:'report-yesterday',runId:'run-yesterday',assignmentVersion:1,status:'accepted',finishedAt:f.now-86400000});
+  f.watch.tick();
+  const result=f.overview.view({dashboard:true});
+  assert.equal(result.watch.alerts.length,104);
+  assert.equal(result.watch.unacknowledged,104);
+  assert.equal(result.tasks.filter(t=>t.status==='queued').length,104);
+  assert.equal(result.tasks.filter(t=>t.acceptedToday).length,1);
+  assert.equal(result.tasks.find(t=>t.id==='waiting-1').projectId,'project-a');
+  assert.equal(f.reads,0);
+});

@@ -193,7 +193,7 @@ test('audio inventory and device selection require same-origin cookie and CSRF',
 test('model settings, credentials and account authorization require the workbench session and CSRF',async t=>{
  const {post,calls}=await fixture(t),login=await post('/web/session'),{csrf}=await login.json();
  const headers={Cookie:login.headers.get('set-cookie').split(';')[0],'X-OpenNova-CSRF':csrf};
- for(const name of ['model-settings','model-provider-save','model-provider-activate','model-provider-remove','model-oauth-start','model-oauth-status','model-oauth-cancel','model-chatgpt-account-select','media-credentials','media-credential-save']){
+ for(const name of ['model-settings','model-provider-save','model-provider-activate','model-provider-remove','model-oauth-start','model-oauth-status','model-oauth-cancel','model-chatgpt-account-select','media-credentials','media-credential-save','media-credential-clear','media-credential-check']){
    const path='/web/api/'+name;
    assert.equal((await post(path)).status,401);
    assert.equal((await post(path,{}, {Cookie:headers.Cookie})).status,403);

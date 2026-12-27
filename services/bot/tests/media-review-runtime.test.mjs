@@ -60,3 +60,37 @@ test('real Harness cannot accept media without reading its generation receipt',{
   assert.equal(attempt.status,'failed');assert.match(JSON.stringify(attempt),/review_artifact_not_inspected/);
   assert.equal(tasks.supervisor.isAccepted(tasks.reports.current(tasks.row('task',id))),false);
 });
+
+test('general agent archives its local soundtrack MP4 and keeps build files outside the automatic review',{timeout:60000},async t=>{
+  const {tasks}=fixture(t),id='local-video';
+  tasks.reports.maxFileBytes=1024;
+  tasks.create({id,kind:'agent',title:'灯光',goal:'请制作一个跟随音乐节奏变化的舞台灯光效果。MEDIA_COMMAND_VIDEO',timeoutMs:20000});
+  const review=await waitReview(tasks,id),task=tasks.row('task',id),report=tasks.reports.current(task);
+  assert.equal(review.status,'accepted',JSON.stringify({review,artifacts:report.artifacts,receipt:report.evidence.commandVideos}));
+  const [primary,...support]=report.artifacts,[receipt]=report.evidence.commandVideos;
+  assert.equal(primary.deliveryRole,'primary');assert.equal(primary.media,true);assert.ok(primary.size>1024);
+  assert.equal(primary.name,'output/final.mp4');assert.equal(primary.status,'available');
+  assert.equal(receipt.taskId,id);assert.equal(receipt.runId,task.runId);assert.equal(receipt.assignmentVersion,task.assignmentVersion);
+  assert.equal(receipt.stepId,report.evidence.commands[0].stepId);assert.equal(receipt.sha256,primary.sha256);
+  assert.equal(receipt.width,160);assert.equal(receipt.height,90);assert.equal(receipt.videoCodec,'h264');assert.equal(receipt.audioCodec,'aac');
+  assert.deepEqual(support.map(f=>f.name).sort(),['beats.txt','stage','stage.cpp','still.png']);
+  assert.ok(support.every(f=>f.status==='available'&&f.deliveryRole==='supporting'));
+  assert.equal(readFileSync(support.find(f=>f.name==='stage.cpp').path,'utf8'),'int main(){}');
+  const evidence=JSON.parse(readFileSync(join(review.managementReview.evidenceDirectory,'report.json'),'utf8'));
+  assert.deepEqual(evidence.artifacts.map(file=>file.id),[primary.id]);
+  assert.deepEqual(review.decision.evidenceIds,[primary.id]);
+});
+
+test('a missing optional module followed by a real local export passes the first independent review',{timeout:60000},async t=>{
+  const {tasks}=fixture(t),id='missing-probe';
+  tasks.create({id,kind:'agent',title:'舞台灯光',goal:'请导出有声视频。MEDIA_COMMAND_VIDEO MEDIA_MISSING_PROBE',timeoutMs:20000});
+  const review=await waitReview(tasks,id),detail=tasks.detail(id),report=detail.teamReview.current;
+  const [probe,render]=report.evidence.commands;
+  assert.equal(probe.status,'failed');assert.equal(probe.exitCode,1);assert.match(probe.log,/ModuleNotFoundError/);
+  assert.equal(render.status,'completed');assert.equal(report.evidence.commandVideos[0].stepId,render.stepId);
+  assert.equal(review.status,'accepted',JSON.stringify({review,logs:tasks.log({id:review.managementTaskId}).text}));
+  assert.equal(review.source,'supervisor');assert.equal(detail.runs.length,1);assert.equal(detail.task.management.usedReworks,0);
+  assert.deepEqual(review.decision.evidenceIds,[report.artifacts[0].id]);
+  const child=tasks.detail(review.managementTaskId);
+  assert.equal(child.runs.length,1);assert.deepEqual(child.runs[0].jobs.map(j=>j.tool),['read','read','review_decide']);
+});

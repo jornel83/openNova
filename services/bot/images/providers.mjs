@@ -1,5 +1,8 @@
 export const sparkImageModel='minimax-h3-image';
 
+// Re-authentication and throttling cannot be resolved by short polling.
+export const sparkApiPaused=code=>typeof code==='string'&&code.startsWith('spark_api_')&&code!=='spark_api_unavailable';
+
 export function usesSparkImage(args){
   return args?.provider==='spark'||args?.model===sparkImageModel;
 }

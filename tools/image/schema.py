@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 SPARK_IMAGE_MODEL = 'minimax-h3-image'
+SPARK_EDIT_MAX_INPUTS = 16
 SEEDREAM_MODEL = 'doubao-seedream-5-5-261028'
 SEEDANCE_MODEL = 'doubao-seedance-2-5-260628'
 SCHEMA_VERSION = 2
@@ -27,6 +28,23 @@ COMMON = {
     'outputPath': PATH,
     'expectedTarget': {'type': 'string', 'enum': ['absent'], 'default': 'absent'},
 }
+
+# Only the workbench may request these operations. Keep them out of the
+# public tool_definitions() read by foreground and background model tools.
+_EDGES = ('left', 'top', 'right', 'bottom')
+_REGION = obj({key: {'type': 'integer', 'minimum': 0, 'maximum': 10000} for key in _EDGES}, list(_EDGES))
+WORKBENCH_EXPORTS = {
+    action: obj({
+        **COMMON,
+        'action': {'type': 'string', 'enum': [action]},
+        'sourcePath': PATH,
+        'outputFormat': {'type': 'string', 'enum': [format_name]},
+        'maxBytes': {'type': 'integer', 'minimum': 1, 'maximum': 67108864},
+        **extra,
+    }, ['action', 'sourcePath', 'outputPath', *extra])
+    for action, format_name, extra in [('image_preview', 'jpeg', {}), ('crop_region', 'png', {'region': _REGION})]
+}
+
 SCHEMAS = {
     'media_export': obj({
         **COMMON,
@@ -124,10 +142,19 @@ def absolute_path(path, base_dir):
     return os.path.abspath(os.path.join(str(base_dir), path))
 
 
-def normalize(name, arguments, base_dir):
+def normalize(name, arguments, base_dir, *, spark_edit_frame=False):
     if name not in SCHEMAS:
         raise ContractError('unknown_media_tool')
-    validate(arguments, SCHEMAS[name])
+    action = arguments.get('action') if name == 'media_export' and isinstance(arguments, dict) else None
+    schema = WORKBENCH_EXPORTS.get(action) if isinstance(action, str) else None
+    # The host-only workbench editor binds a base and up to 15 additional
+    # images. Do not change the public tool or Seedream contracts.
+    if name == 'image_generate' and spark_edit_frame is True:
+        schema = SCHEMAS[name]
+        props = schema['properties']
+        refs = {**props['references'], 'maxItems': SPARK_EDIT_MAX_INPUTS}
+        schema = {**schema, 'properties': {**props, 'references': refs}}
+    validate(arguments, schema or SCHEMAS[name])
     result = dict(arguments)
     if ('width' in result) != ('height' in result):
         raise ContractError('dimensions_must_be_paired')
@@ -167,6 +194,14 @@ def normalize(name, arguments, base_dir):
     if not extension or result.get('outputFormat', extension) != extension:
         raise ContractError('output_format_mismatch')
     result['outputFormat'] = extension
+    if schema:
+        if extension not in schema['properties']['outputFormat']['enum']:
+            raise ContractError('output_format_mismatch')
+        if action == 'crop_region':
+            region = result['region']
+            if region['left'] >= region['right'] or region['top'] >= region['bottom']:
+                raise ContractError('invalid_crop_region')
+        return result
     if action == 'first_frame' and extension != 'png':
         raise ContractError('first_frame_requires_png')
     if action in ('optimize_gif', 'assemble_frames', 'video_to_gif') and extension != 'gif':

@@ -7,8 +7,11 @@ import {tmpdir} from 'node:os';
 import {Operations} from '../operations.mjs';
 import {saveJson} from '../tasks/agent-files.mjs';
 import {TeamSupervisor,MANAGEMENT_DEFAULTS} from '../team/supervisor.mjs';
-import {normalizeReviewDecision,prepareReviewEvidence,prepareReviewWorkspace} from '../team/review.mjs';
+import {managementInstructions,normalizeReviewDecision,prepareReviewEvidence,prepareReviewWorkspace} from '../team/review.mjs';
+import {recoveredVerificationReport} from './fixtures/recovered-verification.mjs';
+import {addAnalysisSidecar} from './fixtures/analysis-support.mjs';
 import {allowedTaskTools} from '../tasks/execution.mjs';
+import {recoveredProbeReport} from './fixtures/recovered-probe.mjs';
 const hash=value=>createHash('sha256').update(value).digest('hex');
 function fixture(t){
   const home=mkdtempSync(join(tmpdir(),'nova-supervisor-')),ops=new Operations({home,workspace:join(home,'project')}),db=ops.db;
@@ -19,7 +22,7 @@ function fixture(t){
     put(kind,value){db.prepare(`INSERT INTO background_${kind} VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body`).run(value.id,JSON.stringify(value));return value;},
     all(){return db.prepare('SELECT body FROM background_task').all().map(row=>JSON.parse(row.body));},directory:job=>join(home,'jobs',job.id),changed(){},
     atomic(fn){db.exec('BEGIN');try{const value=fn();db.exec('COMMIT');return value;}catch(error){db.exec('ROLLBACK');throw error;}},
-    newRun(task,number,instruction,extra={}){const run={id:'run-'+(++sequence),taskId:task.id,number,jobId:'job-'+sequence,status:'queued',...extra};task.runId=run.id;task.status='queued';this.put('run',run);this.put('job',{id:run.jobId,status:'queued',cleanupConfirmed:true});this.put('task',task);},
+    newRun(task,number,instruction,extra={}){const run={id:'run-'+(++sequence),taskId:task.id,number,jobId:'job-'+sequence,status:'queued',instruction,...extra};task.runId=run.id;task.status='queued';this.put('run',run);this.put('job',{id:run.jobId,status:'queued',cleanupConfirmed:true});this.put('task',task);},
     pause({id}){const task=this.row('task',id);task.status='paused';this.put('task',task);},
   };
   mkdirSync(tasks.root);
@@ -46,6 +49,26 @@ function fixture(t){
   t.after(()=>{tasks.closed=true;ops.close();rmSync(home,{recursive:true,force:true});});
   return {tasks,supervisor,reports,home,finishTarget,decide,base,get report(){return report;},get creates(){return creates;},failOnce(){failCreate=true;}};
 }
+test('verification-only feature runs cannot dispatch edits without a new user decision',t=>{
+  const {tasks,supervisor,base,report,decide}=fixture(t);
+  tasks.put('task',{...base,selfDevelopment:true});
+  tasks.put('run',{...tasks.row('run',base.runId),featureVerification:{reportId:'prior',sourceRunId:'prior-run',patchSha256:'a'.repeat(64)}});
+  supervisor.tick();
+  const review=decide({action:'request_changes',summary:'缺少边界测试',instruction:'修改代码并复验'});
+  assert.equal(review.reviewOnly,true);
+  // The persisted review might predate the restriction. Its host run remains authoritative.
+  supervisor.put({...review,reviewOnly:undefined});
+  supervisor.tick();
+  const result=supervisor.get(review.id),unchanged=tasks.row('task',base.id);
+  assert.equal(result.status,'needs_user');
+  assert.match(result.decision.summary,/仅重新验证.*缺少边界测试/);
+  assert.equal(unchanged.runId,base.runId);
+  assert.equal(unchanged.management.usedReworks,0);
+  supervisor.userDecision({id:base.id,runId:base.runId,reportId:report.id,action:'request_changes',text:'补充测试',actionId:'explicit-rework'});
+  const edited=tasks.row('task',base.id);
+  assert.notEqual(edited.runId,base.runId);
+  assert.equal(tasks.row('run',edited.runId).instruction,'补充测试');
+});
 test('incomplete delivery is reworked once and the new report can be accepted',t=>{
   const f=fixture(t);f.supervisor.tick();assert.equal(f.creates,1);
   f.decide({action:'request_changes',summary:'缺少结论',instruction:'补上结论',evidenceIds:[]});f.supervisor.tick();
@@ -229,4 +252,118 @@ test('review-only recovery cannot turn a reviewer rework decision into another b
  f.supervisor.put({...review,reviewOnly:true});
  f.decide({action:'request_changes',summary:'还需调整内容',instruction:'重新执行原任务',evidenceIds:[]});f.supervisor.tick();
  assert.equal(f.tasks.row('task',f.base.id).runId,f.base.runId);assert.equal(f.supervisor.history(f.base.id)[0].status,'needs_user');assert.match(f.supervisor.history(f.base.id)[0].decision.summary,/未重新执行原任务/);
+});
+
+function rejectedProbeReview(t,makeReport=recoveredProbeReport){
+  const f=fixture(t),{tasks,supervisor,report,base}=f;
+  Object.assign(report,makeReport({taskId:base.id,runId:base.runId,assignmentVersion:base.assignmentVersion,id:report.id}));
+  const movie=report.artifacts.find(file=>file.id==='movie'),bytes=Buffer.from('000000186674797069736f6d0000020069736f6d6d703432','hex');
+  movie.path=join(f.home,movie.name);writeFileSync(movie.path,bytes);
+  const version={size:bytes.length,sha256:hash(bytes)};
+  Object.assign(movie,version);Object.assign(report.evidence.commandVideos.find(item=>item.artifactId===movie.id),version);
+  supervisor.tick();
+  const queued=supervisor.history(base.id)[0],child=tasks.row('task',queued.managementTaskId),run=tasks.row('run',child.runId);
+  const failed={taskId:child.id,runId:run.id,status:'failed'};
+  tasks.put('task',{...child,permission:'read-only',status:'failed'});
+  tasks.put('run',{...run,status:'failed',finishedAt:900});
+  const job=tasks.put('job',{...tasks.row('job',run.jobId),...failed,agentResult:{...failed,error:'management_decision_missing'}});
+  const step={...failed,id:'attempt',createdAt:850,tool:'review_decide',arguments:{action:'accept',summary:'已核验成片凭证。',evidenceIds:['movie','export']},
+    output:'Error: review_verification_incomplete'};
+  const path=join(tasks.directory(job),'steps','attempt.json');saveJson(path,step);
+  supervisor.tick();
+  const review=supervisor.get(queued.id),retry={id:base.id,runId:base.runId,reviewId:review.id,reportId:report.id,retryReview:true,actionId:'verification-retry'};
+  assert.equal(review.error,'management_review_incomplete');
+  return {...f,review,retry,child,run,job,step,path};
+}
+
+test('a previously blocked accept can recheck the same movie without rerunning production or replacing the failed review',t=>{
+  const {tasks,supervisor,base,report,review,retry,child,run,step,path,decide}=rejectedProbeReview(t);
+  const input=join(review.managementReview.evidenceDirectory,'report.json'),snapshot=readFileSync(input,'utf8');
+  assert.equal(supervisor.view(base).currentReview.canRetry,true);
+  assert.equal(supervisor.get(review.id).status,'needs_user');
+  supervisor.configure(retry);supervisor.configure(retry);supervisor.tick();
+  const pending=supervisor.get(review.id),next=tasks.row('run',tasks.row('task',child.id).runId);
+  assert.equal(pending.reviewOnly,true);assert.equal(pending.status,'queued');
+  assert.deepEqual(pending.failedAttempts,[{runId:run.id,error:'management_decision_missing',finishedAt:900}]);
+  assert.equal(next.number,2);assert.match(next.instruction,/重新读取 report.json、主成片凭证/);
+  assert.equal(tasks.row('run',run.id).status,'failed');assert.deepEqual(JSON.parse(readFileSync(path,'utf8')),step);
+  decide(step.arguments);supervisor.tick();
+  assert.equal(supervisor.isAccepted(report),true);assert.equal(supervisor.get(review.id).reportId,report.id);
+  assert.equal(readFileSync(input,'utf8'),snapshot);assert.equal(tasks.row('task',base.id).runId,base.runId);
+  assert.equal(tasks.row('task',base.id).management.usedReworks,0);
+  assert.throws(()=>supervisor.configure({...retry,actionId:'again'}),/review_retry_unavailable/);
+});
+
+test('a frozen report with a repaired check and an old raw analysis attachment can be reviewed without rerendering',t=>{
+  const {tasks,supervisor,base,report,review,retry,step,decide}=rejectedProbeReview(t,options=>addAnalysisSidecar(recoveredVerificationReport(options)));
+  const dir=review.managementReview.evidenceDirectory,path=join(dir,'report.json');
+  const snapshot=JSON.parse(readFileSync(path,'utf8'));
+  assert.deepEqual(snapshot.artifacts.map(f=>f.id),['movie']);
+  // A pre-upgrade review also listed the raw PCM as an unreadable attachment.
+  snapshot.artifacts.push({...report.artifacts.find(f=>f.id==='analysis'),reviewContent:'unavailable'});
+  snapshot.evidenceIds.push('analysis');
+  const original=JSON.stringify(snapshot);
+  saveJson(path,snapshot);
+  const instructions=managementInstructions(dir);
+  assert.match(instructions,/\["syntax","retry"\]/);
+  assert.match(instructions,/解码分析用的临时音频.*analysis/);
+  assert.doesNotMatch(instructions,/已恢复的环境探测步骤 ID/);
+  assert.throws(()=>normalizeReviewDecision({...step.arguments,evidenceIds:['movie','analysis']},snapshot),/invalid_review_evidence/);
+  assert.equal(supervisor.canRetry(review),true);
+  supervisor.configure(retry);supervisor.tick();
+  const decision=normalizeReviewDecision({...step.arguments,evidenceIds:['movie','retry']},snapshot);
+  decide(decision);supervisor.tick();
+  assert.equal(supervisor.isAccepted(report),true);
+  assert.equal(supervisor.get(review.id).failedAttempts.length,1);
+  assert.equal(tasks.row('task',base.id).runId,base.runId);
+  assert.equal(JSON.stringify(JSON.parse(readFileSync(path,'utf8'))),original);
+});
+
+test('an incomplete review alone cannot authorize a recovered probe retry',t=>{
+  const {tasks,supervisor,reports,report,review,retry,child,job,step,path}=rejectedProbeReview(t);
+  const denied=()=>assert.throws(()=>supervisor.configure(retry),/review_retry_unavailable/);
+  for(const patch of [{tool:'read'},{status:'completed'},{runId:'stale'},{taskId:'other'},{arguments:{...step.arguments,action:'needs_user'}},
+    {arguments:{...step.arguments,evidenceIds:['report:summary']}},{output:'Error: review_artifact_not_inspected'},{output:'log: review_verification_incomplete'}]){
+    saveJson(path,{...step,...patch});denied();
+  }
+  saveJson(path,{...step,output:undefined,error:'review_verification_incomplete'});
+  assert.equal(supervisor.canRetry(review),true);
+  const target=tasks.row('task',child.id);
+  tasks.put('task',{...target,managementReview:{...target.managementReview,targetRunId:'different'}});denied();tasks.put('task',target);
+  tasks.put('job',{...job,cleanupConfirmed:false});denied();tasks.put('job',job);
+  const probe=report.evidence.commands[0],query=probe.command;
+  probe.command='python3 render.py';denied();probe.command=query;
+  report.artifacts[0].sourceStatus='changed';denied();report.artifacts[0].sourceStatus='available';
+  report.evidence.checks.push({status:'failed',exitCode:1});denied();report.evidence.checks.pop();
+  report.evidence.captureIncomplete=true;denied();report.evidence.captureIncomplete=false;
+  reports.isDelivered=()=>false;denied();reports.isDelivered=()=>true;
+  saveJson(join(tasks.directory(job),'progress.json'),{totalTokens:600000});
+  assert.throws(()=>supervisor.configure(retry),/management_budget_exhausted/);
+  saveJson(join(tasks.directory(job),'review-decision.json'),{decision:step.arguments});denied();
+  assert.equal(supervisor.get(review.id).status,'needs_user');assert.equal(tasks.row('task',child.id).runId,child.runId);
+});
+
+test('displaying retry eligibility uses background observations but retry still verifies the current patch',t=>{
+  const f=fixture(t);
+  f.supervisor.tick();
+  const review=f.supervisor.history(f.base.id)[0],child=f.tasks.row('task',review.managementTaskId);
+  const run=f.tasks.row('run',child.runId),job=f.tasks.row('job',run.jobId);
+  f.tasks.put('task',{...child,status:'failed'});
+  f.tasks.put('job',{...job,status:'failed',cleanupConfirmed:true,agentResult:{error:'network_error',diagnostic:{code:'network_error',stage:'conversation'}}});
+  f.supervisor.put({...review,status:'needs_user',error:'management_review_incomplete'});
+  let verified=0,observed=0;
+  const reports=f.supervisor.reports,check=reports.assertCurrent.bind(reports);
+  reports.assertCurrent=(task,id,options)=>{
+    if(options?.verifyCandidate!==false){verified++;throw Error('team_report_artifact_changed');}
+    const report=check(task,id);
+    report.evidence.candidateReview={patchSha256:'a'.repeat(64)};
+    return report;
+  };
+  reports.candidatePatchCurrent=()=>{observed++;return true;};
+  assert.equal(f.supervisor.view(f.base).currentReview.canRetry,true);
+  assert.equal(observed,1);
+  assert.equal(verified,0);
+  assert.throws(()=>f.supervisor.configure({id:f.base.id,runId:f.base.runId,reportId:f.report.id,
+    reviewId:review.id,actionId:'old-diff',retryReview:true}),/review_retry_unavailable/);
+  assert.equal(verified,1);
 });

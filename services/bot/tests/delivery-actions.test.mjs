@@ -1,16 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {mkdtempSync,mkdirSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,readFileSync,realpathSync,rmSync,truncateSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Operations} from '../operations.mjs';
 import {Requests} from '../requests.mjs';
 import {ProjectService} from '../projects/service.mjs';
 import {createControls} from '../controls.mjs';
+import {createBridge} from '../http.mjs';
 import {listProjectDeliveries} from '../projects/deliveries.mjs';
 import {applyWorkspace,git,prepareWorkspace,workspaceDiff} from '../tasks/workspace.mjs';
 import {TeamReports} from '../team/reports.mjs';
+import {recoveredVerificationReport} from './fixtures/recovered-verification.mjs';
+import {addAnalysisSidecar} from './fixtures/analysis-support.mjs';
 
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const ref=({id,version})=>({id,version});
@@ -76,6 +79,106 @@ test('a displayed project can preview with read-only scope, while opening a file
   writeFileSync(join(x.workspace,'img.png'),'new content');
   await assert.rejects(x.handle('/delivery-preview',{...r,projectId:'p1'}),/delivery_version_changed/);
   assert.equal(x.opened.length,1);
+});
+
+test('a historical analysis copy is folded in chat without changing its stored role or hiding requested audio',async t=>{
+  const x=fixture(t),{db}=x.ops;
+  db.exec('CREATE TABLE background_task(id TEXT PRIMARY KEY,body TEXT); CREATE TABLE team_report(id TEXT PRIMARY KEY,body TEXT)');
+  const owner={id:'local',kind:'agent',runId:'run',status:'completed',createdAt:1,projectId:'p1'};
+  db.prepare('INSERT INTO background_task VALUES(?,?)').run(owner.id,JSON.stringify(owner));
+  const report=addAnalysisSidecar(recoveredVerificationReport({taskId:owner.id,runId:owner.runId}));
+  Object.assign(report,{projectId:'p1',createdAt:2});
+  for(const file of report.artifacts)file.path=join(x.home,file.name);
+  const raw=JSON.stringify(report);
+  db.prepare('INSERT INTO team_report VALUES(?,?)').run(report.id,raw);
+  const read=async()=> (await x.handle('/project-deliveries',{projectId:'p1'})).items.find(i=>i.name==='analysis.f32');
+  assert.equal((await read()).deliveryRole,'supporting');
+  assert.equal(db.prepare('SELECT body FROM team_report').get().body,raw);
+  report.goal+=' and include analysis.f32';
+  db.prepare('UPDATE team_report SET body=?').run(JSON.stringify(report));
+  assert.equal((await read()).deliveryRole,undefined);
+});
+
+test('a project export gets a session-bound player URL, precise ranges and a folded source receipt',async t=>{
+  const x=fixture(t),{db}=x.ops,root=join(x.home,'archive');
+  mkdirSync(root);
+  db.exec('CREATE TABLE background_task(id TEXT PRIMARY KEY,body TEXT); CREATE TABLE team_report(id TEXT PRIMARY KEY,body TEXT)');
+  const owner={id:'local',kind:'agent',runId:'run',status:'completed',createdAt:1,projectId:'p1'};
+  db.prepare('INSERT INTO background_task VALUES(?,?)').run(owner.id,JSON.stringify(owner));
+  function saved(id,deliveryRole,name,bytes){
+    const path=join(root,name);
+    writeFileSync(path,bytes);
+    return {id,name,path,status:'available',size:bytes.length,sha256:hash(bytes),deliveryRole};
+  }
+  const movie=saved('film','primary','stage.mp4','MOVIE');
+  const source=saved('code','supporting','stage.py','print(1)');
+  const audio=saved('music','supporting','track.wav','WAVE');
+  // A sparse movie keeps the test small while crossing the in-memory preview limit.
+  const digest=createHash('sha256').update('MOVIE'),silence=Buffer.alloc(1024*1024);
+  for(let i=0;i<64;i++)digest.update(silence);
+  movie.sha256=digest.digest('hex');
+  movie.size+=64*silence.length;
+  truncateSync(movie.path,movie.size);
+  const report={id:'local-report',taskId:owner.id,runId:owner.runId,projectId:'p1',status:'completed',createdAt:2,version:1,
+    artifacts:[source,audio,movie],evidence:{commandVideos:[{artifactId:movie.id,size:movie.size,sha256:movie.sha256,
+      runId:owner.runId,taskId:owner.id,width:1280,height:720,duration:15,audioCodec:'aac'}]}};
+  db.prepare('INSERT INTO team_report VALUES(?,?)').run(report.id,JSON.stringify(report));
+  x.tasks.reports={root,artifact:({artifactId})=>report.artifacts.find(a=>a.id===artifactId)};
+  const first=await x.handle('/project-deliveries',{projectId:'p1',limit:1});
+  const film=first.items[0],body={...ref(film),projectId:'p1'};
+  assert.equal(film.deliveryRole,'primary');
+  assert.equal(film.capabilities.preview,true);
+  assert.deepEqual(film.videoInfo,{width:1280,height:720,duration:15,hasAudio:true});
+  const rest=await x.handle('/project-deliveries',{projectId:'p1',limit:2,cursor:first.nextCursor});
+  assert.deepEqual(rest.items.map(item=>item.deliveryRole),['supporting','supporting']);
+  const music=rest.items.find(item=>item.kind==='audio'),code=rest.items.find(item=>item.kind==='file');
+  const clip=await x.handle('/delivery-preview',{...ref(music),projectId:'p1'});
+  assert.equal(clip.contentType,'audio/wav');
+  assert.equal(clip.bytes.toString(),'WAVE');
+  await assert.rejects(x.handle('/delivery-preview',body),/delivery_preview_unavailable/);
+  const server=createBridge({token:'mock-key',web:{assets:x.workspace},handle:x.handle});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>{server.closeAllConnections();server.close();});
+  const origin='http://127.0.0.1:'+server.address().port;
+  const post=(path,data,headers={})=>fetch(origin+path,{method:'POST',
+    headers:{Origin:origin,'Content-Type':'application/json','X-OpenNova-Web':'1',...headers},body:JSON.stringify(data)});
+  const login=await post('/web/session',{}),{csrf}=await login.json();
+  const Cookie=login.headers.get('set-cookie').split(';')[0];
+  const issue=(data,headers={Cookie,'X-OpenNova-CSRF':csrf})=>post('/web/api/delivery-media',data,headers);
+  assert.equal((await issue(body,{Cookie})).status,403);
+  for(const invalid of [{...body,projectId:'p2'},{...body,path:movie.path},{...body,version:'wrong'},{...ref(code),projectId:'p1'}]){
+    assert.equal((await issue(invalid)).status,400);
+  }
+  const ticket=await (await issue(body)).json();
+  assert.deepEqual(Object.keys(ticket),['url']);
+  assert.match(ticket.url,/^\/web\/media\/[0-9a-f]{64}$/);
+  const get=(headers={},method='GET')=>fetch(origin+ticket.url,{method,headers:{Cookie,...headers}});
+  assert.equal((await fetch(origin+ticket.url)).status,401);
+  assert.equal((await get({Origin:'https://example.invalid'})).status,403);
+  assert.equal((await get({'Sec-Fetch-Site':'cross-site'})).status,403);
+  const head=await get({},'HEAD');
+  assert.equal(head.status,200);
+  assert.equal(head.headers.get('content-length'),String(movie.size));
+  assert.equal(head.headers.get('content-type'),'video/mp4');
+  assert.equal(head.headers.get('accept-ranges'),'bytes');
+  const intro=await get({Range:'bytes=0-1'});
+  assert.equal(intro.status,206);
+  assert.equal(intro.headers.get('content-range'),'bytes 0-1/'+movie.size);
+  assert.equal(await intro.text(),'MO');
+  for(const Range of ['bytes=-3','bytes='+(movie.size-3)+'-','bytes='+(movie.size-3)+'-'+(movie.size+99)]){
+    const tail=await get({Range});
+    assert.equal(tail.status,206);
+    assert.equal((await tail.arrayBuffer()).byteLength,3);
+  }
+  for(const Range of ['bytes=-0','bytes=3-1','bytes=0-2,4-6','bytes='+movie.size+'-']){
+    const rejected=await get({Range});
+    assert.equal(rejected.status,416);
+    assert.equal(rejected.headers.get('content-range'),'bytes */'+movie.size);
+  }
+  writeFileSync(movie.path,'OTHER');
+  truncateSync(movie.path,movie.size);
+  assert.equal((await get({Range:'bytes=0-3'})).status,409);
+  assert.equal((await issue(body)).status,400);
 });
 
 test('reveal resolves a verified film export in the active project and rejects stale versions and client paths',async t=>{

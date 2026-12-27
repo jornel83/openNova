@@ -1,6 +1,8 @@
-/** Explicit text inputs only; task outputs never overwrite the source project. */
+/** Explicit project inputs only; task outputs never overwrite the source project. */
 import {existsSync,lstatSync,realpathSync,readFileSync,mkdirSync,writeFileSync,copyFileSync,chmodSync,openSync,readSync,fstatSync,closeSync,constants,rmSync,renameSync,mkdtempSync} from 'node:fs';
-import {join,resolve,dirname} from 'node:path';
+import {attachmentSpec,attachmentHeader} from '../projects/attachment-formats.mjs';
+import {CHAT_DOCUMENT_MAX_BYTES,CHAT_FILE_TOTAL_BYTES} from '../chat-file-spec.mjs';
+import {join,resolve,dirname,extname} from 'node:path';
 import {createHash} from 'node:crypto';
 import {readJson,saveJson} from './agent-files.mjs';
 import {readTaskInputBytes} from './frozen-documents.mjs';
@@ -11,15 +13,34 @@ export function validateInputFiles(source,files){
     if(!lstatSync(path).isFile()||lstatSync(path).size>65536||!realpathSync(path).startsWith(realpathSync(source)+'/'))throw Error('invalid_document_inputs');}
   return [...new Set(files)];
 }
+function generalLimit(path) {
+  // Keep the ordinary-file limit outside the dedicated project input directory.
+  if (!/^inputs\/[^/]+$/.test(path)) return CHAT_DOCUMENT_MAX_BYTES;
+  return attachmentSpec(extname(path).toLowerCase())?.maxBytes ?? CHAT_DOCUMENT_MAX_BYTES;
+}
+function hasMediaHeader(path) {
+  const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try {
+    const header=Buffer.alloc(16);
+    return readSync(fd,header,0,header.length,0)===header.length && attachmentHeader(extname(path).toLowerCase(),header);
+  } finally { closeSync(fd); }
+}
 export function validateGeneralInputs(source,files){
   if(!Array.isArray(files)||files.length>20||files.some(p=>typeof p!=='string'||!p||p.length>500||p.includes('\\')||p.includes('\0')||p.startsWith('/')||p.split('/').some(c=>!c||c==='..'||c.startsWith('.')||/^(node_modules|output|dist|memory|sessions)$/i.test(c))||/(secret|credential|token|password|\.local\.)/i.test(p)))throw Error('invalid_document_inputs');
-  for(const p of files){let path=source;for(const c of p.split('/')){path=join(path,c);if(lstatSync(path).isSymbolicLink())throw Error('invalid_document_inputs');}
-    if(!lstatSync(path).isFile()||lstatSync(path).size>20*1024*1024||!realpathSync(path).startsWith(realpathSync(source)+'/'))throw Error('invalid_document_inputs');}
+  let total=0;
+  for(const p of new Set(files)){
+    let path=source;
+    for(const c of p.split('/')){path=join(path,c);if(lstatSync(path).isSymbolicLink())throw Error('invalid_document_inputs');}
+    const stat=lstatSync(path);
+    total+=stat.size;
+    if(!stat.isFile()||stat.size>generalLimit(p)||total>CHAT_FILE_TOTAL_BYTES||!realpathSync(path).startsWith(realpathSync(source)+'/')||
+       (stat.size>CHAT_DOCUMENT_MAX_BYTES&&!hasMediaHeader(path)))throw Error('invalid_document_inputs');
+  }
   return [...new Set(files)];
 }
 const signature=stat=>({size:stat.size,mtimeMs:stat.mtimeMs,ctimeMs:stat.ctimeMs,ino:stat.ino,dev:stat.dev});
 const equalVersion=(expected,actual)=>['size','mtimeMs','ctimeMs','ino','dev','sha256'].every(key=>expected[key]===undefined||expected[key]===actual[key]);
-const budget=mode=>mode==='documents'?{files:10,bytes:65536}:{files:20,bytes:20*1024*1024};
+const inputLimit=(mode,path)=>mode==='documents'?65536:generalLimit(path);
 function inputVersion(path,maxBytes){
   const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW);
   try{
@@ -32,10 +53,9 @@ function inputVersion(path,maxBytes){
 }
 /** Bound only explicit inputs; never recursively hash a project or follow its references. */
 export function captureTaskInputs(source,inputFiles,{workspaceMode='general',references=[]}={}){
-  const files=(workspaceMode==='documents'?validateInputFiles:validateGeneralInputs)(source,inputFiles),limits=budget(workspaceMode),root=realpathSync(source),captured=[];
-  if(files.length>limits.files)throw Error('invalid_document_inputs');
+  const files=(workspaceMode==='documents'?validateInputFiles:validateGeneralInputs)(source,inputFiles),root=realpathSync(source),captured=[];
   for(const path of files){
-    const full=join(root,path),sourcePath=realpathSync(full),version=inputVersion(full,limits.bytes);
+    const full=join(root,path),sourcePath=realpathSync(full),version=inputVersion(full,inputLimit(workspaceMode,path));
     for(const reference of references){
       if(!reference?.path)continue;
       let referencePath;try{referencePath=realpathSync(reference.path);}catch{referencePath=resolve(reference.path);}
@@ -106,7 +126,7 @@ export async function prepareDocuments({source,home,mode,inputFiles=[],workspace
     for(const file of inputFiles){const target=join(path,file);mkdirSync(dirname(target),{recursive:true});
       if(workspaceMode==='general'){copyFileSync(join(source,file),target);chmodSync(target,0o600);}
       else{const content=readFileSync(join(source,file));if(content.includes(0))throw Error('document_input_not_text');writeFileSync(target,content,{mode:0o600});}
-      const version=inputVersion(target,budget(workspaceMode).bytes);inputBaseline[file]={size:version.size,sha256:version.sha256};
+      const version=inputVersion(target,inputLimit(workspaceMode,file));inputBaseline[file]={size:version.size,sha256:version.sha256};
       const expected=inputSnapshot?.files.find(item=>item.path===file);if(expected&&(version.size!==expected.size||version.sha256!==expected.sha256))throw Error('task_inputs_changed');
     }
   }catch(error){

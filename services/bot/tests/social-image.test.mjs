@@ -1,0 +1,317 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash,randomUUID} from 'node:crypto';
+import {mkdtempSync,realpathSync,rmSync,writeFileSync,existsSync,renameSync,mkdirSync,readFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {Readable} from 'node:stream';
+import {Operations} from '../operations.mjs';
+import {Requests} from '../requests.mjs';
+import {ProjectService} from '../projects/service.mjs';
+import {ProjectStore} from '../projects/store.mjs';
+import {createControls} from '../controls.mjs';
+import {listProjectDeliveries} from '../projects/deliveries.mjs';
+import {createSocialImageService} from '../projects/social-image.mjs';
+import {createSocialImageRunner} from '../images/social-image-runner.mjs';
+import {socialFrame,socialSizes} from '../images/social-image-spec.mjs';
+import {legacyImagePython} from '../images/runtime.mjs';
+
+const python=legacyImagePython(),local={skip:existsSync(python)?false:'需本地图片运行环境'};
+const png=(w=160,h=120)=>execFileSync(python,['-I','-B','-c',
+  'import sys;from PIL import Image;Image.new("RGB",('+w+','+h+'),"red").save(sys.stdout.buffer,"PNG")']);
+const defaults={prompt:'做一张旅行封面，标题写「秋日来信」',ratio:'auto',quality:'1K',count:2,scene:2,
+  camera:1,tone:3,style:2,refs:[]};
+const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+const id=()=>randomUUID();
+async function fixture(t){
+  const home=realpathSync(mkdtempSync(join(tmpdir(),'nova-social-host-'))),workspace=join(home,'default');
+  const ops=new Operations({home,workspace}),store=new ProjectStore({ops,home,workspace});
+  const projects=new ProjectService({store,ops,sessions:{activate:async()=>({sessionId:'new'}),capture:()=>({sessionId:'old'})},
+    context:{capture:()=>({kind:'none'}),restore:()=>{}}});
+  const requests=new Requests(ops,async()=>assert.fail('unexpected chat'));
+  const create=async(sceneId='social')=>(await projects.action({action:'create',sceneId,name:'独立测试',actionId:id()})).result.id;
+  const select=async projectId=>projects.action({action:'select',actionId:id(),projectId,focus:'work',revision:projects.state().revision});
+  const projectId=await create();
+  await select(projectId);
+  const calls=[],settings={identity:'user-one'};
+  const getRuntime=()=>({version:'pin'});
+  // Replace only the remote executor. The binding, local asset verification, project
+  // database, publication, deliveries and authenticated action handlers are real.
+  async function runner({tool,arguments:args,context},options){
+    const {operationId,binding,sparkSeed:seed}=context;
+    const generation=tool==='image_generate';
+    const taskId='h3-image-'+sha(operationId).slice(0,32);
+    if(generation){
+      calls.push({operationId,args,seed,recoverOnly:options.recoverOnly,taskId});
+      await settings.before?.({taskId,operationId,options});
+    }
+    const failed=generation&&settings.fail?.(calls.length);
+    const g=generation?{provider:'spark',status:failed?'failed':'succeeded',model:args.model,mode:args.mode,
+      size:args.size,taskId,remoteCalls:1,seed}:{remoteCalls:0};
+    if(failed)return {operationId,tool,binding,status:'failed',generation:g,error:{code:'spark_image_generation_failed'}};
+    const path=args.outputPath,bytes=Buffer.from('mock-'+operationId);
+    writeFileSync(path,bytes);
+    const inputs=args.references?.map(originalPath=>({originalPath,sha256:context.expectedReferenceHashes[originalPath]}));
+    return {operationId,tool,binding,inputs,status:'completed',generation:g,fileValidation:{status:'passed'},
+      artifact:{path,format:'png',width:args.width??2048,height:args.height??2048,bytes:bytes.length,sha256:sha(bytes)}};
+  }
+  const f={ops,projects,store,home,projectId,create,select,calls,settings};
+  f.restart=async()=>{
+    await f.service?.close();
+    const execute=createSocialImageRunner({home,projects,getRuntime,runner,pollMs:1});
+    f.service=createSocialImageService({home,projects,ops,getRuntime,identity:()=>settings.identity,execute});
+    f.handle=createControls({home,ops,requests,projects,socialImage:f.service,pickDirectory:prompt=>settings.pick(prompt)});
+    f.service.recover();
+  };
+  await f.restart();
+  t.after(async()=>{await f.service.close();await requests.close();ops.close();rmSync(home,{recursive:true,force:true});});
+  f.state=()=>f.service.state({projectId}).workflow;
+  f.submit=(action,data={})=>f.handle('/social-image-action',{action,actionId:id(),expectedProject:projects.state(),
+    revision:f.state()?.revision??0,...(action==='generate'?defaults:{}),...data},true);
+  f.media=id=>f.handle('/social-image-media',{projectId,id},true);
+  f.upload=(bytes,overrides={})=>f.handle('/project-asset-upload',{slot:'social-image',projectId,actionId:id(),
+    filename:'素材.png',stream:Readable.from([bytes]),webClient:true,...overrides},true);
+  f.wait=async()=>{await f.service.idle();return f.state().rounds.at(-1);};
+  return f;
+}
+
+test('only an interactive workbench may start social image operations, and all parameters are bounded',async t=>{
+  const f=await fixture(t);
+  assert.equal(f.state(),null);
+  for(const path of ['config','state','action','media','save'])
+    await assert.rejects(f.handle('/social-image-'+path,{},false),/social_image_unavailable/);
+  await assert.rejects(f.handle('/project-asset-upload',{slot:'social-image',webClient:true}),/social_image_unavailable/);
+  await assert.rejects(f.handle('/project-reference',{source:{kind:'social_image_upload'}}),/invalid_project_reference_source/);
+  assert.equal((await f.handle('/social-image-config',{},true)).maxCount,2);
+  assert.deepEqual(await f.handle('/social-image-state',{projectId:f.projectId},true),{workflow:null});
+  for(const invalid of [{count:0},{count:3},{count:1.5},{count:'1'},{prompt:' '},{prompt:'图'.repeat(1401)},
+    {ratio:'free'},{quality:'4K'},{scene:6},{tone:8},{style:12},{camera:-1},{refs:['a','b','c','d','e']},
+    {refs:['a','a']},{references:['/etc/file']},{path:'inputs/x.png'},{prompt:'@图5'},{prompt:'@图2 画一幅画'}]){
+    await assert.rejects(f.submit('generate',invalid),/social_image_(invalid|missing_ref)/);
+  }
+  await assert.rejects(f.submit('generate',{expectedProject:{projectId:f.projectId,revision:-1}}),/project_state_changed/);
+  const film=await f.create('film');
+  await f.select(film);
+  await assert.rejects(f.submit('generate'),/social_image_project_unavailable/);
+  await assert.rejects(f.upload(Buffer.from('x'),{projectId:film}),/invalid_project_scene/);
+  assert.equal(f.calls.length,0);
+});
+
+test('all delivery frames are bounded by the native output, with explicit geometry winning over scene and first input',()=>{
+  for(const ratio of Object.keys(socialSizes))for(const quality of ['1K','2K']){
+    const {width,height,frame,size}=socialFrame({ratio,quality,scene:0},{width:120,height:300});
+    assert.equal(frame,ratio);
+    const [w,h]=size.split('x').map(Number),[a,b]=ratio.split(':').map(Number);
+    assert.ok(width<=w&&height<=h&&Math.abs(width/height-a/b)<0.0001);
+  }
+  assert.equal(socialFrame({...defaults,scene:-1}).frame,'3:4');
+  assert.equal(socialFrame({...defaults,scene:4}).frame,'9:16');
+  assert.equal(socialFrame(defaults,{width:20,height:20}).frame,'1:1');
+});
+
+test('text produces two distinct ordered candidates, with replay, selection, download, reuse, and restart',async t=>{
+  const f=await fixture(t);
+  const actionId=id();
+  const {workflow}=await f.submit('generate',{actionId});
+  assert.equal(workflow.rounds[0].count,2);
+  const r=await f.wait();
+  assert.deepEqual(r.candidates.map(x=>x.status),['ready','ready']);
+  assert.equal(r.prompt,defaults.prompt);
+  assert.equal(f.calls.length,2);
+  assert.notEqual(f.calls[0].operationId,f.calls[1].operationId);
+  assert.notEqual(f.calls[0].args.prompt,f.calls[1].args.prompt);
+  for(const {args,seed} of f.calls){
+    assert.equal(args.mode,'create');assert.equal(seed,undefined);
+    assert.ok(args.prompt.includes(r.prompt)&&args.prompt.includes('治愈日漫风'));
+    assert.deepEqual(args.references,[]);
+  }
+  await f.submit('generate',{actionId,revision:0});
+  await assert.rejects(f.submit('generate',{actionId,revision:0,prompt:'另一张'}),/social_image_changed/);
+  await assert.rejects(f.submit('generate',{revision:0}),/social_image_changed/);
+  assert.equal(f.calls.length,2);
+  const [a,b]=r.candidates;
+  assert.notEqual(a.file.id,b.file.id);
+  const second=await f.media(b.file.id);
+  assert.deepEqual(Buffer.from(second.url.split(',')[1],'base64'),readFileSync(join(f.projects.project().workspace,b.file.name)));
+  assert.equal(second.name,b.file.name);
+  for(const index of [1,null,1])await f.submit('select',{roundId:r.id,index});
+  await f.submit('generate',{count:1,refs:[a.file.id],prompt:'用 @图1 增加光影'});
+  const next=await f.wait();
+  assert.equal(next.refs[0].id,a.file.id);
+  assert.equal(next.candidates[0].status,'ready');
+  assert.equal(f.calls.at(-1).args.mode,'edit');
+  assert.equal(f.calls.at(-1).args.references[0],join(f.projects.project().workspace,a.file.name));
+  await f.restart();
+  assert.equal(f.state().rounds[0].selected,1);
+  assert.equal(f.state().rounds.length,2);
+  assert.equal(f.calls.length,3);
+  assert.equal((await f.media(b.file.id)).url,second.url);
+  assert.ok(!JSON.stringify(f.state()).includes(f.home));
+  const deliveries=listProjectDeliveries({ops:f.ops,projects:f.projects},{projectId:f.projectId});
+  assert.equal(deliveries.items.filter(x=>x.kind==='image'&&x.status==='ready').length,3);
+  writeFileSync(join(f.projects.project().workspace,b.file.name),'replaced');
+  await assert.rejects(f.media(b.file.id),/social_image_file_changed/);
+  await assert.rejects(f.submit('generate',{refs:[b.file.id]}),/social_image_file_changed/);
+});
+
+test('bad, changed, revoked and cross-project references cannot leave the project',local,async t=>{
+  const f=await fixture(t),a=png(),b=png(90,160),c=png(512,512),actionId=id();
+  await assert.rejects(f.upload(Buffer.from('not a picture')),/invalid_project_asset_content/);
+  await assert.rejects(f.upload(a.subarray(0,20)),/ai_edit_image_invalid/);
+  await assert.rejects(f.upload(png(10,10)),/social_image_input_size/);
+  await assert.rejects(f.upload(a,{filename:'test.mp4'}),/unsupported_project_asset_type/);
+  await assert.rejects(f.upload(Buffer.alloc(8388609)),/project_asset_too_large/);
+  const first=await f.upload(a,{actionId}),second=await f.upload(b),third=await f.upload(c);
+  assert.equal((await f.upload(a,{actionId})).reference.id,first.reference.id);
+  await assert.rejects(f.upload(b,{actionId}),/project_action_conflict/);
+  assert.equal(f.store.references(f.projectId).length,3);
+  const refs=[first,second,third].map(v=>v.reference.id);
+  const prompt='用 @图2 的人物和 @图1 的背景，保留 @图2';
+  await f.submit('generate',{refs,prompt});
+  const r=await f.wait();
+  assert.deepEqual(r.refs.map(x=>x.id),refs);
+  assert.equal(r.frame,'9:16');
+  assert.equal(r.prompt,prompt);
+  assert.equal(f.calls.length,2);
+  assert.notEqual(f.calls[0].seed,f.calls[1].seed);
+  for(const {args} of f.calls){
+    assert.deepEqual(args.references,[second.path,first.path]);
+    assert.ok(args.prompt.includes('用 图1 的人物和 图2 的背景，保留 图1'));
+  }
+  const other=await f.create();
+  await f.select(other);
+  await assert.rejects(f.submit('generate',{revision:0,refs}),/project_asset_changed/);
+  await f.select(f.projectId);
+  f.projects.reference({action:'remove',actionId:id(),projectId:f.projectId,revision:f.projects.project().revision,referenceId:refs[1]});
+  await assert.rejects(f.submit('generate',{refs}),/project_asset_changed/);
+  await assert.rejects(f.media(refs[1]),/project_asset_changed/);
+  await assert.rejects(f.handle('/project-media-preview',{projectId:f.projectId,path:second.relativePath}),/project_media_not_found/);
+  writeFileSync(first.path,b);
+  await assert.rejects(f.submit('generate',{refs:[refs[0]]}),/project_asset_changed/);
+  assert.equal(f.calls.length,2);
+});
+
+test('known failure retries only its own slot, keeping the earlier receipt and no automatic resubmission',async t=>{
+  const f=await fixture(t);
+  f.settings.fail=n=>n===2;
+  await f.submit('generate');
+  const r=await f.wait();
+  assert.deepEqual(r.candidates.map(c=>c.status),['ready','failed']);
+  await assert.rejects(f.submit('retry',{roundId:r.id,index:0}),/social_image_invalid/);
+  await f.submit('retry',{roundId:r.id,index:1});
+  const fixed=await f.wait();
+  assert.deepEqual(fixed.candidates.map(c=>c.status),['ready','ready']);
+  assert.deepEqual(fixed.candidates[0],r.candidates[0]);
+  assert.equal(f.calls.length,3);
+  assert.notEqual(f.calls[1].operationId,f.calls[2].operationId);
+  assert.equal(f.ops.list('social_image')[0].rounds[0].candidates[1].attempts[0].taskId,f.calls[1].taskId);
+});
+
+test('stop cancels locally queued images, prevents deletion while active and only recovers the original submission',async t=>{
+  const f=await fixture(t),start=Promise.withResolvers();
+  f.settings.before=({options})=>new Promise((_,reject)=>{
+    options.signal.addEventListener('abort',()=>reject(Error('interrupted')),{once:true});
+    start.resolve();
+  });
+  await f.submit('generate');
+  await start.promise;
+  await assert.rejects(f.handle('/project-action',{action:'prepare-delete',projectId:f.projectId,
+    revision:f.projects.project().revision},true),/project_delete_busy/);
+  const roundId=f.state().rounds[0].id;
+  await f.submit('stop',{roundId});
+  assert.deepEqual((await f.wait()).candidates.map(c=>c.status),['unknown','cancelled']);
+  await assert.rejects(f.submit('retry',{roundId,index:0}),/social_image_invalid/);
+  await f.restart();
+  assert.equal(f.calls.length,1);
+  f.settings.before=null;
+  f.settings.identity='different';
+  await assert.rejects(f.submit('recover',{roundId,index:0}),/spark_api_identity_changed/);
+  f.settings.identity='user-one';
+  await f.submit('recover',{roundId,index:0});
+  assert.equal((await f.wait()).candidates[0].status,'ready');
+  assert.equal(f.calls.length,2);
+  assert.equal(f.calls[1].operationId,f.calls[0].operationId);
+  assert.equal(f.calls[1].recoverOnly,true);
+});
+
+test('restart checks only the interrupted task, never posts the second one, and ignores a replacement directory',async t=>{
+  const f=await fixture(t),start=Promise.withResolvers();
+  f.settings.before=({options})=>{
+    if(options.recoverOnly)return;
+    return new Promise((_,reject)=>{
+      options.signal.addEventListener('abort',()=>reject(Error('interrupted')),{once:true});
+      start.resolve();
+    });
+  };
+  await f.submit('generate');
+  await start.promise;
+  await f.restart();
+  const r=await f.wait();
+  assert.deepEqual(r.candidates.map(c=>c.status),['ready','cancelled']);
+  assert.deepEqual(f.calls.map(x=>x.recoverOnly),[false,true]);
+  assert.equal(f.calls[0].operationId,f.calls[1].operationId);
+  const directory=f.projects.project().workspace;
+  renameSync(directory,directory+'.old');mkdirSync(directory);
+  await assert.rejects(f.media(r.candidates[0].file.id),/social_image_project_unavailable/);
+  await assert.rejects(f.submit('generate'),/social_image_project_unavailable/);
+});
+
+test('native download writes verified bytes once, never overwrites and rechecks the source after picking',async t=>{
+  const f=await fixture(t);
+  await f.submit('generate',{count:1});
+  const {file}= (await f.wait()).candidates[0];
+  const directory=join(f.home,'另存目录'),original=join(f.projects.project().workspace,file.name);
+  mkdirSync(directory);
+  const occupied=join(directory,file.name);
+  writeFileSync(occupied,'本人文件');
+  let picks=0;
+  f.settings.pick=prompt=>{assert.equal(prompt,'选择图片另存目录');picks++;return {directory};};
+  const save=(overrides={})=>f.handle('/social-image-save',{projectId:f.projectId,id:file.id,actionId:id(),...overrides},true);
+  await assert.rejects(save({path:occupied}),/social_image_invalid/);
+  const actionId=id();
+  const result=await save({actionId});
+  assert.notEqual(result.saved.path,occupied);
+  assert.deepEqual(readFileSync(result.saved.path),readFileSync(original));
+  assert.equal(readFileSync(occupied,'utf8'),'本人文件');
+  assert.deepEqual(await save({actionId}),result);
+  assert.equal(picks,1);
+  f.settings.pick=()=>({cancelled:true});
+  assert.deepEqual(await save(),{cancelled:true});
+  f.settings.pick=()=>{writeFileSync(original,'modified');return {directory};};
+  await assert.rejects(save(),/social_image_file_changed/);
+  assert.equal(f.calls.length,1);
+});
+
+test('a double click and a project switch cannot duplicate or redirect a started operation',async t=>{
+  const f=await fixture(t),started=Promise.withResolvers(),release=Promise.withResolvers();
+  f.settings.before=()=>{started.resolve();return release.promise;};
+  const params={actionId:id(),revision:0,count:1};
+  try{
+    await Promise.all([f.submit('generate',params),f.submit('generate',params)]);
+    await started.promise;
+    await assert.rejects(f.submit('generate'),/social_image_busy/);
+    const other=await f.create();
+    await f.select(other);
+    release.resolve();
+    const {file}= (await f.wait()).candidates[0];
+    assert.equal(f.calls.length,1);
+    assert.equal(f.service.state({projectId:other}).workflow,null);
+    assert.ok(existsSync(join(f.store.get(f.projectId).workspace,file.name)));
+    assert.ok(!existsSync(join(f.store.get(other).workspace,file.name)));
+    await assert.rejects(f.handle('/social-image-media',{projectId:other,id:file.id},true),/social_image_project_unavailable/);
+  }finally{release.resolve();}
+});
+
+test('a revoked attachment cannot be re-read for the next operation in the same round',local,async t=>{
+  const f=await fixture(t);
+  const upload=await f.upload(png()),referenceId=upload.reference.id;
+  f.settings.before=()=>{
+    f.projects.reference({action:'remove',actionId:id(),projectId:f.projectId,revision:f.projects.project().revision,referenceId});
+  };
+  await f.submit('generate',{refs:[referenceId]});
+  const r=await f.wait();
+  assert.equal(f.calls.length,1);
+  assert.equal(r.candidates[1].error,'project_asset_changed');
+  await assert.rejects(f.submit('retry',{roundId:r.id,index:1}),/project_asset_changed/);
+});

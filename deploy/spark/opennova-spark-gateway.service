@@ -1,0 +1,22 @@
+[Unit]
+Description=OpenNova invited client gateway for Tailscale Funnel (loopback only)
+After=opennova-spark-api.service
+
+[Service]
+WorkingDirectory=%h/opennova-api/current
+Environment=OPENNOVA_SPARK_DATA=%h/opennova-api/data
+ExecStart=/usr/bin/python3 -EsB gateway.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryMax=512M
+TasksMax=20
+LimitNOFILE=128
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

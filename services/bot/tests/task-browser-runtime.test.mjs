@@ -46,7 +46,7 @@ test('real task Harness uses scoped HTTP and authenticated extension receipts to
     const result={id:command.id,status:'completed',page,...(command.method==='read'?{snapshot:{page,text:sourceText,targets:[],truncated:false}}:{navigation:'dispatched'})};
     socket.send(JSON.stringify({type:'result',result}));
   });
-  const team=await api('/team-member',{action:'create',actionId:'browser-member',name:'研究员',role:'研究与交付',instructions:'读取实际网页，保留来源。',taskTypes:['documents']});
+  const team=await api('/team-member',{action:'create',actionId:'browser-member',name:'研究员',role:'研究与交付',instructions:'读取实际网页，保留来源。'});
   const employee=team.members.find(member=>!member.chief);
   await api('/background-task-start',{id:'browser-task',kind:'agent',assignedBotId:employee.id,title:'浏览器报告',goal:'BROWSER_REPORT',permission:'full',timeoutMs:30000});
   const done=await waitFor(async()=>{const detail=await api('/background-task',{id:'browser-task'});if(detail.task.status==='failed')throw Error('task failed: '+JSON.stringify(detail));return detail.task.status==='completed'&&detail;});

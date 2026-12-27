@@ -2,7 +2,8 @@
 import {createHash} from 'node:crypto';
 import {existsSync} from 'node:fs';
 import {join} from 'node:path';
-import {readJson} from '../tasks/agent-files.mjs';
+import {readJson,readSteps} from '../tasks/agent-files.mjs';
+import {deliveryArtifacts,recoveredCommandIds,reportReadiness} from './report-readiness.mjs';
 import {normalizeReviewDecision,prepareReviewEvidence} from './review.mjs';
 import {validBudget,remainingBudget,capBudget} from '../tasks/budgets.mjs';
 import {assertTaskOpen,taskIsClosed} from '../tasks/closure.mjs';
@@ -14,6 +15,23 @@ const hash=value=>createHash('sha256').update(value).digest('hex');
 const idOk=value=>typeof value==='string'&&/^[\w-]{1,100}$/.test(value);
 const live=new Set(['queued','running','pausing','cancelling']);
 const waiting=new Set(['completed','failed','waiting_input']);
+// A rejected tool call leaves no decision receipt. Only a bound, failed accept
+// that now validates against its original review input may reopen this route.
+function recoveredVerificationRetry({review,report,child,run,job,directory}){
+  const binding=child.managementReview,result=job.agentResult;
+  if(review.decision||result?.error!=='management_decision_missing'||[child,run,job,result].some(item=>item.status!=='failed')||
+    child.permission!=='read-only'||run.taskId!==child.id||job.taskId!==child.id||job.runId!==run.id||result.taskId!==child.id||result.runId!==run.id)return false;
+  if(binding?.reviewId!==review.id||binding.reportId!==report.id||binding.targetTaskId!==report.taskId||binding.targetRunId!==report.runId||
+    binding.assignmentVersion!==report.assignmentVersion||binding.evidenceDirectory!==review.managementReview?.evidenceDirectory)return false;
+  const {recovered,manifestReads,evidenceChanged,verificationFailed}=reportReadiness(report,review,true);
+  if(evidenceChanged||verificationFailed||(!recovered.size&&!manifestReads.size)||existsSync(join(directory,'review-decision.json')))return false;
+  const step=readSteps(directory).findLast(item=>item.tool==='review_decide');
+  if(step?.taskId!==child.id||step.runId!==run.id||step.status!=='failed'||step.arguments?.action!=='accept'||
+    !/^(?:Error: )?review_verification_incomplete$/.test(step.error??step.output))return false;
+  const input=readJson(join(binding.evidenceDirectory,'report.json'));
+  if(input?.reportId!==report.id||input.taskId!==report.taskId||input.runId!==report.runId||input.assignmentVersion!==report.assignmentVersion)return false;
+  return normalizeReviewDecision(step.arguments,{...input,id:input.reportId}).action==='accept';
+}
 export const MANAGEMENT_DEFAULTS={enabled:true,paused:false,maxReworks:2,tokenBudget:0,timeBudgetMs:0,usedReworks:0};
 export class TeamSupervisor {
   constructor({tasks,reports,createManagementTask,now=Date.now}){
@@ -58,7 +76,7 @@ export class TeamSupervisor {
   summary(task){
     const report=this.reports.current(task),review=report&&this.history(task.id).find(item=>item.reportId===report.id&&item.runId===task.runId&&item.assignmentVersion===(task.assignmentVersion??1));
     let status=review?.status,reason;
-    if(status==='accepted'&&(report.evidence?.candidateReview&&!this.reports.candidatePatchCurrent(task,report)||report.evidence?.captureIncomplete||(report.artifacts??[]).some(item=>item.status!=='available'||item.sourceStatus&&!['available','unchanged'].includes(item.sourceStatus))||(report.evidence?.codeChanges??[]).some(item=>item.deleted&&existsSync(item.path)))){status='stale';reason='accepted_report_evidence_changed';}
+    if(status==='accepted'&&(report.evidence?.candidateReview&&this.reports.candidatePatchCurrent(task,report)===false||report.evidence?.captureIncomplete||deliveryArtifacts(report).some(item=>item.status!=='available'||item.sourceStatus&&!['available','unchanged'].includes(item.sourceStatus))||(report.evidence?.codeChanges??[]).some(item=>item.deleted&&existsSync(item.path)))){status='stale';reason='accepted_report_evidence_changed';}
     return {reportId:report?.id,reviewStatus:status??(report?'pending':undefined),reviewVersion:review?.id,
       inboxReason:reason??(review&&['needs_user','budget_exhausted','failed'].includes(status)?review.decision?.summary??review.error:undefined)};
   }
@@ -68,7 +86,7 @@ export class TeamSupervisor {
       const child=this.tasks.row('task',current.managementTaskId),run=this.tasks.row('run',child.runId),job=this.tasks.row('job',run.jobId);
       if(child.managementReview?.reportId===current.reportId)activity=this.tasks.activity?.(child,run,job);
     }catch{}
-    return {management:{...this.management(task),...this.usage(task)},currentReview:current?{...current,status:effective.reviewStatus,effectiveReason:effective.inboxReason,canRetry:this.canRetry(current),...activity?{activity}:{} }:null,reviewHistory:reviews,reviews};
+    return {management:{...this.management(task),...this.usage(task)},currentReview:current?{...current,status:effective.reviewStatus,effectiveReason:effective.inboxReason,canRetry:this.canRetry(current,{display:true}),...activity?{activity}:{} }:null,reviewHistory:reviews,reviews};
   }
   continuationBudget(task){
     if(taskIsClosed(task))return {reason:'task_closed'};
@@ -88,7 +106,7 @@ export class TeamSupervisor {
     assertOpen(this.tasks,task);
     if(review.source!=='user'&&this.history(task.id).some(other=>other.id!==review.id&&other.reportId===review.reportId&&other.runId===review.runId&&other.assignmentVersion===review.assignmentVersion&&other.source==='user'&&['accepted','changes_requested','answered','needs_user'].includes(other.status)))throw Error('review_stale');
     if(task.runId!==review.runId||task.assignmentVersion!==review.assignmentVersion||live.has(task.status)||!waiting.has(task.status))throw Error('review_stale');
-    const report=this.reports.assertCurrent(task,review.reportId,{verifyCandidate})??this.reports.get(review.reportId);
+    const report=this.reports.assertCurrent(task,review.reportId,{verifyCandidate,deliveryOnly:true})??this.reports.get(review.reportId);
     if(report.runId!==task.runId||report.assignmentVersion!==task.assignmentVersion)throw Error('review_stale');
     return {task,report};
   }
@@ -108,11 +126,15 @@ export class TeamSupervisor {
     if(settings.enabled&&!settings.paused)for(const review of this.history(task.id))if(review.status==='paused')this.put({...review,status:'queued',resumePending:true,error:undefined,finishedAt:undefined});
     this.tasks.changed(task);return this.view(task);
   }
-  canRetry(review){
+  canRetry(review,{display=false}={}){
     if(review?.source!=='supervisor'||review.status!=='needs_user'||review.error!=='management_review_incomplete')return false;
     try{
-      const {task}=this.current(review),settings=this.management(task),child=this.tasks.row('task',review.managementTaskId),run=this.tasks.row('run',child.runId),job=this.tasks.row('job',run.jobId);
-      return settings.enabled&&!settings.paused&&!live.has(child.status)&&job.cleanupConfirmed===true&&recoverableModelFailure(job.agentResult);
+      const {task,report}=this.current(review,{verifyCandidate:!display}),settings=this.management(task),child=this.tasks.row('task',review.managementTaskId),run=this.tasks.row('run',child.runId),job=this.tasks.row('job',run.jobId);
+      if(!settings.enabled||settings.paused||live.has(child.status)||job.cleanupConfirmed!==true)return false;
+      if(display&&report.evidence?.candidateReview&&this.reports.candidatePatchCurrent(task,report)===false)return false;
+      if(recoverableModelFailure(job.agentResult))return true;
+      return task.status==='completed'&&report.status==='completed'&&this.reports.isDelivered(report.id)&&
+        recoveredVerificationRetry({review,report,child,run,job,directory:this.tasks.directory(job)});
     }catch{return false;}
   }
   retryReview(body){
@@ -134,7 +156,7 @@ export class TeamSupervisor {
     if(old){if(old.fingerprint!==fingerprint)throw Error('review_action_conflict');return old;}
     const task=this.tasks.row('task',body.id);if(task.runId!==body.runId)throw Error('task_run_changed');
     assertOpen(this.tasks,task);
-    const report=this.reports.assertCurrent(task,body.reportId,{verifyCandidate:false})??this.reports.get(body.reportId);
+    const report=this.reports.assertCurrent(task,body.reportId,{verifyCandidate:false,deliveryOnly:true})??this.reports.get(body.reportId);
     const review={id,fingerprint,taskId:task.id,projectId:task.projectId,runId:task.runId,assignmentVersion:task.assignmentVersion,reportId:report.id,source:'user',createdAt:this.now()};
     const result=this.apply(review,normalizeReviewDecision(body,report,{manual:true}),true,{trustedNativeSpecAnswer});
     for(const other of this.history(task.id))if(other.id!==id&&other.reportId===report.id&&['queued','reviewing'].includes(other.status)){
@@ -148,7 +170,14 @@ export class TeamSupervisor {
     decision=normalizeReviewDecision(decision,report,{manual});
     if(!manual&&(!settings.enabled||settings.paused))return this.put({...review,status:'paused',decision,finishedAt:this.now()});
     const continueTask=['request_changes','answer'].includes(decision.action);
-    if(!manual&&review.reviewOnly&&continueTask)decision={action:'needs_user',summary:'本次仅重试验收；检查认为还需处理，未重新执行原任务。'+decision.summary,evidenceIds:decision.evidenceIds};
+    if(!manual&&continueTask){
+      // Recheck the host's run when consuming a delayed or resumed decision.
+      const verifyOnly=task.selfDevelopment&&this.tasks.row('run',task.runId).featureVerification;
+      if(verifyOnly||review.reviewOnly){
+        const reason=verifyOnly?'本次仅重新验证原补丁，未启动开发返工。':'本次仅重试验收，未重新执行原任务。';
+        decision={action:'needs_user',summary:reason+decision.summary,evidenceIds:decision.evidenceIds};
+      }
+    }
     if(continueTask&&task.kind!=='agent')decision={action:'needs_user',summary:'命令任务需要用户指定新的执行要求，不能自动重放原命令。',evidenceIds:[]};
     if(continueTask&&decision.action!=='needs_user'){
       const remainingTokens=remainingBudget(settings.tokenBudget,usage.usedTokens),remainingTime=remainingBudget(settings.timeBudgetMs,usage.usedDurationMs);
@@ -191,7 +220,10 @@ export class TeamSupervisor {
           if(tokenBudget<1000||timeoutMs<1000){this.put({...review,status:'budget_exhausted',error:'management_budget_exhausted',finishedAt:this.now()});continue;}
           this.tasks.atomic(()=>{
             this.current(review);delete child.stopIntent;
-            this.tasks.newRun(child,run.number+1,'恢复同一报告的只读验收。重新读取 report.json 和相关证据，再用 review_decide 提交本轮决定。',{executionBudget:{tokenBudget:capBudget(child.tokenBudget,tokenBudget),timeoutMs:capBudget(child.timeoutMs,timeoutMs)}});
+            const instruction=review.failedAttempts?.at(-1)?.error==='management_decision_missing'&&recoveredCommandIds(current.report).size
+              ?'仅重试同一报告的只读验收。上次验收工具拒绝提交不能说明制作失败。请重新读取 report.json、主成片凭证和相关证据，按当前验收规则独立判断，用 review_decide 提交本轮决定。'
+              :'恢复同一报告的只读验收。重新读取 report.json 和相关证据，再用 review_decide 提交本轮决定。';
+            this.tasks.newRun(child,run.number+1,instruction,{executionBudget:{tokenBudget:capBudget(child.tokenBudget,tokenBudget),timeoutMs:capBudget(child.timeoutMs,timeoutMs)}});
             this.put({...review,status:'queued',resumePending:false,resumedRunId:child.runId});
           });this.tasks.changed(child);continue;
         }
@@ -210,6 +242,7 @@ export class TeamSupervisor {
         if(this.hasReview(task,report.id))continue;
         const review={id:'review-'+hash(report.id),reportId:report.id,taskId:task.id,projectId:task.projectId,runId:task.runId,assignmentVersion:task.assignmentVersion,source:'supervisor',createdAt:this.now(),...(report.recovery?.kind==='summary_only'?{reviewOnly:true}:{})};
         try{
+          if(task.selfDevelopment&&this.tasks.row('run',task.runId).featureVerification)review.reviewOnly=true;
           this.current(review);const usage=this.usage(task),tokensLeft=remainingBudget(settings.tokenBudget,usage.usedTokens),timeLeft=remainingBudget(settings.timeBudgetMs,usage.usedDurationMs);
           if(tokensLeft<1000||timeLeft<1000){this.put({...review,status:'budget_exhausted',error:'management_budget_exhausted',finishedAt:this.now()});continue;}
           const tokenBudget=capBudget(settings.tokenBudget===0?0:60000,tokensLeft),timeoutMs=capBudget(settings.timeBudgetMs===0?0:300000,timeLeft);

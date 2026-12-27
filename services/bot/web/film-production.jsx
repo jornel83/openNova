@@ -1,6 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {recastRouteLabel} from '../recast-activity.mjs';
-import {sparkVeda} from '../aesthetic-video-models.mjs';
+import {recastVideoModelLabel} from '../aesthetic-video-models.mjs';
 import {uploadLabel} from '../spark-messages.mjs';
 import {errorText} from './api.mjs';
 import {VideoPreview,VideoFollowTimes} from './skills.jsx';
@@ -150,6 +150,7 @@ export function FilmProduction({api,task,production,projects,disabled,busy,onUpd
       {production.composeReceipt&&<details><summary>本地合成执行记录</summary><small>执行编号 {production.composeReceipt.runId}</small></details>}
     </div>
     <p>{shots.length} 个分镜 · {sources.length} 个生成镜头 · 已下载 {downloaded} / {sources.length}</p>
+    {sources.length>0&&production.aestheticVideoModel&&<p className="subtle">本版视频模型 · {recastVideoModelLabel(production.aestheticVideoModel)}</p>}
     {mediaSpec(production.target)&&<p className="subtle">计划成片 {mediaSpec(production.target)}</p>}
     <p className="subtle">本轮生成范围 {production.scope?.generateShots?.join('、')||'无'} · 本地合成{production.scope?.allowEdit?'已授权':progress?.phase==='edit_pending_dispatch'?'待派工':'待授权'}</p>
     {production.restoredShot ? <p role="status">已用回 {production.restoredShot} 上一版，重做失败的记录已保留。</p>
@@ -164,7 +165,7 @@ export function FilmProduction({api,task,production,projects,disabled,busy,onUpd
         <div className="film-shot-heading"><strong>{shot.id}{shot.label&&shot.label!==shot.id?' · '+shot.label:''}</strong><span>{shotStatus(shot)}</span></div>
         {Number.isFinite(shot.start)&&Number.isFinite(shot.end)&&<small>计划区间 {formatSeconds(shot.start)}–{formatSeconds(shot.end)} 秒</small>}
         {shot.kind==='generate'&&<>
-          {shot.model&&<small>{recastRouteLabel(shot.route) || (production.aestheticVideoModel===sparkVeda.id&&shot.model===sparkVeda.id?sparkVeda.label:shot.model)}</small>}
+          {shot.model&&<small>{recastRouteLabel(shot.route,shot.model) || recastVideoModelLabel(shot.model)}</small>}
           <ShotTracking shot={shot}/>
           {shot.failureMessage && shot.failureMessage !== progress?.summary && <p className="error">{shot.failureMessage}</p>}
           {!hasFile(shot) && shot.status === 'failed' && retakes.button(shot.id)}

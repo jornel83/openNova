@@ -91,8 +91,8 @@ test('first render publishes local still and hybrid shots; edits and removal reu
   assert.equal(f.exports.length,1);
 });
 
-test('a failed hybrid pass keeps its clean receipt; retry does not dispatch or download it again',runtime,async t=>{
-  const f=await fixture(t);
+for(const videoModel of ['minimax-h3-veda','happywan'])test('a failed hybrid pass keeps its clean receipt and retries offline for '+videoModel,runtime,async t=>{
+  const f=await fixture(t,{videoModel});
   const film=await f.settled();
   const original=f.video.transport;
   let calls=0,conflict;
@@ -114,6 +114,7 @@ test('a failed hybrid pass keeps its clean receipt; retry does not dispatch or d
   assert.equal(digest(source.overlayBase.path),source.overlayBase.sha256);
   assert.equal(calls,2);
   rmSync(conflict);
+  f.video.bailianCredential=()=>assert.fail('local overlay recovery must not require a cloud credential');
   const {retry}=await f.read();
   assert.equal(retry.mode,'resume');
   const {runId,filmRevision,shotId}=retry;
@@ -124,6 +125,9 @@ test('a failed hybrid pass keeps its clean receipt; retry does not dispatch or d
   assert.equal(final.id,source.id);
   assert.deepEqual(final.overlayBase,source.overlayBase);
   assert.notEqual(final.artifact.sha256,source.overlayBase.sha256);
+  assert.equal(final.model,videoModel);
+  const cleaned=await retake(f,recovered,clear,'去掉全部标记');
+  assert.equal(cleaned.shots[1].artifact.sha256,source.overlayBase.sha256);
   assert.equal(calls,2);
   assert.equal(f.exports.length,1);
 });

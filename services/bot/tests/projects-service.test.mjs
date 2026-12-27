@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,mkdirSync,rmSync,realpathSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,rmSync,realpathSync,writeFileSync,symlinkSync,readdirSync} from 'node:fs';
+import {Readable} from 'node:stream';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {Operations} from '../operations.mjs';
 import {Requests} from '../requests.mjs';
 import {ProjectStore,DEFAULT_PROJECT_ID} from '../projects/store.mjs';
 import {ProjectService} from '../projects/service.mjs';
+import {uploadProjectAsset,requestProjectAssets} from '../projects/assets.mjs';
 import {projectTools} from '../projects/tools.mjs';
 import {createProjectRouter} from '../projects/routing.mjs';
 import {createDocumentDecisionTool} from '../documents/decision-tool.mjs';
@@ -26,6 +28,111 @@ async function fixture(t){
     active(id='request-1'){const controller=new AbortController();return {id,signal:controller.signal,controller};},
     async select(projectId,focus='work',actionId='select-'+Math.random().toString(36).slice(2)){return service.transition({projectId,focus,revision:service.state().revision,actionId});}};
 }
+
+test('opening a development directory selects a real project session and deduplicates aliases without altering other projects',async t=>{
+  const f=await fixture(t),alias=join(f.home,'alias');
+  symlinkSync(f.other,alias,'dir');
+  const open={actionId:'open-folder',revision:f.service.state().revision,directory:alias};
+  const {state,result:p}=await f.service.openDevelopment(open);
+  assert.equal(p.sceneId,'development');
+  assert.equal(p.name,'B');
+  assert.equal(p.directory,f.other);
+  assert.equal(p.workspace,f.other);
+  assert.equal(p.managedWorkspace,false);
+  assert.deepEqual(readdirSync(f.other),[]);
+  assert.notEqual(p.id,f.b.id);
+  assert.deepEqual(f.store.get(f.b.id),f.b);
+  assert.deepEqual(state,{projectId:p.id,focus:'work',revision:open.revision+1});
+  assert.equal(f.session.projectId,p.id);
+  assert.equal(f.session.cwd,f.other);
+  assert.equal(f.session.focus,'work');
+  const calls=f.calls.length;
+  assert.equal((await f.service.openDevelopment(open)).replayed,true);
+  assert.equal(f.calls.length,calls);
+  await assert.rejects(f.service.openDevelopment({...open,selfDevelopment:true}),/project_action_conflict/);
+  await assert.rejects(f.service.openDevelopment({...open,actionId:'stale'}),/project_state_changed/);
+  await f.select(f.b.id);
+  await assert.rejects(f.service.openDevelopment(open),/project_state_changed/);
+  assert.equal(f.session.projectId,f.b.id);
+  const reopened=await f.service.openDevelopment({directory:f.other,actionId:'reopen',revision:f.service.state().revision});
+  assert.deepEqual(reopened.result,p);
+  assert.equal(reopened.projects.filter(q=>q.sceneId==='development').length,1);
+  const entry=f.entry('software-turn','分析这个项目',{projectScoped:true});
+  const {binding}=await f.service.bind(entry,f.active(entry.id));
+  assert.equal(binding.projectId,p.id);
+  assert.equal(binding.cwd,f.other);
+  assert.equal(f.classifications,0);
+});
+
+test('self-development reuses the selected checkout, keeps its name and resets on directory or scene change',async t=>{
+  const f=await fixture(t);
+  const open=async(actionId,selfDevelopment=true)=>(await f.service.openDevelopment({
+    actionId,directory:f.other,selfDevelopment,revision:f.store.state().revision})).result;
+  const local=await open('local',false);
+  const p=await open('self');
+  assert.equal(p.id,local.id);
+  assert.equal(p.name,local.name);
+  assert.equal(p.selfDevelopment,true);
+  assert.equal(f.store.context(p.id).project.selfDevelopment,true);
+  assert.deepEqual(await open('local-again',false),p);
+  const update=(current,fields)=>f.store.mutate({actionId:'change-'+current.revision,
+    action:'update',projectId:current.id,revision:current.revision,...fields}).result;
+  assert.throws(()=>update(p,{selfDevelopment:false}),/invalid_project_action/);
+  const renamed=update(p,{name:'我的工程',directory:f.other});
+  assert.equal(renamed.selfDevelopment,true);
+  const moved=update(renamed,{directory:f.workspace});
+  assert.equal(moved.selfDevelopment,undefined);
+  const fresh=await open('create-self');
+  assert.equal(fresh.name,'OpenNova 自主开发');
+  assert.equal(fresh.selfDevelopment,true);
+  assert.equal(update(fresh,{sceneId:'general'}).selfDevelopment,undefined);
+});
+
+test('failed activations do not register a project, and archived development projects stay archived',async t=>{
+  const f=await fixture(t),before=f.service.view();
+  const input={actionId:'open',directory:f.other,revision:before.state.revision};
+  for(const directory of ['',null,'relative',join(f.home,'missing')]){
+    await assert.rejects(f.service.openDevelopment({...input,directory}),/invalid_project_(directory|path)/);
+  }
+  f.fail(p=>p.sceneId==='development');
+  await assert.rejects(f.service.openDevelopment(input),/session_prepare_failed/);
+  assert.deepEqual(f.service.view(),before);
+  assert.equal(f.session.projectId,before.state.projectId);
+  f.fail(null);
+  const {result}=await f.service.openDevelopment(input);
+  await f.service.action({action:'archive',actionId:'archive',projectId:result.id,revision:result.revision});
+  const fresh=await f.service.openDevelopment({...input,actionId:'again',revision:f.store.state().revision});
+  assert.notEqual(fresh.result.id,result.id);
+  assert.equal(f.store.get(result.id).status,'archived');
+});
+
+test('a folder redirected while the new session activates leaves the previous selection intact',async t=>{
+  const f=await fixture(t),alias=join(f.home,'alias'),before=f.service.view();
+  symlinkSync(f.other,alias,'dir');
+  f.fail(project=>{
+    if(project.sceneId==='development'){
+      rmSync(alias);
+      symlinkSync(f.workspace,alias,'dir');
+    }
+    return false;
+  });
+  await assert.rejects(f.service.openDevelopment({actionId:'open-alias',directory:alias,revision:before.state.revision}),
+    /project_directory_unavailable/);
+  assert.deepEqual(f.service.view(),before);
+  assert.equal(f.session.projectId,before.state.projectId);
+  assert.deepEqual(readdirSync(f.other),[]);
+});
+
+test('development chat accepts registered documents and verifies them in the selected checkout',async t=>{
+  const f=await fixture(t);
+  const {result:p,state}=await f.service.openDevelopment({directory:f.other,actionId:'open',revision:f.store.state().revision});
+  const upload=await uploadProjectAsset({projects:f.service,requests:{exclusive:fn=>fn()}},
+    {filename:'需求.txt',actionId:'req',projectId:p.id,stream:Readable.from([Buffer.from('新版功能')])});
+  const read=()=>requestProjectAssets(f.service,state,[upload.reference.id]);
+  assert.equal(read()[0].projectId,p.id);
+  writeFileSync(upload.path,'变更');
+  assert.throws(read,/project_asset_changed/);
+});
 
 test('an explicit project conversation binds the expected work session without running the classifier',async t=>{
   const f=await fixture(t);
@@ -346,4 +453,27 @@ test('superseding a tentative choice accepts its old ID in supersedes and reject
   assert.deepEqual(f.store.records(projectId),[adopted]);
   assert.deepEqual(f.store.records(f.b.id),[other]);
   assert.throws(()=>record({...args,revision:3}),/project_record_retired/);
+});
+
+test('checking a social project step preserves the active session and selection across retries',async t=>{
+  const f=await fixture(t);
+  const socialBrief={mode:'live',brief:'读书直播',choices:{phase:'开播准备',source:'仅使用我的描述'},done:[],onlyPending:false};
+  const {result}=await f.service.action({action:'create',actionId:'social-live',name:'读书直播',sceneId:'social',socialBrief});
+  await f.select(result.id);
+  const count=f.calls.length,previous=f.service.state();
+  const input={action:'update',actionId:'first-check',projectId:result.id,revision:result.revision,socialBrief:{...socialBrief,done:[0]}};
+  assert.deepEqual((await f.service.action(input)).result.socialBrief.done,[0]);
+  assert.equal((await f.service.action(input)).replayed,true);
+  await assert.rejects(f.service.action({...input,actionId:'stale-check'}),/project_changed/);
+  assert.deepEqual(f.service.state(),previous);
+  assert.equal(f.calls.length,count);
+  const goal='自定义的直播目标';
+  await f.service.action({...input,revision:2,actionId:'manual-goal',goal});
+  assert.equal(f.calls.length,count+1);
+  const recovered=await f.service.action({...input,revision:3,actionId:'filter',socialBrief:{...input.socialBrief,onlyPending:true}});
+  assert.equal(recovered.result.goal,goal);
+  assert.equal(f.calls.length,count+1);
+  await f.service.action({...input,revision:4,actionId:'change-directory',directory:f.other});
+  assert.equal(f.calls.length,count+2);
+  assert.equal(f.session.cwd,f.other);
 });

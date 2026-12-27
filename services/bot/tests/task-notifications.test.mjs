@@ -1,4 +1,7 @@
 import test from 'node:test';
+import {recoveredProbeReport} from './fixtures/recovered-probe.mjs';
+import {recoveredVerificationReport} from './fixtures/recovered-verification.mjs';
+import {addAnalysisSidecar} from './fixtures/analysis-support.mjs';
 import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
@@ -257,4 +260,42 @@ test('an incomplete review notification follows only the exact shot files delive
   const next=f.review(task,'needs_user',{source:'supervisor',decision:{summary:'请确认音轨权利。'}});
   assert.notEqual(next.id,review.id);assert.equal(presented().notificationObsolete,false);
   assert.equal(presented().notificationResolution,undefined);assert.match(presented().displayText,/音轨/);
+});
+
+test('a command video survives an inconclusive review without advertising its working files or claiming acceptance',t=>{
+  const f=fixture(t),task=f.add(),report=f.reports.get(task.id);
+  const video={id:'movie',name:'光潮.mp4',status:'available',deliveryRole:'primary'};
+  report.status='completed';
+  report.artifacts=[video,{id:'script',name:'render.cpp',status:'available',deliveryRole:'supporting'}];
+  report.evidence={commandVideos:[{artifactId:'movie'}],commands:[{status:'failed',exitCode:1},{status:'completed',exitCode:0}]};
+  f.review(task,'needs_user',{decision:null,error:'management_review_incomplete',source:'supervisor'});
+  const [notice]=f.ops.list('task_notification');
+  assert.deepEqual(notice.artifacts,[{id:video.id,name:video.name}]);
+  assert.match(notice.text,/成片已归档.*1 条命令执行失败.*未通过自动验收/);
+  assert.doesNotMatch(notice.text,/render.cpp/);
+  assert.equal(notice.notificationStatus,'needs_user');
+});
+
+test('an incomplete review does not describe a recovered probe as a failed delivery',t=>{
+  const f=fixture(t),task=f.add(),report=f.reports.get(task.id);
+  Object.assign(report,recoveredProbeReport(report));
+  f.review(task,'needs_user',{decision:null,error:'management_review_incomplete',source:'supervisor'});
+  const [notice]=f.ops.list('task_notification');
+  assert.match(notice.text,/成片已归档，自动验收未完成/);
+  assert.doesNotMatch(notice.text,/命令执行失败|已完成并通过验收/);
+});
+
+test('a read-only recheck resolves the matching notice without modifying the original or listing temporary audio',t=>{
+  const f=fixture(t),task=f.add(),report=f.reports.get(task.id);
+  Object.assign(report,addAnalysisSidecar(recoveredVerificationReport(report)));
+  const review=f.review(task,'needs_user',{decision:null,error:'management_review_incomplete',source:'supervisor'});
+  const [notice]=f.ops.list('task_notification');
+  assert.deepEqual(notice.artifacts.map(a=>a.id),['movie']);
+  assert.doesNotMatch(notice.text,/命令执行失败/);
+  f.review(task,'accepted',{id:review.id,reviewOnly:true,failedAttempts:[{error:'management_decision_missing'}]});
+  const shown=f.notifications.present(notice);
+  assert.equal(shown.notificationObsolete,true);
+  assert.match(shown.displayText,/复验通过/);
+  assert.equal(f.ops.list('task_notification').find(n=>n.id===notice.id).text,notice.text);
+  assert.doesNotMatch(f.notifications.present({...notice,runId:'other'}).displayText??'',/复验通过/);
 });

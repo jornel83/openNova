@@ -37,7 +37,7 @@ function fixture(t){
   tasks.team=new TeamRegistry({rt:{home:botHome,state,botOf:id=>state.bots[id]},db:ops.db,workspace});
   tasks.team.tasks=tasks;
   for(const id of ['a','b']){
-    tasks.team.put('bot:'+id,{enabled:true,revision:1,taskTypes:[]});
+    tasks.team.put('bot:'+id,{enabled:true,revision:1});
     const memory=join(botHome,'memory','bots',id);mkdirSync(memory,{recursive:true});
     writeFileSync(join(memory,'MEMORY.md'),id==='a'?'REMEMBER_ALPHA: a 的私有记忆':'B_PRIVATE_MEMORY: b 的私有记忆');
   }

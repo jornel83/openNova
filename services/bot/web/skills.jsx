@@ -1,7 +1,8 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {errorText} from './api.mjs';
 import {taskUnavailable} from './task-view.mjs';
-import {skillConflict,skillCatalogProblems,skillSourceLabel,skillVersionLabel,runSkills,reportCandidates,candidateSourceCurrent,videoStatusLabel} from './skill-view.mjs';
+import {EvaluationControls,EvaluationReport,candidateEvaluation,evaluating} from './skill-evaluation.jsx';
+import {skillConflict,skillCatalogProblems,skillSourceLabel,skillVersionLabel,runSkills,skillUsage,reportCandidates,candidateSourceCurrent,videoStatusLabel} from './skill-view.mjs';
 
 export function SkillCatalogProblems({catalog}){
   const problems=skillCatalogProblems(catalog);
@@ -31,7 +32,7 @@ function useSkillAction(api,onRefresh,endpoint='skill-action'){
     catch(e){setError(errorText(e));if(e.code!=='network'){saved.current=null;if(skillConflict(e))onRefresh?.();}return null;}
     finally{sending.current=false;setPending(false);}
   }
-  return {send,pending,error,notice,retry:!!saved.current,retryLast:()=>saved.current&&send(JSON.parse(saved.current.fingerprint),saved.current.message)};
+  return {send,pending,error,notice,retry:!!saved.current,retryAction:saved.current?.body.action,retryLast:()=>saved.current&&send(JSON.parse(saved.current.fingerprint),saved.current.message)};
 }
 
 export function TaskSkillSelect({api,botId,mode='auto',names=[],onChange,disabled=false}){
@@ -62,34 +63,86 @@ export function EmployeeSkills({api,member,disabled=false}){
 export function TaskSkillUsage({detail,currentRun}){
   const skills=runSkills(detail,currentRun);
   if(!skills.length)return null;
-  return <details className="task-skill-usage"><summary>本轮使用技能 · {skills.length} 项</summary><ul>{skills.map(skill=><li key={skill.name}><strong>{skill.name}</strong><span>{skillVersionLabel(skill.version)}</span>{skill.description&&<p>{skill.description}</p>}</li>)}</ul><p className="subtle">按本轮保存的版本执行。技能库更新不会替换这条使用记录。</p></details>;
+  return <details className="task-skill-usage"><summary>本轮技能 · {skills.length} 项</summary><ul>{skills.map(skill=>{
+    const {loaded,reused,modified}=skillUsage(skill,currentRun);
+    return <li key={skill.name}>
+      <strong>{skill.name}</strong> · {skillVersionLabel(skill.version)} · {loaded?'已加载':'仅固定版本'}
+      {reused.length>0&&<p>已复用原程序 · {reused.join('、')}</p>}
+      {modified.length>0&&<p>修改副本后使用 · {modified.join('、')}</p>}
+      {skill.description&&<p className="subtle">{skill.description}</p>}
+    </li>;
+  })}</ul><p className="subtle">本轮保留任务开始时的技能版本。程序复用以成功运行或编译的记录为准。</p></details>;
+}
+
+const programChange={added:'新增',modified:'已修改',unchanged:'沿用'};
+export function ProgramFiles({item,pending=false}){
+  const {programFiles,baseSkill}=item;
+  if(!programFiles?.length)return null;
+  return <div>
+    <p>{pending?'将随技能保存的源码':'随版本保存的源码'} · {programFiles.length} 份</p>
+    {baseSkill&&<p className="subtle">基于 {baseSkill.name} · {skillVersionLabel(baseSkill.version)}</p>}
+    <ul>{programFiles.map(file=><li key={file.name}>
+      <code>{file.name}</code>{file.change&&programChange[file.change]&&<span> · {programChange[file.change]}</span>}
+      <small title={file.sha256}> · {file.size} 字节 · SHA-256 {file.sha256.slice(0,10)}</small>
+    </li>)}</ul>
+    {pending&&<p className="subtle">原任务已通过验收。新任务可以修改独立副本，使用后仍需重新验证。</p>}
+  </div>;
 }
 
 function SkillEditor({initial,disabled,onSave,onClose,pending,retry,knownSkills=[]}){
   const [form,setForm]=useState(()=>({name:initial.name??'',description:initial.description??'',content:initial.content??'',enabled:initial.enabled??true}));
   const field=(name,value)=>setForm(current=>({...current,[name]:value}));
-  return <form className="skill-edit" onSubmit={event=>{event.preventDefault();if(!disabled&&!pending)void onSave(form);}}>
+  const existing=initial.candidateId&&knownSkills.find(skill=>skill.name===form.name);
+  const base=initial.baseSkill;
+  const conflict=!retry&&existing&&initial.programFiles?.length&&(
+    base?.name!==form.name?'skill_program_conflict':base.version!==existing.version?'skill_program_base_changed':null);
+  return <form className="skill-edit" onSubmit={event=>{event.preventDefault();if(!disabled&&!pending&&!conflict)void onSave(form);}}>
     <fieldset disabled={disabled||pending||retry}><legend>{initial.candidateId?'保存经验技能':initial.revision?'更新技能':'新建技能'}</legend>
       <label>技能名称<input required maxLength={32} pattern="[a-z][a-z0-9]*(?:-[a-z0-9]+)*" value={form.name} disabled={!!initial.revision&&!initial.candidateId} onChange={event=>field('name',event.target.value)}/></label>
-      {initial.candidateId&&knownSkills.some(skill=>skill.name===form.name)&&<p className="subtle">同名技能已存在，保存会生成新版本，旧版本仍可回退。</p>}
+      <small className="subtle">名称用小写英文字母开头，可含数字和连字符，最长 32 位。</small>
+      {conflict?<p role="alert" className="error">{errorText({code:conflict})}</p>:existing&&<p className="subtle">同名技能已存在，保存会生成新版本，旧版本仍可回退。</p>}
       <label>适用场景<textarea required rows={2} maxLength={2000} value={form.description} onChange={event=>field('description',event.target.value)}/></label>
       <label>工作方法<textarea required rows={10} maxLength={32000} value={form.content} onChange={event=>field('content',event.target.value)}/></label>
       <label className="task-check"><input type="checkbox" checked={form.enabled} onChange={event=>field('enabled',event.target.checked)}/>保存后启用</label>
-    </fieldset><div className="task-actions"><button type="submit" disabled={disabled||pending}>{pending?'保存中…':retry?'重试保存':'保存技能'}</button><button type="button" disabled={pending||retry} onClick={onClose}>关闭编辑</button></div>
+    </fieldset><div className="task-actions"><button type="submit" disabled={disabled||pending||!!conflict}>{pending?'保存中…':retry?'重试保存':'保存技能'}</button><button type="button" disabled={pending||retry} onClick={onClose}>关闭编辑</button></div>
   </form>;
 }
 
-export function SkillCandidate({api,candidate,disabled=false,onRefresh}){
-  const [editing,setEditing]=useState(false),[checking,setChecking]=useState(false),[sourceError,setSourceError]=useState(''),catalog=useCatalog(api,editing),operation=useSkillAction(api,result=>{setEditing(false);onRefresh?.(result);});
+export function SkillCandidate({api,candidate:initial,disabled=false,onRefresh,library,comparison=false}){
+  const [editing,setEditing]=useState(null),[checking,setChecking]=useState(false),[sourceError,setSourceError]=useState('');
+  const catalog=useCatalog(api,!library&&!!editing);
+  const value=library??catalog.value;
+  const candidate=value?.candidates?.find(item=>item.id===initial.id&&item.revision>=initial.revision)??initial;
+  const head=value?.skills?.find(skill=>skill.name===candidate.name);
+  const latest=candidateEvaluation(candidate,value?.evaluations);
+  const evaluation=useSkillAction(api,result=>{
+    if(library)onRefresh?.(result);
+    else if(result?.skills)catalog.setValue(result);
+    else catalog.refresh();
+  });
+  const running=value?.evaluations?.some(item=>item.name===candidate.name&&evaluating(item));
+  const busy=running||evaluation.pending||evaluation.retry;
+  const operation=useSkillAction(api,result=>{setEditing(null);if(!library&&result?.skills)catalog.setValue(result);onRefresh?.(result);});
   const extraction=useSkillAction(api,onRefresh,'skill-candidate');
   const binding={taskId:candidate.source?.taskId,runId:candidate.source?.runId,reportId:candidate.source?.reportId,reviewId:candidate.source?.reviewId};
   async function edit(){
     setChecking(true);setSourceError('');
-    try{const detail=await api.call('background-task',{id:candidate.source?.taskId});if(!candidateSourceCurrent(detail,candidate))throw Error('skill_source_changed');setEditing(true);}
+    try{
+      const detail=await api.call('background-task',{id:candidate.source?.taskId});
+      if(!candidateSourceCurrent(detail,candidate))throw Error('skill_source_changed');
+      // Older catalog entries gain program metadata during source verification.
+      const current=detail.skillCandidates?.find(entry=>entry.id===candidate.id);
+      setEditing({...candidate,...current,candidateId:candidate.id});
+    }
     catch(error){setSourceError(errorText(error));}finally{setChecking(false);}
   }
-  return <article className="skill-candidate"><strong>{candidate.name||'经验技能候选'}</strong><p>{candidate.description}</p>
-    {candidate.status==='promoted'?<p className="subtle">已保存为技能</p>:candidate.status==='ready'?<><p className="subtle">来自已验收任务，可检查适用条件和步骤后保存。</p>{editing?<SkillEditor initial={{...candidate,candidateId:candidate.id}} knownSkills={catalog.value?.skills??[]} disabled={disabled||catalog.loading||!catalog.value} pending={operation.pending} retry={operation.retry} onClose={()=>setEditing(false)} onSave={form=>{if(operation.retry)return operation.retryLast();const previous=catalog.value?.skills.find(skill=>skill.name===form.name);return operation.send({action:'promote',candidateId:candidate.id,...form,...(previous?{revision:previous.revision}:{})},'已保存为技能。');}}/>:<div className="task-actions"><button type="button" disabled={disabled||checking} onClick={()=>void edit()}>{checking?'核对来源…':'保存为技能'}</button></div>}</>:candidate.status==='failed'?<><p className="error">整理未完成：{errorText({message:candidate.error||'skill_extraction_failed'})}</p><div className="task-actions"><button type="button" disabled={disabled||extraction.pending} onClick={()=>void (extraction.retry?extraction.retryLast():extraction.send(binding,'已提交重新整理，不会重跑原任务。'))}>{extraction.pending?'正在提交…':extraction.retry?'重试提交':'重新整理'}</button></div></>:<p className="subtle">正在整理工作方法，完成后可检查并保存。</p>}
+  return <article className="skill-candidate"><strong>{candidate.name||'经验技能候选'}{candidate.repair&&' · 修复版'}</strong>
+    {candidate.programVersion&&<small> · {skillVersionLabel(candidate.programVersion)}</small>}<p>{candidate.description}</p>
+    {candidate.status==='ready'&&<ProgramFiles item={editing??candidate} pending/>}
+    {latest&&<EvaluationReport item={latest} head={head} candidate={candidate} comparison={comparison}/>}
+    {running&&!evaluating(latest)&&candidate.status==='ready'&&<p className="subtle">总管正在评估这个技能的另一份草稿。</p>}
+    <EvaluationControls key={candidate.revision} candidate={candidate} item={latest} head={head} operation={evaluation} active={running} disabled={disabled||checking||!!editing||operation.pending||operation.retry}/>
+    {candidate.status==='promoted'?<p className="subtle">已保存为技能</p>:candidate.status==='ready'?<><p className="subtle">{latest?'手动保存为同名技能会替换原版，请先核对回归结果。':'来自已验收任务，可检查适用条件和步骤后保存。'}</p>{editing?<SkillEditor initial={editing} knownSkills={value?.skills??[]} disabled={disabled||busy||catalog.loading||!value} pending={operation.pending} retry={operation.retry} onClose={()=>setEditing(null)} onSave={form=>{if(operation.retry)return operation.retryLast();const previous=value?.skills.find(skill=>skill.name===form.name);return operation.send({action:'promote',candidateId:candidate.id,...form,...(previous?{revision:previous.revision}:{})},'已保存为技能。');}}/>:<div className="task-actions"><button type="button" disabled={disabled||checking||busy} onClick={()=>void edit()}>{checking?'核对来源…':candidate.repair?'保存修复版为技能':'保存为技能'}</button></div>}</>:candidate.status==='failed'?<><p className="error">整理未完成：{errorText({message:candidate.error||'skill_extraction_failed'})}</p><div className="task-actions"><button type="button" disabled={disabled||extraction.pending} onClick={()=>void (extraction.retry?extraction.retryLast():extraction.send(binding,'已提交重新整理，不会重跑原任务。'))}>{extraction.pending?'正在提交…':extraction.retry?'重试提交':'重新整理'}</button></div></>:<p className="subtle">正在整理工作方法，完成后可检查并保存。</p>}
     {sourceError&&<p className="error" role="alert">{sourceError}</p>}
     {catalog.error&&<p className="error" role="alert">{catalog.error}</p>}<SkillCatalogProblems catalog={catalog.value}/>{extraction.error&&<p className="error" role="alert">{extraction.error}</p>}{extraction.notice&&<p className="subtle" role="status">{extraction.notice}</p>}
     {operation.error&&<p className="error" role="alert">{operation.error}</p>}{operation.notice&&<p className="subtle" role="status">{operation.notice}</p>}
@@ -97,13 +150,40 @@ export function SkillCandidate({api,candidate,disabled=false,onRefresh}){
 }
 
 export function ResultSkills({api,detail,report,review,latest,disabled=false}){
-  const candidates=reportCandidates(detail,report,review),[extra,setExtra]=useState(null);
+  const candidates=reportCandidates(detail,report,review),[extra,setExtra]=useState(null),[open,setOpen]=useState(false);
   useEffect(()=>{setExtra(null);},[report.id,review?.id,detail.skillCandidates]);
-  const refresh=result=>{if(result?.candidate)setExtra([...candidates.filter(candidate=>candidate.id!==result.candidate.id),result.candidate]);else if(result?.candidates)setExtra(reportCandidates({...detail,skillCandidates:result.candidates},report,review));};
+  // A repair can create a second candidate without changing the original
+  // report. Poll once for the open panel and merge by source and candidate ID.
+  const visible=latest&&review?.status==='accepted'&&!taskUnavailable(detail.task);
+  const originals=reportCandidates({...detail,skillCandidates:extra??candidates},report,review);
+  const catalog=useCatalog(api,visible&&open&&originals.some(item=>item.baseSkill&&item.programVersion));
+  const matching=value=>reportCandidates({...detail,skillCandidates:value},report,review);
+  const refresh=result=>{
+    if(result?.candidate)setExtra([...originals.filter(candidate=>candidate.id!==result.candidate.id),result.candidate]);
+    if(result?.skills){
+      catalog.setValue(result);
+      const fresh=matching(result.candidates??[]);
+      setExtra(originals.map(item=>fresh.find(c=>c.id===item.id)??item));
+    }
+    else if(!result)catalog.refresh();
+  };
   const extraction=useSkillAction(api,refresh,'skill-candidate');
-  if(!latest||review?.status!=='accepted'||taskUnavailable(detail.task))return null;
-  const entries=reportCandidates({...detail,skillCandidates:extra??candidates},report,review);
-  return <details className="result-skills"><summary>复用这次工作方法{entries.length?` · ${entries.length} 项`:''}</summary>{entries.length?entries.map(candidate=><SkillCandidate key={candidate.id} api={api} candidate={candidate} disabled={disabled} onRefresh={refresh}/>):<><p className="subtle">整理适用条件、输入、步骤和检查方法，形成可复用的技能候选。</p><div className="task-actions"><button type="button" disabled={disabled||extraction.pending||!review.id} onClick={()=>void extraction.send({taskId:detail.task.id,runId:report.runId,reportId:report.id,reviewId:review.id},'已提交整理工作方法，不会重跑原任务。')}>{extraction.pending?'正在提交…':extraction.retry?'重试提交':'整理为技能'}</button></div></>}{extraction.error&&<p className="error" role="alert">{extraction.error}</p>}{extraction.notice&&<p className="subtle" role="status">{extraction.notice}</p>}</details>;
+  if(!visible)return null;
+  const fresh=matching(catalog.value?.candidates??[]);
+  const entries=[...fresh.filter(c=>!originals.some(item=>item.id===c.id)),...originals];
+  return <details className="result-skills" onToggle={event=>setOpen(event.currentTarget.open)}><summary>复用这次工作方法{entries.length?` · ${entries.length} 项`:''}</summary>{entries.length?entries.map(candidate=><SkillCandidate key={candidate.id} api={api} candidate={candidate} library={catalog.value} disabled={disabled} onRefresh={refresh}/>):<><p className="subtle">整理适用条件、输入、步骤和检查方法，形成可复用的技能候选。</p><div className="task-actions"><button type="button" disabled={disabled||extraction.pending||!review.id} onClick={()=>void extraction.send({taskId:detail.task.id,runId:report.runId,reportId:report.id,reviewId:review.id},'已提交整理工作方法，不会重跑原任务。')}>{extraction.pending?'正在提交…':extraction.retry?'重试提交':'整理为技能'}</button></div></>}{catalog.error&&<p className="error" role="alert">{catalog.error}</p>}{extraction.error&&<p className="error" role="alert">{extraction.error}</p>}{extraction.notice&&<p className="subtle" role="status">{extraction.notice}</p>}</details>;
+}
+
+export function EvaluationHistory({api,item,catalog,disabled,onRollback,comparison=false}){
+  const {skills,evaluations}=catalog.value,head=skills.find(skill=>skill.name===item.name&&(!skill.firstRevision||item.headRevision>=skill.firstRevision));
+  const request=useSkillAction(api,result=>result?.skills?catalog.setValue(result):catalog.refresh());
+  const active=evaluations.some(entry=>entry.name===item.name&&evaluating(entry));
+  return <article>
+    <strong>{item.name}</strong>{!head&&<p className="subtle">关联技能已删除，保留此评估记录供查阅。</p>}
+    <EvaluationReport item={item} comparison={comparison} head={head} candidate={catalog.value.candidates?.find(entry=>entry.id===item.candidateId)}
+      disabled={disabled||active||request.pending||request.retry} onRollback={onRollback}/>
+    <EvaluationControls item={item} head={head} operation={request} active={active} disabled={disabled}/>
+  </article>;
 }
 
 export function SkillLibrary({api,disabled=false,initiallyOpen=false}){
@@ -122,13 +202,18 @@ export function SkillLibrary({api,disabled=false,initiallyOpen=false}){
     {catalog.loading&&<p className="subtle">正在读取技能…</p>}{(catalog.error||localError||operation.error)&&<p className="error" role="alert">{operation.error||localError||catalog.error}</p>}{operation.notice&&<p className="subtle" role="status">{operation.notice}</p>}<SkillCatalogProblems catalog={catalog.value}/>
     {operation.retry&&!editing&&<div className="task-actions"><button type="button" disabled={disabled||operation.pending} onClick={()=>void operation.retryLast()}>重试上次操作</button></div>}
     {editing&&<SkillEditor key={editing.name||'new'} initial={editing} disabled={disabled} pending={operation.pending} retry={operation.retry} onClose={()=>setEditing(null)} onSave={form=>operation.retry?operation.retryLast():operation.send({action:'save',...form,...(editing.revision?{revision:editing.revision}:{})},'技能版本已保存。')}/>}
-    {(catalog.value?.skills??[]).map(skill=><article className="skill-library-item" key={skill.name}><div className="task-heading"><strong>{skill.name}</strong><span>{skill.enabled?'已启用':'已停用'}</span></div><p>{skill.description}</p><small>{skillSourceLabel(skill.source)} · {skillVersionLabel(skill.version)}</small><div className="task-actions">
+    {!!catalog.value?.candidates?.length&&<details className="skill-candidates"><summary>经验候选 · {catalog.value.candidates.filter(candidate=>candidate.status==='ready').length} 项待保存</summary>{catalog.value.candidates.map(candidate=><SkillCandidate key={candidate.id} api={api} candidate={candidate} library={catalog.value} disabled={disabled||operation.pending} onRefresh={result=>result?.skills?catalog.setValue(result):catalog.refresh()}/>)}</details>}
+    {!!catalog.value?.evaluations?.length&&<details className="skill-evaluations"><summary>回归评估记录 · {catalog.value.evaluations.length} 次</summary>
+      {catalog.value.evaluations.map(item=><EvaluationHistory key={item.id} item={item} api={api} catalog={catalog}
+        disabled={disabled||operation.pending||operation.retry}
+        onRollback={action=>void operation.send(action,'已恢复评估前的技能版本，正在执行的任务保留原版本。')}/>)}
+    </details>}
+    {catalog.value?.policy&&<SkillPolicy api={api} policy={catalog.value.policy} disabled={disabled||operation.pending} onRefresh={catalog.refresh}/>}
+    {(catalog.value?.skills??[]).map(skill=><article className="skill-library-item" key={skill.name}><div className="task-heading"><strong>{skill.name}</strong><span>{skill.enabled?'已启用':'已停用'}</span></div><p>{skill.description}</p><small>{skillSourceLabel(skill.source)} · {skillVersionLabel(skill.version)}</small><ProgramFiles item={skill}/><div className="task-actions">
       <button type="button" disabled={disabled||operation.pending||!!loading||operation.retry} onClick={()=>void operation.send({action:skill.enabled?'disable':'enable',name:skill.name,revision:skill.revision},skill.enabled?'技能已停用，后续任务不再自动选用。':'技能已启用。')}>{skill.enabled?'停用':'启用'}</button>
       <button type="button" disabled={disabled||operation.pending||!!loading||operation.retry} onClick={()=>void load(skill,true)}>更新内容</button>
       <button type="button" disabled={disabled||operation.pending||!!loading||operation.retry} onClick={()=>void load(skill)}>版本记录</button></div></article>)}
-    {history&&<section className="skill-history" aria-label="技能版本记录"><h4>{history.skill.name} · 版本记录</h4>{history.versions.map(version=><article key={version.version}><span>{skillVersionLabel(version.version)}{version.version===history.skill.version?' · 当前版本':''}</span>{version.createdAt&&<small>{new Date(version.createdAt).toLocaleString('zh-CN')}</small>}{version.version!==history.skill.version&&<div className="task-actions"><button type="button" disabled={disabled||operation.pending||operation.retry} onClick={()=>void operation.send({action:'rollback',name:history.skill.name,revision:history.skill.revision,version:version.version},'已切换技能版本，正在执行的任务保留原版本。')}>使用此版本</button></div>}</article>)}</section>}
-    {!!catalog.value?.candidates?.length&&<details className="skill-candidates"><summary>经验候选 · {catalog.value.candidates.filter(candidate=>candidate.status==='ready').length} 项待保存</summary>{catalog.value.candidates.map(candidate=><SkillCandidate key={candidate.id} api={api} candidate={candidate} disabled={disabled||operation.pending} onRefresh={catalog.refresh}/>)}</details>}
-    {catalog.value?.policy&&<SkillPolicy api={api} policy={catalog.value.policy} disabled={disabled||operation.pending} onRefresh={catalog.refresh}/>}
+    {history&&<section className="skill-history" aria-label="技能版本记录"><h4>{history.skill.name} · 版本记录</h4>{history.versions.map(version=><article key={version.version}><span>{skillVersionLabel(version.version)}{version.version===history.skill.version?' · 当前版本':''}</span>{version.createdAt&&<small>{new Date(version.createdAt).toLocaleString('zh-CN')}</small>}<ProgramFiles item={version}/>{version.version!==history.skill.version&&<div className="task-actions"><button type="button" disabled={disabled||operation.pending||operation.retry} onClick={()=>void operation.send({action:'rollback',name:history.skill.name,revision:history.skill.revision,version:version.version},'已切换技能版本，正在执行的任务保留原版本。')}>使用此版本</button></div>}</article>)}</section>}
     {catalog.value&&!catalog.value.skills.length&&<p className="subtle">暂无已保存技能。</p>}
   </details>;
 }
@@ -136,10 +221,15 @@ export function SkillLibrary({api,disabled=false,initiallyOpen=false}){
 function SkillPolicy({api,policy,disabled,onRefresh}){
   const [draft,setDraft]=useState(policy),operation=useSkillAction(api,onRefresh);
   useEffect(()=>setDraft(policy),[policy.revision]);
-  return <details className="skill-policy"><summary>经验沉淀设置</summary><form onSubmit={event=>{event.preventDefault();void (operation.retry?operation.retryLast():operation.send({action:'policy',revision:policy.revision,autoCandidate:!!draft.autoCandidate,autoEnable:!!draft.autoEnable},'经验沉淀设置已保存。'));}}>
+  return <details className="skill-policy"><summary>经验沉淀设置</summary><form onSubmit={event=>{event.preventDefault();void (operation.retry?operation.retryLast():operation.send({action:'policy',revision:policy.revision,autoCandidate:!!draft.autoCandidate,autoEnable:!!draft.autoEnable,autoEvaluate:!!draft.autoEvaluate,autoRepair:!!draft.autoEvaluate&&!!draft.autoRepair,autoPromote:!!draft.autoEvaluate&&!!draft.autoPromote},'经验沉淀设置已保存。'));}}>
     <label className="task-check"><input type="checkbox" checked={!!draft.autoCandidate} disabled={disabled||operation.pending||operation.retry} onChange={event=>setDraft({...draft,autoCandidate:event.target.checked})}/>验收通过后自动整理经验候选</label>
     <label className="task-check"><input type="checkbox" checked={!!draft.autoEnable} disabled={disabled||operation.pending||operation.retry} onChange={event=>setDraft({...draft,autoEnable:event.target.checked})}/>允许自动启用符合条件的新技能</label>
-    <p className="subtle">默认只整理候选。启用后的技能仍需在实际任务中检查结果。</p>
+    <label className="task-check"><input type="checkbox" checked={!!draft.autoEvaluate} disabled={disabled||operation.pending||operation.retry} onChange={event=>setDraft({...draft,autoEvaluate:event.target.checked,autoRepair:event.target.checked&&!!draft.autoRepair,autoPromote:event.target.checked&&!!draft.autoPromote})}/>自动评估新整理的改进草稿</label>
+    <p className="subtle">目前支持已归档的音乐灯光技能。每次评估会在本地运行原版和草稿的程序副本，用历史音乐做回归测试，并消耗模型调用额度。</p>
+    <label className="task-check"><input type="checkbox" checked={!!draft.autoEvaluate&&!!draft.autoRepair} disabled={disabled||!draft.autoEvaluate||operation.pending||operation.retry} onChange={event=>setDraft({...draft,autoRepair:event.target.checked})}/>回归失败或质量退化超限时自动修复并重新评估</label>
+    <p className="subtle">总管只修改程序副本。即使所有样本均通过，指标降幅超限时也可自主优化。修复与优化合计最多 3 次，每轮都会调用模型并重新测试。自动升级需单独开启。</p>
+    <label className="task-check"><input type="checkbox" checked={!!draft.autoEvaluate&&!!draft.autoPromote} disabled={disabled||!draft.autoEvaluate||operation.pending||operation.retry} onChange={event=>setDraft({...draft,autoPromote:event.target.checked})}/>回归通过、达到升级指标且总管建议升级时，自动替换默认版</label>
+    <p className="subtle">升级仅影响后续任务。开启自动升级后，若新任务原样运行新版程序失败，系统将复核，确认退化后自动回退。也可从版本记录手动回退。</p>
     <div className="task-actions"><button type="submit" disabled={disabled||operation.pending}>{operation.pending?'保存中…':operation.retry?'重试保存设置':'保存沉淀设置'}</button></div>
     {operation.error&&<p className="error" role="alert">{operation.error}</p>}{operation.notice&&<p className="subtle" role="status">{operation.notice}</p>}
   </form></details>;

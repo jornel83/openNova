@@ -11,7 +11,7 @@ import stat
 import tempfile
 import time
 
-from tools.image.schema import ContractError, normalize
+from tools.image.schema import ContractError, WORKBENCH_EXPORTS, normalize
 
 MAX_INPUT_BYTES = 20 * 1024 * 1024
 MAX_TOTAL_BYTES = 64 * 1024 * 1024
@@ -120,6 +120,25 @@ def freeze(path, destination, *, source_fd=None):
     return {'originalPath': str(path), 'snapshotPath': str(destination), 'bytes': count, 'sha256': sha(destination)}
 
 
+def freeze_reference(path, workspace, destination):
+    # Walk from the trusted project root with no-follow opens. A directory
+    # replacement between validation and capture cannot cross into another project.
+    parts = path.relative_to(workspace).parts
+    if not parts or '..' in parts:
+        raise OperationError('invalid_project_media_path')
+    directories = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    fd = os.open(workspace, directories)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, directories, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        source = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        return freeze(path, destination, source_fd=source)
+    finally:
+        os.close(fd)
+
+
 def validate_snapshot(record):
     for source in record['inputs']:
         path = Path(source['snapshotPath'])
@@ -158,6 +177,16 @@ def run_export(arguments, *, base_dir, state_dir, operation_id, binding=None, ca
     if expected is not None and (not isinstance(expected, dict) or set(expected) != set(paths) or
                                  any(not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}', value) for value in expected.values())):
         raise OperationError('invalid_host_context')
+    workbench_photo = request['action'] in WORKBENCH_EXPORTS
+    if workbench_photo:
+        if (set(binding) != {'projectId', 'requestId'} or not all(binding.values()) or
+                expected is None or expected_parent_identity is None):
+            raise OperationError('invalid_host_context')
+        for key in ('sourcePath', 'outputPath'):
+            path = Path(request[key])
+            if (not path.is_relative_to(base_dir) or path.resolve() != path or
+                    path.is_relative_to(Path(state_dir).resolve())):
+                raise OperationError('invalid_project_media_path')
     frozen_identity = {} if expected is None else {'expectedReferenceHashes': expected}
     # Explicit export host policy participates in the immutable operation identity.
     # Child operations of older image/GIF workers already retain their own parent identity.
@@ -230,7 +259,7 @@ def run_export(arguments, *, base_dir, state_dir, operation_id, binding=None, ca
                 inputs = []
                 for i, path in enumerate(paths):
                     snap = snapshots / f'{i:03d}{Path(path).suffix.lower()}'
-                    item = freeze(path, snap)
+                    item = freeze_reference(Path(path), base_dir, snap) if workbench_photo else freeze(path, snap)
                     if expected is not None and item['sha256'] != expected[path]:
                         raise OperationError('input_reference_changed')
                     inputs.append(item)
@@ -276,8 +305,11 @@ def run_export(arguments, *, base_dir, state_dir, operation_id, binding=None, ca
                     os.fsync(handle.fileno())
                 metadata['sha256'] = sha(stage)
                 metadata['bytes'] = stage.stat().st_size
+                checks = ['full_decode', 'format', 'dimensions', 'sha256']
+                if request['action'] == 'crop_region':
+                    checks.append('crop_pixels')
                 record.update(stage='rendered', renderedPath=str(stage), artifact={**metadata, 'path': record['outputPath']},
-                              fileValidation={'status': 'passed', 'checks': ['full_decode', 'format', 'dimensions', 'sha256']},
+                              fileValidation={'status': 'passed', 'checks': checks},
                               animationValidation={'status': 'passed' if metadata.get('frames', 1) > 1 else 'not_applicable',
                                                    'scope': 'decoded_structure_and_timing_not_visual_motion'})
                 atomic_json(record_path, record)

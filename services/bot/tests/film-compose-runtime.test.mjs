@@ -13,6 +13,7 @@ import {VideoService} from '../skills/video.mjs';
 import {createTaskRuntimeBridge} from '../tasks/bridge.mjs';
 import {TaskManager,taskTools} from '../tasks/manager.mjs';
 import {filmEditionConfirmation} from '../film-edition-confirmation.mjs';
+import {isHappyWanModel} from '../aesthetic-video-models.mjs';
 
 test('fixed recast rejects candidate generation and a chat-origin video plan before dispatch',async t=>{
   const home=mkdtempSync(join(tmpdir(),'nova-recast-guard-')),workspace=join(home,'work');
@@ -26,7 +27,8 @@ test('fixed recast rejects candidate generation and a chat-origin video plan bef
   assert.equal(ops.db.prepare('select count(*) as n from background_task').get().n,0);
 });
 
-for(const direct of [false,true])test((direct?'host manifest':'storyboard card')+' confirmation follows two shots and exports the MP4 once',async t=>{
+for(const model of [null,'minimax-h3-veda','happywan','happywan-prime'])test((model?'host manifest '+model:'storyboard card')+' confirmation follows two shots and exports the MP4 once',async t=>{
+  const cloud=isHappyWanModel(model);
   const home=realpathSync(mkdtempSync(join(tmpdir(),'nova-one-click-film-'))),workspace=join(home,'work');
   mkdirSync(workspace);
   const ops=new Operations({home,workspace});
@@ -37,6 +39,7 @@ for(const direct of [false,true])test((direct?'host manifest':'storyboard card')
   tasks.projects={taskBinding:()=>({...expectedProject,cwd:workspace,projectRevision:1}),
     store:{get:()=>project},validateExpected:()=>({...expectedProject,focus:'work'})};
   const video=tasks.video=new VideoService({db:ops.db,home,tasks,credential:()=>assert.fail('unexpected provider request'),
+    bailianCredential:()=>cloud?'test-bailian':assert.fail('unexpected cloud credential lookup'),
     onReady:record=>tasks.resumeVideo(record),pollMs:5});
   const server=createBridge({token:'fixture',taskRuntime:createTaskRuntimeBridge({tasks}),handle:()=>assert.fail('unexpected control')});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -46,7 +49,7 @@ for(const direct of [false,true])test((direct?'host manifest':'storyboard card')
   const ids=['S01','S02'],version='test-v1',timelinePath='timeline.json',exportPath='final.mp4';
   const shotPlan=ids.map((id,index)=>{
     const path=id+'.png';
-    execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i','color=c='+(index?'blue':'red')+':s=96x64','-frames:v','1',join(workspace,path)]);
+    execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i','color=c='+(index?'blue':'red')+':s='+(cloud?'864x1536':'96x64'),'-frames:v','1',join(workspace,path)]);
     return {id,kind:'generate',model:'minimax-h3-veda',outputDir:id,firstFrame:{path,sha256:sha(readFileSync(join(workspace,path)))}};
   });
   const timeline=JSON.stringify({kind:'film_edit_v1',version,audio:'mute',firstFrames:Object.fromEntries(shotPlan.map(s=>[s.id,s.firstFrame])),segments:ids.map((shot,i)=>({
@@ -57,10 +60,11 @@ for(const direct of [false,true])test((direct?'host manifest':'storyboard card')
   const actor={id:'request-full',inputText:filmEditionConfirmation(edition)};
   const start=taskTools(tasks,()=>actor).find(([name])=>name==='background_agent_start')[3];
   const spec={title:'医美换角色',goal:'按分镜制作整片',permission:'full',skillNames:['aesthetic-video-workflow','video-production'],
-    filmProduction:{version,shots:shotPlan,scope:{generateShots:ids,allowEdit:true},target:{duration:1,width:96,height:64,fps:24},timelinePath,exportPath}};
-  if(direct){
+    filmProduction:{version,shots:shotPlan,scope:{generateShots:ids,allowEdit:true},target:{duration:1,width:cloud?576:96,height:cloud?1024:64,fps:24},timelinePath,exportPath}};
+  if(model){
     const controls=createControls({tasks,projects:tasks.projects});
-    const prompt='Live-action close-up of the person from <Picture 1>. The camera holds a static shot as the person blinks gently.';
+    const prompt=cloud?'Close-up of a person blinking gently. The camera holds steady.':
+      'Live-action close-up of the person from <Picture 1>. The camera holds a static shot as the person blinks gently.';
     const planned=[];
     let offline=true;
     tasks.modelProviderRef=()=>({id:'chatgpt',model:'mock'});
@@ -78,7 +82,7 @@ for(const direct of [false,true])test((direct?'host manifest':'storyboard card')
     const card=await controls('/recast-storyboard',{expectedProject});
     assert.equal(card.stage,'ready');assert.deepEqual(card.generateShots,ids);
     assert.deepEqual(card.previews.map(s=>s.duration),[0.5,0.5]);
-    const click={expectedProject,manifestSha256:card.manifestSha256};
+    const click={expectedProject,manifestSha256:card.manifestSha256,...cloud?{videoModel:model}:{}};
     writeFileSync(file,JSON.stringify(manifest)+'\n');
     await assert.rejects(controls('/recast-storyboard-confirm',click),/recast_storyboard_changed/);
     writeFileSync(file,JSON.stringify(manifest));
@@ -93,19 +97,27 @@ for(const direct of [false,true])test((direct?'host manifest':'storyboard card')
       if(request.name==='video_edit')return edit(request);
       assert.equal(request.name,'video_generate');
       const {config,output_dir,task_id,filename}=request.args,id=output_dir.split('/').at(-1);
+      assert.equal(request.provider,cloud?'bailian':model);
+      if(cloud)assert.equal(request.credential,'test-bailian');
       if(config){
-        assert.equal(config.model,'minimax-h3-veda');
-        assert.deepEqual(config.prompt.split('\n\n'),[
+        assert.equal(config.model,model);
+        if(cloud)assert.deepEqual(config,{model,prompt,duration:4,ratio:'9:16',resolution:'720p',generate_audio:false,
+          watermark:false,first_frame_path:config.first_frame_path});
+        else assert.deepEqual(config.prompt.split('\n\n'),[
           'For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.',
           'integrated_multimodal_description: [Shot 1] '+prompt,'overall_soundscape: N/A','non_diegetic_music: N/A',
         ]);
+        assert.notEqual(config.first_frame_path,join(workspace,id+'.png'));
         assert.equal(sha(readFileSync(config.first_frame_path)),sha(readFileSync(join(workspace,id+'.png'))));
         sent.push(id);return {status:'running',task_id:'remote-'+id};
       }
       assert.equal(task_id,'remote-'+id);fetched.push(id);mkdirSync(output_dir,{recursive:true});
       const path=join(output_dir,filename);
-      execFileSync('ffmpeg',['-nostdin','-v','error','-loop','1','-i',join(workspace,id+'.png'),'-t','0.5','-r','24','-c:v','libx264','-pix_fmt','yuv420p',path]);
-      const bytes=readFileSync(path);return {status:'succeeded',task_id,path,size_bytes:bytes.length,sha256:sha(bytes)};
+      const fps=id==='S01'?25:30;
+      if(cloud)execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i','color=c=blue:s=720x1280:r='+fps,'-t','4','-c:v','libx264','-preset','ultrafast',path]);
+      else execFileSync('ffmpeg',['-nostdin','-v','error','-loop','1','-i',join(workspace,id+'.png'),'-t','0.5','-r','24','-c:v','libx264','-pix_fmt','yuv420p',path]);
+      const bytes=readFileSync(path);return {status:'succeeded',task_id,path,size_bytes:bytes.length,sha256:sha(bytes),
+        ...cloud?{metadata:{width:720,height:1280,fps,duration:4,has_audio:false}}:{}};
     };
     // Invalid editions never reach the planner. A failed rewrite leaves the
     // approved board available for another confirmation without submitting.
@@ -130,6 +142,12 @@ for(const direct of [false,true])test((direct?'host manifest':'storyboard card')
     assert.deepEqual(sent,ids);assert.deepEqual(fetched,ids);assert.equal(status.output.withinTarget,true);
     const completed=await controls('/recast-storyboard',{expectedProject});
     assert.equal(completed.stage,'started');
+    assert.equal(status.aestheticVideoModel,model);
+    if(cloud){
+      assert.equal(completed.videoModel,model);
+      assert.deepEqual(status.shots.map(shot=>[shot.model,shot.metadata.fps]),[[model,25],[model,30]]);
+      assert.deepEqual(status.output.metadata,{...spec.filmProduction.target,has_audio:false});
+    }
     assert.deepEqual(completed.previews,card.previews);
     assert.equal(planned.length,ids.length);
     assert.equal(tasks.detail(created.taskId).runs.length,3);

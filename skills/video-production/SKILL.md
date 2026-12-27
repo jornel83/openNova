@@ -1,6 +1,6 @@
 ---
 name: video-production
-description: Use when generating storyboard video clips with Seedance on Volcengine Ark or Minimax H3 or P2 on Spark, resuming video tasks, downloading results, or trimming and assembling local clips into a finished video for OpenNova.
+description: Use when generating storyboard video clips with HappyWan or HappyWan Prime on Alibaba Cloud Bailian, Seedance on Volcengine Ark, or Minimax H3 or P2 on Spark, resuming video tasks, downloading results, or trimming and assembling local clips into a finished video for OpenNova.
 ---
 
 # Video Production
@@ -61,15 +61,38 @@ Those examples refer to local assets under `output/color-film-references`.
 6. Inspect the MP4, metadata and representative frames. Check character
    consistency, motion and timing before using the clip in the final edit.
 
-## Generate a portrait clip on Spark
+## Generate or edit a clip with HappyWan
 
-New OpenNova aesthetic productions use `model: "minimax-h3-veda"` on Spark.
+Use `video_validate` and `video_generate` with `config.model` set to `happywan`
+or `happywan-prime` when the user selects that model. OpenNova supplies the
+Beijing Bailian credential from 设置 → 媒体生成 → 阿里云百炼. Keep credentials
+out of requests, prompts and project files. If missing, direct the user to
+that setting. Preserve the selected provider on retry.
+
+For choreography, use `reference_task_type: "edit"`, a source clip in
+`reference_videos`, a character image in `reference_images`, `duration: -1`
+and `ratio: "adaptive"`. Describe the motion and desired final gaze. Check the
+actual result against the source. For exact music timing, use an authorized
+local soundtrack during the final edit. For fixed start or end poses use
+`first_frame_path` and/or `last_frame_path` in a separate frame-based request.
+See the [HappyWan examples](references/tool-contract.md#happywan-on-bailian).
+
+Local validation runs offline. Generation uploads the selected references
+to temporary cloud storage and can incur charges. Respect the user's media
+sharing and cost permissions, including when switching from Spark.
+
+## Generate a clip on Spark
+
+OpenNova defaults to `model: "minimax-h3-veda"` on Spark. An explicit HappyWan selection on the storyboard applies to generated character shots and subsequent retakes for that edition.
 原生医美任务将 `first_frame_path` 指向本镜 `firstFrame` 绑定的 PNG，核对其 SHA-256。分层镜的卡片预览含模板下栏或字幕，不能替代生成输入。旧清单沿用原绑定。
 Standalone Veda tasks also support text-to-video with a prompt alone. Both
 modes accept any whole number of seconds from 4 through 15, defaulting to
-4. `video_generate` delivers a 576×1024 portrait MP4 at the requested duration.
+4. For landscape, set `ratio` to `16:9` for native 1024×576 output. Use a
+landscape first frame when available. The default is `9:16` at 576×1024.
+Keep the approved ratio for aesthetic storyboards. If the paired Spark
+service lacks landscape support, report that it needs an update.
 
-The existing `minimax-h3-spark` model ID selects P2 Turbo. P2 accepts 4, 5
+The existing `minimax-h3-spark` model ID selects P2 Turbo. P2 supports portrait only and accepts 4, 5
 or 6 seconds. Both Spark modes use the standard validate, submit, status/wait
 and download tools. Keep the original output directory for each shot. See
 the [Spark model parameters](references/tool-contract.md#spark-h3-first-frame-mode).
@@ -105,8 +128,7 @@ the temporary original-file download URL to Seedance. URLs stay in memory;
 only local paths and uploaded file IDs are recorded. The tool verifies the
 original MP4/MOV is readable without authentication before generation; missing
 or unreadable files stop submission. API endpoints are fixed to
-the official service. Ark asset registration/approval,
-last-frame inputs, separate audio references, extension and remote video editing
-are not implemented. `return_last_frame` requests an output frame URL saved in
+the official service. Ark mode does not implement asset registration, last-frame inputs,
+separate audio references, extension or remote video editing. `return_last_frame` requests an output frame URL saved in
 `task.json`; it does not specify an input last frame or download the image.
 Video-reference validation and MP4 delivery require ffprobe. Local editing and Spark duration trimming also require FFmpeg.

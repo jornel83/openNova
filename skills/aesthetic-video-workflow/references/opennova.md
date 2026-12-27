@@ -41,13 +41,13 @@ OpenNova 的 SkillStore 启动时扫描仓库 `skills/`。已有安装需重启�
 
 ## 逐镜拟词
 
-同一套处理适用于已匹配配方和按新模板规划的原生分镜。画面内容随本镜素材和意见变化。用户查看中文镜头描述，宿主按目标模型组织英文生成请求。主模型需要具备读图能力，使用在线主模型时，相关画面和文字会发给该模型。需要生成图片或人物动态时使用本地 Spark。跟踪与图形合成在本机执行。
+同一套处理适用于已匹配配方和按新模板规划的原生分镜。画面内容随本镜素材和意见变化。用户查看中文镜头描述，宿主按目标模型组织英文生成请求。主模型需要具备读图能力，使用在线主模型时，相关画面和文字会发给该模型。换装和造型首帧用本地 Spark。人物动态沿用用户在本版分镜卡上确认的视频模型。跟踪与图形合成在本机执行。
 
 首次确认时根据每个动态镜头的时间范围抽取最多 24 帧模板时序图，结合已确认首帧、动作和本镜通过审核的首帧修改。重做时再结合当前样片的反馈和已保存图层。分屏只处理人物所在区域。以图1的完整画幅为坐标基准，时间使用本镜剪入成片的相对秒数。旧项目没有可核对的同镜模板时仅依据已绑定资料。模板变动或关键素材缺失时停止提交。
 
-- 主模型将人物运动与后期图形分开。需要人物运动就用 Veda 生成干净底片，只有图形改动时直接复用可核对的干净底片。没有动态底片且要保留人物运动时先生成再叠加，只有明确的定帧动画才直接使用首帧。不要将叠加图形写进底片提示词。
+- 主模型将人物运动与后期图形分开。需要人物运动就用本版视频模型生成干净底片，只有图形改动时直接复用可核对的干净底片。没有动态底片且要保留人物运动时先生成再叠加，只有明确的定帧动画才直接使用首帧。不要将叠加图形写进底片提示词。
 - 图形按本镜内容选线条、箭头、网格、椭圆或文字。设定位置、出现与结束时间、渐变、滑入和推近。随脸标记绑定人脸区域，固定标记保持画面坐标。不得重复添加剪辑字幕或复用模板中的其他人物。只修改已有图层时沿用原始底片，清除时不重画。
-- 以宿主回执为准。跟踪不稳或底片校验失败时保留原版。若 Spark 已交付底片但本地叠加中断，优先使用本地复检入口，不重新提交视频任务。
+- 以宿主回执为准。跟踪不稳或底片校验失败时保留原版。若生成服务已交付底片但本地叠加中断，优先使用本地复检入口，不重新提交视频任务。
 
 - [H3 Image 单图编辑](https://github.com/MiniMax-AI/MiniMax-H3-Image/blob/main/skills/h3-image-prompt-writing/references/edit-en.txt)用一个英文段落说明参考图里的人物、目标画面、保留与变化的关系以及可见细节。唯一输入图 `<Picture 1>` 是本镜对应的状态原照，其中人物绑定为 `<Subject 1>`。主模型分析模板帧，修改时结合本镜最新意见和可选样式图。模板和样式图不占用 H3 Image 的参考图编号。
 - [H3 视频首帧生视频](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/references/base-en.txt)在整片确认后逐镜读取已核验的 PNG 和动作说明。重做时仅分析所选镜头。以首帧实际可见的构图、人物和衣着为起点，写清机位、动作过程与结束姿态。考虑生成时长和实际剪入时长，分屏只安排生成区域的运动。宿主添加首帧对齐指令和单镜 `integrated_multimodal_description`。本流程生成静音片段，`overall_soundscape` 和 `non_diegetic_music` 均填 `N/A`，交付音轨由时间线控制。
@@ -55,7 +55,9 @@ OpenNova 的 SkillStore 启动时扫描仓库 `skills/`。已有安装需重启�
 
 ## 选择生成模型
 
-需要生成人物动态时固定使用 MiniMax H3 Veda（本地 Spark），模型 ID 为 `minimax-h3-veda`。由执行器通过 SSH 访问 Spark，默认别名为 `agent-gpu`。原生分镜由宿主在用户确认后完成拟词、校验和提交。仅接续非原生任务时，按上面的规范拟好完整描述，将其与已核实的首帧路径传给业务脚本。
+原生分镜卡的「视频模型」默认使用 MiniMax H3 Veda（本地 Spark）。用户也可选择百炼 HappyWan 标准版（`happywan`）或优速版（`happywan-prime`）。确认云端制作后，宿主仅向百炼提交需要生成镜头的已核对首帧、单镜英文视觉正文和视频参数。使用 720p、9:16、4 到 15 秒的静音片段，不传 H3 专用标签和种子。密钥在「设置 → 媒体生成 → 阿里云百炼」中配置。失败后核对原任务编号和回执，保留原服务及型号，禁止自动更换模型或重复提交。
+
+本地 Spark 的模型 ID 为 `minimax-h3-veda`。由执行器通过 SSH 访问 Spark，默认别名为 `agent-gpu`。原生分镜由宿主在用户确认后完成拟词、校验和提交。仅接续非原生任务时，按上面的规范拟好完整描述，将其与已核实的首帧路径传给业务脚本。
 
 ```sh
 python3 skills/aesthetic-video-workflow/scripts/shot_config.py --first-frame ./analysis/S02.png --duration 4 --prompt "$H3_I2VA_PROMPT" > shot-S02.json
@@ -95,7 +97,7 @@ python3 skills/aesthetic-video-workflow/scripts/shot_config.py --first-frame ./a
 
 部分读图时，主模型需确认首帧与修改所需的关键信息都足够，完整描述还要通过宿主校验。资料不足时至多再核对一次，仍缺关键依据就保留草稿，按提示补充参考、位置或时序。主模型拟词失败时尚未提交视频。画面复核选项仅控制视频生成后的抽查。
 
-重做确认后按同一规则判断是否复用底片。需要 Veda 时才提交已核对的首帧、干净底片描述和新种子。核对最终样片中的人物动作与图形时序，不能据此直接断定修改已生效。
+重做确认后按同一规则判断是否复用底片。需要重新生成人物动态时沿用本版已选的模型，提交已核对的首帧和干净底片描述。仅 Veda 使用新种子。核对最终样片中的人物动作与图形时序，不能据此直接断定修改已生效。
 
 以下接续方式适用于未采用上述原生重做卡片的制作任务。
 
@@ -126,7 +128,7 @@ python3 skills/aesthetic-video-workflow/scripts/shot_config.py --first-frame ./a
 
 在本项目内先保存所有已核对的预览和时间线，最后原子写入 `analysis/recast-storyboard.json`。工作台用它直接展示确认卡和派工。只做进度查询、单镜试样、尚待补图或只要求讨论方案时，按原有范围回复。修改已有分镜时先另存首帧、预览、时间线和导出路径，使用新的版次。
 
-清单的 `kind` 为 `recast_storyboard_v1`，包含 `version`、`timelinePath`、`exportPath`、`target`、`shots` 和 `previews`。目标包括交付宽、高、帧率、秒数。每镜提供 `id`、中文 `label`、`kind`（generate 或 local）、成片中的起止秒数 `start` 和 `end`。每个 generate 镜另填固定模型 `minimax-h3-veda`、独立 `outputDir`、定稿 `firstFrame: {path,sha256}`、动作提示 `prompt` 和实际生成秒数 `duration`（4–15 的整数）。文件均为本项目相对路径。
+清单的 `kind` 为 `recast_storyboard_v1`，包含 `version`、`timelinePath`、`exportPath`、`target`、`shots` 和 `previews`。目标包括交付宽、高、帧率、秒数。每镜提供 `id`、中文 `label`、`kind`（generate 或 local）、成片中的起止秒数 `start` 和 `end`。每个 generate 镜的模板模型占位值沿用 `minimax-h3-veda`，由宿主在用户确认时绑定实际模型。另填独立 `outputDir`、定稿 `firstFrame: {path,sha256}`、动作提示 `prompt` 和实际生成秒数 `duration`（4–15 的整数）。文件均为本项目相对路径。
 
 `previews` 按镜序列出每镜预览。普通镜和旧清单沿用 `{id,path}`，生成镜预览与首帧同文件。原生分层镜使用 `{id,path,sha256}`，由宿主分别绑定以下文件。
 
@@ -155,7 +157,7 @@ python3 skills/aesthetic-video-workflow/scripts/shot_config.py --first-frame ./a
 }
 ```
 
-- `firstFrames` 按每个待生成镜号登记实际送往 Veda 的首帧 PNG 的 `path` 与 `sha256`。主任务各镜的 `firstFrame` 复用对应值。保存 JSON 后计算整个文件的 SHA-256。新建换角色项目使用上文的工作台整片确认清单。接续既有对话确认卡时，将摘要、同版镜号和版次填入 `filmEdition`。用户点击后保持同一个文件及其摘要。
+- `firstFrames` 按每个待生成镜号登记实际送往视频模型的首帧 PNG 的 `path` 与 `sha256`。主任务各镜的 `firstFrame` 复用对应值。保存 JSON 后计算整个文件的 SHA-256。新建换角色项目使用上文的工作台整片确认清单。接续既有对话确认卡时，将摘要、同版镜号和版次填入 `filmEdition`。用户点击后保持同一个文件及其摘要。
 - `inFrame` 包含起始帧，`outFrame` 指向下一段首帧。按 `target.fps` 从零连续排列，最后一个 `outFrame` 等于 `round(target.duration × target.fps)`。主任务提供的镜头 `start`、`end` 以秒计，换算后应与对应帧区间一致。
 - `source` 指定主要画面。本地素材用 `path`，相对于项目根目录，即使时间线位于 `exports/` 子目录也沿用同一基准。生成镜用本镜 `shotId` 引用当前文件回执。两种引用方式择一填写。`startFrame` 以目标帧率表示从源素材的哪一帧开始取用，省略时从零开始。可选的 `sha256` 绑定输入文件，使用核实的 64 位小写十六进制摘要。
 - 复用镜头时引用原生成镜号，核对各次引用的 `startFrame` 加片段帧数均未超过可用素材。转场占用本镜开头的帧，不缩短时间线。导出核对实际帧数与末段 `outFrame`。

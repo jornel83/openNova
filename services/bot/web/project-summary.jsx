@@ -55,7 +55,7 @@ function summarySpec(summary){
     addGroup(key,label,(summary?.[key]||[]).map(record=>({text:typeof record==='string'?record:record.text})));
   }
   addGroup('tasks','任务进展',(summary?.tasks||[]).map(task=>({
-    link:{taskId:task.id,label:(task.title||task.id)+' · '+projectTaskStatusLabel(task.status)},
+    link:{taskId:task.id,label:(task.title||task.id)+' · '+projectTaskStatusLabel(task)},
   })));
   addGroup('reports','最近成果',(summary?.reports||[]).map(report=>({
     text:report.summary||report.title||'查看任务成果',

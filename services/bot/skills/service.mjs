@@ -2,6 +2,7 @@
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 import {SkillStore} from './store.mjs';
+import {SkillEvolution} from './evolution.mjs';
 import {prepareReviewEvidence} from '../team/review.mjs';
 import {readJson} from '../tasks/agent-files.mjs';
 const hash=value=>createHash('sha256').update(value).digest('hex');
@@ -11,16 +12,25 @@ export class SkillService {
   constructor({db,home,root,team,tasks,events}){
     Object.assign(this,{db,home,root,team,tasks,events});this.store=new SkillStore({db,home,root,team,tasks,events});
     db.exec("CREATE TABLE IF NOT EXISTS opennova_skill_learning (id TEXT PRIMARY KEY,body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS skill_learning_status ON opennova_skill_learning(json_extract(body,'$.status')); CREATE TABLE IF NOT EXISTS opennova_skill_learning_action (id TEXT PRIMARY KEY,body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS opennova_skill_sync (id TEXT PRIMARY KEY,body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS skill_sync_status ON opennova_skill_sync(json_extract(body,'$.status'))");
+    this.evolution=new SkillEvolution(this);
     this.ticking=false;this.nextTick=0;
   }
   catalog(args){
-    const value=this.store.catalog(args),items=this.syncRows().filter(item=>item.status!=='completed').map(({id,status,error,nextAttemptAt})=>({id,status,error,nextAttemptAt}));
+    const value=this.evolution.catalog(this.store.catalog(args)),items=this.syncRows().filter(item=>item.status!=='completed').map(({id,status,error,nextAttemptAt})=>({id,status,error,nextAttemptAt}));
     return {...value,sync:{pending:items.filter(item=>item.status==='pending').length,blocked:items.filter(item=>item.status==='blocked').length,items},
       problems:[...value.problems,...items.map(item=>({name:'技能同步',error:item.error??'skill_sync_pending',status:item.status})),...(this.syncFailure?[{name:'技能同步',error:this.syncFailure,status:'pending'}]:[])]};
   }
   get(id){const row=this.db.prepare('SELECT body FROM opennova_skill_learning WHERE id=?').get(id);return row?JSON.parse(row.body):null;}
   put(value){this.db.prepare('INSERT INTO opennova_skill_learning VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body').run(value.id,JSON.stringify(value));return value;}
   async mirror(){
+    // Keep runtime copies inert while retaining any user-defined pack membership.
+    for(const removed of this.store.rows('deleted')){
+      const previous=this.team.rt.state.capabilities?.items?.[removed.name];
+      if(previous?.kind==='skill'&&previous.enabled!==false){
+        const {name,description,content,resourceBase,skillVersion,invocation}=previous;
+        await this.team.rt.capabilitySave({name,description,content,resourceBase,skillVersion,invocation,kind:'skill',enabled:false},{botId:this.team.chiefId});
+      }
+    }
     for(const summary of this.store.catalog({includeDisabled:true}).skills){
       const skill=this.store.get(summary.name),body={name:skill.name,kind:'skill',description:skill.description,content:skill.content,
         enabled:skill.enabled,resourceBase:skill.resourceBase,skillVersion:skill.version,invocation:{modelInvocable:skill.invocation?.model!==false,userInvocable:skill.invocation?.user!==false}};
@@ -71,8 +81,20 @@ export class SkillService {
   async assign(body){return this.mutate(body);}
   async mutate(body){
     if(this.syncing)await this.syncing;
+    if(['evaluate','repair','retest'].includes(body.action)){
+      const result=this.store.transaction(()=>body.action==='repair'?this.evolution.requestRepair(body):
+        body.action==='retest'?this.evolution.retest(body):this.evolution.request(body));
+      return {...this.catalog({includeDisabled:true}),...result};
+    }
     let replayed=false;
     const result=this.store.transaction(()=>{
+      const changing=['distribute','delete','restore'].includes(body.action);
+      if(!this.store.row('action:'+body.actionId)){
+        const pending=this.syncRows().filter(item=>item.membership);
+        if(changing&&this.store.pendingAssignments().length||
+          pending.some(item=>body.action==='assign'||item.membership.name===body.name&&
+            !(body.action==='restore'&&item.membership.deletionId===body.deletionId)))throw Error('skill_management_busy');
+      }
       if(body.action==='assign'){
         const operation=this.prepareBinding(body);replayed=['completed','superseded'].includes(operation.status);
         if(!replayed)this.queueSync('assignment-'+body.actionId,[body.actionId]);
@@ -97,7 +119,14 @@ export class SkillService {
   }
   queueMutation(body,result){
     const assignments=[];
-    if(['save','promote'].includes(body.action)&&result?.enabled){
+    if(['delete','restore','distribute'].includes(body.action)){
+      const entry=this.queueSync('membership-'+body.actionId);
+      this.putSync({...entry,membership:result});
+      return;
+    }
+    // Editing a method must not opt the chief back in after a deliberate removal.
+    const newSkill=result?.revision===(result?.firstRevision??1);
+    if((body.action==='promote'||body.action==='save'&&newSkill)&&result?.enabled){
       const botIds=new Set([this.team.chiefId]);
       if(body.action==='promote'){
         const candidate=this.store.row(body.candidateId),report=candidate&&this.tasks.reports.get(candidate.source.reportId);
@@ -114,6 +143,21 @@ export class SkillService {
     }
     this.queueSync('mutation-'+body.actionId,assignments);
   }
+  // Apply only the affected skill, never overwrite another employee edit.
+  async syncMembership({name,owners,previous=[],deletionId}){
+    const head=this.store.row('head:'+name);
+    if(deletionId&&head?.deletionId!==deletionId)return; // Already undone.
+    for(const botId of new Set([...previous,...owners])){
+      const bot=this.team.rt.state.bots[botId];
+      if(!bot)continue;
+      const attached=owners.includes(botId);
+      if(attached!==!!bot.capabilities?.includes(name))
+        await this.team.rt.capabilityEndpoint('bot-capability',{botId,name,attached});
+      const current=this.store.assignment(botId);
+      if(current.names.includes(name)!==attached)throw Error('skill_assignment_not_applied');
+      this.store.put('binding:'+botId,{kind:'binding',...current,revision:current.revision+1,updatedAt:Date.now()});
+    }
+  }
   synchronize(force=false){
     if(this.syncing)return this.syncing;
     this.syncing=(async()=>{
@@ -121,6 +165,7 @@ export class SkillService {
         if(this.tasks.closed)return;
         try{
           await this.mirror();
+          if(entry.membership)await this.syncMembership(entry.membership);
           for(const id of entry.assignments){if(this.tasks.closed)return;const action=this.store.row('action:'+id);if(!action)throw Error('skill_assignment_missing');if(action.status==='superseded')continue;await this.applyAssignment(action.input);}
           this.putSync({...entry,status:'completed',error:undefined,finishedAt:Date.now()});this.store.changed();
         }catch(error){
@@ -159,25 +204,34 @@ export class SkillService {
     if(this.ticking||this.syncing||!force&&Date.now()<this.nextTick||this.tasks.closed)return;
     this.nextTick=Date.now()+1000;this.ticking=true;
     try{
+      this.evolution.tick();
       const rows=this.db.prepare("SELECT body FROM opennova_skill_learning WHERE json_extract(body,'$.status') IN ('pending','running') ORDER BY rowid LIMIT 10").all();
       for(const row of rows){let entry=JSON.parse(row.body);
         try{
-          const task=this.tasks.row('task',entry.source.taskId),report=this.tasks.reports.get(entry.source.reportId,{fresh:true}),review=this.tasks.supervisor.get(entry.source.reviewId);
-          this.store.assertAccepted(task,report,review);
+          let internal;
+          if(entry.status==='running'){
+            try{internal=this.tasks.row('task',entry.internalId);}catch{
+              this.put({...entry,status:'pending'});continue;
+            }
+          }
+          // Poll the running extraction without rescanning the Git tree each
+          // second. Both admission and consuming the result require fresh evidence.
+          const observing=!!internal&&!ended.has(internal.status);
+          const task=this.tasks.row('task',entry.source.taskId),report=this.tasks.reports.get(entry.source.reportId,{fresh:!observing}),review=this.tasks.supervisor.get(entry.source.reviewId);
+          this.store.assertAccepted(task,report,review,{observing});
+          if(observing)continue;
           if(entry.status==='pending'){
-            const candidate=this.store.observeAccepted(task,report,review,{force:entry.manual});if(!candidate){this.put({...entry,status:'skipped'});continue;}
+            const candidate=this.store.observeAccepted(task,report,review,{force:entry.manual});if(!candidate||['removed','ignored'].includes(candidate.status)){this.put({...entry,status:'skipped'});continue;}
             const internalId='skill-draft-'+hash(entry.id+':'+(entry.attempt??0)).slice(0,40),directory=join(this.home,'skills','evidence',internalId);
-            prepareReviewEvidence({task,report,directory});
+            const learningReport=candidate.programFiles?.length?{...report,evidence:{...report.evidence,
+              skillPrograms:{files:candidate.programFiles,baseSkill:candidate.baseSkill}}}:report;
+            prepareReviewEvidence({task,report:learningReport,directory});
             const managementReview={kind:'skill-extraction',candidateId:candidate.id,candidateRevision:candidate.revision,reviewId:review.id,reportId:report.id,targetTaskId:task.id,targetRunId:task.runId,assignmentVersion:task.assignmentVersion??1,evidenceDirectory:directory};
             entry=this.put({...entry,source:candidate.source,candidateId:candidate.id,internalId,managementReview,status:'running'});
             this.tasks.create({id:internalId,kind:'agent',assignedBotId:this.team.chiefId,title:'整理技能：'+task.title.slice(0,130),goal:'阅读 report.json 及必要成果，提炼可复用方法，并调用 skill_draft 提交参数化技能草稿。',
               constraints:'只读现有证据；不执行原业务、不修改来源、不重新生成视频。将具体名称和路径参数化，不保存凭据或原始私有内容。',workspaceMode:'general',permission:'read-only',managementEnabled:false},{source:'supervisor',managementReview});
             this.store.put(candidate.id,{...candidate,status:'refining',error:undefined});this.store.changed();
           }else{
-            let internal;try{internal=this.tasks.row('task',entry.internalId);}catch{
-              this.put({...entry,status:'pending'});continue;
-            }
-            if(!ended.has(internal.status))continue;
             const run=this.tasks.row('run',internal.runId),job=this.tasks.row('job',run.jobId);
             if(!job.cleanupConfirmed)continue;
             const receipt=readJson(join(this.tasks.directory(job),'skill-draft.json'));
@@ -186,7 +240,10 @@ export class SkillService {
               const candidate=this.store.refineCandidate({candidateId:entry.candidateId,revision:entry.managementReview.candidateRevision,
                 source:{...entry.source,assignmentVersion:entry.managementReview.assignmentVersion},actionId:'draft-'+hash(run.id),...receipt.draft});
               if(candidate.status==='promoted')this.queueMutation({action:'promote',actionId:'auto-'+hash(candidate.id+':'+candidate.revision),candidateId:candidate.id},this.store.head(candidate.skillName));
-              this.put({...entry,status:'completed',finishedAt:Date.now()});
+              // A busy evaluator must never undo a successfully learned draft.
+              let evaluationError;
+              try{this.evolution.onDraft(candidate);}catch(error){evaluationError=String(error.message).slice(0,120);}
+              this.put({...entry,status:'completed',finishedAt:Date.now(),evaluationError});
             });
           }
         }catch(error){

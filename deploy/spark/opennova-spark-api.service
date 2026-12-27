@@ -1,0 +1,19 @@
+[Unit]
+Description=OpenNova private Spark image, video and music API (loopback)
+
+[Service]
+WorkingDirectory=%h/opennova-api/current
+Environment=OPENNOVA_SPARK_DATA=%h/opennova-api/data
+ExecStart=/usr/bin/python3 -EsB api.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+# No access to local Docker or systemd sockets from the HTTP process.
+RestrictAddressFamilies=AF_INET
+RestrictSUIDSGID=yes
+MemoryMax=1G
+TasksMax=24
+
+[Install]
+WantedBy=default.target

@@ -14,19 +14,25 @@ import {readJson} from '../tasks/agent-files.mjs';
 import {resolveTaskPath,hasFullFilesystemAccess} from '../tasks/filesystem.mjs';
 import {readPreviewBytes} from '../images/preview.mjs';
 import {verifySkillSnapshot} from './bundle.mjs';
-import {authorizeFilmTool,checkFilmFirstFrame,effectiveFilmScope,filmProjectPath,isCurrentFilmVideo,readFilmReceipt} from '../tasks/film-production.mjs';
+import {approvedHappyWanConfig,authorizeFilmTool,checkFilmFirstFrame,effectiveFilmScope,filmProjectPath,isCurrentFilmVideo,readFilmReceipt} from '../tasks/film-production.mjs';
+import {withoutMediaCredentials} from '../launch-environment.mjs';
+import {bailianCredentials} from '../images/ark-credentials.mjs';
 import {arkSubmissionRejection} from './video-submission.mjs';
 import {verifyFilmExport} from '../tasks/film-production-evidence.mjs';
-import {seedanceFast,sparkVeda,recastMedia} from '../aesthetic-video-models.mjs';
+import {seedanceFast,sparkVeda,recastMedia,isHappyWanModel,recastTaskModel} from '../aesthetic-video-models.mjs';
 import {vedaMemoryGiB} from './veda.mjs';
+import {checkVedaMemory,sparkVideoPause,videoSparkConnection} from './video-spark.mjs';
 import {validateRecastSources,reviewRecastClip} from '../tasks/recast-quality.mjs';
 import {overlayError,renderRecastOverlay} from '../tasks/recast-overlay-render.mjs';
 import {normalizeOverlay} from '../tasks/recast-route.mjs';
 import {noteRecastFailure,retryDelay,preflightMessage} from '../tasks/recast-recovery.mjs';
 
+export const SEEDANCE_2_5_MODEL='doubao-seedance-2-5-260628';
 export const VIDEO_TOOL_NAMES=['video_validate','video_submit','video_status','video_wait','video_download','video_edit','video_generate'];
 const remoteTools=new Set(['video_submit','video_status','video_wait','video_download','video_generate']);
 const sparkModels=new Set(['minimax-h3-spark',sparkVeda.id]);
+const videoProvider=model=>sparkModels.has(model)?model:isHappyWanModel(model)?'bailian':'ark';
+const remoteProvider=record=>record?.provider??(sparkModels.has(record?.model)?record.model:undefined);
 const pendingStates=new Set(['submitted','queued','pending','running','processing']);
 const terminalStates=new Set(['succeeded','failed','expired','cancelled']);
 const idOk=value=>typeof value==='string'&&/^[\w-]{1,100}$/.test(value);
@@ -75,6 +81,7 @@ export function verifiedVedaUpload(task,record,agentHome,shotId){
     const path=config.first_frame_path;
     if(config.model!==sparkVeda.id||receipt.id!==record.remoteTaskId||receipt.provider!==record.provider||
         receipt.status!=='submission_not_confirmed'||receipt.not_accepted!==false||
+        (record.sparkApiDigest||receipt.sparkApi||receipt.transport==='api')&&receipt.error_code!=='spark_upload_interrupted'||
         !['spark_submit_unconfirmed','spark_upload_interrupted'].includes(receipt.error_code)||
         !/^first-frame-[a-zA-Z0-9]{6}$/.test(basename(dirname(path)))||basename(path)!==frameSha256+'.png'||
         dirname(dirname(path))!==agentHome||realpathSync(path)!==path||
@@ -86,14 +93,15 @@ export function verifiedVedaUpload(task,record,agentHome,shotId){
 }
 const copy=value=>JSON.parse(JSON.stringify(value));
 const argumentKeys={video_generate:['config','config_path','output_dir','task_id','filename','poll_seconds','timeout_seconds'],video_validate:['config','config_path'],video_submit:['config','config_path','output_dir'],video_status:['task_id','output_dir'],video_wait:['task_id','output_dir','poll_seconds','timeout_seconds'],video_download:['task_id','output_dir','filename'],video_edit:['config','config_path','dry_run']};
-const allowedResultKeys=new Set(['status','task_id','output_dir','path','size_bytes','metadata','settings','reference_count','video_reference_count','generation_mode','first_frame','asset_validation','plan','timed_out','phase','error','sha256','submission_rejection',
+const allowedResultKeys=new Set(['status','task_id','output_dir','path','size_bytes','metadata','settings','reference_count','video_reference_count','audio_reference_count','usage','generation_mode','first_frame','asset_validation','plan','timed_out','phase','error','sha256','submission_rejection',
   'error_code','memory_limit_gib','memory_peak_bytes','exit_code','oom_killed','oom_source']);
 async function referenceDigest(config){
-  const files=[...(config.reference_images??[]),...(config.reference_videos??[]),...(config.first_frame_path?[config.first_frame_path]:[])];
+  const files=[...(config.reference_images??[]),...(config.reference_videos??[]),...(config.first_frame_path?[config.first_frame_path]:[]),
+    ...(config.reference_audios??[]),...(config.last_frame_path?[config.last_frame_path]:[])];
   if(!files.length)return null;
   const references=[];
   for(const file of new Set(files)){
-    const stat=statSync(file),limit=config.reference_videos?.includes(file)?200:30;
+    const stat=statSync(file),limit=config.reference_audios?.includes(file)?15:config.reference_videos?.includes(file)?200:30;
     if(!stat.isFile()||!stat.size||stat.size>limit*1024*1024)throw Error('invalid_video_reference');
     const sha=createHash('sha256');
     for await(const chunk of createReadStream(file))sha.update(chunk);
@@ -153,14 +161,36 @@ function catalogModelRules(schema,id){
 }
 
 function validateGenerationMode(config,schema,extended){
+  if(isHappyWanModel(config.model)){
+    if(!catalogModelRules(schema,config.model).length)throw Error('video_schema_unavailable');
+    const {reference_images:images=[],reference_videos:videos=[],reference_audios:audios=[]}=config;
+    const frames=config.first_frame_path||config.last_frame_path,refs=images.length+videos.length+audios.length;
+    const mode=config.reference_task_type??(refs?'reference':'auto'),ratio=config.ratio??'adaptive';
+    const fourK=config.resolution?.toUpperCase()==='4K';
+    if(['first_frame','seed','omni_reference_task_type','return_last_frame'].some(k=>Object.hasOwn(config,k))||
+        !config.prompt?.trim()||[...config.prompt].length>25000||
+        config.duration!==undefined&&config.duration!==-1&&config.duration<2||
+        frames&&refs||!refs&&mode!=='auto'||
+        ['edit','extend'].includes(mode)&&(!videos.length||ratio!=='adaptive')||
+        mode==='edit'&&(config.duration??-1)!==-1||mode==='extend'&&(images.length||audios.length)||
+        (fourK?config.model!=='happywan-prime'||frames&&['UHD','DCI','16:9'].includes(ratio):
+          config.dynamic_range==='hdr'||['UHD','DCI'].includes(ratio)))throw Error('invalid_video_arguments');
+    return;
+  }
+  // The common catalog also describes Bailian. Preserve the existing Ark and Spark limits.
+  if(/^happywan/i.test(config.model?.trim())||
+      ['reference_audios','last_frame_path','dynamic_range','reference_task_type'].some(k=>Object.hasOwn(config,k))||
+      config.duration<4||config.duration>30||config.reference_images?.length>30||
+      ['UHD','DCI'].includes(config.ratio)||!['480p','720p','1080p'].includes(config.resolution??'720p'))throw Error('invalid_video_arguments');
   if(sparkModels.has(config.model)){
     const supported=['model','prompt','duration','ratio','seed','first_frame_path'];
     const rules=catalogModelRules(schema,config.model);
-    if(!rules.length||Object.keys(config).some(key=>!supported.includes(key))||(config.ratio??'9:16')!=='9:16')throw Error('invalid_video_arguments');
-    // Apply the frozen catalog's common, model-specific and first-frame duration limits.
+    if(!rules.length||Object.keys(config).some(key=>!supported.includes(key)))throw Error('invalid_video_arguments');
+    // Older snapshots limit both Spark models to portrait in their common rule.
     const duration=config.duration??4;
     for(const {then:profile} of rules){
       if(profile.required?.includes('first_frame_path')&&!config.first_frame_path)throw Error('invalid_video_arguments');
+      validateSchema(config.ratio??'9:16',{type:'string',...profile.properties?.ratio});
       validateSchema(duration,{type:'integer',...profile.properties?.duration});
       if(config.first_frame_path&&profile.if?.required?.includes('first_frame_path')){
         validateSchema(duration,{type:'integer',...profile.then.properties?.duration});
@@ -175,7 +205,7 @@ function validateGenerationMode(config,schema,extended){
   // check before dispatch/reservation, including when config came from a file.
   if(!localFrame&&(typeof config.first_frame!=='string'||!/^asset:\/\/asset-[A-Za-z0-9_-]+$/.test(config.first_frame)||config.first_frame!==config.first_frame.trim())||
     (!localFrame||Object.hasOwn(config,'model'))&&(typeof config.model!=='string'||!config.model.trim())||config.reference_images?.length||config.reference_videos?.length||Object.hasOwn(config,'omni_reference_task_type'))throw Error('invalid_video_arguments');
-  const model=config.model??'doubao-seedance-2-5-260628';
+  const model=config.model??SEEDANCE_2_5_MODEL;
   if(model.startsWith('doubao-seedance-2-0-')&&(config.duration??10)>15||
     model.startsWith('doubao-seedance-2-0-fast-')&&!['480p','720p'].includes(config.resolution??'720p')||
     model.startsWith('doubao-seedance-2-5-')&&(config.ratio??'adaptive')!=='adaptive')throw Error('invalid_video_arguments');
@@ -189,21 +219,43 @@ function safeResult(value,key=''){
   return result;
 }
 
-/** Spawn only the bundled CLI; credentials are process environment, never JSON. */
-export function createVideoTransport({root=ROOT,spawn=nodeSpawn,python=process.env.OPENNOVA_PYTHON||'python3',timeoutMs}={}){
-  return ({name,args,workspace,credential='',signal,toolRoot=root,supervisedEdit=false,
-    spark=sparkModels.has(args.config?.model),onSparkProgress,uploadResume})=>new Promise((resolveDone,reject)=>{
+/** Spark credentials travel only through the isolated executor's one-use FD. */
+export function createVideoTransport({root=ROOT,home:profileHome,spawn=nodeSpawn,python=process.env.OPENNOVA_PYTHON||'python3',timeoutMs,pinSpark}={}){
+  return ({name,args,workspace,home=profileHome,credential='',signal,toolRoot=root,supervisedEdit=false,
+    provider=videoProvider(args.config?.model),spark=sparkModels.has(provider),onSparkProgress,uploadResume,record,localReplay})=>new Promise((resolveDone,reject)=>{
     const uploading=spark&&(uploadResume||args.config?.model===sparkVeda.id&&args.config.first_frame_path&&
       ['video_submit','video_generate'].includes(name));
-    const limit=timeoutMs??(uploading?930000:spark?170000:120000);
+    const limit=timeoutMs??(uploading?930000:spark?170000:provider==='bailian'?600000:120000);
     const controller=new AbortController(),combined=AbortSignal.any([controller.signal,...(supervisedEdit?[]:[AbortSignal.timeout(limit)]),...(signal?[signal]:[])]);
     if(combined.aborted){reject(Error('video_cancelled'));return;}
     let child,stdout='',bytes=0,settled=false,killTimer;
     const finish=(error,result)=>{if(settled)return;settled=true;clearTimeout(killTimer);combined.removeEventListener('abort',abort);error?reject(error):resolveDone(result);};
     const kill=signal=>{try{if(child?.pid&&process.platform!=='win32')process.kill(-child.pid,signal);else child?.kill(signal);}catch(error){if(error.code!=='ESRCH')child?.kill(signal);}};
     const abort=()=>{kill('SIGTERM');killTimer=setTimeout(()=>kill('SIGKILL'),1000);killTimer.unref();};
+    let api;
     try{
-      const env={...process.env,PYTHONDONTWRITEBYTECODE:'1'};delete env.ARK_API_KEY;if(credential)env.ARK_API_KEY=credential;
+      if(spark&&remoteTools.has(name)){
+        const route=videoSparkConnection({home,toolRoot,provider,args,record,uploadResume,localReplay});
+        if(route&&args.config&&record){
+          record.sparkApiDigest=route.digest;
+          pinSpark?.(record);
+        }
+        api=route?.api;
+      }
+    }catch(error){
+      const code=/^(spark_api_[a-z_]+|video_receipt_invalid|spark_upload_conflict)$/.test(error.message)?error.message:'spark_api_config_invalid';
+      finish(Object.assign(Error(code),{beforeSubmit:!!args.config,resumeCode:code}));return;
+    }
+    try{
+      const isolated=api||localReplay&&record?.sparkApiDigest;
+      const env=isolated?Object.fromEntries(['PATH','HOME','TMPDIR','LANG','SSL_CERT_FILE','SSL_CERT_DIR','FFMPEG_BIN','FFPROBE_BIN']
+        .filter(key=>process.env[key]).map(key=>[key,process.env[key]])):withoutMediaCredentials(process.env);
+      env.PYTHONDONTWRITEBYTECODE='1';
+      delete env.OPENNOVA_SPARK_API_FD;
+      delete env.OPENNOVA_SPARK_API_ONLY;
+      if(isolated||!spark)env.OPENNOVA_SPARK_API_ONLY='1';
+      if(api)env.OPENNOVA_SPARK_API_FD='3';
+      if(credential&&!spark)env[provider==='bailian'?'DASHSCOPE_API_KEY':'ARK_API_KEY']=credential;
       // A shell variable, polling request, or model-authored tool argument must
       // never opt a read-only retrieval into a dispatch.
       delete env.OPENNOVA_VEDA_RESUME_UPLOAD;
@@ -221,10 +273,15 @@ export function createVideoTransport({root=ROOT,spawn=nodeSpawn,python=process.e
       }
       if(spark)env.OPENNOVA_SPARK_BRIDGE='1';
       if(uploadResume||args.config?.model===sparkVeda.id&&['video_submit','video_generate','video_validate'].includes(name)){
-        try{env.OPENNOVA_VEDA_MEMORY_GIB=String(vedaMemoryGiB(env));}
+        try{env.OPENNOVA_VEDA_MEMORY_GIB=String(api?64:name==='video_validate'?checkVedaMemory(home):vedaMemoryGiB(env));}
         catch(error){error.beforeSubmit=true;finish(error);return;}
       }
-      child=spawn(python,[join(toolRoot,'tools/video/tool.py'),'--request','-'],{cwd:workspace,env,shell:false,detached:process.platform!=='win32',stdio:['pipe','pipe','pipe']});
+      const argv=[...(isolated?['-I','-B']:[]),join(toolRoot,'tools/video/tool.py'),'--request','-'];
+      child=spawn(python,argv,{cwd:workspace,env,shell:false,detached:process.platform!=='win32',stdio:['pipe','pipe','pipe',...(api?['pipe']:[])]});
+      if(api){
+        child.stdio[3].on('error',()=>{});
+        child.stdio[3].end(JSON.stringify(api));
+      }
       combined.addEventListener('abort',abort,{once:true});
       child.stdout.on('data',chunk=>{bytes+=chunk.length;if(bytes>1024*1024){controller.abort();return;}stdout+=chunk.toString('utf8');});
       // stderr can contain provider diagnostics; it is intentionally not surfaced.
@@ -236,18 +293,23 @@ export function createVideoTransport({root=ROOT,spawn=nodeSpawn,python=process.e
         if(combined.aborted){finish(Error(bytes>1024*1024?'video_result_too_large':'video_cancelled'));return;}
         let value;try{value=JSON.parse(stdout);}catch{finish(Error('video_invalid_response'));return;}
         if(code!==0||value?.ok!==true){
-          const failure=Error(String(value?.error||'video_tool_failed').replaceAll(credential||'\0','[redacted]').replace(/https?:\/\/[^\s"<>]+/g,'[remote URL]').slice(0,500));
+          const sparkCode=api&&typeof value?.error_code==='string'&&/^spark_[a-z_]{1,80}$/.test(value.error_code)&&
+            !value.error_code.includes(api.token)&&value.error_code;
+          const failure=Error(String(sparkCode||value?.error||'video_tool_failed').replaceAll(api?.token||credential||'\0','[redacted]').replace(/https?:\/\/[^\s"<>]+/g,'[remote URL]').slice(0,500));
           // Only an explicit bundled-CLI preflight outcome proves no dispatch.
-          failure.beforeSubmit=name==='video_generate'&&args.config&&value?.ok===false&&value.before_submit===true&&
+          failure.beforeSubmit=(name==='video_generate'||name==='video_submit'&&(api||provider==='bailian'))&&args.config&&value?.ok===false&&value.before_submit===true&&
             !existsSync(join(args.output_dir,'generate.json'))&&!existsSync(join(args.output_dir,'task.json'));
           // P2 assigns IDs remotely. A failed connection probe has its
           // own receipt, distinct from a lost acknowledgement after a POST.
           if(args.config?.model==='minimax-h3-spark'&&value?.ok===false&&value.before_submit===true&&
               /^spark_[a-z_]+$/.test(value.error_code??''))failure.sparkNotAccepted=value.error_code;
-          if(name==='video_generate'&&typeof value?.resume_code==='string')failure.resumeCode=value.resume_code;
+          if(api&&sparkCode)failure.resumeCode=sparkCode;
+          else if((name==='video_generate'||provider==='bailian')&&typeof value?.resume_code==='string'&&/^[a-z][a-z_]{1,80}$/.test(value.resume_code)&&
+              !(api&&value.resume_code.includes(api.token)))failure.resumeCode=value.resume_code;
           finish(failure);return;
         }
-        finish(null,value.result);
+        try{finish(null,api?safeResult(value.result,api.token):value.result);}
+        catch(error){finish(error);}
       });
       child.stdin.end(JSON.stringify({...args,action:name.slice(6)}));
     }catch{finish(Error('video_process_unavailable'));}
@@ -255,9 +317,10 @@ export function createVideoTransport({root=ROOT,spawn=nodeSpawn,python=process.e
 }
 
 export class VideoService {
-  constructor({db,home,root=ROOT,tasks,events,credential=()=>process.env.ARK_API_KEY,transport,spawn,python,onReady,now=Date.now,pollMs=15000}={}){
-    Object.assign(this,{db,home,root,tasks,events,credential,onReady,now,pollMs});
-    this.transport=transport??createVideoTransport({root,spawn,python});this.inflight=new Map();this.controllers=new Set();this.closed=false;this.polling=null;
+  constructor({db,home,root=ROOT,tasks,events,credential=()=>process.env.ARK_API_KEY,bailianCredential=()=>bailianCredentials(home).read(),transport,spawn,python,onReady,now=Date.now,pollMs=15000}={}){
+    Object.assign(this,{db,home,root,tasks,events,credential,bailianCredential,onReady,now,pollMs});
+    this.transport=transport??createVideoTransport({root,home,spawn,python,pinSpark:record=>this.put('remote',record)});
+    this.inflight=new Map();this.controllers=new Set();this.closed=false;this.polling=null;
     this.schemas=new Map(JSON.parse(readFileSync(join(root,'tools/video/tool-definitions.json'),'utf8')).map(d=>[d.function.name,d.function.parameters]));
     db.exec(`CREATE TABLE IF NOT EXISTS task_video_action (id TEXT PRIMARY KEY, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS task_video_remote (id TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -280,7 +343,7 @@ export class VideoService {
     for(const row of db.prepare("SELECT body FROM task_video_remote WHERE json_extract(body,'$.remoteStatus')='submitting'").all()){
       const record=JSON.parse(row.body);
       if(!this.currentFilmRecord(record))continue;
-      const disk=this.diskState(record.outputDir);
+      const disk=this.diskState(record);
       const remoteTaskId=record.remoteTaskId??disk?.id;
       this.put('remote',{...record,remoteTaskId,remoteStatus:remoteTaskId?'submitted':'submission_not_confirmed',
         following:!!(remoteTaskId&&record.autoGenerate&&record.resumeIntent),updatedAt:now()});
@@ -289,7 +352,26 @@ export class VideoService {
   get(kind,id){const row=this.db.prepare(`SELECT body FROM task_video_${kind} WHERE id=?`).get(id);return row?JSON.parse(row.body):null;}
   put(kind,value){this.db.prepare(`INSERT INTO task_video_${kind} VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body`).run(value.id,JSON.stringify(value));return value;}
   changed(taskId){this.events?.publish('task.updated',{id:taskId});}
-  diskState(directory){try{const path=join(directory,'task.json');if(statSync(path).size>65536)return null;const value=readJson(path);return idOk(value?.id)?{id:value.id,status:value.status}:null;}catch{return null;}}
+  diskState(record){
+    try{
+      const path=join(record.outputDir,'task.json'),stat=lstatSync(path);
+      if(!stat.isFile()||stat.size>65536)return null;
+      const value=readJson(path);
+      if(record.provider==='bailian'&&(value?.provider!==record.provider||value?.model!==record.model||
+          record.remoteTaskId&&value.id!==record.remoteTaskId))return null;
+      return idOk(value?.id)?{id:value.id,status:value.status}:null;
+    }catch{return null;}
+  }
+  checkRemoteReceipt(record){
+    if(record.provider==='bailian'&&existsSync(join(record.outputDir,'task.json'))&&!this.diskState(record))
+      throw Object.assign(Error('video_receipt_invalid'),{resumeCode:'video_receipt_invalid'});
+    if(!sparkModels.has(remoteProvider(record))&&existsSync(join(record.outputDir,'task.json'))){
+      let receipt;
+      try{receipt=readFilmReceipt(join(record.outputDir,'task.json')).value;}catch{}
+      if(sparkModels.has(receipt?.provider)||receipt?.sparkApi||receipt?.transport==='api')
+        throw Object.assign(Error('video_receipt_invalid'),{resumeCode:'video_receipt_invalid'});
+    }
+  }
   binding(taskId,runId,{waiting=false}={}){
     if(this.closed)throw Error('video_service_closed');
     if(!idOk(taskId)||!idOk(runId))throw Error('invalid_video_binding');
@@ -326,12 +408,14 @@ export class VideoService {
         const path=realpathSync(resolveTaskPath(config,args.config_path));if(statSync(path).size>128000)throw Error('video_config_too_large');
         frameBase={...config,workspace:dirname(path)};
         const value=JSON.parse(readFileSync(path,'utf8'));validateSchema(value,schema.properties.config);args.config=value;delete args.config_path;
-        for(const field of ['reference_images','reference_videos'])if(args.config[field])args.config[field]=args.config[field].map(p=>resolveTaskPath({...config,workspace:dirname(path)},p));
-        if(args.config.output)args.config.output=resolveTaskPath({...config,workspace:dirname(path)},args.config.output);
-      }else{
-        for(const field of ['reference_images','reference_videos'])if(args.config[field])args.config[field]=args.config[field].map(p=>resolveTaskPath(config,p));
-        if(args.config.output)args.config.output=resolveTaskPath(config,args.config.output);
       }
+      const localReference=path=>{
+        if(!path.trim()||path.includes('://')||/^data:/i.test(path))throw Error('invalid_video_arguments');
+        return resolveTaskPath(frameBase,path);
+      };
+      for(const field of ['reference_images','reference_videos','reference_audios'])
+        if(args.config[field])args.config[field]=args.config[field].map(localReference);
+      if(args.config.output)args.config.output=resolveTaskPath(frameBase,args.config.output);
       if(args.config.soundtrack)args.config.soundtrack=resolveTaskPath(frameBase,args.config.soundtrack);
       if(args.config.clips)args.config.clips=args.config.clips.map(clip=>({
         ...clip,path:resolveTaskPath(frameBase,clip.path),
@@ -349,22 +433,23 @@ export class VideoService {
       if(name!=='video_edit'){
         const generationSchema=schema.properties.config;
         const skills=binding.run.skills??binding.run.employee?.skills??[];
-        const aesthetic=skills.some(skill=>(typeof skill==='string'?skill:skill.name)==='aesthetic-video-workflow');
+        const legacyAesthetic=!Object.hasOwn(binding.task,'aestheticVideoModel')&&
+          skills.some(skill=>(typeof skill==='string'?skill:skill.name)==='aesthetic-video-workflow');
         if(binding.task.aestheticVideoModel){
           const model=binding.task.aestheticVideoModel;
           if(!Object.hasOwn(args.config,'model'))args.config.model=model;
-          if(args.config.model!==model)throw Error('aesthetic_video_requires_minimax_h3_veda');
+          if(args.config.model!==model)throw Error(binding.task.recastStoryboard?'recast_video_model_conflict':'aesthetic_video_requires_minimax_h3_veda');
           if(!catalogModelRules(generationSchema,model).length)throw Error('video_schema_unavailable');
-        }else if(!Object.hasOwn(binding.task,'aestheticVideoModel')&&aesthetic&&catalogModelRules(generationSchema,sparkVeda.id).length){
+        }else if(legacyAesthetic&&catalogModelRules(generationSchema,sparkVeda.id).length){
           if(!Object.hasOwn(args.config,'model'))args.config.model=seedanceFast.id;
           if(!args.config.model?.trim())throw Error('invalid_video_arguments');
         }
+        if(args.config.model===sparkVeda.id&&(binding.task.aestheticVideoModel||binding.task.recastStoryboard||legacyAesthetic)&&
+            args.config.ratio!==undefined&&args.config.ratio!==recastMedia.motion.ratio)throw Error('invalid_video_arguments');
         validateGenerationMode(args.config,generationSchema,catalog.has('video_generate'));
       }
-      if(args.config.first_frame_path){
-        if(args.config.first_frame_path.includes('://'))throw Error('invalid_video_arguments');
-        args.config.first_frame_path=resolveTaskPath(frameBase,args.config.first_frame_path);
-      }
+      for(const field of ['first_frame_path','last_frame_path'])
+        if(args.config[field])args.config[field]=localReference(args.config[field]);
     }
     if(args.output_dir)args.output_dir=canonicalPath(resolveTaskPath(config,args.output_dir));
     if((name==='video_submit'||name==='video_generate'&&hasConfig)&&!args.output_dir)args.output_dir=canonicalPath(join(binding.workspace,'output','video',videoConfigHash(args.config).slice(0,16)));
@@ -405,10 +490,16 @@ export class VideoService {
     if(records.length!==1)throw Error(records.length?'video_task_ambiguous':'video_task_not_owned');
     return records[0];
   }
-  async key(name,provider){if(!remoteTools.has(name)||sparkModels.has(provider))return '';const value=await this.credential();if(typeof value!=='string'||!value.trim())throw Error('video_credentials_unavailable');return value;}
+  async key(name,provider){
+    if(!remoteTools.has(name)||sparkModels.has(provider))return '';
+    const bailian=provider==='bailian',value=bailian?await this.bailianCredential():await this.credential();
+    if(typeof value!=='string'||!value.trim())throw Error(bailian?'bailian_credentials_unavailable':'video_credentials_unavailable');
+    return value;
+  }
   async executeRecastShots(task,run,signal){
     const {workspace}=this.binding(task.id,run.id);
     if(!run.recastGeneration||!task.recastStoryboard)throw Error('task_tool_denied');
+    const model=recastTaskModel(task);
     const retake=run.recastRetake;
     let recipes=task.recastStoryboard.recipes;
     if(retake){
@@ -421,7 +512,7 @@ export class VideoService {
     for(const recipe of recipes){
       signal.throwIfAborted();
       const current=this.tasks.filmStatus(task.id),shot=current.shots.find(s=>s.id===recipe.id);
-      if(!shot||shot.model!==sparkVeda.id||!current.scope.generateShots.includes(shot.id)||
+      if(!shot||shot.model!==model||!current.scope.generateShots.includes(shot.id)||
           (retake?current.revision!==retake.revision||shot.outputDir!==retake.outputDir:!current.autoCompose))throw Error('film_shot_not_authorized');
       if(shot.status==='succeeded'&&shot.fileStatus==='available')continue;
       const resume=run.recastResume?.shotId===shot.id?run.recastResume:null;
@@ -436,7 +527,7 @@ export class VideoService {
       // configuration must remain byte-compatible when recovering a receipt.
       const prompt=retake?.prompt??(retake?'本镜从首帧到结束都要符合以下修改要求，冲突处以本次要求为准。\n'+retake.text+
         '\n保留原首帧及未要求修改的画面和动作。\n'+recipe.prompt:motion?.prompt??recipe.prompt);
-      const config={model:sparkVeda.id,first_frame_path:join(workspace,shot.firstFrame.path),
+      const config=isHappyWanModel(model)?approvedHappyWanConfig(task,shot,retake):{model,first_frame_path:join(workspace,shot.firstFrame.path),
         prompt:prompt||recipe.prompt,duration:recipe.duration,ratio:task.recastStoryboard.mediaProfile?.motion?.ratio??recastMedia.motion.ratio,...(retake?.seed!==undefined?{seed:retake.seed}:{})};
       let receipt;
       try{
@@ -444,6 +535,17 @@ export class VideoService {
         receipt=await this.execute({taskId:task.id,runId:run.id,stepId:'recast-'+hash(shot.id).slice(0,32),name:'video_generate',
           args:{...(resume?{task_id:resume.remoteTaskId}:{config}),output_dir:join(workspace,shot.outputDir)},signal});
       }catch(error){
+        if(resume&&isHappyWanModel(model)&&error.message==='bailian_credentials_unavailable'&&!signal.aborted){
+          // The key may have been removed while this take was paused. Preserve its
+          // original receipt and allow retrieval after the credential is restored.
+          const live=this.binding(task.id,run.id),record=this.get('remote',resume.recordId);
+          if(record?.provider==='bailian'&&record.model===model&&record.taskId===task.id&&!record.following&&
+              record.remoteTaskId===resume.remoteTaskId&&record.outputDir===join(workspace,shot.outputDir)){
+            this.requireCurrentRecord(record,live);
+            this.put('remote',{...record,resumeCode:error.message,lastError:error.message,updatedAt:this.now()});
+            this.changed(task.id);
+          }
+        }
         // A receipt or a pending dispatch always takes precedence over the
         // worker's exception. Only an untouched destination can be rechecked.
         if(resume||signal?.aborted||this.get('remote','video-'+hash(join(workspace,shot.outputDir))))throw error;
@@ -528,7 +630,7 @@ export class VideoService {
   }
   submissionRefusal(record,result,signal){
     const proof=arkSubmissionRejection(result,record);
-    if(!proof||signal.aborted||this.diskState(record.outputDir)?.id)return;
+    if(!proof||signal.aborted||this.diskState(record)?.id)return;
     Object.assign(record,{remoteStatus:'failed',lastError:result.error,submissionRejection:proof,following:false,resumeIntent:false});
     return {status:'failed',error:result.error,submission_rejection:proof,output_dir:record.outputDir,videoRecordId:record.id};
   }
@@ -632,10 +734,11 @@ export class VideoService {
     if(previous&&previous.taskId!==taskId)throw Error('video_task_not_owned');
     if(previous?.route==='local')throw Error('video_output_config_conflict');
     if(previous&&!args.config)this.requireCurrentRecord(previous,binding);
-    const provider=args.config?(sparkModels.has(args.config.model)?args.config.model:'ark'):previous.provider;
+    const provider=args.config?videoProvider(args.config.model):remoteProvider(previous);
     const localReplay=previous?.autoGenerate&&previous.remoteStatus==='succeeded'&&previous.artifact?.sha256&&
       previous.artifact.path===join(previous.outputDir,previous.filename)&&existsSync(previous.artifact.path);
-    const credential=localReplay?'':await this.key(name,provider);
+    const localOverlay=savedDownload(previous??{})||recastIntent(binding,args.output_dir??previous?.outputDir)?.route==='local';
+    const credential=localReplay||localOverlay?'':await this.key(name,provider);
     const live=this.binding(taskId,runId);signal?.throwIfAborted();
     authorizeFilmTool(this.db,live.task,live.run,name,args);
     let record=this.get('remote',operationId);
@@ -648,7 +751,7 @@ export class VideoService {
     if(record){
       if(record.taskId!==taskId)throw Error('video_task_not_owned');
       this.requireCurrentRecord(record,live);
-      if((record.provider??'ark')!==(provider??'ark'))throw Error('video_output_provider_mismatch');
+      if((remoteProvider(record)??'ark')!==(provider??'ark'))throw Error('video_output_provider_mismatch');
       if(configHash&&(configHash!==record.configHash||frameDigest!==(record.referenceDigest??null))||record.filename&&filename!==record.filename)throw Error('video_output_config_conflict');
       if(!idOk(record.remoteTaskId))throw Error('video_submission_not_confirmed');
     }else{
@@ -677,14 +780,14 @@ export class VideoService {
     // Its default window accommodates long queues; only a requested positive timeout bounds it.
     const film=!!live.task.filmProduction;
     const recast=!!live.task.recastStoryboard;
-    if(recast&&!fresh&&record.resumeCode){
+    if((recast||provider==='bailian'||record.sparkApiDigest)&&!fresh&&record.resumeCode){
       delete record.resumeCode;
       delete record.followFailures;
       record.remoteStatus='submitting';
     }
     const shouldFollow=film||args.timeout_seconds!==0;
     Object.assign(record,{runId,assignmentVersion:binding.task.assignmentVersion??1,autoGenerate:true,generationActionId:id,filename,
-      pollMs,followUntil:film&&!args.timeout_seconds?null:this.now()+(args.timeout_seconds??900)*1000,nextPollAt:this.now()+pollMs,waitingTimedOut:false,
+      pollMs,followUntil:film&&!args.timeout_seconds?null:this.now()+(args.timeout_seconds??(provider==='bailian'?3600:900))*1000,nextPollAt:this.now()+pollMs,waitingTimedOut:false,
       deliveredAt:null,stoppedAt:null,following:false,resumeIntent:shouldFollow,updatedAt:this.now()});
     const action={id,taskId,runId,stepId,name,fingerprint,videoRecordId:record.id,assignmentVersion:record.assignmentVersion,status:'running',createdAt:this.now()};
     const controller=new AbortController(),combined=AbortSignal.any([controller.signal,...signal?[signal]:[]]);
@@ -735,8 +838,9 @@ export class VideoService {
           throw Error('recast_retry_stale');
         uploadResume=verifiedVedaUpload(live.task,record,this.tasks.agentHome(live.task),resume.shotId);
       }
+      if(!fresh&&!savedDownload(record)&&!localReplay)this.checkRemoteReceipt(record);
       const raw=savedDownload(record)??safeResult(await withSparkVideo(this.db,record,progress=>{
-        const request={name,args:callArgs,workspace:binding.workspace,toolRoot:binding.toolRoot,credential,signal:combined,...progress,
+        const request={name,provider,args:callArgs,home:this.home,workspace:binding.workspace,toolRoot:binding.toolRoot,credential,signal:combined,...progress,record,localReplay,
           ...(uploadResume?{uploadResume}:{})};
         return recast&&(fresh||uploadResume)?this.submitRecast(request,taskId,runId):this.transport(request);
       }),credential);
@@ -751,11 +855,11 @@ export class VideoService {
           record.artifact=result.artifacts[0];
           if(recast)record.recastQuality=await reviewRecastClip(this.tasks,record,record.artifact,combined).catch(()=>undefined);
         }
-        if(recast&&!record.resumeCode&&result.error&&pendingStates.has(record.remoteStatus))
+        if((recast||record.sparkApiDigest)&&!record.resumeCode&&(result.error||result.error_code)&&pendingStates.has(record.remoteStatus))
           record=noteRecastFailure(record,result.error_code??result.error,result.phase);
       }
     }catch(error){
-      const remoteId=record.remoteTaskId??observedId??this.diskState(record.outputDir)?.id;
+      const remoteId=record.remoteTaskId??observedId??this.diskState(record)?.id;
       const message=safeResult({error:error.message},credential).error;
       beforeSubmit=fresh&&!remoteId&&error.beforeSubmit===true;
       record.remoteTaskId=remoteId;
@@ -770,11 +874,12 @@ export class VideoService {
         // A verified local replay only reads the saved receipt and file. A broken
         // copy cannot become successful by repeatedly polling the upstream task.
         record.remoteStatus=localReplay?'failed':remoteId?'running':'submission_not_confirmed';
+        if(provider==='bailian'&&remoteId&&error.resumeCode)record.resumeCode=error.resumeCode;
         if(localReplay)delete record.artifact;
         result={status:localReplay?'failed':remoteId?'running':'unknown',output_dir:record.outputDir,videoRecordId:record.id};
         if(remoteId)result.task_id=remoteId;
         if(!remoteId||localReplay)result.error=message;
-        if(recast&&remoteId&&!localReplay&&!combined.aborted)record=noteRecastFailure(record,error);
+        if((recast||record.sparkApiDigest)&&remoteId&&!localReplay&&!combined.aborted)record=noteRecastFailure(record,error);
       }
     }finally{clearInterval(watch);this.controllers.delete(controller);}
     // The transport may finish after the project has replaced this attempt.
@@ -801,7 +906,7 @@ export class VideoService {
     let remote=remoteTools.has(name)&&name!=='video_submit'?this.remoteFor(taskId,args):null;
     if(remote?.overlayDigest)throw Error('film_use_video_generate');
     if(remote)this.requireCurrentRecord(remote,binding);
-    const provider=name==='video_submit'?(sparkModels.has(args.config.model)?args.config.model:'ark'):remote?.provider;
+    const provider=name==='video_submit'?videoProvider(args.config.model):remoteProvider(remote);
     const key=await this.key(name,provider),live=this.binding(taskId,runId);signal?.throwIfAborted();
     authorizeFilmTool(this.db,live.task,live.run,name,args);
     if(name==='video_submit'){
@@ -809,6 +914,7 @@ export class VideoService {
       if(stored){
         if(stored.taskId!==taskId)throw Error('video_task_not_owned');
         if((stored.provider??'ark')!==provider)throw Error('video_output_provider_mismatch');
+        if((provider==='bailian'||provider===sparkVeda.id)&&stored.configHash!==videoConfigHash(args.config))throw Error('video_output_config_conflict');
         return {status:stored.remoteStatus,task_id:stored.remoteTaskId,output_dir:stored.outputDir,videoRecordId:stored.id,alreadySubmitted:true};
       }
       if(existsSync(join(args.output_dir,'task.json')))throw Error('video_directory_has_existing_task');
@@ -827,15 +933,16 @@ export class VideoService {
     const watch=setInterval(()=>{try{this.binding(taskId,runId);}catch(error){controller.abort(error);}},100);watch.unref();
     let result,candidate,observedId;
     try{
+      if(remote&&name!=='video_submit')this.checkRemoteReceipt(remote);
       const callName=name==='video_wait'?'video_status':name;
       let callArgs=name==='video_wait'?{output_dir:remote.outputDir,task_id:remote.remoteTaskId}:args;
       if(action.filmEdit&&live.run.filmEditPlan){
         candidate=allocateFilmCandidate(live.task,live.run);
         callArgs={...args,config:{...args.config,output:candidate}};
       }
-      result=safeResult(await withSparkVideo(this.db,remote,progress=>this.transport({name:callName,args:callArgs,
-        workspace:binding.workspace,toolRoot:binding.toolRoot,credential:key,signal:combined,
-        supervisedEdit:Boolean(live.run.filmEditPlan),...progress})),key);
+      result=safeResult(await withSparkVideo(this.db,remote,progress=>this.transport({name:callName,provider,args:callArgs,
+        home:this.home,workspace:binding.workspace,toolRoot:binding.toolRoot,credential:key,signal:combined,
+        supervisedEdit:Boolean(live.run.filmEditPlan),record:remote,...progress})),key);
       if(remote&&!this.currentFilmRecord(remote))throw Error('film_shot_attempt_replaced');
       const submitting=name==='video_submit';
       if(submitting&&idOk(result.task_id))observedId=result.task_id;
@@ -848,7 +955,15 @@ export class VideoService {
         if(submitting&&!vedaFailure&&(!observedId||!pendingStates.has(result.status)||result.submission_rejection))throw Error(result.error||'video_submission_not_confirmed');
         if(result.task_id&&remote.remoteTaskId&&result.task_id!==remote.remoteTaskId)throw Error('video_response_task_mismatch');
         remote={...remote,remoteTaskId:result.task_id??remote.remoteTaskId,remoteStatus:result.status??'unknown',updatedAt:this.now(),...(vedaFailure?{lastError:result.error??result.error_code}:{}),...result.path?{artifact:{name:basename(result.path),path:result.path,size:result.size_bytes}}:{}};
-        if(name==='video_wait'&&pendingStates.has(remote.remoteStatus)){
+        if(remote.sparkApiDigest){
+          delete remote.resumeCode;
+          const pause=sparkVideoPause(remote,result.error_code??result.error);
+          if(pause&&pendingStates.has(remote.remoteStatus)){
+            Object.assign(remote,{resumeCode:pause,lastError:pause,following:false});
+            result={...result,status:'unknown',error:pause};
+          }
+        }
+        if(name==='video_wait'&&pendingStates.has(remote.remoteStatus)&&!remote.resumeCode){
           const pollMs=args.poll_seconds===undefined?this.pollMs:args.poll_seconds*1000;
           this.binding(taskId,runId);remote={...remote,runId,assignmentVersion:binding.task.assignmentVersion??1,following:true,resumeIntent:true,waitingTimedOut:false,stoppedAt:null,deliveredAt:null,pollMs,followUntil:this.now()+(args.timeout_seconds??60)*1000,nextPollAt:this.now()+pollMs};
           result={...result,waitingForVideo:true,videoRecordId:remote.id};
@@ -868,8 +983,11 @@ export class VideoService {
     }catch(error){
       if(remote&&!this.currentFilmRecord(remote))throw Error('film_shot_attempt_replaced');
       result={status:name==='video_submit'?'unknown':combined.aborted?'cancelled':'failed',error:String(error.message).replaceAll(key||'\0','[redacted]').replace(/https?:\/\/[^\s"<>]+/g,'[remote URL]').slice(0,500)};
-      if(remote&&name==='video_submit'){
-        const remoteTaskId=observedId??this.diskState(remote.outputDir)?.id;
+      if(remote&&name==='video_submit'&&(provider==='bailian'||sparkModels.has(provider))&&error.beforeSubmit&&!observedId&&!this.diskState(remote)?.id){
+        this.db.prepare('DELETE FROM task_video_remote WHERE id=?').run(remote.id);
+        result.status='failed';
+      }else if(remote&&name==='video_submit'){
+        const remoteTaskId=observedId??this.diskState(remote)?.id;
         const notAccepted=!remoteTaskId&&provider==='minimax-h3-spark'&&error.sparkNotAccepted;
         if(notAccepted)Object.assign(result,{status:'failed',error_code:error.sparkNotAccepted});
         remote={...remote,remoteTaskId,remoteStatus:remoteTaskId?'submitted':notAccepted?'failed':'submission_not_confirmed',lastError:result.error,updatedAt:this.now()};
@@ -883,7 +1001,7 @@ export class VideoService {
   view(taskId){
     if(!idOk(taskId))throw Error('invalid_video_binding');
     const records=this.db.prepare("SELECT body FROM task_video_remote WHERE json_extract(body,'$.taskId')=? ORDER BY rowid DESC LIMIT 100").all(taskId).map(row=>JSON.parse(row.body));
-    return {records:records.map(r=>({...r,localStatus:r.following?'following':r.deliveredAt?'delivered':r.stoppedAt?'stopped':'idle'})),artifacts:this.artifacts(taskId)};
+    return {records:records.map(({sparkApiDigest,...r})=>({...r,localStatus:r.following?'following':r.deliveredAt?'delivered':r.stoppedAt?'stopped':'idle'})),artifacts:this.artifacts(taskId)};
   }
   async preview(taskId,recordId,expectedSha256){
     if(!idOk(taskId)||!idOk(recordId))throw Error('invalid_video_binding');
@@ -966,7 +1084,9 @@ export class VideoService {
               if(action)this.put('action',{...action,result,status:'settled',finishedAt:this.now()});
             }
           }else{
-            const key=await this.key('video_status',record.provider);
+            if(!savedDownload(record))this.checkRemoteReceipt(record);
+            const provider=remoteProvider(record);
+            const key=savedDownload(record)?'':await this.key('video_status',provider);
             if(!this.followsAttempt(record))continue;
             // The local CLI may still be writing the old directory after stop().
             // Keep the attempt current until its transport has actually exited.
@@ -977,8 +1097,8 @@ export class VideoService {
             const args={output_dir:record.outputDir,task_id:record.remoteTaskId,...record.autoGenerate?{filename:record.filename,timeout_seconds:0}:{}};
             let result;
             try{
-              result=savedDownload(record)??safeResult(await withSparkVideo(this.db,record,progress=>this.transport({name,args,
-                workspace:binding.workspace,toolRoot:binding.toolRoot,credential:key,signal:controller.signal,...progress})),key);
+              result=savedDownload(record)??safeResult(await withSparkVideo(this.db,record,progress=>this.transport({name,args,provider,record,
+                home:this.home,workspace:binding.workspace,toolRoot:binding.toolRoot,credential:key,signal:controller.signal,...progress})),key);
               if(record.autoGenerate&&record.route==='hybrid'){
                 if(!this.followsAttempt(record,{allowStopped:true}))continue;
                 result=await this.hybridReceipt(record,this.generationReceipt(record,result),binding,controller.signal,true);
@@ -1004,8 +1124,8 @@ export class VideoService {
               }
             }
             record={...record,remoteStatus:result.status??'unknown',lastError:result.error??null,updatedAt:this.now()};
-            if(task.recastStoryboard&&!record.resumeCode&&result.error&&pendingStates.has(record.remoteStatus))
-              record=noteRecastFailure(record,result.error,result.phase);
+            if((task.recastStoryboard||record.sparkApiDigest)&&!record.resumeCode&&(result.error||result.error_code)&&pendingStates.has(record.remoteStatus))
+              record=noteRecastFailure(record,result.error_code??result.error,result.phase);
             else delete record.followFailures;
           }
         }
@@ -1020,12 +1140,17 @@ export class VideoService {
       }catch(error){
         if(!this.followsAttempt(record,{allowStopped:true}))continue;
         const current=this.get('remote',record.id);
-        if(task.recastStoryboard&&current.following&&!terminalStates.has(current.remoteStatus)&&!current.resumeCode&&!this.closed){
+        const bailianIssue=current.provider==='bailian'&&(error.resumeCode||
+          (error.message==='bailian_credentials_unavailable'&&error.message));
+        if(bailianIssue&&current.following&&!current.resumeCode&&!this.closed){
+          this.put('remote',{...current,resumeCode:bailianIssue,lastError:bailianIssue,nextPollAt:this.now(),updatedAt:this.now()});
+          this.changed(record.taskId);
+        }else if((task.recastStoryboard||current.sparkApiDigest)&&current.following&&!terminalStates.has(current.remoteStatus)&&!current.resumeCode&&!this.closed){
           const next=noteRecastFailure(current,error);
           this.put('remote',{...next,nextPollAt:this.now()+(next.resumeCode?0:retryDelay(next,this.pollMs)),updatedAt:this.now()});
           this.changed(record.taskId);
         }else if(!current.resumeCode)this.put('remote',{...current,nextPollAt:this.now()+this.pollMs,updatedAt:this.now(),
-          lastError:/credential/.test(error.message)?'video_credentials_unavailable':'video_followup_retry'});
+          lastError:/credential/.test(error.message)?(record.provider==='bailian'?'bailian_credentials_unavailable':'video_credentials_unavailable'):'video_followup_retry'});
       }finally{
         this.activePollRun=null;
       }

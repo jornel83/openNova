@@ -1,8 +1,8 @@
 import React, {createContext, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
-import {isRecastProductionBusy, recastProgress, recastRouteLabel} from '../recast-activity.mjs';
+import {isRecastProductionBusy, recastBoardVideoModel, recastProgress, recastRouteLabel} from '../recast-activity.mjs';
 import {RecastProgress,ShotTracking} from './recast-progress.jsx';
-import {sparkVeda} from '../aesthetic-video-models.mjs';
+import {isHappyWanModel, recastVideoModels, recastVideoModelLabel, sparkVeda} from '../aesthetic-video-models.mjs';
 import {CHAT_IMAGE_ACCEPT, CHAT_IMAGE_MAX_BYTES} from '../chat-image-spec.mjs';
 import {filmEditionButton} from '../film-edition-confirmation.mjs';
 import {api, useWorkbenchRead} from './workbench-data.mjs';
@@ -159,13 +159,16 @@ export function RecastStoryboardSession({project, state, online, messages, refre
     board.retry?.runId, board.retry?.filmRevision, board.retry?.shotId, board.retry?.recordId,
     board.retry?.mode, board.retry?.uploadResume, board.retry?.remoteTaskId]) : null;
   const active = useRef(null);
-  useLayoutEffect(() => {
-    active.current = key;
-    return () => { active.current = null; };
-  }, [key]);
   const [reviewChoice,setReviewChoice] = useState(null);
   const reviewFrames=Boolean(key && key===reviewChoice);
-  useEffect(()=>{setReviewChoice(null);},[key]);
+  const [modelChoice,setModelChoice] = useState(null);
+  useLayoutEffect(() => {
+    active.current = key;
+    // Reset before the new board is interactive, never after its first selection.
+    setReviewChoice(null);
+    setModelChoice(null);
+    return () => { active.current = null; };
+  }, [key]);
   const flight = useRef(null);
   const [pending, setPending] = useState(null);
   const [receipt, setReceipt] = useState(null);
@@ -180,10 +183,14 @@ export function RecastStoryboardSession({project, state, online, messages, refre
   const started = receipt?.key === key ? receipt.value : board?.stage === 'started' ? board : null;
   const retry = started === board && board?.stage === 'started' ? board.retry : null;
   const production = started?.production;
+  const selectedModel = modelChoice?.key === key ? modelChoice.id : sparkVeda.id;
+  const videoModel = started ? recastBoardVideoModel(started) : board?.planning?.running
+    ? board.planning.videoModel ?? sparkVeda.id : selectedModel;
+  const cloud = isHappyWanModel(videoModel);
   const produced = new Map(production?.shots?.map(s=>[s.id,s]));
   const retryShot = retry && produced.get(retry.shotId);
   // Ordinary retrieval must never imply consent to complete an upload and start the GPU job.
-  const uploadResume = retry?.uploadResume === true && retry.mode === 'resume' &&
+  const uploadResume = !cloud && retry?.uploadResume === true && retry.mode === 'resume' &&
     ['spark_upload_interrupted','spark_upload_memory_changed'].includes(retryShot?.recoveryCode) &&
     retryShot.status === 'unknown' && !retryShot.following && !retryShot.artifact &&
     !!retry.recordId && retryShot.recordId === retry.recordId &&
@@ -210,7 +217,7 @@ export function RecastStoryboardSession({project, state, online, messages, refre
   const redoOverlay = canRetry && retryShot?.recoveryCode?.startsWith('recast_overlay_');
   // A fresh view can see a request on the host before a new run exists.
   const dispatchBlocked = online === false || pending === key || controlling || !!read.error || !!board?.dispatching || creatingEdition;
-  const retakes = useRecastRetakes({api,expectedProject,disabled:dispatchBlocked,
+  const retakes = useRecastRetakes({api,expectedProject,videoModel,disabled:dispatchBlocked,
     production:production && production.taskId === started.taskId && production.version === started.version &&
       production.manifestSha256 === started.manifestSha256 ? production : null,
     refresh:read.reload,onResult:result => {
@@ -315,7 +322,7 @@ export function RecastStoryboardSession({project, state, online, messages, refre
   // A long template may exceed the planning window. Only continue when
   // the same approved board made measurable progress and is still open.
   async function confirmBoard(request) {
-    let completed=board.planning?.completed ?? 0;
+    let completed=(board.planning?.videoModel ?? sparkVeda.id)===request.videoModel ? board.planning?.completed ?? 0 : 0;
     for (;;) {
       try {
         return await api.call('recast-storyboard-confirm', reviewFrames?{...request,reviewFrames:true}:request);
@@ -325,7 +332,9 @@ export function RecastStoryboardSession({project, state, online, messages, refre
         if (active.current !== key || next.projectId !== board.projectId ||
             next.manifestSha256 !== board.manifestSha256 || next.version !== board.version) throw error;
         if (next.stage === 'started') return next;
-        const count=next.planning?.completed;
+        if (!next.planning) throw error;
+        if ((next.planning.videoModel ?? sparkVeda.id) !== request.videoModel) throw Error('recast_video_model_conflict');
+        const count=next.planning.completed;
         if (next.stage !== 'ready' || !Number.isInteger(count) || count<=completed ||
             count>board.generateShots.length || next.revisionRequest?.stage==='revising') throw error;
         completed=count;
@@ -345,11 +354,12 @@ export function RecastStoryboardSession({project, state, online, messages, refre
       const result = retrying
         ? await api.call('recast-storyboard-retry', {...request,taskId:board.taskId,runId:retry.runId,
             filmRevision:retry.filmRevision,shotId:retry.shotId,...(uploadResume?{uploadResume:true}:{})})
-        : await confirmBoard(request);
+        : await confirmBoard(board.generateShots.length ? {...request,videoModel} : request);
       if (active.current !== key) return;
       if (result.stage !== 'started' || result.projectId !== project.id || result.version !== board.version ||
           result.manifestSha256 !== board.manifestSha256 || !result.taskId ||
           (retrying && result.taskId !== board.taskId)) throw Error('未能核对本版制作回执。');
+      if (board.generateShots.length && recastBoardVideoModel(result) !== videoModel) throw Error('recast_video_model_conflict');
       if (retrying && result.retry?.runId === retry.runId && result.retry.filmRevision === retry.filmRevision)
         throw Error('recast_retry_stale');
       setReceipt({key,value:result});
@@ -471,6 +481,7 @@ export function RecastStoryboardSession({project, state, online, messages, refre
         <p>{Number(board.target.duration.toFixed(3))} 秒 · {board.target.width} × {board.target.height} · {Number(board.target.fps.toFixed(3))} fps · {board.audioLabel}</p>
         <p>{board.previews.length} 个镜头 · {board.generateShots.length ? <>逐镜制作 {board.generateShots.length} 段视频</> : '使用现有素材合成'}
           {board.previews.some(s => s.reused?.length) && ' · 重复画面复用已安排的片段'}</p>
+        {started && board.generateShots.length > 0 && <p>本版视频模型 · {recastVideoModelLabel(videoModel)}</p>}
         <div className="jr-media-grid" style={{'--jr-cols':Math.min(3, board.previews.length)}}>
           {board.previews.map(shot => <figure key={shot.id} className="jr-media-item"
             ref={revision?.stage === 'updated' && revision.shotId === shot.id ? updatedShot : null}>
@@ -479,7 +490,7 @@ export function RecastStoryboardSession({project, state, online, messages, refre
                 alt={shot.label||shot.id} imageLabel={'放大 '+shot.id+' 分镜'}/>
             </div>
             <figcaption className="jr-media-cap"><strong>{shot.id}{shot.label && shot.label !== shot.id ? ' · '+shot.label : ''}</strong>
-              <small>{Number(shot.duration.toFixed(3))} 秒 · {shot.kind === 'generate' ? recastRouteLabel(produced.get(shot.id)?.route) || '动态生成' : shot.reused?.length ? '复用 '+shot.reused.join('、') : '本地素材'}</small>
+              <small>{Number(shot.duration.toFixed(3))} 秒 · {shot.kind === 'generate' ? recastRouteLabel(produced.get(shot.id)?.route,produced.get(shot.id)?.model ?? videoModel) || '动态生成' : shot.reused?.length ? '复用 '+shot.reused.join('、') : '本地素材'}</small>
               <ShotTracking shot={produced.get(shot.id)}/>
               {shot.action !== shot.label && <small>{shot.action}</small>}
               {started?.production?.shots?.filter(s=>s.id===shot.id && s.quality).map(s=>
@@ -516,17 +527,27 @@ export function RecastStoryboardSession({project, state, online, messages, refre
             disabled={disabled || !!editing} onClick={() => edit(revision.shotId)}>重试修改 {revision.shotId}</button>}
         </div>}
         {failureMessage && <p role="status" className="wb-error">{failureMessage}</p>}
-        {redoOverlay && <p>只重新处理 {retry.shotId} 的本地图形，不重复提交 Spark。</p>}
+        {redoOverlay && <p>只重新处理 {retry.shotId} 的本地图形，不重复提交{cloud?'百炼':' Spark'}。</p>}
         {canRetry && uploadResume && <p>先核对 {retry.shotId} 的原任务。确认尚未启动且已上传部分与本地首帧一致后，才会沿用原编号续传并启动生成。若 Spark 已接单，只取回原结果。</p>}
         {canRetry && !redoOverlay && !uploadResume && retry.mode==='resume' && <p>将按原任务号继续取回 {retry.shotId}，不会重新生成。</p>}
-        {canRetry && retryShot?.route!=='local' && retry.mode==='preflight' && <p>{retry.shotId} 尚未派发。请检查素材和本地服务，复检通过后继续。</p>}
+        {canRetry && retryShot?.route!=='local' && retry.mode==='preflight' && <p>{retry.shotId} 尚未派发。请检查素材和{cloud?'百炼配置':'本地服务'}，复检通过后继续。</p>}
+        {canRetry && cloud && (remaining.length > 0 || (!redoOverlay && retry.mode!=='resume' && retryShot?.route!=='local')) &&
+          <p>需要生成视频时，将沿用本版模型，上传对应镜头的首帧和提示词至阿里云百炼，可能产生费用。</p>}
         {canRetry && retry.retake && <p>只恢复本镜，保留原成片。</p>}
         {canRetry && !retry.retake && <p>{board.generateShots.length > remaining.length+1 ? '保留已完成的片段。' : '沿用已确认的分镜。'}{retry.shotId} 重试成功后，{remaining.length
           ? '自动生成 '+remaining.join('、')+' 并合成成片。' : '自动合成成片。'}</p>}
-        {!started && board.generateShots.length > 0 && <p>确认后，当前主模型会读取各动态镜头的首帧、模板抽帧和已采纳的修改意见，逐镜判断制作方式。人物运动由主模型拟写英文提示词，交给 {sparkVeda.label} 生成。图形标记在本地按画面跟踪叠加。</p>}
         {!started && board.generateShots.length > 0 && <>
+          <p className="jr-card-desc">确认后，当前主模型会读取各动态镜头的首帧、模板抽帧和已采纳的修改意见，逐镜判断制作方式，为人物动作拟写英文提示词。图形标记在本地按画面跟踪叠加。</p>
+          <label className="wb-field-label">人物镜头生成模型
+            <select className="wb-field-control" value={videoModel} disabled={disabled || !!editing}
+              onChange={event => {setModelChoice({key,id:event.target.value}); setFailure(null);}}>
+              {recastVideoModels.map(({id,label}) => <option value={id} key={id}>{label}</option>)}
+            </select>
+          </label>
+          {cloud && <p role="status" className="jr-recast-cloud">系统会将本版需生成视频的镜头首帧和提示词上传至阿里云百炼，可能产生费用。重做沿用本版模型。</p>}
           <FrameReviewOption checked={reviewFrames} onChange={value=>setReviewChoice(value?key:null)} disabled={disabled}/>
-          {board.planning && !board.planning.running && <p role="status">{board.planning.running?'正在拟写动作描述':'已保存动作描述'} · {board.planning.completed}/{board.generateShots.length} 镜</p>}
+          {board.planning && !board.planning.running && <p role="status">已保存动作描述 · {board.planning.completed}/{board.generateShots.length} 镜
+            {board.planning.videoModel && ' · '+recastVideoModelLabel(board.planning.videoModel)}</p>}
         </>}
         {started ? <div className="wb-card-actions">
           {canRetry && <button type="button" ref={retryButton} className="wb-btn-primary" disabled={shotActionBlocked}
@@ -542,7 +563,8 @@ export function RecastStoryboardSession({project, state, online, messages, refre
           {openTask && <button type="button" className="wb-btn-secondary" onClick={() => openTask(started.taskId)}>查看制作进度</button>}
         </div> : <div className="wb-card-actions"><button type="button" className="wb-btn-primary" disabled={disabled || !!editing}
           onClick={() => void startProduction()}>{pending === key ? (board.generateShots.length ? '正在核对首帧并整理动作…' : '正在提交制作…') :
-            board.edition && !board.generateShots.length ? '确认分镜，用现有素材合成新版' : filmEditionButton}</button></div>}
+            board.edition && !board.generateShots.length ? '确认分镜，用现有素材合成新版' :
+            cloud && board.generateShots.length ? '确认分镜，上传至百炼并自动出片' : filmEditionButton}</button></div>}
         {!editing && failure?.key === key && <p role="alert" className="wb-error">{failure.message}</p>}
         {editing && <RevisionDialog key={key} board={board} Preview={Preview} shot={editing} initial={editor}
           history={history?.shotId === editing.id ? history : null} busy={disabled}

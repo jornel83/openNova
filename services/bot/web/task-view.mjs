@@ -2,7 +2,25 @@ import {labels as errorLabels} from './api.mjs';
 import {diagnosticText} from '../../agent/errors.mjs';
 export const taskLabels={blocked:'等待前置条件',paused:'已暂停',pausing:'暂停中',waiting_input:'等待补充',waiting_event:'等待事件',queued:'排队中',running:'运行中',cancelling:'取消中',completed:'已完成',failed:'执行失败',cancelled:'已取消',interrupted:'异常中断'};
 const projectTaskStatuses={queued:'等待中',running:'进行中',completed:'已完成',failed:'失败',cancelled:'已取消',interrupted:'已中断',needs_user:'待补充',paused:'已暂停',timed_out:'已超时'};
-export const projectTaskStatusLabel=status=>projectTaskStatuses[status]||'查看任务状态';
+// The employee's run can finish before review, source application or installation.
+export function featureStatusLabel(task){
+  if(!task?.selfDevelopment||task.status!=='completed')return;
+  const release=task.featureRelease;
+  if(release?.phase==='installed')return '已生效'+(release.version?' · 版本 '+release.version:'');
+  if(release?.phase==='superseded')return '已有更新版本';
+  if(release?.phase==='installing')return '源码已应用 · 正在升级';
+  if(release?.phase==='failed')return '升级未完成'+(release.currentVersion?' · 当前版本 '+release.currentVersion:'');
+  if(release?.phase==='applied')return '源码已应用 · 待安装';
+  if(release?.phase==='unknown')return '应用结果待核对';
+  if(task.reviewStatus==='accepted')return '已验收 · 待应用';
+  if(task.reviewStatus==='changes_requested')return '需要返工';
+  if(task.reviewStatus==='stale')return '成果已变化 · 待复验';
+  if(['failed','needs_user','budget_exhausted'].includes(task.reviewStatus))return '验收未完成 · 待你处理';
+  if(task.reviewStatus==='reviewing')return '开发完成 · 验收中';
+  return '开发完成 · 待验收';
+}
+export const taskStatusLabel=task=>featureStatusLabel(task)||taskLabels[task.status]||task.status;
+export const projectTaskStatusLabel=task=>featureStatusLabel(task)||projectTaskStatuses[task?.status??task]||'查看任务状态';
 // Older reports and notifications predate per-shot failure details.
 export function filmReportText(text) {
   return text?.replace(/(?:本轮镜头生成未完成。\s*)?film_generation_needs_review:([\w.-]+)/g,
@@ -42,6 +60,16 @@ export function taskActivityText(run,now=Date.now()){
   return phase+(activity.tool?'（'+activity.tool+'）':'')+recent+heartbeat;
 }
 export function taskReason(task){
+  if(!taskUnavailable(task)&&featureStatusLabel(task)){
+    if(task.featureRelease?.phase==='installed')return '当前工作台已包含这次修改。';
+    if(task.featureRelease?.phase==='superseded')return task.featureRelease.message||'当前版本已高于该任务的目标版本，无需重新安装。';
+    if(task.featureRelease?.phase==='installing')return task.featureRelease.message||'正在构建和验证正式版。';
+    if(task.featureRelease?.phase==='failed')return task.featureRelease.message||'升级未完成，请检查安装记录。';
+    if(task.featureRelease?.phase==='applied')return '本机源码已更新，安装后才会在工作台生效。';
+    if(task.featureRelease?.phase==='unknown')return '请核对原工程和应用记录。';
+    if(task.reviewStatus==='accepted')return '可直接确认升级正式版。如只想更新源码，请先查看文件差异，再选择「应用到原工程」。';
+    return '请查看「成果与验收」。当前工作台尚未更新。';
+  }
   if(task?.parentClosure?.status==='closing')return '所属任务正在关闭，此记录仅供查看；请等待所属任务完成关闭。';
   if(task?.parentClosure?.status==='closed')return '所属任务已关闭，此记录仅供查看。需要继续时，请先恢复所属任务；恢复不会自动执行。';
   if(taskClosureStatus(task)==='closing')return '正在停止执行与自动跟进；确认作业退出后，会从任务列表移除。历史和成果将保留。';

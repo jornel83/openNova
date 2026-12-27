@@ -13,9 +13,10 @@ import {
   workflowModes,
 } from '../web/workbench-workflows.mjs';
 
-test('workbench navigation supports scenes, workflow card modes, and v1 concise staff roster', () => {
+test('workbench navigation supports scenes, workflow card modes, staff roster and independent board', () => {
   assert.deepEqual(Object.keys(menus), ['work', 'staff', 'tasks']);
-  assert.deepEqual(Object.keys(staffViews), ['roster']);
+  assert.deepEqual(staffViews, { roster:'员工名册', board:'团队看板', skills:'技能库', watch:'总管值守' });
+  assert.deepEqual(workbenchRoute('#/staff/board'), { menu:'staff', view:'board' });
   assert.deepEqual(Object.keys(taskViews), ['all', 'active', 'attention', 'closed']);
 
   assert.deepEqual(workbenchRoute(''), { menu: 'work', view: 'home' });
@@ -30,16 +31,19 @@ test('workbench navigation supports scenes, workflow card modes, and v1 concise 
   assert.deepEqual(workbenchRoute('#/work/new/social/recast'), { menu: 'work', view: 'new', scene: 'social', mode: null });
   assert.deepEqual(workbenchRoute('#/work/new/unknown/recast'), { menu: 'work', view: 'new', scene: null, mode: null });
 
-  // Removed staff tabs redirect cleanly to roster.
-  assert.deepEqual(workbenchRoute('#/staff/skills'), { menu: 'staff', view: 'roster' });
-  assert.deepEqual(workbenchRoute('#/staff/watch'), { menu: 'staff', view: 'roster' });
+  // Employee tools have independent routes.
+  assert.deepEqual(workbenchRoute('#/staff/skills'), { menu: 'staff', view: 'skills' });
+  assert.deepEqual(workbenchRoute('#/staff/watch'), { menu: 'staff', view: 'watch' });
 
   assert.deepEqual(workbenchRoute('#/work/project/project-123'), { menu: 'work', view: 'project', id: 'project-123' });
   assert.deepEqual(workbenchRoute('#/tasks/attention/task-9'), { menu: 'tasks', view: 'attention', id: 'task-9' });
 });
 
 test('workflow goal composers format recast and brief submissions cleanly', () => {
-  assert.equal(Object.keys(workflowModes).length, 8);
+  assert.deepEqual(sceneMeta.film.cardKeys, ['recast','image-edit','ai-edit','beauty']);
+  assert.deepEqual(workbenchRoute('#/work/new/film/image-edit'), { menu:'work',view:'new',scene:'film',mode:'image-edit' });
+  assert.deepEqual(sceneMeta.film.cardKeys.filter(key => workflowModes[key].pending), []);
+  assert.equal(workbenchRoute('#/work/new/film/ai-edit').mode,'ai-edit');
   const recastGoal = composeRecastGoal({
     assets: { template: 'ref.mp4', before: 'a.png', after: 'b.png' },
     source: '机构自制模板',
@@ -56,9 +60,11 @@ test('workflow goal composers format recast and brief submissions cleanly', () =
   assert.match(shotGoal, /已有首帧/);
   assert.match(shotGoal, /hero\.png/);
 
-  const briefPrompt = composeBriefKickoffPrompt('plan', '策划三篇护肤科普选题', { platform: '小红书', quantity: '3 个' });
-  assert.match(briefPrompt, /小红书/);
-  assert.match(briefPrompt, /json-render/);
+  const briefPrompt = composeBriefKickoffPrompt('live', '周五夜读', { phase: '开播准备', source: '仅使用我的描述' });
+  assert.match(briefPrompt, /周五夜读/);
+  assert.match(briefPrompt, /开播准备/);
+  assert.match(briefPrompt, /请勿调用工具、采集数据、生成媒体或发布内容/);
+  assert.match(composeBriefKickoffPrompt('shot', '人物自然眨眼'), /json-render/);
 });
 
 test('recast binds the kickoff to the project and its uploaded assets without prescribing three panels', () => {
@@ -143,4 +149,20 @@ test('shot feedback stays at the proposal until the user requests a fresh take',
   assert.deepEqual(example.filmScope.generateShots, ['S05']);
   assert.deepEqual(example.filmScope.retries, [{shotId:'S05',outputDir:'exports/S05/take-02'}]);
   assert.match(example.text, /转头更慢/);
+});
+
+test('social has six direct creation routes and preserves the legacy cover shortcut', () => {
+  const modes = ['write','live','short-video','short-video-recast','music','mv'];
+  assert.deepEqual(sceneMeta.social.cardKeys,modes);
+  assert.deepEqual(modes.map(key=>workflowModes[key].title),
+    ['图片创作','直播小助手','短视频创作','短视频换角色','音乐生成','MV 制作']);
+  for (const mode of [...modes,'cover']) {
+    assert.deepEqual(workbenchRoute('#/work/new/social/'+mode),{menu:'work',view:'new',scene:'social',mode});
+    assert.equal(workbenchRoute('#/work/new/film/'+mode).mode,null);
+  }
+  for (const mode of ['plan','analytics','live-clips','schedule','recast','unknown']) {
+    assert.deepEqual(workbenchRoute('#/work/new/social/'+mode),{menu:'work',view:'new',scene:'social',mode:null});
+    assert.deepEqual(workbenchRoute('#/work/project/'+mode),{menu:'work',view:'project',id:mode});
+  }
+  assert.equal(sceneMeta.social.placeholder,'也可以直接描述你想创作的内容…');
 });

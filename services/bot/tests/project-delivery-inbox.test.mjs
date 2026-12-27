@@ -12,6 +12,20 @@ test('workbench links open one project and delivery version', () => {
   assert.deepEqual(workbenchRoute('#/work/project/p-1/delivery/delivery-a/tail'),{menu:'work',view:'home'});
 });
 
+test('acknowledging an exported movie does not promote a source file to an unread result', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  initDeliveryInbox(db,100);
+  const store = { list:()=>[{id:'a',name:'舞台'}], get:id=>({id}) };
+  const items = ['primary','supporting'].map(deliveryRole=>({
+    id:'delivery-'+deliveryRole, status:'ready', createdAt:101, deliveryRole,
+  }));
+  const inbox = createDeliveryInbox({ops:{db},projects:{store}},()=>({items}));
+  assert.equal(inbox.read().items[0].deliveryId,'delivery-primary');
+  inbox.seen({projectId:'a',ids:['delivery-primary']});
+  assert.deepEqual(inbox.read().items,[]);
+});
+
 test('unread results survive a restart, ignore upgrade history and acknowledge exact versions across windows', t => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());

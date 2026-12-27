@@ -3,6 +3,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {mkdirSync,realpathSync,statSync} from 'node:fs';
 import {basename,extname,isAbsolute,join,resolve} from 'node:path';
 import {nativeFileMime} from '../desktop/file-types.mjs';
+import {validateSocialBrief, socialBriefGoal} from './social-brief.mjs';
 import {projectScenes} from './scenes.mjs';
 import {filmOverview} from '../tasks/film-production.mjs';
 
@@ -111,25 +112,70 @@ export class ProjectStore {
     return this.db.prepare('SELECT body FROM opennova_project_history WHERE entity_type=? AND entity_id=? ORDER BY revision DESC').all(type,id).map(row=>JSON.parse(row.body));
   }
   changed(result){this.events?.publish('projects.updated',{state:this.state(),projectId:result.projectId??result.id??null,revision:result.revision});}
-  action(kind,input,fn){
+  action(kind,input,fn,beforeCommit){
     if(!ident(input?.actionId))throw Error('invalid_project_action_id');
     const signature=hash({kind,input}),existing=this.db.prepare('SELECT fingerprint,body FROM opennova_project_action WHERE id=?').get(input.actionId);
     if(existing){if(existing.fingerprint!==signature)throw Error('project_action_conflict');return {...this.view(),result:JSON.parse(existing.body),replayed:true};}
     const result=this.transaction(()=>{
-      const value=fn();this.db.prepare('INSERT INTO opennova_project_action VALUES (?,?,?)').run(input.actionId,signature,JSON.stringify(value));return value;
+      const value=fn();this.db.prepare('INSERT INTO opennova_project_action VALUES (?,?,?)').run(input.actionId,signature,JSON.stringify(value));
+      // Stage every SQL write (including the replay receipt) before asking
+      // Finder to move anything. A failed synchronous move rolls them all back.
+      beforeCommit?.();
+      return value;
     });
     this.changed(result);return {...this.view(),result:clone(result)};
   }
-  get(id){if(!ident(id))throw Error('unknown_project');const project=this.row('opennova_project',id);if(!project)throw Error('unknown_project');return project;}
+  get(id,{includeDeleted=false}={}){
+    if(!ident(id))throw Error('unknown_project');
+    const project=this.row('opennova_project',id);
+    if(!project)throw Error('unknown_project');
+    if(project.status==='deleted'&&!includeDeleted)throw Error('project_deleted');
+    return project;
+  }
   active(id){const project=this.get(id);if(project.status!=='active')throw Error('project_archived');return project;}
   expected(id,revision,{archived=false}={}){
     const project=archived?this.get(id):this.active(id);
     if(!Number.isSafeInteger(revision)||project.revision!==revision)throw Error('project_changed');return project;
   }
-  list({includeArchived=true}={}){return this.db.prepare('SELECT body FROM opennova_project ORDER BY rowid').all().map(row=>JSON.parse(row.body)).filter(p=>includeArchived||p.status==='active');}
+  list({includeArchived=true}={}){return this.db.prepare('SELECT body FROM opennova_project ORDER BY rowid').all().map(row=>JSON.parse(row.body)).filter(p=>p.status==='active'||(includeArchived&&p.status==='archived'));}
   state(){const {id,updatedAt,...state}=this.row('opennova_project_state','selection');return state;}
   view(){return {state:this.state(),projects:this.list()};}
   touch(project){this.remember('project',project);return this.put('opennova_project',{...project,revision:project.revision+1,updatedAt:this.now()});}
+  newProject(input){
+    const id='project-'+randomUUID(),name=text(input.name,160,'invalid_project_name'),goal=text(input.goal??'',2000,'invalid_project_goal',{empty:true}),external=directory(input.directory??null),workspace=external??join(this.home,'projects',id,'workspace');
+    if(!external)mkdirSync(workspace,{recursive:true,mode:0o700});
+    return {id,name,goal,...(input.sceneId?{sceneId:input.sceneId}:{}),...(input.socialImage?{socialImage:true}:{}),...(input.recastMode?{recastMode:input.recastMode}:{}),directory:external,workspace,managedWorkspace:external===null,status:'active',revision:1,createdAt:this.now(),updatedAt:this.now()};
+  }
+  // Prepare without side effects. Selecting a new conversation may fail, so
+  // publish both the project and the selection only after the session is ready.
+  prepareDevelopment(input){
+    fields(input,['actionId','directory','revision','selfDevelopment']);
+    if(!ident(input.actionId))throw Error('invalid_project_action_id');
+    if(has(input,'selfDevelopment')&&typeof input.selfDevelopment!=='boolean')throw Error('invalid_project_action');
+    if(this.db.prepare('SELECT id FROM opennova_project_action WHERE id=?').get(input.actionId))
+      return {replay:this.action('development',input)};
+    if(input.revision!==this.state().revision)throw Error('project_state_changed');
+    const root=directory(input.directory);
+    if(!root||!basename(root))throw Error('invalid_project_directory');
+    const find=()=>this.list({includeArchived:false}).find(p=>p.sceneId==='development'&&p.directory===root);
+    const prior=find();
+    let project=prior??this.newProject({sceneId:'development',directory:root,name:input.selfDevelopment?'OpenNova 自主开发':basename(root).slice(0,160)});
+    if(input.selfDevelopment&&!project.selfDevelopment){
+      project={...project,selfDevelopment:true,...(prior?{revision:prior.revision+1,updatedAt:this.now()}:{})};
+    }
+    return {project,commit:()=>this.action('development',input,()=>{
+      if(input.revision!==this.state().revision)throw Error('project_state_changed');
+      if(directory(input.directory)!==root)throw Error('project_directory_unavailable');
+      const current=find();
+      if(current?.id!==prior?.id||current?.revision!==prior?.revision)throw Error('project_changed');
+      if(project!==prior){
+        if(prior)this.remember('project',prior);
+        this.put('opennova_project',project);
+      }
+      this.put('opennova_project_state',{id:'selection',projectId:project.id,focus:'work',revision:input.revision+1,updatedAt:this.now()});
+      return project;
+    })};
+  }
   /** Prepare the frontend session first; commit this selection only after that succeeds. */
   select(input){
     fields(input,['actionId','projectId','focus','revision']);
@@ -142,16 +188,23 @@ export class ProjectStore {
     });
   }
   mutate(input){
-    fields(input,['action','actionId','projectId','revision','name','goal','directory','sceneId','recastMode']);
+    fields(input,['action','actionId','projectId','revision','name','goal','directory','sceneId','recastMode','socialBrief','socialImage']);
+    if(has(input,'socialImage')&&(input.action!=='create'||input.sceneId!=='social'||input.socialImage!==true||has(input,'socialBrief')))
+      throw Error('invalid_project_scene');
+    if(has(input,'socialBrief')&&!['create','update'].includes(input.action))throw Error('invalid_project_action');
     if(has(input,'recastMode')&&(input.action!=='create'||input.sceneId!=='film'||input.recastMode!=='fixed-template'))throw Error('invalid_project_scene');
     if(!['create','update','archive','restore'].includes(input.action))throw Error('invalid_project_action');
     if(has(input,'sceneId')&&(!['create','update'].includes(input.action)||typeof input.sceneId!=='string'||!has(projectScenes,input.sceneId)))throw Error('invalid_project_scene');
     return this.action('project',input,()=>{
       if(input.action==='create'){
         if(input.projectId!==undefined||input.revision!==undefined&&input.revision!==0)throw Error('invalid_project_action');
-        const id='project-'+randomUUID(),name=text(input.name,160,'invalid_project_name'),goal=text(input.goal??'',2000,'invalid_project_goal',{empty:true}),external=directory(input.directory??null),workspace=external??join(this.home,'projects',id,'workspace');
-        if(!external)mkdirSync(workspace,{recursive:true,mode:0o700});
-        return this.put('opennova_project',{id,name,goal,...(input.sceneId?{sceneId:input.sceneId}:{}),...(input.recastMode?{recastMode:input.recastMode}:{}),directory:external,workspace,managedWorkspace:external===null,status:'active',revision:1,createdAt:this.now(),updatedAt:this.now()});
+        if(has(input,'socialBrief')){
+          if(input.sceneId!=='social')throw Error('invalid_project_scene');
+          validateSocialBrief(input.socialBrief);
+          const project=this.newProject({...input,goal:socialBriefGoal(input.socialBrief)});
+          return this.put('opennova_project',{...project,socialBrief:input.socialBrief});
+        }
+        return this.put('opennova_project',this.newProject(input));
       }
       const project=this.expected(input.projectId,input.revision,{archived:true});
       if(input.action==='update'&&project.status!=='active')throw Error('project_archived');
@@ -164,12 +217,20 @@ export class ProjectStore {
         }
         if(has(input,'name'))next.name=text(input.name,160,'invalid_project_name');
         if(has(input,'goal'))next.goal=text(input.goal,2000,'invalid_project_goal',{empty:true});
+        if(has(input,'socialBrief')){
+          if(next.sceneId!=='social'||project.sceneId!=='social'||!project.socialBrief)throw Error('invalid_project_scene');
+          validateSocialBrief(input.socialBrief,project.socialBrief);
+          next.socialBrief=input.socialBrief;
+          // Preserve a manually edited project goal.
+          if(next.goal===socialBriefGoal(project.socialBrief))next.goal=socialBriefGoal(next.socialBrief);
+        }
         if(has(input,'directory')){
           next.directory=directory(input.directory);next.managedWorkspace=next.directory===null;next.workspace=next.directory??join(this.home,'projects',project.id,'workspace');
           if(next.managedWorkspace)mkdirSync(next.workspace,{recursive:true,mode:0o700});
           const selected=this.state();
           if(next.workspace!==project.workspace&&selected.projectId===project.id)this.put('opennova_project_state',{id:'selection',...selected,revision:selected.revision+1,updatedAt:this.now()});
         }
+        if(next.sceneId!==project.sceneId||next.directory!==project.directory)delete next.selfDevelopment;
       }else{
         if(['name','goal','directory'].some(key=>has(input,key)))throw Error('invalid_project_action');
         next.status=input.action==='archive'?'archived':'active';
@@ -318,7 +379,7 @@ export class ProjectStore {
     const summary=this.summary(projectId),allRefs=this.references(projectId,{limit:13}),references=allRefs.slice(0,12).map(({id,kind,title,purpose,path,url,version,availability,readCapability,readStatus,revision})=>({id,kind,title:clip(title,160),purpose:clip(purpose,240),path,url,version,availability,readCapability,readStatus,revision}));
     for(const group of Object.values(recordGroups))summary[group]=summary[group].map(contextRecord);
     summary.tasks=summary.tasks.slice(0,10);summary.reports=summary.reports.slice(0,3).map(({artifacts,...report})=>({...report,summary:clip(report.summary,500),artifacts:artifacts.map(({id,name,status})=>({id,name,status}))}));
-    return fitContext({project:{id:project.id,name:project.name,goal:clip(project.goal,500),...(project.sceneId?{sceneId:project.sceneId}:{}),...(project.recastMode?{recastMode:project.recastMode}:{}),directory:project.directory,workspace:project.workspace,revision:project.revision},references,summary,truncated:summary.truncated||allRefs.length>references.length},maxChars);
+    return fitContext({project:{id:project.id,name:project.name,goal:clip(project.goal,500),...(project.sceneId?{sceneId:project.sceneId}:{}),...(project.selfDevelopment?{selfDevelopment:true}:{}),...(project.recastMode?{recastMode:project.recastMode}:{}),directory:project.directory,workspace:project.workspace,revision:project.revision},references,summary,truncated:summary.truncated||allRefs.length>references.length},maxChars);
   }
   taskContext(requestId,context){
     if(!context?.summary)return context;

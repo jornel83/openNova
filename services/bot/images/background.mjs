@@ -3,7 +3,7 @@ import {isFixedRecast,generatesCandidateImage} from '../fixed-recast-policy.mjs'
 import {createHash} from 'node:crypto';
 import {lstatSync,mkdirSync,readFileSync,realpathSync,statSync,writeFileSync} from 'node:fs';
 import {basename,dirname,extname,isAbsolute,join,relative,resolve} from 'node:path';
-import {usesSparkImage,hasSparkImageJob,hasRemoteMediaJob} from './providers.mjs';
+import {usesSparkImage,hasSparkImageJob,hasRemoteMediaJob,sparkApiPaused} from './providers.mjs';
 import {runImageGenerator} from './runner.mjs';
 import {verifySkillSnapshot} from '../skills/bundle.mjs';
 import {resolveProjectCharacter} from './characters.mjs';
@@ -16,7 +16,7 @@ const kinds=['image_generate','gif_generate','media_export','gif_review'];
 const formats=new Map([['.png','png'],['.jpg','jpeg'],['.jpeg','jpeg'],['.webp','webp'],['.gif','gif'],['.mp4','mp4'],['.mov','mov']]);
 const stills=new Set(['png','jpeg','webp']);
 const gifFiles={gif:['animation.gif','gif'],firstFrame:['first-frame.png','png'],video:['source.mp4','mp4']};
-const generationFields=['status','provider','model','route','taskId','requestId','remoteCalls','reason','category','httpStatus','errorCode','providerStatus'];
+const generationFields=['status','provider','model','transport','route','taskId','requestId','remoteCalls','reason','category','httpStatus','errorCode','providerStatus'];
 const remoteId=id=>typeof id==='string'&&/^[a-zA-Z0-9_-]{1,200}$/.test(id);
 const idOk=id=>typeof id==='string'&&/^[\w-]{1,100}$/.test(id);
 const sha=v=>createHash('sha256').update(v).digest('hex');
@@ -69,7 +69,7 @@ export function freezeTaskMedia({workspace,projectId,projectRevision,config,inpu
 
 export class BackgroundMedia {
   constructor({home,ops,tasks,events,runner=runImageGenerator,reviewer,onReady,now=Date.now,pollMs=3000,maxFollowMs=20*60*1000}){
-    Object.assign(this,{ops,tasks,events,runner,reviewer,onReady,now,pollMs,maxFollowMs});
+    Object.assign(this,{home,ops,tasks,events,runner,reviewer,onReady,now,pollMs,maxFollowMs});
     const root=join(realpathSync(home),'task-media');
     this.stateDir=join(root,'journal');this.evidenceRoot=join(root,'evidence');
     for(const path of [this.stateDir,this.evidenceRoot]){mkdirSync(path,{recursive:true,mode:0o700});identity(path);}
@@ -299,7 +299,10 @@ export class BackgroundMedia {
       if(row.status==='completed'&&result.fileValidation?.status!=='passed')throw Error('invalid_task_media_receipt');
     }
     if(Object.values(row.artifacts).reduce((n,item)=>n+item.bytes,0)>maxTotal)throw Error('task_media_artifact_limit');
-    if(awaiting(row)){row.nextPollAt=this.now()+this.pollMs;row.finishedAt=undefined;}
+    if(awaiting(row)){
+      row.nextPollAt=this.now()+(sparkApiPaused(row.error)?60_000:this.pollMs);
+      row.finishedAt=undefined;
+    }
     return this.put(row);
   }
   performChecks(record,signal){
@@ -325,6 +328,8 @@ export class BackgroundMedia {
     const uncertain=['image_generate','gif_generate'].includes(record.name)&&(saved?.stage==='submitting'||
       saved?.stage==='response_received'||!saved&&['invalid_image_executor_receipt','image_executor_receipt_missing','image_executor_interrupted','image_executor_timeout'].includes(errorCode));
     const known=record.generation?.taskId&&awaiting(record);
+    if(known&&recovering&&sparkApiPaused(errorCode))
+      return this.put({...record,nextPollAt:this.now()+60_000,error:errorCode});
     const transient=['image_executor_interrupted','image_executor_timeout','image_executor_receipt_missing','operation_in_progress'].includes(errorCode);
     if(known&&recovering&&transient)
       return this.put({...record,nextPollAt:this.now()+this.pollMs,error:errorCode});
@@ -335,7 +340,7 @@ export class BackgroundMedia {
   async runTool(record,snapshot,signal,{recovering=false}={}){
     try{
       this.performChecks(record,signal);
-      const receipt=await this.runner(record.envelope,{signal,snapshot,recoverOnly:recovering&&record.name!=='media_export'});
+      const receipt=await this.runner(record.envelope,{home:this.home,signal,snapshot,recoverOnly:recovering&&record.name!=='media_export'});
       return this.storeReceipt(this.get(record.id)??record,receipt);
     }catch(error){return this.completeError(this.get(record.id)??record,error,{recovering});}
   }
@@ -428,6 +433,7 @@ export class BackgroundMedia {
     }
     const {properties}=JSON.parse(readFileSync(join(binding.snapshot.archiveRoot,'tools/image/tool-definitions.json'),'utf8')).find(d=>d.function?.name===name)?.function?.parameters??{};
     if(!properties||Object.keys(args).some(k=>!Object.hasOwn(properties,k)&&k!=='outputScope'&&k!=='characterId'))throw Error('invalid_task_media_arguments');
+    if(name==='media_export'&&!properties.action?.enum?.includes(args.action))throw Error('invalid_task_media_arguments');
     if(name==='media_export'&&!readFileSync(join(binding.snapshot.archiveRoot,'tools/image/tool.py'),'utf8').includes('expectedOutputParentIdentity'))
       throw Error('task_media_executor_upgrade_required');
     const prepared=this.prepare(name,args,binding,id);

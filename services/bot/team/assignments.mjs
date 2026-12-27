@@ -7,7 +7,8 @@ const idOk=v=>typeof v==='string'&&/^[\w-]{1,100}$/.test(v);
 const active=new Set(['running','pausing','cancelling']);
 function verifiedInputs(report,prefix){
   return report.artifacts.map(a=>({taskId:report.taskId,projectId:report.projectId,reportId:report.id,
-    artifactId:a.id,path:a.path,sha256:a.sha256,name:prefix+'/'+a.name}));
+    artifactId:a.id,path:a.path,sha256:a.sha256,name:prefix+'/'+a.name,
+    ...(a.media&&a.deliveryRole==='primary'?{primaryVideo:true}:{})}));
 }
 export function planningSpec(input){
   const dependsOn=input.dependsOn??[],priority=input.priority??'normal',dueAt=input.dueAt??null;

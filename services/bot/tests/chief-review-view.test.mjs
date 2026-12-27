@@ -5,6 +5,8 @@ import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {build} from 'esbuild';
+import {recoveredProbeReport} from './fixtures/recovered-probe.mjs';
+import {recoveredVerificationReport} from './fixtures/recovered-verification.mjs';
 
 const root=resolve(import.meta.dirname,'../../..'),require=createRequire(join(root,'engine/harness/packages/client/ui-primitives/package.json'));
 const {JSDOM}=require('jsdom'),dom=new JSDOM('<!doctype html><html><body></body></html>',{url:'http://localhost/'});
@@ -167,10 +169,72 @@ test('retry review targets the current immutable report and does not dispatch bu
   detail.task.closure={status:'closed'};view.rerender(React.createElement(TeamResults,{detail,action:async()=>{}}));assert.equal(view.queryByRole('button',{name:'仅重试验收'}),null);
 });
 
+function recoveredVideoDetail(){
+  const detail=chiefDetail(true);
+  detail.teamReview.current=recoveredProbeReport({taskId:detail.task.id,runId:detail.task.runId});
+  return detail;
+}
+
+test('a recovered probe stays visible while review is pending and after acceptance',async()=>{
+  const detail=recoveredVideoDetail(),report=detail.teamReview.current,sent=[];
+  detail.teamReview.currentReview={id:'retry',reportId:report.id,status:'needs_user',canRetry:true};
+  detail.teamReview.reviews=[{...detail.teamReview.currentReview,error:'review_verification_incomplete'}];
+  const props={detail,action:async(name,body)=>{sent.push({name,body});return {};}};
+  const view=render(React.createElement(TeamResults,props));
+  assert.ok(view.getByText('验收：待你处理'));
+  assert.match(view.container.textContent,/命令 1 检查运行环境时失败.*成片已通过文件核验.*不再阻止验收/);
+  assert.match(view.container.querySelector('.task-command summary').textContent,/命令 1 · 执行失败（后续成片已通过文件核验） · 退出码 1/);
+  assert.match(view.container.querySelector('.task-command .task-log').textContent,/ModuleNotFoundError/);
+  assert.match(view.container.querySelector('.team-evidence-steps').textContent,/task_command · 执行失败（后续成片已通过文件核验） · 退出码 1/);
+  assert.doesNotMatch(view.container.textContent,/同项最终检查已通过|本版暂不能验收|验收：已验收/);
+  assert.equal(view.getByRole('button',{name:'验收通过'}).disabled,false);
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:'仅重试验收'})));
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].name,'tasks/management');
+  assert.equal(sent[0].body.retryReview,true);
+  assert.equal(sent[0].body.reportId,report.id);
+  detail.teamReview.currentReview={id:'accepted',reportId:report.id,status:'accepted'};
+  view.rerender(React.createElement(TeamResults,props));
+  assert.ok(view.getByText('验收：已验收'));
+  assert.match(view.container.textContent,/命令 1 · 执行失败/);
+  assert.match(view.container.querySelector('.team-review-history').textContent,/本次验收未能核实全部执行结果/);
+  assert.equal(view.queryByRole('button',{name:'仅重试验收'}),null);
+});
+
+test('a corrected verification script shows both command numbers without labeling it an environment probe',()=>{
+  const detail=chiefDetail(true);
+  const report=detail.teamReview.current=recoveredVerificationReport({taskId:detail.task.id,runId:detail.task.runId});
+  detail.teamReview.currentReview={id:'retry',reportId:report.id,status:'needs_user',canRetry:true};
+  const view=render(React.createElement(TeamResults,{detail,action:async()=>{}}));
+  assert.match(view.container.textContent,/命令 2 的验收脚本运行失败.*命令 3 已对同一成片复验通过/);
+  assert.match(view.container.textContent,/命令 2 · 执行失败（已由命令 3 复验通过）/);
+  assert.doesNotMatch(view.container.textContent,/检查运行环境时失败|本版暂不能验收|验收：已验收/);
+  assert.ok(view.getByRole('button',{name:'仅重试验收'}));
+});
+
+test('an unresolved check still blocks acceptance after a video export',()=>{
+  const detail=recoveredVideoDetail();
+  detail.teamReview.current.evidence.checks=[{runId:'broken-check',status:'failed',exitCode:2}];
+  const view=render(React.createElement(TeamResults,{detail,action:async()=>{}}));
+  assert.match(view.container.textContent,/仍有命令或检查未通过，本版暂不能验收/);
+  assert.match(view.container.textContent,/后台检查 · 执行失败 · 退出码 2/);
+  assert.equal(view.getByRole('button',{name:'验收通过'}).disabled,true);
+});
+
+test('unresolved tools remain separate from recovered commands and session status',()=>{
+  const detail=recoveredVideoDetail();
+  detail.teamReview.current.evidence.steps.push({id:'missing',tool:'read',status:'failed'});
+  const view=render(React.createElement(TeamResults,{detail,action:async()=>{}}));
+  assert.match(view.container.textContent,/仍有工具步骤未完成，本版暂不能验收/);
+  assert.match(view.container.textContent,/read · 执行失败/);
+  assert.doesNotMatch(view.container.textContent,/工作会话未成功结束/);
+  assert.equal(view.getByRole('button',{name:'验收通过'}).disabled,true);
+});
+
 test('successful commands followed by a failed model turn are not labeled failed commands',()=>{
  const detail=chiefDetail(true);detail.task.status='failed';const report=detail.teamReview.current;report.status='failed';report.evidence={execution:{status:'failed',exitCode:1,cleanupConfirmed:true},commands:[{status:'completed',exitCode:0,command:'node check.mjs'}],checks:[]};
  const view=render(React.createElement(TeamResults,{detail,action:async()=>{}}));
- assert.match(view.container.textContent,/工作会话未成功结束/);assert.match(view.container.textContent,/已记录的命令均成功/);assert.doesNotMatch(view.container.textContent,/命令或检查没有全部成功/);
+ assert.match(view.container.textContent,/工作会话未成功结束/);assert.match(view.container.textContent,/已记录的命令均成功/);assert.doesNotMatch(view.container.textContent,/仍有命令或检查未通过/);
 });
 
 test('film report feedback identifies its run and preserves the separate route for shot comments',async()=>{

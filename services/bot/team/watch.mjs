@@ -116,7 +116,7 @@ export class TeamWatch {
     }catch(error){this.lastError=String(error.message);throw error;}
     finally{this.ticking=false;}
   }
-  view({limit=20,offset=0,ownerId}={}){
+  view({limit=20,offset=0,ownerId}={},allActive=false){
     if(!Number.isInteger(limit)||limit<1||limit>100||!Number.isSafeInteger(offset)||offset<0||ownerId!==undefined&&!idOk(ownerId))throw Error('invalid_watch_page');
     const policy=this.policy(),at=this.now(),alerts=[];
     // Only currently active observations are checked; old rows remain auditable.
@@ -127,7 +127,7 @@ export class TeamWatch {
     }
     const actionRows=ownerId===undefined?this.db.prepare('SELECT body FROM team_watch_action ORDER BY rowid DESC LIMIT 20').all():
       this.db.prepare("SELECT a.body FROM team_watch_action a JOIN background_task t ON t.id=json_extract(a.body,'$.taskId') WHERE COALESCE(json_extract(t.body,'$.assignedBotId'),?)=? ORDER BY a.rowid DESC LIMIT 20").all(this.team?.chiefId??'',ownerId);
-    return {policy,alerts:alerts.slice(offset,offset+limit),total:alerts.length,unacknowledged:alerts.filter(alert=>alert.acknowledgedAt===null).length,hasMore:alerts.length>offset+limit,actions:actionRows.map(row=>JSON.parse(row.body)),observedAt:at,problem:this.lastError??null};
+    return {policy,alerts:allActive?alerts:alerts.slice(offset,offset+limit),total:alerts.length,unacknowledged:alerts.filter(alert=>alert.acknowledgedAt===null).length,hasMore:!allActive&&alerts.length>offset+limit,actions:actionRows.map(row=>JSON.parse(row.body)),observedAt:at,problem:this.lastError??null};
   }
   configure(body){
     if(!body||!idOk(body.actionId)||!Number.isSafeInteger(body.revision)||body.revision<1)throw Error('invalid_watch_policy');
@@ -147,13 +147,23 @@ export class TeamWatch {
   }
   acknowledge(body){
     if(!body||!idOk(body.id)||!idOk(body.taskId)||!idOk(body.runId)||!Number.isSafeInteger(body.assignmentVersion)||body.assignmentVersion<1||body.actionId!==undefined&&!idOk(body.actionId))throw Error('invalid_watch_ack');
+    if(body.undoOf!==undefined&&(!idOk(body.undoOf)||!body.actionId)||body.ackRevision!==undefined&&(!Number.isSafeInteger(body.ackRevision)||body.ackRevision<0))throw Error('invalid_watch_ack');
     const key=body.actionId&&'operation:'+body.actionId,fingerprint=actionHash(body);let changed=false;
     this.atomic(()=>{
       const old=key&&this.read('record',key);if(old&&old.fingerprint!==fingerprint)throw Error('watch_action_conflict');
       const alert=this.read('alert',body.id);if(!alert)throw Error('unknown_watch_alert');
       if(alert.taskId!==body.taskId||!same(alert,body)||alert.status!=='active'||!this.current(alert))throw Error('watch_alert_stale');
-      if(alert.acknowledgedAt===null){this.write('alert',alert.id,{...alert,acknowledgedAt:this.now()});changed=true;}
-      if(key&&!old)this.write('record',key,{kind:'acknowledge',fingerprint,createdAt:this.now()});
+      if(old)return;
+      const revision=alert.ackRevision??0;
+      if(body.ackRevision!==undefined&&body.ackRevision!==revision)throw Error('watch_alert_stale');
+      if(body.undoOf){
+        if(alert.acknowledgedAt===null||alert.ackAction!==body.undoOf)throw Error('watch_alert_stale');
+        this.write('alert',alert.id,{...alert,acknowledgedAt:null,ackAction:undefined,ackRevision:revision+1});
+        changed=true;
+      }else if(alert.acknowledgedAt===null){
+        this.write('alert',alert.id,{...alert,acknowledgedAt:this.now(),ackAction:body.actionId,ackRevision:revision+1});changed=true;
+      }
+      if(key)this.write('record',key,{kind:body.undoOf?'undo-ack':'acknowledge',alertId:alert.id,fingerprint,createdAt:this.now()});
     });
     if(changed)this.events?.publish('team.watch.updated',{taskIds:[body.taskId]});return this.view();
   }

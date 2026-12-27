@@ -1,4 +1,5 @@
-"""Guarded no-weight warmup and native generation stages for native 864x1536 H3 Image editing."""
+"""Guarded H3 warmup and single or continuous edit generation."""
+import hashlib
 import json
 from math import floor
 from pathlib import Path
@@ -14,9 +15,68 @@ from run_window_2k_dit_fa4 import (
 
 EDIT_PROBE = "/portrait_edit_probe.py"
 HERE = Path(__file__).resolve().parent
+UNSET_SEED = object()
 
 
-def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None, geometry=None):
+def first_seed(seed):
+    if seed is UNSET_SEED:
+        return 42
+    # Reserve space for all four slots within the signed 32-bit range.
+    if type(seed) is not int or not 1 <= seed <= 2_147_483_644:
+        raise ValueError("invalid Spark edit seed")
+    return seed
+
+
+def reference_mounts(reference):
+    """Mount only the declared inputs, in identical order for CPU geometry and GPU generation."""
+    if not isinstance(reference, list):
+        if reference is None or not reference.is_file():
+            raise RuntimeError("missing reference image")
+        return ["-v", f"{reference}:/reference.png:ro"], ["/reference.png"]
+    if not 2 <= len(reference) <= 16:
+        raise ValueError("unexpected reference count")
+    mounts, paths = [], []
+    for index, src in enumerate(reference, 1):
+        if src.is_symlink() or not src.is_file():
+            raise RuntimeError("missing reference image")
+        path = f"/references/{index:02d}.png"
+        mounts.extend(["-v", f"{src}:{path}:ro"])
+        paths.append(path)
+    return mounts, paths
+
+
+def series_output(out, index, canvas, *, seed=UNSET_SEED):
+    from PIL import Image
+
+    path = out / ("smoke.png" if not index else f"slot-{index+1}.png")
+    marker = path.with_suffix(".json")
+    if not marker.exists():
+        return None
+    if marker.is_symlink() or path.is_symlink() or not path.is_file() or marker.stat().st_size > 4096:
+        raise RuntimeError("invalid series artifact")
+    meta = json.loads(marker.read_text())
+    if (type(meta.get("slot")) is not int or meta["slot"] != index+1
+            or type(meta.get("seed")) is not int or meta["seed"] != first_seed(seed) + index
+            or meta.get("name") != path.name
+            or meta.get("bytes") != path.stat().st_size or path.stat().st_size > 30*1024*1024):
+        raise RuntimeError("invalid series receipt")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != meta.get("sha256"):
+            raise RuntimeError("unexpected series output digest")
+    with Image.open(path) as output:
+        if output.format != "PNG" or output.size != canvas or getattr(output, "is_animated", False):
+            raise RuntimeError("unexpected series output geometry")
+        output.load()
+    return path
+
+
+def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None, geometry=None,
+        canvas=(864, 1536), count=1, on_image=None, pipeline_path=None, seed=UNSET_SEED):
+    if (canvas not in ((864, 1536), (2048, 2048)) or count not in (1, 2, 3, 4)
+            or (count > 1 and (mode != "image" or not callable(on_image)))):
+        raise ValueError("invalid edit canvas or count")
+    initial_seed = first_seed(seed)
+    published = 0
     if socket.gethostname() != "spark-469e":
         raise RuntimeError("unexpected host")
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -41,18 +101,34 @@ def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None
                  IMAGE, EDIT_PROBE, "warm", "--geometry", "/fa4-geometry.json",
                  "--output", "/run-output/fa4-warm.json"]
     elif mode == "image":
-        if reference is None or not reference.is_file():
-            raise RuntimeError("missing reference image")
-        (out / "sampling.json").write_text(json.dumps({"prompt": prompt, "width": 864, "height": 1536, "min_generation_area": 864 * 1536}, ensure_ascii=False), encoding="utf-8")
+        mounts, paths = reference_mounts(reference)
+        multiple = len(paths) > 1
+        if multiple and pipeline_path is None:
+            raise ValueError("missing multi-image pipeline configuration")
+        width, height = canvas
+        sampling = {"prompt": prompt}
+        pipeline = []
+        if canvas == (864, 1536) or multiple:
+            pipeline_path = pipeline_path or HERE / "portrait_pipeline.json"
+            sampling.update(width=width, height=height, min_generation_area=width*height)
+            args += ["-v", f"{pipeline_path}:/portrait_pipeline.json:ro"]
+            pipeline = ["--pipeline-config-path", "/portrait_pipeline.json"]
+        (out / "sampling.json").write_text(json.dumps(sampling, ensure_ascii=False), encoding="utf-8")
+        # Explicitly seeded edits need a checked receipt even for one output.
+        guarded = count > 1 or multiple or seed is not UNSET_SEED
+        if guarded:
+            # Bound the number of simultaneous layer transfers on GB10.
+            args += ["-v", f"{HERE}/edit_probe.py:{EDIT_PROBE}:ro", "-e", "CUDA_LAUNCH_BLOCKING=1",
+                     "-e", f"H3_ONCE_COUNT={count}", "-e", f"H3_ONCE_SEED={initial_seed}"]
         args += ["-v", f"{ROOT}/models:/models:ro", "-v", f"{ROOT}/cache:/root/.cache",
                  "-v", f"{out}/fa4-warm.json:/fa4-warm.json:ro",
-                 "-v", f"{reference}:/reference.png:ro",
-                 "-v", f"{HERE}/portrait_pipeline.json:/portrait_pipeline.json:ro",
-                 "--entrypoint", "python3", IMAGE, PROBE, "image", "--",
+                 *mounts,
+                 "--entrypoint", "python3", IMAGE, EDIT_PROBE if guarded else PROBE,
+                 "series" if guarded else "image", "--",
                  "--model-path", "/models/MiniMax-H3-Image", "--text-encoder-path",
                  "/models/MiniMax-H3/text_encoder", "--config", "/run-output/sampling.json",
-                 "--image-path", "/reference.png",
-                 "--pipeline-config-path", "/portrait_pipeline.json", "--width", "864", "--height", "1536", "--seed", "42", "--num-inference-steps", "6",
+                 "--image-path", *paths, *pipeline,
+                 "--width", str(width), "--height", str(height), "--seed", str(initial_seed), "--num-inference-steps", "6",
                  "--save-output", "--output-path", "/run-output", "--output-file-name", "smoke.png",
                  "--component-residency", "text_encoder=layerwise-offload,transformer=layerwise-offload"]
     else:
@@ -143,17 +219,23 @@ def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None
                     print(f"PSI warning cleared at {now-start:.2f}s", flush=True)
                 if pressure["psi_state"] == "stop":
                     raise RuntimeError(f"memory PSI stopped request: {pressure['psi_stop_reason']}")
+                # Only expose complete, verified PNGs. Hold the last for the final cache and cleanup checks.
+                if published < count-1 and not pressure_guard.pending:
+                    ready = series_output(out, published, canvas, seed=seed)
+                    if ready:
+                        on_image(published, ready)
+                        published += 1
         if info["OOMKilled"] or info["ExitCode"] != 0:
             raise RuntimeError(f"container exit {info['ExitCode']}, OOM={info['OOMKilled']}")
         if pressure_guard.pending:
             raise RuntimeError("output completed with a pending memory PSI confirmation")
         if mode == "warm" and not (out / "fa4-warm.json").is_file():
             raise RuntimeError("missing edit FA4 warmup proof")
-        if mode == "image":
+        if mode == "image" and count == 1:
             from PIL import Image
             with Image.open(out/"smoke.png") as output:
                 output.load()
-                if output.format != "PNG" or output.size != (864,1536):
+                if output.format != "PNG" or output.size != canvas:
                     raise RuntimeError("invalid PNG")
     finally:
         if command("docker","inspect","-f","{{.State.Running}}",cid)=="true":
@@ -168,3 +250,6 @@ def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None
         if gpu_processes():
             raise RuntimeError("GPU process remains after cleanup")
         (out/"cleanup.json").write_text(json.dumps({"boot":boot,"cid":cid,"available_gib":available_memory(),"p2":P2}))
+
+    if count > 1:
+        return published

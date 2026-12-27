@@ -4,14 +4,14 @@ import {createHash} from 'node:crypto';
 import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {withoutInheritedGit} from '../../runtime/git-environment.mjs';
 
 function withPrivateIndex(workspace,read,candidate=true){
   if(!workspace?.path||!(/^[a-f\d]{40}$|^[a-f\d]{64}$/i.test(workspace.base)))throw Error(candidate?'candidate_base_unavailable':'report_git_unavailable');
   const directory=mkdtempSync(join(tmpdir(),'opennova-candidate-index-'));
-  const env={...process.env,GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0'};
+  const env={...withoutInheritedGit(),GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0'};
   const config=['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-c','core.splitIndex=false'];
   if(candidate){env.LC_ALL='C';config.push('-c','core.fileMode=true');}
-  for(const key of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES','GIT_EXTERNAL_DIFF'])delete env[key];
   const git=args=>{
     const result=spawnSync('git',[...config,...args],{cwd:workspace.path,env,timeout:candidate?15000:5000,maxBuffer:(candidate?20:8)*1024*1024});
     if(result.error||result.status!==0)throw Error(candidate?'candidate_patch_unavailable':'report_git_unavailable');

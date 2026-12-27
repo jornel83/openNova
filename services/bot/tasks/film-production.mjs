@@ -2,17 +2,19 @@
 import {createHash} from 'node:crypto';
 import {closeSync,constants,fstatSync,lstatSync,openSync,readdirSync,readFileSync,readSync,realpathSync} from 'node:fs';
 import {dirname,isAbsolute,join,normalize} from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
 import {enrichFilmStatus,initFilmEvidence} from './film-production-evidence.mjs';
 import {filmProgress} from './film-progress.mjs';
 import {filmEditErrorText} from '../film-edit-messages.mjs';
-import {recoveryMessage} from './recast-recovery.mjs';
+import {recastReceiptMatches,recoveryMessage} from './recast-recovery.mjs';
 import {filmTimelineIdentity} from './film-edit-plan.mjs';
 import {legacyArkRejection} from '../skills/video-submission.mjs';
 import {videoConnection} from '../spark-connection.mjs';
 import {vedaFailure} from '../skills/veda.mjs';
-import {seedanceFast,sparkVeda} from '../aesthetic-video-models.mjs';
+import {isHappyWanModel,recastMediaFor,recastTaskModel,seedanceFast,sparkVeda} from '../aesthetic-video-models.mjs';
 import {isFilmNativeSpecAnswer,isFilmNativeSpecQuestion} from '../film-spec-answer.mjs';
-import {verifySkillSnapshot} from '../skills/bundle.mjs';
+import {supportsSparkVideoApi,verifySkillSnapshot} from '../skills/bundle.mjs';
+import {hasSparkApiProfile} from '../images/spark-api.mjs';
 import {ROOT} from '../../runtime/sources.mjs';
 
 const text=(v,n)=>typeof v==='string'&&v.length>0&&v.length<=n&&v.trim()===v&&!/[\u0000-\u001f]/.test(v);
@@ -153,6 +155,44 @@ function recordAt(db,task,shot){
   const link=task.filmHistory?.find(h=>h.shotId===shot.id&&h.recordId===id);
   if(link&&record?.taskId===link.taskId)return record;
 }
+const approvedRetake=(task,shot)=>task.filmActions?.findLast(a=>a.kind==='recastRetake'&&
+  a.retake.shotId===shot.id&&a.retake.outputDir===shot.outputDir)?.retake;
+
+// A cloud take can only use the confirmed frame, timing and host-planned motion.
+// Use the same construction for dispatch and for the final live authorization.
+export function approvedHappyWanConfig(task,shot,retake=approvedRetake(task,shot)){
+  const model=recastTaskModel(task);
+  if(!isHappyWanModel(model)||shot.model!==model||!shot.firstFrame)throw Error('film_shot_not_authorized');
+  const {recipes,motions}=task.recastStoryboard;
+  const recipe=recipes?.find(r=>r.id===shot.id);
+  const motion=motions?.find(m=>m.id===shot.id&&m.sha256===shot.firstFrame.sha256);
+  const policy=recastMediaFor(model).motion;
+  const intent=retake??motion;
+  const prompt=intent?.prompt??(intent?.route==='local'?recipe?.prompt:undefined);
+  if(!Number.isInteger(recipe?.duration)||recipe.duration<policy.minSeconds||recipe.duration>policy.maxSeconds||
+      typeof prompt!=='string'||!prompt.trim()||!motion||
+      !isDeepStrictEqual(retake,approvedRetake(task,shot)))throw Error('recast_storyboard_changed');
+  return {model,first_frame_path:filmProjectPath(task,shot.firstFrame.path),prompt,duration:recipe.duration,
+    ratio:policy.ratio,resolution:policy.resolution,generate_audio:policy.audio,watermark:policy.watermark};
+}
+
+export function matchingTake(task,shot,record){
+  if(!record)return false;
+  if(!task.recastStoryboard)return true;
+  try{if(recastTaskModel(task)!==shot.model)return false;}
+  catch{return false;}
+  if(!recastReceiptMatches(record,shot.model))return false;
+  if(!isHappyWanModel(shot.model))return true;
+  const motion=task.recastStoryboard.motions?.find(m=>m.id===shot.id&&m.sha256===shot.firstFrame?.sha256);
+  const intent=approvedRetake(task,shot)??motion;
+  if(!motion||!record.autoGenerate||record.taskId!==task.id||
+      record.outputDir!==join(task.sourceWorkspace??task.cwd,shot.outputDir)||
+      (record.route??'veda')!==intent.route)return false;
+  // A hybrid base.mp4 is never a finished sample, even after the remote
+  // provider reports success. Only the host-published video can be edited.
+  return !record.artifact||(record.filename==='video.mp4'&&record.artifact.path===join(record.outputDir,'video.mp4')&&
+    (record.route==='local'||!!record.remoteTaskId));
+}
 export function filmArtifactFileStatus(artifact,{cache}={}){
   if(!artifact?.path||!/^[0-9a-f]{64}$/.test(artifact.sha256??''))return 'unverified';
   let fd;
@@ -212,6 +252,8 @@ function shotRecoveryCode(task,shot,record,action){
   try{
     if(record.outputDir!==filmProjectPath(task,shot.outputDir))return code;
     const {value}=readFilmReceipt(join(record.outputDir,'task.json'));
+    // Only an interruption before the first job PUT permits an API upload retry.
+    if((record.sparkApiDigest||value.sparkApi||value.transport==='api')&&value.error_code!=='spark_upload_interrupted')return code;
     if(value.id===record.remoteTaskId&&value.provider===record.provider&&value.not_accepted===false&&
         value.status==='submission_not_confirmed'&&['spark_submit_unconfirmed','spark_upload_interrupted'].includes(value.error_code)&&
         action?.videoRecordId===record.id&&result?.task_id===value.id&&
@@ -249,12 +291,13 @@ export function filmStatus(db,task,{verify=true,cache}={}){
     });
     const attempts=prior.length?{previousAttempts:prior}:{};
     if(task.recastStoryboard&&shot.kind==='generate'){
-      const retake=task.filmActions?.findLast(a=>a.kind==='recastRetake'&&
-        a.retake.shotId===shot.id&&a.retake.outputDir===shot.outputDir)?.retake;
+      const retake=approvedRetake(task,shot);
       const route=r?.route??(retake??task.recastStoryboard.motions?.find(m=>m.id===shot.id))?.route;
       if(route)attempts.route=route;
     }
     if(!r)return {...shot,...attempts,status:'planned'};
+    if(!matchingTake(task,shot,r))return {...shot,...attempts,status:'unknown',recordId:r.id,
+      failureMessage:shot.id+' 的生成回执与已确认的镜头不一致，请核对原任务。'};
     const status=r.remoteStatus;
     const connection=r.runId===task.runId&&['running','waiting_event'].includes(task.status)?videoConnection(db,r):undefined;
     const projected=r.resumeCode||status==='running'&&r.lastError?'unknown':['succeeded','failed','running'].includes(status)?status:['expired','cancelled'].includes(status)?'failed':['pending','submitted','queued','processing'].includes(status)?'pending':'unknown';
@@ -268,9 +311,11 @@ export function filmStatus(db,task,{verify=true,cache}={}){
       ...(connection?{connection}:{}),
       ...(overlayStats?{overlayStats}:{}),
       ...(r.recastQuality?{quality:r.recastQuality}:{}),
-      ...(recoveryCode?{recoveryCode,failureMessage:recoveryMessage(shot.id,recoveryCode)}:{}),
+      ...(recoveryCode?{recoveryCode,failureMessage:recoveryMessage(shot.id,recoveryCode,shot.model)}:{}),
       ...(projected==='failed'&&r.route==='local'?{failureMessage:shot.id+' '+(filmEditErrorText(r.lastError)||'本地图形合成失败。')}:
-        projected==='failed'&&shot.model===sparkVeda.id?vedaFailure(shot.id,action?.result,r.lastError):{}),
+        projected==='failed'&&shot.model===sparkVeda.id?vedaFailure(shot.id,action?.result,r.lastError):
+        task.recastStoryboard&&r.provider==='bailian'&&status==='submission_not_confirmed'?
+          {failureMessage:shot.id+' 百炼尚未返回任务编号，请先核对百炼任务记录，避免重复提交。'}:{}),
       ...(r.submissionCorrection?{submissionCorrection:r.submissionCorrection}:{}),...(r.submissionRejection?{submissionRejection:r.submissionRejection}:{}),
       updatedAt:r.updatedAt,...r.following?{nextPollAt:r.nextPollAt,followUntil:r.followUntil}:{},waitingTimedOut:!!r.waitingTimedOut,
       ...(artifact?{artifact:{path:artifact.path,size:artifact.size,sha256:artifact.sha256},fileStatus:verify?filmArtifactFileStatus(artifact,{cache}):'unverified',
@@ -314,7 +359,8 @@ export function filmStatus(db,task,{verify=true,cache}={}){
   if(task.recastStoryboard&&(run?.recastGeneration||run?.filmEditPlan)){
     const label=({pausing:'正在暂停制作',paused:'制作已暂停',cancelling:'正在取消制作',cancelled:'本轮制作已取消'})[task.status];
     if(label)status.progress={...status.progress,phase:task.status,label,hideFromDock:false,canRequestEdit:false,
-      summary:run.filmEditPlan?'已生成的镜头会保留。':'已生成的镜头会保留，已提交到 Spark 的任务可能仍在运行。'};
+      summary:run.filmEditPlan?'已生成的镜头会保留。':isHappyWanModel(task.aestheticVideoModel)?
+        '已生成的镜头会保留，已提交到百炼的任务可能仍在运行。':'已生成的镜头会保留，已提交到 Spark 的任务可能仍在运行。'};
   }
   return status;
 }
@@ -455,7 +501,8 @@ function receiptBusy(db,record){
     AND (id=? OR json_extract(body,'$.videoRecordId')=?) LIMIT 1`).get(record.generationActionId??null,record.id));
 }
 
-function supportedSwitchModels(task,run){
+function supportedSwitchModels(task,run,home){
+  if(task.recastStoryboard)return [];
   const skill=(run?.skills??run?.employee?.skills??[]).find(s=>(typeof s==='string'?s:s.name)==='video-production');
   if(!skill)return [];
   try{
@@ -465,7 +512,9 @@ function supportedSwitchModels(task,run){
       .find(d=>d.function.name==='video_generate')?.function.parameters.properties.config;
     const field=schema?.properties?.model;
     if(field?.type!=='string')return [];
+    const api=hasSparkApiProfile(home);
     return switchModels.filter(({id})=>(!task.aestheticVideoModel||id===task.aestheticVideoModel)&&(!field.enum||field.enum.includes(id))&&
+      (!api||id!=='minimax-h3-spark'&&(id!==sparkVeda.id||supportsSparkVideoApi(root)))&&
       (![sparkVeda.id,'minimax-h3-spark'].includes(id)||
         schema.allOf?.some(rule=>rule.if?.properties?.model?.const===id||rule.if?.properties?.model?.enum?.includes(id))));
   }catch{return [];}
@@ -498,7 +547,7 @@ export function unsubmittedDestination(db,task,shot){
   return !['task.json','generate.json','video.mp4','base.mp4'].some(name=>lstatSync(join(outputDir,name),{throwIfNoEntry:false}));
 }
 
-export function filmModelSwitchOptions(db,task,shotId){
+export function filmModelSwitchOptions(db,task,shotId,home){
   const shot=task.filmProduction?.shots.find(s=>s.id===shotId&&s.kind==='generate');
   if(!shot)throw Error('film_shot_not_found');
   const record=recordAt(db,task,shot);
@@ -507,13 +556,13 @@ export function filmModelSwitchOptions(db,task,shotId){
   if(!run)return [];
   if(!record){
     if(!firstSubmissionAvailable(db,task,shot))return [];
-    return supportedSwitchModels(task,run).filter(option=>option.id!==shot.model)
+    return supportedSwitchModels(task,run,home).filter(option=>option.id!==shot.model)
       .map(({id:model,label})=>({kind:'planned',model,label}));
   }
   if(record.following||!retryableStatuses.has(record.remoteStatus)||receiptBusy(db,record))return [];
   const outputDir=retryDirectory(db,task,shotId);
   if(!outputDir)return [];
-  return supportedSwitchModels(task,run).filter(({id})=>id!==shot.model).map(({id:model,label})=>{
+  return supportedSwitchModels(task,run,home).filter(({id})=>id!==shot.model).map(({id:model,label})=>{
     const confirmation=filmModelSwitchCommand({projectId:task.projectId,id:task.id,version:task.filmProduction.version,
       runId:run.id,revision:task.filmRevision,shotId,model,outputDir});
     return {model,label,outputDir,confirmation};
@@ -536,7 +585,7 @@ export function setPlannedFilmModel(tasks,{id,version,runId,filmRevision,shotIds
     if(last?.id===actionId&&last.revision===task.filmRevision)return;
     if(task.filmRevision!==filmRevision)throw Error('film_revision_changed');
     if(shots.some(shot=>!firstSubmissionAvailable(tasks.db,task,shot)))throw Error('film_shot_already_attempted');
-    if(!supportedSwitchModels(task,tasks.row('run',runId)).some(m=>m.id===model))throw Error('film_retry_model_unsupported');
+    if(!supportedSwitchModels(task,tasks.row('run',runId),tasks.home).some(m=>m.id===model))throw Error('film_retry_model_unsupported');
     const changed=shots.filter(shot=>shot.model!==model);
     if(!changed.length)return;
     for(const shot of changed)shot.model=model;
@@ -554,7 +603,7 @@ export function setPlannedFilmModel(tasks,{id,version,runId,filmRevision,shotIds
   return tasks.filmStatus(id);
 }
 
-export function updateFilmScope(db,task,value,revision,run,confirmation){
+export function updateFilmScope(db,task,value,revision,run,confirmation,home){
   const plan=task.filmProduction;
   if(!plan||revision!==task.filmRevision)throw Error('film_revision_changed');
   const scope=normalizeFilmScope(value,plan);
@@ -568,7 +617,7 @@ export function updateFilmScope(db,task,value,revision,run,confirmation){
     if(receiptBusy(db,record))throw Error('film_shot_in_progress');
     if(retry.model!==undefined&&retry.model!==shot.model){
       if(scope.allowEdit||scope.generateShots.length!==1||retries.length!==1)throw Error('film_model_switch_single_shot_required');
-      if(!text(retry.model,160)||!supportedSwitchModels(task,run).some(item=>item.id===retry.model))throw Error('film_retry_model_unsupported');
+      if(!text(retry.model,160)||!supportedSwitchModels(task,run,home).some(item=>item.id===retry.model))throw Error('film_retry_model_unsupported');
       if(confirmation!==filmModelSwitchCommand({projectId:task.projectId,id:task.id,version:plan.version,runId:run.id,revision,
         shotId:shot.id,model:retry.model,outputDir:retry.outputDir}))throw Error('film_model_switch_user_confirmation_required');
       switched={shotId:shot.id,previousRecordId:record.id,previousModel:shot.model,model:retry.model,outputDir:retry.outputDir,version:plan.version,previousRevision:revision};
@@ -640,27 +689,43 @@ export function effectiveFilmScope(db,task,run){
 export function authorizeFilmTool(db,task,run,name,args){
   const plan=task.filmProduction;if(!plan)return;
   const scope=effectiveFilmScope(db,task,run);
+  const cloud=task.recastStoryboard&&isHappyWanModel(recastTaskModel(task));
   if(name==='video_edit'&&!args.dry_run){
     if(!scope.allowEdit||!plan.exportPath||args.config.output!==filmProjectPath(task,plan.exportPath))throw Error('film_edit_not_authorized');
     if(task.filmAutoCompose&&task.filmAutoCompose.revision===task.filmRevision&&!run.filmEditPlan)throw Error('film_edit_host_scheduled');
     // The host editor consumes private copies checked against the queued input
     // hashes. A later change to the editable timeline cannot change this run.
     if(run.filmEditPlan)return;
+    if(cloud)throw Error('film_edit_not_authorized');
     if(!lstatSync(filmProjectPath(task,plan.timelinePath),{throwIfNoEntry:false})?.isFile())throw Error('film_timeline_missing');
     for(const shot of plan.shots.filter(s=>s.kind==='generate')){
       const record=recordAt(db,task,shot);
       if(record?.remoteStatus!=='succeeded'||filmArtifactFileStatus(record.artifact)!=='available')throw Error('film_source_unavailable');
     }
   }
-  if(!['video_generate','video_submit'].includes(name)||!args.config)return;
+  if(cloud&&['video_status','video_download','video_wait','video_submit'].includes(name))throw Error('film_use_video_generate');
+  if(!['video_generate','video_submit'].includes(name)||!args.config&&!cloud)return;
   const shot=plan.shots.find(s=>s.outputDir&&filmProjectPath(task,s.outputDir)===args.output_dir);
-  if(!shot||shot.model!==args.config.model||!scope.generateShots.includes(shot.id))throw Error('film_shot_not_authorized');
-  if(shot.firstFrame&&args.config.first_frame_path!==filmProjectPath(task,shot.firstFrame.path))
+  if(!shot||args.config&&shot.model!==args.config.model||!scope.generateShots.includes(shot.id))throw Error('film_shot_not_authorized');
+  if(args.config&&shot.firstFrame&&args.config.first_frame_path!==filmProjectPath(task,shot.firstFrame.path))
     throw Error('film_first_frame_mismatch:'+shot.id);
   if(name!=='video_generate')throw Error('film_use_video_generate');
   const record=recordAt(db,task,shot);
   if(record&&record.taskId!==task.id)throw Error('film_reuse_existing_shot');
   if(record?.following)throw Error('film_shot_in_progress');
+  if(cloud){
+    const retake=run.recastRetake,resume=run.recastResume;
+    if(!run.recastGeneration||task.runId!==run.id||
+        (retake?retake.shotId!==shot.id||retake.revision!==task.filmRevision||!onlyShot(scope,shot.id):
+          !scope.allowEdit||!task.filmAutoCompose||task.filmAutoCompose.revision!==task.filmRevision||task.filmAutoCompose.runId))
+      throw Error('film_shot_not_authorized');
+    if(args.config){
+      if(record||resume?.shotId===shot.id||!members(args,['output_dir','config'])||
+          !isDeepStrictEqual(args.config,approvedHappyWanConfig(task,shot,retake)))throw Error('film_shot_not_authorized');
+    }else if(!record?.autoGenerate||!record.remoteTaskId||!matchingTake(task,shot,record)||!members(args,['output_dir','task_id'])||
+        resume?.shotId!==shot.id||resume.uploadResume||resume.recordId!==record.id||
+        resume.remoteTaskId!==record.remoteTaskId||args.task_id!==record.remoteTaskId)throw Error('recast_retry_stale');
+  }
   if(!record&&task.filmAttempts?.some(a=>a.shotId===shot.id)&&!retryDirectoryReady(args.output_dir,shot.id,run.recastRecheck===shot.id))throw Error('invalid_film_retry');
   // The agent protocol carries one awaiting record per run. Let the host resume
   // that job before starting a second shot, even if the model issued concurrent calls.
@@ -675,7 +740,7 @@ export function authorizeFilmTool(db,task,run,name,args){
 export function isCurrentFilmVideo(db,task,record){
   if(!record||record.taskId!==task.id)return false;
   if(task.filmProduction&&!task.filmProduction.shots.some(shot=>
-    shot.kind==='generate'&&recordAt(db,task,shot)?.id===record.id))return false;
+    shot.kind==='generate'&&recordAt(db,task,shot)?.id===record.id&&matchingTake(task,shot,record)))return false;
   if(!task.projectId||!hasTable(db,'background_task'))return true;
   const archived=db.prepare(`SELECT 1 FROM background_task AS master, json_each(master.body,'$.filmAttempts') AS attempt
     WHERE json_extract(master.body,'$.projectId')=? AND master.id<>?

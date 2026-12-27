@@ -25,7 +25,8 @@ MAX_OUTPUT_EDGE = 4096
 _FORMATS = {"PNG": "png", "JPEG": "jpeg", "WEBP": "webp", "GIF": "gif"}
 _EXTENSIONS = {"png": {".png", ".apng"}, "jpeg": {".jpg", ".jpeg"},
                "webp": {".webp"}, "gif": {".gif"}}
-_ACTIONS = {"first_frame", "optimize_gif", "resize", "convert_image", "assemble_frames"}
+_PHOTO_FORMATS = {"image_preview": "jpeg", "crop_region": "png"}
+_ACTIONS = {"first_frame", "optimize_gif", "resize", "convert_image", "assemble_frames", *_PHOTO_FORMATS}
 
 
 class MediaExportError(RuntimeError):
@@ -80,7 +81,7 @@ def _duration(value: Any) -> int | float:
 
 def _decode(data: bytes, *, suffix: str | None = None,
             cancel_check: Callable[[], Any] | None = None,
-            pixel_budget: int = MAX_DECODED_PIXELS) -> _Media:
+            pixel_budget: int = MAX_DECODED_PIXELS, upright_photo: bool = False) -> _Media:
     _cancel(cancel_check)
     try:
         with warnings.catch_warnings():
@@ -95,6 +96,11 @@ def _decode(data: bytes, *, suffix: str | None = None,
                 if width < 1 or height < 1 or width * height > pixel_budget:
                     raise MediaExportError("input_pixel_limit_exceeded")
                 count = getattr(source, "n_frames", 1)
+                if upright_photo:
+                    if format_name not in {"jpeg", "png", "webp"} or (suffix or "").lower() == ".apng":
+                        raise MediaExportError("unsupported_format")
+                    if count != 1:
+                        raise MediaExportError("animated_source_not_allowed")
                 if count > MAX_FRAMES:
                     raise MediaExportError("frame_limit_exceeded", {"maxFrames": MAX_FRAMES})
                 if count * width * height > pixel_budget:
@@ -111,7 +117,15 @@ def _decode(data: bytes, *, suffix: str | None = None,
                     source.load()
                     if source.size != (width, height):
                         raise MediaExportError("invalid_media")
+                    if upright_photo:
+                        ImageOps.exif_transpose(source, in_place=True)
+                        width, height = source.size
                     frame = source.convert("RGBA")
+                    if upright_photo:
+                        # Preserve the original RGB colour space for local crops, but no EXIF or GPS.
+                        frame.info.clear()
+                        if source.mode in {"RGB", "RGBA", "P"} and source.info.get("icc_profile"):
+                            frame.info["icc_profile"] = source.info["icc_profile"]
                     has_transparency |= frame.getextrema()[3][0] < 255
                     images.append(frame)
                     durations.append(_duration(source.info.get("duration", 0)))
@@ -132,7 +146,7 @@ def _decode(data: bytes, *, suffix: str | None = None,
 
 
 def _read(path: str | Path, *, cancel_check: Callable[[], Any] | None = None,
-          pixel_budget: int = MAX_DECODED_PIXELS) -> _Media:
+          pixel_budget: int = MAX_DECODED_PIXELS, upright_photo: bool = False) -> _Media:
     _cancel(cancel_check)
     try:
         path = Path(path)
@@ -148,7 +162,40 @@ def _read(path: str | Path, *, cancel_check: Callable[[], Any] | None = None,
         raise
     except (OSError, TypeError, ValueError):
         raise MediaExportError("source_unreadable") from None
-    return _decode(data, suffix=path.suffix, cancel_check=cancel_check, pixel_budget=pixel_budget)
+    return _decode(data, suffix=path.suffix, cancel_check=cancel_check, pixel_budget=pixel_budget,
+                   upright_photo=upright_photo)
+
+
+def _photo(spec: dict[str, Any], cancel_check: Callable[[], Any] | None) -> tuple[Image.Image, dict[str, Any]]:
+    """Preview and crop use the same upright coordinate space, always from the frozen original."""
+    preview = spec["action"] == "image_preview"
+    allowed = {"action", "sourcePath", "outputPath", "outputFormat", "expectedTarget", "maxBytes"}
+    if not preview:
+        allowed.add("region")
+    if set(spec) - allowed or not isinstance(spec.get("sourcePath"), str):
+        raise MediaExportError("invalid_spec")
+    media = _read(spec["sourcePath"], cancel_check=cancel_check, pixel_budget=32_000_000, upright_photo=True)
+    _cancel(cancel_check)
+    image = media.images[0]
+    details = {"sourceWidth": image.width, "sourceHeight": image.height}
+    if preview:
+        image.info.clear()
+        image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+        if media.metadata["hasTransparency"]:
+            image = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image)
+        return image, details
+
+    region = spec.get("region")
+    keys = ("left", "top", "right", "bottom")
+    if not isinstance(region, dict) or set(region) != set(keys):
+        raise MediaExportError("invalid_crop_region")
+    # Round each edge independently so two adjacent regions share a single pixel boundary.
+    box = tuple((_integer(region[key], key, 0, 10000) * dimension + 5000) // 10000
+                for key, dimension in zip(keys, image.size * 2))
+    if box[0] >= box[2] or box[1] >= box[3]:
+        raise MediaExportError("invalid_crop_region")
+    details["pixelRegion"] = dict(zip(keys, box))
+    return image.crop(box), details
 
 
 def inspect_media(path: str | Path) -> dict[str, Any]:
@@ -393,7 +440,16 @@ def render_export(spec: dict[str, Any], destination: Path, *,
             max_bytes = _integer(max_bytes, "maxBytes", 1, 2**53 - 1)
         default_image = False
         source_fallback = None
-        if action == "assemble_frames":
+        photo_details = {}
+        if action in _PHOTO_FORMATS:
+            source_format = _PHOTO_FORMATS[action]
+            if _overlay or spec.get("outputFormat", source_format) != source_format:
+                raise MediaExportError("invalid_spec")
+            limit = (4 if action == "image_preview" else 64) * 1024 * 1024
+            max_bytes = min(max_bytes or limit, limit)
+            photo, photo_details = _photo(spec, cancel_check)
+            images, durations, loop = [photo], [0], None
+        elif action == "assemble_frames":
             entries = spec.get("frames")
             if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_FRAMES:
                 raise MediaExportError("invalid_spec", {"field": "frames"})
@@ -439,7 +495,7 @@ def render_export(spec: dict[str, Any], destination: Path, *,
             raise MediaExportError("invalid_spec", {"field": "outputFormat"})
         if len(images) > 1 and format_name == "jpeg":
             raise MediaExportError("animation_requires_animated_output")
-        size = _size(spec, images[0].size)
+        size = images[0].size if action == "crop_region" else _size(spec, images[0].size)
         if size[0] * size[1] * len(images) > MAX_DECODED_PIXELS:
             raise MediaExportError("output_pixel_limit_exceeded")
         if action == "optimize_gif" and any(image.size != size for image in images):
@@ -480,6 +536,10 @@ def render_export(spec: dict[str, Any], destination: Path, *,
                 verified = _decode(data, cancel_check=cancel_check)
                 _validate_result(verified, size=size, frame_count=len(transformed), format_name=format_name,
                                  durations=durations, loop=loop)
+                if action == "crop_region":
+                    if ImageChops.difference(verified.images[0], transformed[0]).getbbox(alpha_only=False):
+                        raise MediaExportError("output_verification_failed")
+                verified.metadata.update(photo_details)
                 if _overlay:
                     verified.metadata["fixedOverlay"] = _verify_fixed_overlay(verified, _overlay, cancel_check)
                 output_data = data

@@ -11,13 +11,19 @@ The local main application keeps its historical `workbench-candidate` identity. 
 | Main | `--candidate` | `/Applications/OpenNova.app` | `local.opennova.workbench-candidate` | `OpenNova Workbench Candidate` | 19760/19761/19762 |
 | Trial | `--trial` | `~/Applications/OpenNova 试用版.app` | `local.opennova.workbench-trial` | `OpenNova Workbench Trial` | 19860/19861/19862 |
 
-During installation, the controller and installer coordinate on the channel directory under `~/Library/Application Support/OpenNova Upgrades.noindex`. A launch during the final checks, exchange or rollback exits before initializing the profile. Reopen that channel after installation finishes.
+During installation, the controller and installer coordinate on the channel directory under `~/Library/Application Support/OpenNova Upgrades.noindex`. For in-app upgrades starting with Build 75, the driver also holds an exclusive lock on `feature-upgrades/.launch-lock` in the main profile until it is safe to relaunch. The native launcher redirects Dock clicks to the independent progress window. The controller and its authorization child check the same lock before writing configuration. The directory may remain after an upgrade. Its presence alone never blocks startup.
+
+The driver checks the service, workspace, runtime ID, build and both windows' web assets after restart. Only then does the installer retire old rollback packages. On failure the driver can restore the exact program exchanged by this transaction after idle and identity checks. It rechecks the recovered service and assets and records the outcome in the failed attempt's `status.json`. User data, external projects and applied source changes stay in place.
 
 Studio TTS requires the deployment path `tts.studio_tts_dir` in the profile. The desktop controller reserves its own loopback port only while using Studio and connects it to a private SSH forward. If the port is busy, close the conflicting listener before retrying. The default Doubao provider does not use this port.
 
 Build from the repository root on Apple Silicon macOS 15 or later with the repository dependencies and engines prepared, Node 24, pnpm, uv, standalone uv-managed Python 3.11.15, FFmpeg/ffprobe, Xcode tools and Git. Ensure `python3.11` selects the standalone interpreter. Homebrew framework Python is unsuitable for bundling.
 
 ### Build and validate offline
+
+Starting with sequence 85, the main app shows `YY.MMDD.sequence` in **关于 OpenNova** and **设置 → 通用设置**. For example, `26.0109.85` denotes the 85th build, packaged on January 9, 2026 in the build machine's local time. For each new release, pass the next integer with `--candidate --feature-build N` and keep increasing it across dates. The installer compares the numeric `CFBundleVersion`. The source package keeps its independent version.
+
+Each signed candidate writes a small JSON record to `output/macos/workbench-candidate/releases/` with the public version, time, source digest and signed launcher SHA-256. Match the latter against `shasum -a 256 /Applications/OpenNova.app/Contents/MacOS/OpenNova` to identify the exact installed artifact. A packaging record alone does not confirm installation.
 
 Run `python3.11 -I -B scripts/macos/install.py --audit` to check only the main installation at `/Applications/OpenNova.app`. It verifies the app identity and registration, checks for duplicate main apps, and reports the build and running status. This read-only check requires no channel flag, staged build, or trial installation. To prepare the main application, run the following checks. For the trial, replace `--candidate` with `--trial` and set `payload=output/macos/workbench-trial/stage.noindex/OpenNova.payload`.
 
@@ -45,7 +51,13 @@ python3.11 -I -B scripts/macos/install.py --candidate --dry-run
 
 After the checks pass, run the command for **one** channel. Use `python3.11 -I -B scripts/macos/install.py --candidate` for the main application or `python3.11 -I -B scripts/macos/install.py --trial` for the trial. After installing the main application, recheck it with `python3.11 -I -B scripts/macos/install.py --audit`. Launch only the installed path in the table. If a different application occupies the target, inspect it before proceeding. Do not delete apps by name.
 
-An upgrade saves the previous program at `~/Library/Application Support/OpenNova Upgrades.noindex/<channel>/<unique directory>/OpenNova.payload`. If installation fails after replacement, the installer attempts to restore the old program. Check its report and the audit before reopening. It leaves user profiles in place and does not back up or migrate accounts, jobs, projects or settings. For a later downgrade, verify data compatibility and preserve matching program and data backups before opening the older build.
+When Bot data exists, `install.py --candidate` automatically creates and verifies an offline backup before replacing an existing main application. Each backup set under `~/.local/share/opennova/backups/` includes Bot state, Workspace, configuration, source code, external projects and the local `accounts` and `auth` directories when present. Routine upgrades and acceptance checks need no extra snapshots.
+
+An upgrade saves the previous program at `~/Library/Application Support/OpenNova Upgrades.noindex/<channel>/<unique directory>/OpenNova.payload`. If installation fails after replacement, the installer attempts to restore the old program. This does not restore source code, user data or external projects. Check the installer report and the audit before reopening. For a later downgrade, verify data compatibility and preserve matching program and data backups before opening the older build.
+
+A successful main upgrade keeps **one verified data backup set** from this upgrade and **one rollback package**, the program just replaced. Command-line upgrades remove older backups after installation checks and registration succeed. In-app upgrades also wait for a successful restart and service health check. The installer verifies the new rollback package before removing older main packages, including those from earlier installers. This applies even when the build number is unchanged.
+
+Only registered, unmodified main upgrade data sets are eligible for removal. Separate migration backups, manual archives, trial backups, incomplete transactions and unrecognized directories are preserved. Builds alone, previews, first installs, skipped replacements and failed upgrades leave existing backups intact. Cleanup errors produce warnings and leave the new installation in place.
 
 The workbench opens two AppKit windows containing the workbench and chat in WebKit. It starts in text mode. **窗口 → 显示工作台** and **窗口 → 显示对话** bring either window back. Use **OpenNova → 设置与诊断… → 登录 ChatGPT** only when an account is needed.
 

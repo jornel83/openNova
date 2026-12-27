@@ -1,32 +1,39 @@
 /** Scene definitions, initial creation card schemas, and kickoff prompt builders. */
 import { aestheticVideoModelLabels, sparkVeda } from '../aesthetic-video-models.mjs';
+import { socialBriefModes } from '../projects/social-brief.mjs';
 
 export const sceneMeta = Object.freeze({
   film: {
     id: 'film',
     name: '医美影像',
-    summary: '参考片换角色、关键帧出图与成片剪辑',
+    summary: '参考片换角色、图片编辑、AI 改图与角色美化',
     icon: 'film',
-    placeholder: '也可以直接描述你想做的关键帧图片或视频…',
+    placeholder: '也可以直接描述想怎么处理图片或制作视频…',
     starters: [
       '用定稿人物替换这条参考片，先核对原片的镜头和结尾',
       '生成一张柔和自然光的窗边术前/术后人物首帧',
       '给现有镜头做一个可标记重做的分镜审片表',
     ],
-    cardKeys: ['recast', 'keyframe', 'shot', 'cut'],
+    cardKeys: ['recast', 'image-edit', 'ai-edit', 'beauty'],
   },
   social: {
     id: 'social',
     name: '自媒体',
-    summary: '选题策划、IP 图文创作与封面排期',
+    summary: '图片创作、直播辅助、短视频、音乐与 MV 制作',
     icon: 'social',
-    placeholder: '也可以直接说说你想做的内容…',
+    placeholder: '也可以直接描述你想创作的内容…',
     starters: [
-      '结合近期热点策划 3 个小红书图文选题',
-      '用个人 IP 口吻把素材整理成一篇高可读图文',
-      '出两版高点击率封面构图与标题对照',
+      '把书店的实拍素材剪成一条 30 秒的竖屏短视频',
+      '用果切、气泡和绿叶做一张清爽的饮品海报',
+      '给清晨的街景短片配一段轻快的吉他曲',
     ],
-    cardKeys: ['plan', 'write', 'cover', 'schedule'],
+    cardKeys: ['write', 'live', 'short-video', 'short-video-recast', 'music', 'mv'],
+  },
+  development: {
+    id: 'development',
+    name: '软件开发',
+    summary: '打开本地项目，或改进 OpenNova 工作台',
+    icon: 'code',
   },
   general: {
     id: 'general',
@@ -49,6 +56,24 @@ export const workflowModes = Object.freeze({
     title: '参考片换角色',
     caption: '用两张图替换参考片人物',
     icon: 'users',
+  },
+  'image-edit': {
+    scene: 'film',
+    title: '图片编辑',
+    caption: '裁切图片，拆分前后状态',
+    icon: 'image',
+  },
+  'ai-edit': {
+    scene: 'film',
+    title: 'AI 改图',
+    caption: '按描述改图，一次生成 1～4 张',
+    icon: 'spark',
+  },
+  beauty: {
+    scene: 'film',
+    title: '角色美化',
+    caption: '按建议微调，比较前后变化',
+    icon: 'beauty',
   },
   keyframe: {
     scene: 'film',
@@ -91,53 +116,26 @@ export const workflowModes = Object.freeze({
       { key: 'timeline', name: '时间线', values: ['按镜头顺序拼接', '医美七段模板'] },
     ],
   },
-  plan: {
-    scene: 'social',
-    title: '选题策划',
-    caption: '把灵感变成选题',
-    icon: 'bulb',
-    prompt: '你想为哪些读者策划什么主题？',
-    example: '例如：给刚开始独居的人策划三个周末做饭的选题。',
-    fields: [
-      { key: 'platform', name: '发布平台', values: ['待定', '小红书', '微信公众号', '微博'] },
-      { key: 'quantity', name: '选题数量', values: ['1 个', '3 个', '5 个'], initial: '3 个' },
-    ],
-  },
   write: {
     scene: 'social',
-    title: '图文创作',
-    caption: '把素材写成图文',
-    icon: 'social',
-    prompt: '你想写什么？手上有哪些素材？',
-    example: '例如：把周末逛旧书店的照片和随记写成一篇探店笔记。',
-    fields: [
-      { key: 'platform', name: '发布平台', values: ['待定', '小红书', '微信公众号', '微博'] },
-      { key: 'genre', name: '稿件形式', values: ['经验分享', '探店笔记', '人物故事', '产品测评'] },
-    ],
+    title: '图片创作',
+    caption: '制作笔记配图、封面和海报',
+    icon: 'image',
   },
-  cover: {
+  // 旧封面链接仍可直接进入图片创作的封面场景。
+  cover: { scene: 'social', title: '封面设计', icon: 'layout' },
+  ...socialBriefModes,
+  'short-video': {
     scene: 'social',
-    title: '封面设计',
-    caption: '定标题与主视觉',
-    icon: 'layout',
-    prompt: '这张封面想突出什么？',
-    example: '例如：给城市散步系列做一期封面，以街角书店照片为主图，标题留两行。',
-    fields: [
-      { key: 'platform', name: '发布平台', values: ['待定', '小红书', '微信公众号', '微博'] },
-      { key: 'ratio', name: '封面比例', values: ['3:4 竖版', '1:1 方形', '16:9 横版', '2.35:1 横版'] },
-    ],
+    title: '短视频创作',
+    caption: '从脚本、分镜到剪辑成片',
+    icon: 'film',
   },
-  schedule: {
+  music: {
     scene: 'social',
-    title: '发布排期',
-    caption: '安排每篇发布时间',
-    icon: 'calendar',
-    prompt: '有哪些内容待发布？希望怎么排？',
-    example: '例如：下周发三篇读书笔记，周五晚留给本月书单。',
-    fields: [
-      { key: 'platform', name: '发布平台', values: ['待定', '小红书', '微信公众号', '微博'] },
-      { key: 'period', name: '排期范围', values: ['本周', '下周', '本月'] },
-    ],
+    title: '音乐生成',
+    caption: '创作歌曲、纯音乐或背景配乐',
+    icon: 'socialNote',
   },
 });
 
@@ -247,7 +245,7 @@ export function composeRecastKickoffPrompt({ title, source, uploaded, brief }) {
     '请用 ffprobe 或 media_probe 检查模板时长、分辨率、帧率和音轨，抽取关键帧及末镜并用 document_read 核对实际画面。按时间顺序说明镜头、切点、构图以及原片如何结束，单独标出待核之处。前后状态图只作换角色的外观参考。',
     '沿用上传模板的单一制作方案。实景、衣服、图解和操作画面原段、片尾顺序及全段音轨都按模板保留。每个换角镜只制作一张对应状态图的首帧，动作限于原图的可用视角。跳过场景路线选择、不同角度候选图和图片选版。',
     '用 recast_plan 先 inspect，再看抽帧表，按实际镜序 prepare。普通人物用原图，需要换装或特殊造型时用本地 Spark MiniMax H3 Image 按镜头拟词。画面和动作一致时优先复用同版动态素材。仅在发布前需要单独制作特殊布局时调用 recast_first_frame({shotId, frameIndex, portrait, purpose})，原照选 before 或 after，换装选 wardrobe，特殊造型选 state。',
-    '核对每格实际完成图后用 publish 发布时间线和 analysis/recast-storyboard.json。工作台显示一张分镜卡。我确认后，由主模型按模板和修改意见逐镜判断，用 '+sparkVeda.label+' 生成人物动态，按需在本地跟踪人脸并叠加图形，最后自动合成。只有具体素材问题影响成片时再问我。',
+    '核对每格实际完成图后用 publish 发布时间线和 analysis/recast-storyboard.json。我在工作台分镜卡选择视频模型并确认整版，默认使用 '+sparkVeda.label+'，只有在分镜卡明确选择后才能使用阿里云百炼 HappyWan。确认后，由主模型按模板和修改意见逐镜判断，用所选模型生成人物动态，按需在本地跟踪人脸并叠加图形，最后自动合成。只有具体素材问题影响成片时再问我。',
   ].join('\n');
 }
 
@@ -276,6 +274,6 @@ export function composeBriefKickoffPrompt(modeKey, brief, choices = {}) {
     '',
     isFilm
       ? '请结合医美影像制作规范先做本地核对与分步规划（本轮暂不直接提交付费云端生成），给出清晰的制作建议，并输出一张 json-render 参数确认或执行操作卡片供我确认后启动生成。'
-      : '请结合上述需求给出结构化的创作方案与分步推进建议，并附带 json-render 交互卡片方便我选择方向或继续细化。',
+      : '仅以文字给出准备清单与需要确认的问题。所选信息只描述需求，不代表授权。请勿调用工具、采集数据、生成媒体或发布内容；缺少素材或数据时请明确说明。',
   ].join('\n');
 }

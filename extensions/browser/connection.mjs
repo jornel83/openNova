@@ -4,6 +4,8 @@ export function createCommandRunner({storage,execute,now=Date.now}){
  const running=new Map();let queue=Promise.resolve();
  const serial=fn=>{const result=queue.then(fn);queue=result.catch(()=>{});return result;};
  return function run(command){
+  // The settings page also uses this runner. Never journal a signed video URL.
+  if(command.method==='video.observe')return Promise.resolve({id:command.id,status:'failed',error:'unsupported_method'});
   for(const [key,entry] of running)if(entry.confirmed&&entry.deadlineAt<now())running.delete(key);
   const fingerprint=JSON.stringify({method:command.method,args:command.args||{},page:command.page||null});
   if(running.has(command.id)){const old=running.get(command.id);return old.fingerprint===fingerprint?old.promise:Promise.resolve({id:command.id,status:'failed',error:'command_id_conflict'});}
@@ -36,4 +38,34 @@ export function boundedResult(value){
  while(size()>131072&&r.snapshot?.targets?.length){r.snapshot.targets.pop();r.snapshot.targetsTruncated=true;}
  while(size()>131072&&r.snapshot?.text?.length){r.snapshot.text=r.snapshot.text.slice(0,Math.floor(r.snapshot.text.length/2));r.snapshot.truncated=true;}
  return size()<=131072?r:{id:r.id,status:'failed',error:'result_too_large'};
+}
+
+
+// One runner per authenticated connection. Neither signed URLs nor image data
+// may enter chrome.storage or the replay cache of ordinary browser commands.
+const videoOps=new Set(['open','inspect','seek','play','frame','chunk','close']);
+export function createVideoRunner({video,active,now=Date.now}){
+ const seen=new Map();
+ return async function runVideo(command,cancelled){
+  const {id,method,deadlineAt,args}=command;
+  const failed=error=>({id,status:'failed',error});
+  if(typeof id!=='string'||!id||id.length>100||method!=='video.observe'||command.page!=null||
+     command.requestId!=null||!videoOps.has(args?.op)||!Number.isFinite(deadlineAt))return failed('invalid_command');
+  const stop=()=>!active()||cancelled()||now()>=deadlineAt;
+  const stopped=()=>({id,status:'cancelled',error:now()>=deadlineAt?'deadline_exceeded':'command_cancelled'});
+  if(stop())return stopped();
+  for(const [key,until] of seen)if(until<now())seen.delete(key);
+  if(seen.has(id))return failed('command_id_conflict');
+  if(seen.size>=2048||deadlineAt>now()+30000)return failed('invalid_command');
+  seen.set(id,deadlineAt);
+  try{
+   const data=await video.execute(args,stop);
+   if(stop())return stopped();
+   if(typeof data?.state!=='string'||!data.state||data.state.length>100)return failed('invalid_video_result');
+   return {id,status:'completed',video:data};
+  }catch{
+   // Browser exceptions may embed the full navigation URL.
+   return stop()?stopped():failed('video_observation_failed');
+  }
+ };
 }

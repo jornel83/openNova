@@ -19,7 +19,8 @@ function privateDirectory(path){
 function installBundle(parent,settings){
   const files=new Map();
   const names=['verify.mjs','workspace.mjs','process.mjs','text-start.mjs','stage-runner.mjs','no-audio.cjs'];
-  for(const name of [...names.map(n=>'scripts/candidate/'+n),'services/bot/team/candidate-patch.mjs']){
+  for(const name of [...names.map(n=>'scripts/candidate/'+n),'services/bot/team/candidate-patch.mjs',
+    'services/runtime/git-environment.mjs']){
     files.set(name,readFileSync(join(ROOT,name)));
   }
   files.set('settings.json',Buffer.from(JSON.stringify(settings)));

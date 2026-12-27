@@ -1,11 +1,16 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>OpenNova · 浏览器接入验证</title>
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>OpenNova · 浏览器连接</title>
 <style>body{font:16px system-ui;max-width:680px;margin:48px auto;padding:20px;background:#101725;color:#e7eef8}input,button{font:inherit;padding:10px;margin:6px 0}input{display:block;width:95%}button{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#182238;padding:16px}small{color:#b9c7de}label{display:block;margin-top:20px}</style>
-<h1>OpenNova 浏览器接入 · M0</h1><p>仅共享明确绑定的工作标签页。Nova 对话窗口不会被当作工作页。</p>
-<label>本机服务地址<input id="base" value="http://127.0.0.1:18560" spellcheck="false"></label>
+<h1>OpenNova 浏览器连接</h1><p>短视频调研会在当前 Chrome 中新建标签页，使用已有登录状态。观察结束后自动关闭本次创建的视频页。</p>
+<label>本机服务地址<input id="base" value="http://127.0.0.1:19760" spellcheck="false"></label>
 <label>一次性配对码（60 秒有效）<input id="code" type="password" autocomplete="off"></label>
-<button id="pair">配对</button> <button id="reconnect">重新连接</button>
-<p><small>安装：chrome://extensions → 开发者模式 → 加载已解压的扩展程序 → 选择 extensions/browser。运行 tools/desktop/setup.mjs 取得配对码。长期凭证只保存在扩展的私有存储里。</small></p>
+<button id="pair">配对</button> <button id="reconnect">重新连接</button> <button id="unpair">断开配对</button>
+<p><small>在工作台「短视频创作」的参考链接下点击「获取配对码」。配对后，连接凭证仅保存在扩展私有存储中。</small></p>
+<h2>参考视频</h2>
+<button id="xhs">授权小红书视频</button>
+<p><small>只申请 www.xiaohongshu.com 站点权限，不读取密码、Cookie 或原声。仅上传所选视频的画面拼图给工作台配置的视觉模型。其他站点可在视频页点击扩展图标临时授权。</small></p>
+<h2>普通工作页</h2>
 <button id="grant">授权 HTTP(S) 页面读取</button> <button id="windows">打开 / 复用双窗口</button>
-<p><small>站点权限用于后台语音协作；只读取绑定页，密码输入框不读取。也可在 Chrome 扩展详情中按站点管理权限。点击目标网页上的扩展图标可主动绑定该页。</small></p>
+<p><small>站点权限用于后台语音协作；普通工作页只读取绑定页，密码输入框不读取。也可在 Chrome 扩展详情中按站点管理权限。点击目标网页上的扩展图标可主动绑定该页。</small></p>
 <button id="read">读取工作页</button> <button id="status">刷新状态</button>
-<pre id="result" aria-live="polite">尚未连接</pre><script type="module" src="options.mjs"></script></html>
+<p><a href="short-video.html" id="watch" target="_blank" rel="noopener noreferrer" style="color:#a9d4ff">短视频创作 · 观察工作页中的视频 ↗</a><br><small>先打开观察窗口，再在目标标签页点扩展图标绑定。只导出你选定的播放器画面拼图。</small></p>
+<pre id="result" aria-live="polite">尚未连接</pre><script type="module" src="short-video-window.mjs"></script><script type="module" src="options.mjs"></script></html>

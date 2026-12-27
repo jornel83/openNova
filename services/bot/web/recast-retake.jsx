@@ -1,4 +1,6 @@
 import React, {useLayoutEffect, useRef, useState} from 'react';
+import {isHappyWanModel, recastVideoModelLabel, sparkVeda} from '../aesthetic-video-models.mjs';
+import {recastBoardVideoModel} from '../recast-activity.mjs';
 import {errorText} from './api.mjs';
 
 export function FrameReviewOption({checked,onChange,disabled}){
@@ -9,13 +11,14 @@ export function FrameReviewOption({checked,onChange,disabled}){
   </label>;
 }
 
-function RetakeDialog({api, production, expectedProject, offer, stale, disabled, close, submitted, refresh, busy, setBusy}) {
+function RetakeDialog({api, production, videoModel, expectedProject, offer, stale, disabled, close, submitted, refresh, busy, setBusy}) {
   const dialog = useRef(null), input = useRef(null), lock = useRef(false);
   const [reviewFrames,setReviewFrames]=useState(false);
   const [text,setText] = useState(offer.feedback ?? '');
   const [error,setError] = useState('');
   const {taskId,version,runId,revision,manifestSha256} = production;
   const {shotId,sha256,recordId,feedbackId} = offer;
+  const cloud = isHappyWanModel(videoModel);
   const blocked = busy || disabled || stale || !text.trim() || text.length > 1000;
   useLayoutEffect(() => {
     // Release the native modal while the host rewrites the prompt. Keep the
@@ -40,6 +43,7 @@ function RetakeDialog({api, production, expectedProject, offer, stale, disabled,
           board.version !== version || board.manifestSha256 !== manifestSha256 || !next?.runId || next.runId === runId ||
           next.taskId !== taskId || next.projectId !== board.projectId || next.version !== version ||
           next.manifestSha256 !== manifestSha256 || next.revision !== revision + 1) throw Error('recast_retake_stale');
+      if (recastBoardVideoModel(board) !== videoModel) throw Error('recast_video_model_conflict');
       submitted(board);
     } catch (e) {
       if (!dialog.current) return;
@@ -53,7 +57,8 @@ function RetakeDialog({api, production, expectedProject, offer, stale, disabled,
     onCancel={event => {event.preventDefault(); if (!busy) close();}}>
     <strong>重新生成 {shotId} 视频</strong>
     <p>只重做 {shotId} 的动态视频。保留首帧、其他镜头和原成片，不自动合成新版。</p>
-    <p>当前主模型会读取本镜首帧、原动作和修改意见。只改图形时，复用原底片，在本地跟踪人脸并调整标记。需要改变人物动作时，重新拟写英文提示词，换用新随机种子，由本地 Spark 的 MiniMax H3 Veda 生成底片，再按需叠加图形。</p>
+    <p>当前主模型会读取本镜首帧、原动作和修改意见。只改图形时，复用原底片，在本地跟踪人脸并调整标记。需要改变人物动作时，重新拟写英文提示词，{!cloud && '换用新随机种子，'}沿用 {recastVideoModelLabel(videoModel)} 生成底片，再按需叠加图形。</p>
+    {cloud && <p className="jr-recast-cloud">如需生成新底片，会将本镜首帧和提示词上传至阿里云百炼，可能产生费用。</p>}
     <small>如有本条反馈附图、相关画面分析或同镜模板抽帧，也会一并发给当前主模型。参考图用于判断制作方式、标记位置和动效时序。</small>
     <div className="jr-recast-line"><strong>{offer.feedback ? '已带入最近一次修改意见，可编辑' : '修改意见'}</strong>
       <small>{text.length} / 1000</small></div>
@@ -71,10 +76,10 @@ function RetakeDialog({api, production, expectedProject, offer, stale, disabled,
 
 // The shot card, storyboard and task detail share the same host-issued offer.
 // Never infer permission or feedback from chat text or a previous take.
-export function useRecastRetakes({api,production,expectedProject,disabled,onResult,refresh}) {
+export function useRecastRetakes({api,production,videoModel=production?.aestheticVideoModel ?? sparkVeda.id,expectedProject,disabled,onResult,refresh}) {
   const [choice,setChoice] = useState(null), [sent,setSent] = useState(null);
   const key = expectedProject && production?.projectId === expectedProject.projectId && production.manifestSha256 &&
-    JSON.stringify([expectedProject,production.manifestSha256,production.taskId,production.version,production.runId,production.revision]);
+    JSON.stringify([expectedProject,production.manifestSha256,production.taskId,production.version,production.runId,production.revision,videoModel]);
   const offers = key && sent !== key ? production.retakes ?? [] : [];
   const selected = key && choice?.key === key ? choice.offer : null;
   const pendingShot = selected && choice.pending ? selected.shotId : null;
@@ -94,7 +99,7 @@ export function useRecastRetakes({api,production,expectedProject,disabled,onResu
       {label || (offer.failed ? '重试生成 ' : '重新生成 ')+shotId+' 视频'}</button>;
   }
   const close = () => setChoice(null);
-  const dialog = selected && <RetakeDialog key={key} api={api} production={production} expectedProject={expectedProject}
+  const dialog = selected && <RetakeDialog key={key} api={api} production={production} videoModel={videoModel} expectedProject={expectedProject}
     offer={selected} busy={!!pendingShot} setBusy={pending => setChoice({...choice,pending})}
     close={close} disabled={disabled} refresh={refresh}
     stale={!current || current.recordId !== selected.recordId || current.sha256 !== selected.sha256 || current.feedbackId !== selected.feedbackId}

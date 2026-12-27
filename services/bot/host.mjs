@@ -23,6 +23,7 @@ import {createProjectEditionTool} from './projects/edition-export.mjs';
 import {createExperimentTool} from './experiments/service.mjs';
 import {withObjectVersion} from './projects/objects.mjs';
 import {ROOT} from '../runtime/sources.mjs';
+import {candidateBuild} from './tasks/feature-release.mjs';
 import {SkillService} from './skills/service.mjs';
 import {skillTools} from './skills/tools.mjs';
 import {installSkillCatalog} from './skills/runtime.mjs';
@@ -42,6 +43,13 @@ import {createActiveDocumentTracker} from './desktop/active-document.mjs';
 import {createImageGenerator,createImageGenerateTool} from './images/generator.mjs';
 import {createGifGenerator,createGifGenerateTool,GIF_GENERATION_INSTRUCTIONS} from './images/gif-generator.mjs';
 import {createMediaExportTool} from './images/export.mjs';
+import {createAiEditService} from './projects/ai-edit.mjs';
+import {observeVideo} from './projects/short-video-browser.mjs';
+import {createShortVideoService} from './projects/short-video.mjs';
+import {createSocialImageService} from './projects/social-image.mjs';
+import {createMusicService} from './projects/music.mjs';
+import {createImageEditService} from './projects/image-edit.mjs';
+import {archiveBundle,captureBundle} from './skills/bundle.mjs';
 import {listProjectCharacters} from './images/characters.mjs';
 import {createBackgroundGifReview,createGifReviewer,createGifReviewTool} from './images/review.mjs';
 import {BackgroundMedia} from './images/background.mjs';
@@ -64,6 +72,7 @@ import {TeamOutbox} from './team/outbox.mjs';
 import {ManagementDelivery} from './team/delivery.mjs';
 import {teamTools} from './team/tools.mjs';
 import {TaskManager,taskTools} from './tasks/manager.mjs';
+import {FeatureUpgrade} from './tasks/feature-upgrade.mjs';
 import {taskClosureTools} from './tasks/closure-tools.mjs';
 import {createTaskHostTools,HOST_TOOL_NAMES} from './tasks/host-tools.mjs';
 import {createTaskRuntimeBridge} from './tasks/bridge.mjs';
@@ -148,6 +157,7 @@ export async function apply(ctx,config) {
   recoverToolRuns(ops);
   resources.add(()=>ops.close());
   const tasks=new TaskManager({ops,home:config.home,workspace:config.workspace,events,agentProviderModule:config.agentProviderModule,eventOptions:{githubTokenPath:config.githubTokenPath},bridge:{url:config.url,tokenPath:config.tokenPath}});
+  tasks.featureUpgrade=new FeatureUpgrade(tasks);
   resources.add(()=>tasks.close());
   const team=new TeamRegistry({rt,db:ops.db,events,workspace:config.workspace});
   team.tasks=tasks;tasks.team=team;await team.recover();
@@ -175,7 +185,7 @@ export async function apply(ctx,config) {
   const projects=new ProjectService({store:projectStore,sessions,router:createProjectRouter({ctx,activeProvider:modelProviders.active}),ops,context,voice,events,executionState:()=>execution()?.state});
   await projects.initialize();resources.assertOpen();tasks.projects=projects;
   const documents=createDocumentOpener({workspace:()=>requests?.active?.binding?.cwd??projects.project().workspace,ops,context});
-  let desktop;const runtimeId=randomUUID();
+  let desktop;const runtimeId=randomUUID(),workbenchBuild=candidateBuild();
   let openDocuments;
   if(config.trackOpenDocuments){
     const createTracker=config.openDocumentTrackerModule
@@ -226,6 +236,33 @@ export async function apply(ctx,config) {
   resources.add(()=>recastLifetime.abort());
   tasks.recastFrame=createRecastFrames({home:config.home,readNative:readRecastFrame,getRuntime:mediaRuntime});
   const mediaOptions={home:config.home,ops,projects,getRequest:()=>requests.active,getRuntime:mediaRuntime};
+  // The private crop commands belong to this release, even with a personalized or rolled-back skill.
+  let bundledCrop;
+  const cropRuntime=version=>{
+    const imported=skills.store.head('image-production').lastImportedVersion;
+    if(imported)return mediaRuntime(version??imported);
+    bundledCrop??=archiveBundle(config.home,captureBundle(join(ROOT,'skills/image-production'),{root:ROOT,source:'bundled'}));
+    return !version||version===bundledCrop.version?bundledCrop:mediaRuntime(version);
+  };
+  const imageEdit=createImageEditService({...mediaOptions,events,readNative,providerRef:modelProviders.activeRef,getRuntime:cropRuntime});
+  resources.add(()=>imageEdit.close());
+  imageEdit.recover();
+  const aiEdit=createAiEditService({...mediaOptions,events,imageEdit,readNative,providerRef:modelProviders.activeRef,getRuntime:cropRuntime});
+  resources.add(()=>aiEdit.close());
+  aiEdit.recover();
+  const socialImage=createSocialImageService({...mediaOptions,events,getRuntime:cropRuntime});
+  resources.add(()=>socialImage.close());
+  socialImage.recover();
+  const music=createMusicService({home:config.home,ops,projects,events});
+  resources.add(()=>music.close());
+  music.recover();
+  const shortVideo=createShortVideoService({home:config.home,ops,projects,events,music,arkCredential:readVideoCredential,
+    modelContext:{models:modelProviders,clientFactory:config.chatGPTClientFactory,readNative,
+      observeVideo:request=>observeVideo({...request,bridge:desktop}),
+      videoBridge:()=>desktop,curateWeb:true,
+      webConfig:config.research,search:(request,signal)=>ctx.get('web').search(request,signal),harnessRoot:config.harnessRoot}});
+  resources.add(()=>shortVideo.close());
+  shortVideo.recover();
   const images=createImageGenerator({...mediaOptions,context});
   resources.add(()=>images.close());
   await images.recover();resources.assertOpen();
@@ -567,8 +604,11 @@ export async function apply(ctx,config) {
   ops.recoverDirectFiles();
   await memory.recover();
   resources.assertOpen();
-  const pickDirectory=process.platform==='darwin'?()=>new Promise((resolve,reject)=>{
-    execFile('/usr/bin/osascript',['-e','POSIX path of (choose folder with prompt "选择项目本地目录")'],{timeout:120000},(err,stdout)=>{
+  const pickDirectory=process.platform==='darwin'?prompt=>new Promise((resolve,reject)=>{
+    const script=prompt==='选择音乐另存目录'?'POSIX path of (choose folder with prompt "选择音乐另存目录")':
+      prompt==='选择图片另存目录'?'POSIX path of (choose folder with prompt "选择图片另存目录")':
+      'POSIX path of (choose folder with prompt "选择项目本地目录")';
+    execFile('/usr/bin/osascript',['-e',script],{timeout:120000},(err,stdout)=>{
       if(err){
         const msg=String(err.stderr||err.message||'');
         if(msg.includes('-128')||/cancel/i.test(msg))return resolve({cancelled:true});
@@ -579,11 +619,11 @@ export async function apply(ctx,config) {
       resolve({directory:raw.length>1&&raw.endsWith('/')?raw.slice(0,-1):raw});
     });
   }):undefined;
-  const handle=createControls({ops,requests,tasks,team,skills,notifications,memory,projects,context,documentGenerator,
+  const handle=createControls({home:config.home,ops,requests,tasks,team,skills,notifications,memory,projects,context,documentGenerator,imageEdit,aiEdit,music,socialImage,shortVideo,
     activeModelProvider:()=>modelProviders.active(),validateChatImage:input=>ctx.get('attachments').validateImage(input),
     documents:{...documents,open:(...args)=>taskHostTools.foreground(()=>documents.open(...args))},events,voice,voiceDevices,research,replyStream,modelSettings,pickDirectory,browserState:()=>desktop?.status()??{connected:false},
     desktopOpen:options=>desktop?taskHostTools.foreground(()=>desktop.handle('/desktop/open',{...options,activate:true,workbench:true})):Promise.reject(Error('browser_not_enabled')),
-    health:()=>({toolPolicyConsistent,taskNotifications:{version:1,text:true,voice:true,problem:notifications.lastError?'task_notification_failed':null},team:{version:4,enabled:team.enabled(),reports:true,supervisor:true,dependencies:true,watch:true,overview:true,taskClosure:true,skills:true,experience:true,video:true},backgroundTasks:{version:5,agentSessions:true,eventContinuation:true,activity:true,agentDefaults:{maxSteps:0,tokenBudget:0,timeoutMs:0},executionPolicy:2,permissions:['full','read-only'],templates:['general','code','documents'],concurrency:1,defaultTimeoutMs:1800000,maxTimeoutMs:7200000},research:research.health(),modelRetry:MODEL_RETRY_POLICY,runtimeId,desktopEnabled:!!desktop,ready:!requests.closed,model:selectedModel(),botId:bot.id,sessionId:rt.chatOf(bot.id),workspace:config.workspace,permission:bot.permission,projectTools:PROJECT_TOOLS,turnTimeoutMs:TURN_TIMEOUT_MS,filmTurnTimeout:{idleMs:TURN_TIMEOUT_MS,maxMs:FILM_TURN_MAX_MS},outputMode:replyStream.enabled?'hybrid-stream':'settled-answer',replyStreaming:{version:1,enabled:replyStream.enabled,event:'reply.stream',endpoint:'/events'},executionMode:'direct',webUrl:config.webAssets?config.url:undefined}),
+    health:()=>({workbenchBuild,toolPolicyConsistent,taskNotifications:{version:1,text:true,voice:true,problem:notifications.lastError?'task_notification_failed':null},team:{version:4,enabled:team.enabled(),reports:true,supervisor:true,dependencies:true,watch:true,overview:true,taskClosure:true,skills:true,experience:true,video:true},backgroundTasks:{version:5,agentSessions:true,eventContinuation:true,activity:true,agentDefaults:{maxSteps:0,tokenBudget:0,timeoutMs:0},executionPolicy:2,permissions:['full','read-only'],templates:['general','code','documents'],concurrency:1,defaultTimeoutMs:1800000,maxTimeoutMs:7200000},research:research.health(),modelRetry:MODEL_RETRY_POLICY,runtimeId,desktopEnabled:!!desktop,ready:!requests.closed,model:selectedModel(),botId:bot.id,sessionId:rt.chatOf(bot.id),workspace:config.workspace,permission:bot.permission,projectTools:PROJECT_TOOLS,turnTimeoutMs:TURN_TIMEOUT_MS,filmTurnTimeout:{idleMs:TURN_TIMEOUT_MS,maxMs:FILM_TURN_MAX_MS},outputMode:replyStream.enabled?'hybrid-stream':'settled-answer',replyStreaming:{version:1,enabled:replyStream.enabled,event:'reply.stream',endpoint:'/events'},executionMode:'direct',webUrl:config.webAssets?config.url:undefined}),
     memoryView:()=>scopedMemory.view(),
     shutdown:()=>{setTimeout(()=>process.kill(process.pid,'SIGTERM'),100);return {stopping:true};},
   });

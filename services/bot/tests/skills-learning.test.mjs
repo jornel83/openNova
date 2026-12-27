@@ -60,11 +60,28 @@ test('accepted work is extracted by a real readonly Harness and reused with new 
   const reused=await accepted(h,'learning-reuse');assert.equal(readFileSync(join(reused.workspace.path,'summary.md'),'utf8'),'行数：2\n合计：9.30\n');
   assert.equal(reused.skills[0].version,skill.version);const loaded=reused.runs[0].jobs.find(job=>job.tool==='skill');assert.ok(loaded,JSON.stringify(reused.runs[0].jobs));assert.match(loaded.output,/Decimal/);
   assert.equal(rows(h,'opennova_skill_record').find(item=>item.kind==='usage'&&item.taskId==='learning-reuse').status,'accepted','usage feedback is independent of automatic extraction');
+  const readSkill=async()=> (await h.api('/skills',{management:true})).skills.find(s=>s.name===DRAFT.name);
+  const before=await readSkill();
+  assert.equal(before.source,'learned');
+  const deleted=await h.api('/skill-action',{action:'delete',actionId:'remove-csv',name:before.name,
+    revision:before.revision,previous:before.assignedBotIds,relatedIds:before.relatedIds});
+  assert.equal(deleted.sync.pending,0);
+  assert.equal(await readSkill(),undefined);
   await h.stop();await h.start();await delay(1100);
   assert.equal(rows(h,'opennova_skill_learning').filter(item=>item.source.taskId==='learning-first').length,1);
   assert.equal(rows(h,'background_task').filter(item=>item.managementReview?.kind==='skill-extraction').length,1);
   const replay=await h.api('/skill-candidate',{...sourceBody(source),actionId:'explicit-existing'});assert.equal(replay.learning.internalId,entry.internalId);
   assert.equal(rows(h,'background_task').filter(item=>item.managementReview?.kind==='skill-extraction').length,1);
+  assert.equal(await readSkill(),undefined);
+  const detail=await h.api('/background-task',{id:'learning-reuse'});
+  assert.equal(detail.skills[0].version,skill.version);
+  assert.equal(detail.task.runId,reused.task.runId);
+  const undo=await h.api('/skill-action',{action:'restore',actionId:'restore-csv',name:before.name,
+    revision:deleted.result.revision,deletionId:deleted.result.deletionId});
+  assert.equal(undo.sync.pending,0);
+  const restored=await readSkill();
+  assert.equal(restored.version,skill.version);
+  assert.deepEqual(restored.assignedBotIds.sort(),before.assignedBotIds.sort());
 });
 
 test('historical accepted work remains idle until explicitly requested when automatic extraction is disabled',{timeout:90000},async t=>{
@@ -124,4 +141,41 @@ test('closing a source during readonly extraction cleans the internal worker and
   await h.stop();await h.start();await delay(1100);
   assert.equal((await h.api('/background-task',{id:source.task.id})).task.closure.status,'closed');
   assert.equal(rows(h,'background_task').filter(item=>item.managementReview?.kind==='skill-extraction').length,1);
+});
+
+test('accepted program drafts keep the executed bytes, pin improvements and roll back across restarts',{timeout:100000},async t=>{
+  const h=await lifecycleHost(t,{provider:'skills-learning-provider.mjs'});await h.start();
+  const employee=await h.employee(),name=DRAFT.name;
+  const action=(action,actionId,fields={})=>h.api('/skill-action',{action,actionId,...fields});
+  const get=async()=> (await h.api('/skills',{botId:employee.id})).skills.find(s=>s.name===name);
+  const wait=async id=>h.until(async()=>{
+    const r=(await h.api('/background-task',{id})),c=r.skillCandidates?.[0];
+    assert.ok(!['failed','needs_user'].includes(r.task.reviewStatus)&&r.task.status!=='failed'&&c?.status!=='failed',
+      JSON.stringify([r.task.reviewStatus,r.runs[0]?.jobs,c?.error]));
+    return c?.status==='ready'&&c;
+  },35000);
+  writeFileSync(join(h.workspace,'ledger.csv'),'item,amount\nA,1.50\nB,2.25\n');
+  await startSource(h,employee,'program-initial',' LEARN_PROGRAM');
+  const first=await wait('program-initial');
+  assert.deepEqual(first.programFiles.map(f=>f.name),['total.py']);
+  const source=version=>join(h.home,'skills','versions',version,'skills',name,'programs','total.py');
+  const original=readFileSync(source(first.programVersion),'utf8');
+  assert.match(original,/csv.DictReader/);assert.ok(!original.includes('1.50'));
+  await action('promote','program-publish',{candidateId:first.id});
+  const v1=await get();assert.equal(v1.version,first.programVersion);assert.equal(v1.available,true);
+  await h.stop();await h.start();
+  writeFileSync(join(h.workspace,'ledger.csv'),'item,amount\nC,5.50\nD,6.25\n');
+  await h.api('/background-task-start',{id:'program-next',kind:'agent',title:'金额汇总',goal:'LEARN_PROGRAM_REVISE 汇总新的输入。',workspaceMode:'general',assignedBotId:employee.id,permission:'full',inputFiles:['ledger.csv']});
+  const next=await wait('program-next');
+  assert.deepEqual(next.baseSkill,{name,version:v1.version});assert.equal(next.programFiles[0].change,'modified');
+  assert.equal(next.programFiles[0].name,'total.py');assert.notEqual(next.programVersion,v1.version);
+  assert.equal((await get()).version,v1.version);
+  assert.match(readFileSync(source(next.programVersion),'utf8'),/total.is_finite/);
+  const detail=await h.api('/background-task',{id:'program-next'});
+  assert.match(readFileSync(join(detail.workspace.path,'summary.md'),'utf8'),/11.75/);
+  await action('promote','program-upgrade',{candidateId:next.id,revision:v1.revision});
+  const v2=await get();assert.equal(v2.version,next.programVersion);
+  await action('rollback','restore-original',{name,revision:v2.revision,version:v1.version});
+  assert.equal((await get()).version,v1.version);assert.equal(readFileSync(source(v1.version),'utf8'),original);
+  assert.equal(detail.runs[0].skills.find(s=>s.name===name).version,v1.version);
 });

@@ -9,6 +9,7 @@ import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {writableRuntimePath} from '../../services/runtime/paths.mjs';
+import {withoutInheritedGit} from '../../services/runtime/git-environment.mjs';
 
 const HERE=dirname(fileURLToPath(import.meta.url));
 export function runtimeLayout(root=resolve(HERE,'../..'),env=process.env,home=homedir()){
@@ -85,7 +86,7 @@ export function appEnvironment(layout,source=process.env){
   const configuredProvider=settings.tts?.provider||'doubao';
   const provider=configuredProvider==='cloud'?'doubao':configuredProvider;
   if(!['studio','doubao'].includes(provider))throw Error('TTS 后端必须为 studio 或 doubao（cloud 为 doubao 别名）。');
-  const env={...source};
+  const env=withoutInheritedGit(source);
   // A Finder launch must not inherit developer-side account, model, or proxy credentials.
   for(const key of Object.keys(env))if(/^(OPENNOVA_|DSH_|NODE_OPTIONS$|PYTHONHOME$|PYTHONPATH$|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$|http_proxy$|https_proxy$|all_proxy$|DOUBAO_)/.test(key)||/(KEY|TOKEN|SECRET|PASSWORD)/.test(key))delete env[key];
   Object.assign(env,{OPENNOVA_PACKAGED:'1',OPENNOVA_APP_DATA:layout.data,OPENNOVA_CONFIG:layout.settings,
@@ -103,17 +104,24 @@ export function appEnvironment(layout,source=process.env){
   if(proxy){env.OPENNOVA_PROXY=proxy;env.HTTPS_PROXY=proxy;env.HTTP_PROXY=proxy;env.NODE_USE_ENV_PROXY='1';}
   return env;
 }
-function query(layout,path,body={}){
+function query(layout,path,body={},signal){
   return new Promise((done,reject)=>{
     let token;try{token=readFileSync(join(layout.botHome,'client.token'),'utf8').trim();}catch(error){reject(error);return;}
-    const req=request(layout.url+path,{agent:false,method:'POST',timeout:2500,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'}},res=>{
+    const req=request(layout.url+path,{agent:false,signal,method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'}},res=>{
       let text='';res.setEncoding('utf8');res.on('data',chunk=>{text+=chunk;if(text.length>2000000)req.destroy(Error('响应过大。'));});
       res.on('error',reject);res.on('end',()=>{try{const value=JSON.parse(text);if(res.statusCode!==200)throw Error(value.error||'服务请求失败。');done(value);}catch(error){reject(error);}});
     });
-    req.on('error',reject);req.on('timeout',()=>req.destroy(Error('服务响应超时。')));req.end(JSON.stringify(body));
+    // A partial response can keep a socket inactivity timeout alive indefinitely.
+    const timer=setTimeout(()=>req.destroy(Error('服务响应超时。')),2500);
+    req.once('close',()=>clearTimeout(timer));req.on('error',reject);req.end(JSON.stringify(body));
   });
 }
-const health=async layout=>{try{const value=await query(layout,'/health');return value.ready===true&&value.workspace===layout.workspace?value:null;}catch{return null;}};
+async function health(layout,signal){
+  try{
+    const value=await query(layout,'/health',{},signal);
+    return value.ready===true&&value.workspace===layout.workspace&&typeof value.runtimeId==='string'&&value.runtimeId?value:null;
+  }catch{return null;}
+}
 function guardAgainstUpgrade(layout){
   const directory=layout.upgradeDirectory;
   if(!directory)return;
@@ -123,10 +131,20 @@ function guardAgainstUpgrade(layout){
   // Darwin <sys/fcntl.h>. O_SHLOCK interoperates with install.py's flock(LOCK_EX).
   // Never wait here: a rollback could replace the code this process already loaded.
   const O_SHLOCK=0x10;
+  const flags=constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW|constants.O_NONBLOCK|O_SHLOCK;
   try{
-    const fd=openSync(directory,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW|constants.O_NONBLOCK|O_SHLOCK);
+    const fd=openSync(directory,flags);
     // Both the controller and its authorization child hold shared locks until exit.
     process.once('exit',()=>closeSync(fd));
+    // The in-app driver takes its own lock before the installer starts.
+    // Probe only: the running controller must be able to initiate an upgrade.
+    if(layout.port===19760){
+      try{closeSync(openSync(join(layout.data,'feature-upgrades','.launch-lock'),flags));}
+      catch(error){
+        if(error.code==='EAGAIN'||error.code==='EWOULDBLOCK')throw Error('正在升级 OpenNova，请在升级进度窗口查看进度。');
+        if(error.code!=='ENOENT')throw error;
+      }
+    }
   }catch(error){
     if(error.code==='EAGAIN'||error.code==='EWOULDBLOCK')throw Error('此版本正在安装或回退，请在安装结束后重新打开。');
     throw error;
@@ -147,7 +165,7 @@ function acquireInstance(layout){
   const id=randomUUID();writeFileSync(join(directory,'owner.json'),JSON.stringify({pid:process.pid,id}),{mode:0o600,flag:'wx'});
   return ()=>{try{if(readJSON(join(directory,'owner.json')).id===id)rmSync(directory,{recursive:true});}catch{}};
 }
-export async function main(args=process.argv.slice(2)){
+export async function main(args=process.argv.slice(2),{startupMs=args.includes('--native-windows')?45000:120000}={}){
   process.umask(0o077);
   const nativeWindows=args.includes('--native-windows');
   const layout=controllerLayout(args);
@@ -181,21 +199,49 @@ export async function main(args=process.argv.slice(2)){
   // Imported launch code may write console messages. Keep the controller wire valid JSON.
   console.log=(...values)=>log(values.join(' '));console.error=(...values)=>log(values.join(' '));console.warn=(...values)=>log(values.join(' '));
   process.stdout.on('error',()=>void quit());
-  let launchError='';
+  let launchError='',probe=null,misses=0,connectedRuntime=null,startupTimer;
   const setStatus=(state,text,runtimeId)=>{const value=state+text+(runtimeId||'');if(lastStatus===value)return;lastStatus=value;emit('status',{state,text,url:layout.url,runtimeId});};
+  const cancelProbe=()=>{probe?.abort();probe=null;misses=0;launchError='';};
+  const ready=(h,text='服务已就绪；可在对话窗口控制语音。')=>{
+    clearTimeout(startupTimer);
+    connectedRuntime=h.runtimeId;misses=0;launchError='';
+    setStatus('ready',text,connectedRuntime);
+  };
   const checkStatus=async()=>{
-    if(closing)return;
-    const h=await health(layout);
-    if(h){setStatus('ready','服务已就绪；可在对话窗口控制语音。',h.runtimeId);}
+    // Launch messages, explicit refreshes and the periodic timer share a single probe.
+    if(closing||stopTask||probe)return;
+    const controller=new AbortController();probe=controller;
+    const h=await health(layout,controller.signal);
+    if(probe!==controller)return;
+    probe=null;
+    if(h)ready(h);
+    else if(connectedRuntime){
+      // Keep the last runtime identity through transient stalls. Only a deliberate
+      // stop clears it, so a slow response cannot turn into a fresh window load.
+      if(++misses===3)setStatus('unavailable','服务暂时无响应，正在重新连接…',connectedRuntime);
+    }
     else if(launchError)setStatus('failed',launchError);
     else if(launchTask)setStatus('starting','正在启动 OpenNova…');
     else setStatus('stopped','服务未启动。');
   };
   async function start(){
+    // A retry can arrive before the failed attempt releases voice-launch.lock.
+    // Recheck the guards after cleanup so concurrent retries start just one Bot.
+    if(stopTask&&launchError){await stopTask;if(connectedRuntime)return;}
     if(launchTask||stopTask||closing)return;
     // Refresh non-secret network preferences only when starting a fresh launch.
     const next=appEnvironment(layout);for(const key of ['OPENNOVA_PROXY','HTTPS_PROXY','HTTP_PROXY','NODE_USE_ENV_PROXY'])delete process.env[key];Object.assign(process.env,next);
-    const controller=new AbortController();abort=controller;launchError='';setStatus('starting','正在启动 OpenNova…');
+    cancelProbe();
+    const controller=new AbortController();abort=controller;
+    if(!connectedRuntime){
+      setStatus('starting','正在启动 OpenNova…');
+      // launch() normally stays alive for voice standby. Only the first authenticated
+      // /health with this workspace and a runtime ID ends the startup deadline.
+      startupTimer=setTimeout(()=>{
+        if(abort!==controller||closing||stopTask||connectedRuntime)return;
+        void stop(`本地服务启动超时，端口 ${layout.port} 在 ${Math.ceil(startupMs/1000)} 秒内未就绪。请确认升级或备份已结束后重试，或在「设置与诊断」中打开日志，查看 voice/bot.log。`);
+      },startupMs);
+    }
     launchTask=(async()=>{
       if(nativeWindows&&!['index','workbench'].every(name=>existsSync(join(layout.root,'output/bot/web',name+'.html'))))
         throw Error('安装包缺少工作台或对话页面。');
@@ -204,16 +250,32 @@ export async function main(args=process.argv.slice(2)){
       return launch({voice:false,ui:false,ttsPort:layout.ttsPort??18000},{root:layout.root,env:process.env,signal:controller.signal,input:null,
         onBotStarted:({child,health:startedHealth})=>{ownedBot=child;ownRuntime=startedHealth.runtimeId;},
         log:message=>{log(message);void checkStatus();}});
-    })().catch(error=>{if(!closing&&!controller.signal.aborted){launchError='启动未完成，请打开设置与诊断查看日志。';log('启动未完成：'+error.message);emit('error',{text:launchError});}})
-      .finally(()=>{launchTask=null;void checkStatus();});
+    })().catch(error=>{
+      if(closing||controller.signal.aborted)return;
+      if(error.code==='launch_busy')launchError='已有启动或语音会话正在运行，请确认原会话已退出后重试。';
+      else if(error.message?.startsWith('Bot 端口已占用'))launchError=`本地端口 ${layout.port} 或 ${layout.webPort} 已占用，服务未就绪。请检查其他实例后重试。`;
+      else if(error.message?.startsWith('Bot 启动失败'))launchError=`本地服务未能启动（端口 ${layout.port}）。请重试，或在「设置与诊断」中打开日志，查看 voice/bot.log。`;
+      else launchError='启动未完成，请打开设置与诊断查看日志。';
+      log('启动未完成：'+error.message);emit('error',{text:launchError});
+      lastStatus=''; // The error replaced the native status text. Republish on recovery.
+    })
+      .finally(()=>{clearTimeout(startupTimer);launchTask=null;void checkStatus();});
   }
-  async function stop(){
+  async function stop(startupFailure=''){
     if(stopTask)return stopTask;
+    clearTimeout(startupTimer);
+    cancelProbe();connectedRuntime=null;
+    if(startupFailure){
+      launchError=startupFailure;
+      setStatus('failed',launchError);log(launchError);
+    }
     stopTask=(async()=>{
-      if(login?.exitCode===null)login.kill('SIGTERM');
+      if(!startupFailure&&login?.exitCode===null)login.kill('SIGTERM');
+      // The voice launcher stops its own not-yet-ready detached group on abort.
       abort?.abort(Error('应用请求停止。'));
       if(launchTask)await Promise.race([launchTask,delay(24000)]);
-      const h=await health(layout);
+      // Never send /shutdown to a port that failed the startup health check.
+      const h=!startupFailure&&ownedBot&&await health(layout);
       if(ownedBot&&h&&ownRuntime===h.runtimeId){
         await query(layout,'/shutdown').catch(error=>log('服务退出请求未完成：'+error.message));
         for(let i=0;i<40&&await health(layout);i++)await delay(250);
@@ -227,8 +289,10 @@ export async function main(args=process.argv.slice(2)){
       }
       ownedBot=null;ownRuntime=null;
       if(!closing){
-        if(await health(layout)){log('已有实例仍在运行，本窗口没有停止其他实例。');setStatus('ready','已有实例仍在运行。');}
-        else setStatus('stopped','本次启动的服务已停止。');
+        const remaining=await health(layout);
+        if(closing)return;
+        if(remaining){log('已有实例仍在运行，本窗口没有停止其他实例。');ready(remaining,'已有实例仍在运行。');}
+        else if(!startupFailure)setStatus('stopped','本次启动的服务已停止。');
       }
     })();
     try{return await stopTask;}finally{stopTask=null;}

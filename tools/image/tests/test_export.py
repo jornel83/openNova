@@ -91,6 +91,69 @@ class MediaExportTests(unittest.TestCase):
             self.assertEqual(before.convert("RGBA").tobytes(), after.convert("RGBA").tobytes())
         self.assertTrue(receipt["hasTransparency"])
 
+    def test_adjacent_crops_share_rounded_edges_and_reconstruct_every_rgba_pixel(self):
+        source = self.base / "collage.png"
+        original = Image.new("RGBA", (17, 11))
+        for y in range(original.height):
+            for x in range(original.width):
+                original.putpixel((x, y), (x, y, 42, 255 if (x + y) % 2 else 0))
+        original.save(source)
+        full = dict(left=0, top=0, right=10000, bottom=10000)
+        for start, end, cut, expected in [("left", "right", 5000, 9), ("top", "bottom", 5700, 6)]:
+            rebuilt = Image.new("RGBA", original.size)
+            for field in (end, start):
+                output, receipt = self.render(source, "crop_region", field + ".png", region={**full, field: cut})
+                box = receipt["pixelRegion"]
+                self.assertEqual(box[field], expected)
+                with Image.open(output) as cropped:
+                    self.assertEqual(cropped.size, (box["right"] - box["left"], box["bottom"] - box["top"]))
+                    rebuilt.paste(cropped, (box["left"], box["top"]))
+            self.assertEqual(rebuilt.tobytes(), original.tobytes())
+
+    def test_preview_and_crop_share_exif_corrected_coordinates_and_strip_metadata(self):
+        source = self.base / "rotated.jpg"
+        original = Image.new("RGB", (40, 20), "red")
+        original.paste("blue", (0, 10, 40, 20))
+        exif = Image.Exif()
+        exif[274], exif[315] = 6, "private"
+        original.save(source, quality=98, exif=exif, icc_profile=b"fixture-profile")
+        preview, preview_receipt = self.render(source, "image_preview", "preview.jpg")
+        crop, crop_receipt = self.render(source, "crop_region", region=dict(left=0, top=0, right=5000, bottom=10000))
+        for receipt in (preview_receipt, crop_receipt):
+            self.assertEqual((receipt["sourceWidth"], receipt["sourceHeight"]), (20, 40))
+        with Image.open(source) as before, Image.open(preview) as vision, Image.open(crop) as result:
+            self.assertEqual((vision.format, vision.size), ("JPEG", (20, 40)))
+            self.assertGreater(vision.getpixel((4, 10))[2], 220)
+            self.assertFalse(vision.getexif())
+            self.assertFalse(result.getexif())
+            self.assertNotIn("icc_profile", vision.info)
+            self.assertEqual(result.info["icc_profile"], before.info["icc_profile"])
+            upright = before.transpose(Image.Transpose.ROTATE_270).convert("RGBA")
+            self.assertEqual(result.tobytes(), upright.crop((0, 0, 10, 40)).tobytes())
+
+    def test_only_preview_is_downscaled_and_flattened(self):
+        source = self.still(mode="RGBA", color=(255, 0, 0, 0), size=(5000, 200))
+        preview, meta = self.render(source, "image_preview", "preview.jpg")
+        self.assertEqual((meta["width"], meta["height"]), (1600, 64))
+        with Image.open(preview) as result:
+            self.assertEqual(result.getpixel((10, 10)), (255, 255, 255))
+        region = dict(left=0, top=0, right=10000, bottom=5000)
+        output, meta = self.render(source, "crop_region", region=region)
+        self.assertEqual((meta["width"], meta["height"]), (5000, 100))
+        with Image.open(output) as result:
+            self.assertEqual(result.getpixel((4999, 99)), (255, 0, 0, 0))
+        self.error("size_limit_exceeded", source, "crop_region", region=region, maxBytes=100)
+
+    def test_workbench_photo_rejects_empty_pixel_region_animation_and_implicit_resizing(self):
+        source = self.still("source.webp")
+        region = dict(left=0, top=0, right=1, bottom=10000)
+        self.error("invalid_crop_region", source, "crop_region", region=region)
+        self.error("invalid_spec", source, "crop_region", region=region, width=900, height=900)
+        self.error("unsupported_format", self.animation(), "image_preview")
+        Image.new("RGB", (20, 10), "red").save(
+            source, save_all=True, append_images=[Image.new("RGB", (20, 10), "blue")], duration=80)
+        self.error("animated_source_not_allowed", source, "image_preview")
+
     def test_transparent_jpeg_requires_explicit_background(self):
         source = self.still(mode="RGBA", color=(255, 0, 0, 128))
         self.error("background_required", source, "convert_image", outputFormat="jpeg")

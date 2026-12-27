@@ -42,6 +42,32 @@ test('report, event and outbox roll back together; completed file snapshot survi
   for(const table of ['team_report','team_event','team_outbox'])assert.equal(f.db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n,1);
 });
 
+test('edit evidence retains the task-relative target without editor input or external paths',t=>{
+  const f=fixture(t),w=f.work();
+  for(const [i,file_path] of ['check.py',join(w.path,'tools','verify.py'),'../outside.py',undefined].entries()){
+    saveJson(join(f.tasks.directory(w.job),'steps','edit-'+i+'.json'),{id:'edit-'+i,tool:'edit',status:'completed',
+      createdAt:i+2,arguments:{file_path,old_string:'do not capture'}});
+  }
+  const edits=f.capture(w).evidence.steps.filter(s=>s.tool==='edit');
+  assert.deepEqual(edits.map(s=>s.editPath),['check.py','tools/verify.py',null,null]);
+  assert.doesNotMatch(JSON.stringify(edits),/outside|do not capture/);
+});
+
+test('one attachment preview revalidates only its own archived and source bytes',t=>{
+  const f=fixture(t),w=f.work(),path=join(w.path,'other.mp4');
+  writeFileSync(path,'other artifact');
+  w.job.artifacts.push({id:'other',name:'other.mp4',path,status:'available'});
+  const report=f.capture(w),target=report.artifacts.find(a=>a.name==='report.md');
+  assert.equal(report.artifacts.length,2);
+  const inspect=t.mock.method(f.reports,'fileStatus');
+  f.reports.artifact({id:w.task.id,reportId:report.id,artifactId:target.id});
+  assert.deepEqual(inspect.mock.calls.map(c=>c.arguments),[
+    [target.path,target.sha256,true],[target.sourcePath,target.sha256,true],
+  ]);
+  writeFileSync(path,'replaced');
+  assert.throws(()=>f.reports.assertCurrent(w.task,report.id),/artifact_changed/);
+});
+
 test('immutable report files and original working file drift are checked separately; stale Run and assignment cannot be reviewed',t=>{
   const f=fixture(t),w=f.work(),report=f.capture(w),artifact=report.artifacts[0];
   assert.equal(f.reports.assertCurrent(w.task,report.id).id,report.id);

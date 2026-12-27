@@ -88,7 +88,7 @@ function ProjectDetail({detail,currentContext,disabled,mutate,onOpenTask,onSelec
       <ul className="project-items">{records.filter(record=>!['retired','superseded'].includes(record.status)).map(record=><li key={record.id}><div><small>{recordTypes[record.type]||'项目记录'}</small><p>{record.text}</p></div><div className="project-actions"><button type="button" disabled={!editable} onClick={()=>setEditor({kind:'record',id:record.id})}>更正记录</button><button type="button" disabled={!editable} onClick={()=>void submit('project-record',{action:'retire',recordId:record.id,type:record.type,text:record.text,revision:project.revision})}>作废记录</button></div></li>)}</ul>
       {editor?.kind==='record'&&<RecordEditor key={editor.id||'new'} record={selectedRecord} project={project} disabled={!editable} onSave={value=>submit('project-record',{action:editor.id?'update':'add',...(editor.id?{recordId:editor.id}:{}),...value})} onClose={()=>setEditor(null)}/>}
     </section>
-    <section><h4>关联任务</h4>{!tasks.length?<p className="subtle">暂无关联任务，日常讨论不需要创建任务。</p>:<ul className="project-items">{tasks.map(task=><li key={task.id}><button type="button" className="project-task" onClick={()=>onOpenTask?.(task.id)}><strong>{task.title||task.name||task.id}</strong><span>{projectTaskStatusLabel(task.status)}</span></button></li>)}</ul>}</section>
+    <section><h4>关联任务</h4>{!tasks.length?<p className="subtle">暂无关联任务，日常讨论不需要创建任务。</p>:<ul className="project-items">{tasks.map(task=><li key={task.id}><button type="button" className="project-task" onClick={()=>onOpenTask?.(task.id)}><strong>{task.title||task.name||task.id}</strong><span>{projectTaskStatusLabel(task)}</span></button></li>)}</ul>}</section>
   </div>;
 }
 

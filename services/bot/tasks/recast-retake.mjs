@@ -5,10 +5,10 @@ import {createHash} from 'node:crypto';
 import {lstatSync} from 'node:fs';
 import {join,relative} from 'node:path';
 import {saveJson} from './agent-files.mjs';
-import {sparkVeda,recastMedia} from '../aesthetic-video-models.mjs';
-import {vedaMemoryGiB} from '../skills/veda.mjs';
+import {isHappyWanModel,recastMedia,recastTaskModel,sparkVeda} from '../aesthetic-video-models.mjs';
+import {checkVedaMemory} from '../skills/video-spark.mjs';
 import {prepareFilmEdit} from './film-edit-plan.mjs';
-import {filmPlanFingerprint,filmProjectPath,filmArtifactFileStatus,retryDirectory,updateFilmScope} from './film-production.mjs';
+import {filmPlanFingerprint,filmProjectPath,filmArtifactFileStatus,matchingTake,retryDirectory,updateFilmScope} from './film-production.mjs';
 import {filmFeedbackPrefix} from './film-production-evidence.mjs';
 import {mergeConstraints} from './recast-exclusions.mjs';
 import {motionInput,planMotion,routingVersion} from './recast-motion.mjs';
@@ -53,10 +53,13 @@ function restored(task){
 }
 
 function lastGood(tasks,task,retake){
+  const shot=task.filmProduction.shots.find(s=>s.id===retake.shotId);
+  if(!shot)return;
   for(const attempt of (task.filmAttempts??[]).toReversed()){
-    if(attempt.shotId!==retake.shotId||attempt.taskId!==task.id||attempt.model!==sparkVeda.id)continue;
+    if(attempt.shotId!==retake.shotId||attempt.taskId!==task.id||attempt.model!==shot.model)continue;
     const remote=tasks.video?.get('remote',attempt.recordId);
     if(remote?.taskId!==task.id||remote.following||remote.remoteStatus!=='succeeded'||
+        !matchingTake(task,{...shot,outputDir:attempt.outputDir},remote)||
         remote.outputDir!==filmProjectPath(task,attempt.outputDir)||remote.artifact?.sha256!==retake.sha256)continue;
     if(filmArtifactFileStatus(remote.artifact)==='available')return attempt;
   }
@@ -78,11 +81,13 @@ export function attachRetakes(tasks,task,status,{summary=false}={}){
   if(run.taskId!==task.id||run.status!==task.status||run.assignmentVersion!==task.assignmentVersion||
       job.status!==task.status||job.cleanupConfirmed!==true)return status;
   const generated=status.shots.filter(s=>s.kind==='generate');
+  let model;
+  try{model=recastTaskModel(task);}catch{return status;}
   const failed=task.status==='failed'&&!restored(task)?run.recastRetake:null;
   if(task.status==='failed'&&!restored(task)&&(!failed||failed.revision!==status.revision))return status;
   if(restored(task))status.restoredShot=task.filmActions.at(-1).shotId;
   const unfinished=failed&&generated.find(s=>s.id===failed.shotId&&pendingOverlay(s));
-  if(generated.some(s=>s.following||s.sourceTaskId!==task.id||!s.recordId||s.model!==sparkVeda.id||
+  if(generated.some(s=>s.following||s.sourceTaskId!==task.id||!s.recordId||s.model!==model||
       (s.id===failed?.shotId?(s.status!=='failed'&&s!==unfinished)||s.artifact:s.status!=='succeeded'||s.fileStatus!=='available')))return status;
   const eligible=unfinished?[]:generated.filter(s=>!failed||failed.shotId===s.id);
   if(summary){
@@ -159,9 +164,9 @@ async function retakePrompt(tasks,task,recipe,text,sha256,timeline,feedbackId,pr
 
 // The host resolves a clean source from the delivered take, never a model path.
 // Re-editing an overlay always starts from the original unmarked source.
-function cleanBase(task,record,outputDir,sha256,edited){
+function cleanBase(task,shot,record,outputDir,sha256,edited){
   const base=record?.overlayBase??(!edited?record?.artifact:null);
-  if(!base||record.taskId!==task.id||record.following||record.remoteStatus!=='succeeded'||
+  if(!base||record.taskId!==task.id||!matchingTake(task,{...shot,outputDir},record)||record.following||record.remoteStatus!=='succeeded'||
       record.outputDir!==filmProjectPath(task,outputDir)||record.artifact?.sha256!==sha256||
       filmProjectPath(task,relative(task.sourceWorkspace,base.path))!==base.path||
       filmArtifactFileStatus(base)!=='available')throw Error('recast_overlay_source_invalid');
@@ -196,7 +201,7 @@ async function rewriteTake(tasks,task,shot,recipe,text,sha256,timeline,providerR
   const previous=prior?.exclude??mergeConstraints(initial?.exclude,[],prior?.text);
   const result=await planMotion(tasks,task,shot,input,providerRef,signal,previous,references);
   if(result.route==='local'){
-    result.base=cleanBase(task,tasks.video.get('remote',source.recordId),source.outputDir,sha256,!!previousOverlay);
+    result.base=cleanBase(task,shot,tasks.video.get('remote',source.recordId),source.outputDir,sha256,!!previousOverlay);
     // No new motion was created. Keep the description of the actual clean clip.
     result.prompt=input.motion;
   }
@@ -243,9 +248,11 @@ export async function regenerateRecastShot(tasks,input,readBoard,{plan,recipes,t
   const initial=current();
   if(initial.replay)return initial.board;
   await prepareOnce(tasks,id,async()=>{
+    const model=recastTaskModel(initial.task);
     const provider=tasks.modelProviderRef();
     const reviewProvider=input.reviewFrames?provider:undefined;
     const {prompt,exclude,contextId,route,overlay,base}=await retakePrompt(tasks,initial.task,recipes.find(r=>r.id===shotId),text,sha256,timeline,feedbackId,provider,recordId);
+    if(route!=='local'&&isHappyWanModel(model))await tasks.video.key('video_generate','bailian');
     // Fingerprint local materials after the potentially slow model call.
     const local=await prepareFilmEdit(initial.task,initial.task.filmProduction,{beforeGeneration:true});
     const created=tasks.atomic(()=>{
@@ -253,8 +260,9 @@ export async function regenerateRecastShot(tasks,input,readBoard,{plan,recipes,t
       if(replay)return;
       if(local.timelineSha256!==board.timelineSha256||!isDeepStrictEqual(local.inputs,task.recastStoryboard.localInputs))
         throw Error('recast_storyboard_changed');
-      if(route!=='local')vedaMemoryGiB();
-      else if(filmArtifactFileStatus(base)!=='available')throw Error('recast_overlay_source_invalid');
+      const useVeda=route!=='local'&&model===sparkVeda.id;
+      if(useVeda)checkVedaMemory(tasks.home);
+      if(route==='local'&&filmArtifactFileStatus(base)!=='available')throw Error('recast_overlay_source_invalid');
       const previous=tasks.row('run',runId),outputDir=retryDirectory(tasks.db,task,shotId);
       if(!outputDir)throw Error('recast_retake_unavailable');
       const scope={generateShots:[shotId],allowEdit:false,retries:[{shotId,outputDir}]};
@@ -268,7 +276,7 @@ export async function regenerateRecastShot(tasks,input,readBoard,{plan,recipes,t
       task.followSubmittedFilmVideo=true;
       const retake={shotId,revision,sha256,recordId,text,outputDir,feedbackId,prompt,exclude,contextId,route,
         ...(overlay?{overlay}:{}),...(base?{base}:{}),...(reviewProvider?{reviewProvider}:{}),
-        ...(route==='local'?{}:{seed:retakeSeed(task,id,shotId)})};
+        ...(useVeda?{seed:retakeSeed(task,id,shotId)}:{})};
       const action={kind:'recastRetake',id,runId,revision,scope,at:Date.now(),retake,exportPath:nextExport};
       (task.filmActions??=[]).push(action);
       tasks.newRun(task,previous.number+1,'按已确认的修改意见，仅重新生成 '+shotId+' 视频，沿用原首帧，保留原成片。',{

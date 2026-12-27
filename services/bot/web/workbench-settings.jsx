@@ -4,6 +4,9 @@ import { api } from './workbench-data.mjs';
 import { errorText } from './api.mjs';
 import { modelProviderReady, watchModelSettings } from './model-settings-events.mjs';
 import './workbench-settings.css';
+import { SparkAccess, SparkUsage, sparkMessage } from './spark-access.jsx';
+import { SparkInvite } from './spark-invite.jsx';
+import { SparkQuick } from './spark-quick.jsx';
 
 const authNames = { chatgpt: 'ChatGPT Auth', google: 'Google OAuth' };
 const descriptions = { chatgpt: 'ChatGPT 账号授权', antigravity: 'Gemini 4 Neon · Medium · 个人订阅配额', google: 'Vertex AI · Google Cloud 按量计费', deepseek: 'DeepSeek 官方 API', openai: 'OpenAI 官方 API', compatible: '自定义 API 地址' };
@@ -429,67 +432,261 @@ function ModelSettings() {
   </section>;
 }
 
-function MediaSettings() {
-  const [status, setStatus] = useState('');
+function MediaCredential({ provider, title, label, description }) {
+  const bailian = provider === 'bailian';
+  const request = bailian ? { provider } : {};
+  const [credential, setCredential] = useState(null);
   const [apiKey, setApiKey] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  const [saved, setSaved] = useState(false);
+  const [notice, setNotice] = useState('');
+  const { status, configured, managed } = credential || {};
 
   async function read() {
     setError('');
     try {
-      const result = await api.call('media-credentials');
-      setStatus(result.status);
+      setCredential(await api.call('media-credentials', request));
     } catch {
-      setError('无法读取本机的方舟凭据状态。');
+      setError(`无法读取本机的${label}凭据状态。`);
     }
   }
   useEffect(() => { void read(); }, []);
 
   async function save(event) {
     event.preventDefault();
-    if (saving || !apiKey.trim()) return;
+    if (saving || managed || !apiKey.trim()) return;
     setSaving(true);
     setError('');
-    setSaved(false);
+    setNotice('');
     try {
-      const result = await api.call('media-credential-save', { apiKey: apiKey.trim() });
-      setStatus(result.status);
+      const result = await api.call('media-credential-save', { ...request, apiKey: apiKey.trim() });
+      setCredential(result);
       setApiKey('');
-      setSaved(true);
+      setNotice(bailian ? '百炼密钥已保存到本机。' : '凭据已保存到本机。回到原对话后可重试生成。');
     } catch (cause) {
-      setError(cause?.code === 'invalid_media_credential'
-        ? '请输入完整的方舟 API Key，密钥中不能包含空格或换行。'
-        : '无法保存方舟凭据，请检查本机配置目录的写入权限和工作台连接。');
+      if (cause?.code === 'invalid_media_credential') setError(`请输入完整的${label} API Key，密钥中不能包含空格或换行。`);
+      else setError(`无法保存${label}凭据，请检查本机配置目录的写入权限和工作台连接。`);
     } finally {
       setSaving(false);
     }
   }
 
-  return <section aria-labelledby="ws-media-heading">
-    <h2 id="ws-media-heading">媒体生成</h2>
-    <p className="ws-description">桌面版的 Seedream 生图和 Seedance 视频生成共用火山方舟 API Key。</p>
-    <article className="ws-provider">
+  return <article className="ws-provider" aria-label={title}>
+    <div className="ws-provider-copy">
       <div className="ws-provider-title">
-        <strong>火山方舟 Ark</strong>
+        <strong>{title}</strong>
         {status && <span className="ws-meta">{{ configured: '本机已配置', missing: '尚未配置', invalid: '本机凭据不可用' }[status]}</span>}
       </div>
-      {!status && !error && <p className="ws-hint" role="status">正在读取凭据状态…</p>}
-      {status && <form className="ws-editor" onSubmit={save}>
-        <label className="ws-field">方舟 API Key
-          <input type="password" value={apiKey} disabled={saving} autoComplete="new-password" spellCheck={false}
-            placeholder={status === 'configured' ? '输入新密钥以替换已保存的密钥' : '粘贴方舟 API Key'}
-            onChange={event => { setApiKey(event.target.value); setError(''); setSaved(false); }} />
+      <small>{description}</small>
+    </div>
+    {!status && !error && <p className="ws-hint" role="status">正在读取凭据状态…</p>}
+    {status && managed && <p className="ws-hint">密钥由环境变量 DASHSCOPE_API_KEY 管理。</p>}
+    {status && !managed && <form className="ws-editor" onSubmit={save}>
+      <fieldset disabled={saving}>
+        <label className="ws-field">{label} API Key
+          <input type="password" value={apiKey} autoComplete="new-password" spellCheck={false}
+            placeholder={configured ? '输入新密钥以替换已保存的密钥' : `粘贴${label} API Key`}
+            onChange={event => { setApiKey(event.target.value); setError(''); setNotice(''); }} />
         </label>
-        <div className="ws-editor-footer"><div className="ws-actions">
-          <button type="submit" className="ws-button ws-primary" disabled={saving || !apiKey.trim()}>{saving ? '保存中…' : '保存凭据'}</button>
-        </div></div>
-      </form>}
-      {saved && <p className="ws-success" role="status">凭据已保存到本机。回到原对话后可重试生成。</p>}
-      {error && <p className="ws-error" role="alert">{error} {!status && <button type="button" className="ws-link" onClick={read}>重新读取</button>}</p>}
-    </article>
+        <div className="ws-editor-footer">
+          <div className="ws-actions">
+            <button type="submit" className="ws-button ws-primary" disabled={!apiKey.trim()}>
+              {saving ? '保存中…' : '保存凭据'}
+            </button>
+          </div>
+        </div>
+      </fieldset>
+      {notice && <p className="ws-success" role="status">{notice}</p>}
+    </form>}
+    {error && <p className="ws-error" role="alert">{error} {!status && <button type="button" className="ws-link" onClick={read}>重新读取</button>}</p>}
+  </article>;
+}
+
+function SparkConnection() {
+  const [profile, setProfile] = useState(null);
+  const [advanced, setAdvanced] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
+  const [endpoint, setEndpoint] = useState('');
+  const [token, setToken] = useState('');
+  const [pending, setPending] = useState('');
+  const [probe, setProbe] = useState(null);
+  const [managing, setManaging] = useState(false);
+  const [error, setError] = useState('');
+  const funnel = profile?.channel === 'funnel';
+  const recovering = profile?.status === 'pending';
+  const invalid = profile?.status === 'invalid';
+  const canUsePrivate = profile && !invalid && !funnel && !recovering;
+  const showInvite = profile && !profile.configured && !invalid && !advanced && !disconnecting;
+  const changed = endpoint.trim() !== profile?.endpoint || Boolean(token.trim());
+  const ready = endpoint.trim() && (token.trim() || !changed);
+
+  function toggleAdvanced() {
+    if (pending || managing) return;
+    // Never carry an unsaved private credential or its probe into another mode.
+    if (changed || !profile.configured) setProbe(null);
+    setEndpoint(profile.endpoint || '');
+    setToken('');
+    setError('');
+    setAdvanced(!advanced);
+  }
+  function edit(set, value) {
+    set(value);
+    setProbe(null);
+    setError('');
+  }
+  async function run(action, inviteCode) {
+    if (pending || managing) return;
+    setPending(action);
+    setError('');
+    try {
+      const body = {provider:'spark'};
+      if (inviteCode) body.inviteCode = inviteCode;
+      else if (!funnel && (action === 'check' || action === 'save')) {
+        body.endpoint = endpoint.trim();
+        if (token.trim()) body.token = token.trim();
+      }
+      const state = await api.call(action === 'read' ? 'media-credentials' : 'media-credential-' + action, body);
+      if (action !== 'check') {
+        setAdvanced(false);
+        setDisconnecting(false);
+        setProfile(state);
+        setEndpoint(state.endpoint || '');
+        setToken('');
+      }
+      setProbe(state.check === 'ok' ? state : null);
+    } catch (cause) {
+      setProbe(null);
+      if (inviteCode) {
+        // Activation may have succeeded remotely. Reload only the local state.
+        const saved = await api.call('media-credentials', {provider:'spark'}).catch(() => null);
+        if (saved) {
+          setProfile(saved);
+          setEndpoint(saved.endpoint || '');
+          setAdvanced(false);
+        }
+      }
+      setError(sparkMessage(cause, inviteCode ? '未能确认激活结果，请联系机主核对设备状态并重新签发。' : '无法更新 Spark 连接，请检查本机工作台。'));
+    } finally {
+      setPending('');
+    }
+  }
+  useEffect(() => { void run('read'); }, []);
+  return <article className="ws-provider" aria-label="Spark">
+    <div className="ws-provider-copy">
+      <div className="ws-provider-title">
+        <strong>Spark</strong>
+        {profile && <span className="ws-spark-state">
+          <span className="ws-status-dot" data-ready={profile.configured} />
+          {funnel && profile.configured ? '邀请码已激活' : {configured:'直连已启用', missing:'未连接',
+            disconnected:'已断开', invalid:'配置不可用', pending:'激活待确认'}[profile.status]}
+        </span>}
+      </div>
+      <small>{showInvite ? (recovering ? '请再次粘贴原邀请码，核对这台设备的激活结果。' : '受邀用户无需安装 Tailscale，也无需填写 API Key。')
+        : '生成时会将提示词、歌词、底图、参考图或视频首帧发送到这台 Spark。'}</small>
+    </div>
+    {showInvite && <SparkInvite pending={!!pending} error={error} clearError={() => setError('')}
+      activate={code => run('save', code)} clearPending={recovering ? () => setDisconnecting(true) : null} />}
+    {canUsePrivate && <button type="button" className="ws-link sa-advanced" aria-expanded={advanced}
+      disabled={!!pending || managing} onClick={toggleAdvanced}>
+      <Icon name="chevron" aria-hidden="true" />高级连接设置
+    </button>}
+    {profile && !showInvite && <form className="ws-editor" onSubmit={e => {
+        e.preventDefault();
+        if (ready && !disconnecting && !recovering && !invalid) void run('check');
+      }}>
+      <fieldset disabled={!!pending || managing}>
+        {invalid ? <p className="ws-hint">本机配置无法读取，请先清除后重新连接。</p>
+          : funnel ? <p className="ws-hint">受邀连接 · {profile.endpoint}</p> : advanced && <>
+          {!profile.configured && <p className="ws-hint sa-private">私网连接需先登录 Tailscale。已有邀请码？<button
+            type="button" className="ws-link" onClick={toggleAdvanced}>返回使用邀请码</button></p>}
+          <label className="ws-field">私网地址
+            <input type="url" autoComplete="off" spellCheck={false} value={endpoint}
+              placeholder="https://spark.example.ts.net:9443" onChange={e => edit(setEndpoint, e.target.value)} />
+          </label>
+          <label className="ws-field">访问令牌
+            <input type="password" autoComplete="new-password" spellCheck={false} value={token}
+              placeholder={profile.endpoint === endpoint.trim() ? '留空使用已保存的令牌' : '粘贴个人访问令牌'}
+              onChange={e => edit(setToken, e.target.value)} />
+          </label>
+        </>}
+        {probe && <div className="ws-spark-availability" role="status">
+          <strong>{probe.models.map(id => ({
+            'minimax-h3-image':'H3 Image', 'minimax-h3-veda':'H3 Veda（' + probe.vedaMemoryGiB + ' GiB）',
+            'ace-music-v1-flash':'ACE Music',
+          })[id]).filter(Boolean).join('、')} 可用</strong>
+          <span>{probe.role ? `我的任务 · ${probe.running} 个运行中` : probe.running ? 'GPU 使用中' : 'GPU 空闲'} · {probe.queued} 个任务排队</span>
+        </div>}
+        {probe?.role === 'guest' && <SparkUsage account={probe} guest />}
+        {profile.configured && !probe && !changed && !error && <p className="ws-hint">{funnel ? '测试连接可查看可用模型和今日用量。' : '测试连接可查看个人用量或管理受邀用户。'}</p>}
+        {error && <p className="ws-error" role="alert">{error}</p>}
+        {disconnecting ? <div className="ws-confirm">
+          {invalid ? '清除后需要重新配置 Spark 凭据。' : '断开将清除本机凭据。重新连接需要机主签发新的邀请码，请先下载所需结果。'}
+          <div className="ws-actions">
+            <button type="button" className="ws-button" onClick={() => setDisconnecting(false)}>取消</button>
+            <button type="button" className="ws-button ws-danger-button" onClick={() => run('clear')}>确认断开</button>
+          </div>
+        </div> : <div className="ws-editor-footer">
+          {invalid || funnel || (advanced && profile.configured)
+            ? <button type="button" className="ws-remove" onClick={() => funnel || invalid ? setDisconnecting(true) : run('clear')}>
+              {invalid ? '清除无效配置' : '断开并清除令牌'}</button>
+            : !profile.configured && <span className="ws-meta">测试连接不会启动生成</span>}
+          {!recovering && !invalid && <div className="ws-actions">
+            <button type="submit" className="ws-button" disabled={!ready}>{pending === 'check' ? '测试中…' : '测试连接'}</button>
+            {changed && <button type="button" className="ws-button ws-primary" disabled={!probe || !ready}
+              onClick={() => run('save')}>{pending === 'save' ? '启用中…' : '启用直连'}</button>}
+          </div>}
+        </div>}
+      </fieldset>
+    </form>}
+    {profile?.configured && !changed && probe?.role === 'owner' && probe.binding &&
+      <SparkAccess key={probe.binding} binding={probe.binding} available={probe.models} endpoint={profile.endpoint}
+        disabled={!!pending} onBusy={setManaging} />}
+    {profile?.configured && funnel && <SparkQuick key={profile.endpoint} models={probe?.models} daily={probe?.quota?.daily}
+      disabled={!!pending || disconnecting} onBusy={setManaging} />}
+    {!profile && (error ? <p className="ws-error" role="alert">{error} <button className="ws-link" type="button"
+      onClick={() => run('read')}>重试</button></p> : <p className="ws-hint">正在读取本机连接设置…</p>)}
+  </article>;
+}
+
+function MediaSettings() {
+  return <section aria-labelledby="ws-media-heading">
+    <h2 id="ws-media-heading">媒体生成</h2>
+    <div className="ws-providers ws-media-providers">
+      <SparkConnection />
+      <MediaCredential provider="ark" title="火山方舟 Ark" label="方舟" description="Seedream 生图和 Seedance 视频生成共用方舟密钥。" />
+      <MediaCredential provider="bailian" title="阿里云百炼" label="百炼" description="HappyWan 标准版和优速版（Prime）使用北京地域的百炼密钥。" />
+    </div>
   </section>;
+}
+
+function AppVersion() {
+  const [release, setRelease] = useState(null);
+  const [copyState, setCopyState] = useState('');
+  useEffect(() => {
+    let active = true;
+    api.call('app-version').then(data => { if (active) setRelease(data); })
+      .catch(() => { if (active) setRelease({}); });
+    return () => { active = false; };
+  }, []);
+  const [year, month, day] = release?.releaseDate?.split('-').map(Number) || [];
+  async function copyVersion() {
+    try {
+      await window.navigator.clipboard.writeText(release.version);
+      setCopyState('已复制');
+    } catch {
+      setCopyState('请手动复制');
+    }
+  }
+  return <div className="ws-general-row ws-about">
+    <div><strong>关于 OpenNova</strong>
+      {release?.version ? <>
+        <span>版本 {release.version}</span>
+        <time dateTime={release.releaseDate}>发布于 {year}年{month}月{day}日</time>
+      </> : <span>{release ? '暂无正式版信息' : '正在读取版本…'}</span>}
+    </div>
+    {release?.version && <button type="button" className="ws-button" onClick={copyVersion}
+      aria-live="polite">{copyState || '复制版本号'}</button>}
+  </div>;
 }
 
 export function WorkbenchSettings({ theme, onThemeChange, onClose, initialSection = 'models' }) {
@@ -523,6 +720,7 @@ export function WorkbenchSettings({ theme, onThemeChange, onClose, initialSectio
             <button type="button" aria-pressed={theme === 'light'} onClick={() => onThemeChange('light')}>浅色</button>
             <button type="button" aria-pressed={theme === 'dark'} onClick={() => onThemeChange('dark')}>深空</button>
           </div></div>
+          <AppVersion />
         </section>}
       </div>
     </div>

@@ -1,6 +1,7 @@
 /** Durable assistant-only task reports. Speech is claimed once, never replayed. */
 import {createHash} from 'node:crypto';
 import {filmReportNotice} from './film-report-notice.mjs';
+import {deliveryArtifacts,recoveredCommandIds} from './report-readiness.mjs';
 import {taskIsClosed} from '../tasks/closure.mjs';
 export {filmReportNotice};
 
@@ -19,6 +20,13 @@ const clean=(value,max=180)=>String(value??'').replace(/```[\s\S]*?```/g,'[代�
 
 function incompleteReviewText(report){
   if(report.question)return '自动检查没有给出结论。本轮还需要你回答：'+clean(report.question);
+  if(report.status==='completed' && report.evidence?.commandVideos?.length &&
+      report.artifacts?.some(file=>file.deliveryRole==='primary'&&file.status==='available')){
+    const recovered=recoveredCommandIds(report);
+    const failures=report.evidence.commands?.filter(c=>!recovered.has(c.stepId)&&(c.status==='failed'||c.exitCode>0))??[];
+    if(failures.length)return '成片已归档。制作期间有 '+failures.length+' 条命令执行失败，整轮任务未通过自动验收。你可以先播放成片，在任务详情中核对执行记录。';
+    return '成片已归档，自动验收未完成。你可以先播放成片，再查看执行报告。';
+  }
   if(report.status==='completed')return '本轮工作已结束，自动检查没有给出结论。请打开这次汇报，核对交付结果。';
   return '自动检查没有给出结论。请打开这次汇报，查看执行记录和仍待处理的问题。';
 }
@@ -78,8 +86,8 @@ export class TaskNotifications {
     if(baseline){this.remember(state.id);return;}
     if(!this.current(task,{verify:true}))return;
     const {id,report,review,status,reason}=state,title=clean(task.title,100)||'后台任务',ownerName=clean(this.tasks.team?.owner?.(task)?.ownerName,40);
-    const artifacts=(report.artifacts??[]).filter(a=>a.status==='available').map(a=>({id:a.id,name:clean(a.name,100)})).slice(0,10);
-    const projectName=task.projectId&&this.projects?.store.get(task.projectId)?.name;
+    const artifacts=deliveryArtifacts(report).filter(a=>a.status==='available').map(a=>({id:a.id,name:clean(a.name,100)})).slice(0,10);
+    const projectName=task.projectId&&this.projects?.store.get(task.projectId,{includeDeleted:true})?.name;
     const subject=(projectName?`「${clean(projectName,60)}」`:'')+(ownerName?ownerName+'的':'')+`“${title}”`,heading=status==='accepted'?`${subject}已完成并通过验收。`:`${subject}需要你处理。`;
     const filmNotice=filmReportNotice(this.tasks,task,report,review);
     const files=artifacts.length?'成果：'+artifacts.map(a=>a.name).join('、')+'。':'';
@@ -104,6 +112,11 @@ export class TaskNotifications {
     const current=this.current(task,{verify:true});
     const obsolete=current?.id!==record.id;
     if(record.notificationStatus!=='needs_user'||!record.reviewId)return {notificationObsolete:obsolete};
+    if(obsolete&&current?.status==='accepted'&&current.review?.reviewOnly&&current.review.id===record.reviewId&&
+        current.review.reportId===record.reportId&&current.review.runId===record.runId&&current.review.assignmentVersion===record.assignmentVersion&&
+        current.review.failedAttempts?.some(attempt=>attempt.error==='management_decision_missing')){
+      return {notificationObsolete:true,displayText:'首次自动验收未完成。同一份成果后来已复验通过。'};
+    }
     if(!obsolete&&current.review?.id!==record.reviewId)return {notificationObsolete:false,displayText:current.reason};
     const review=obsolete?this.tasks.supervisor?.history(task.id).find(r=>r.id===record.reviewId):current.review;
     if(review?.error!=='management_review_incomplete'||review.runId!==record.runId||review.reportId!==record.reportId||

@@ -51,9 +51,17 @@ test('team roster, assigned document work, task snapshots and restart use real B
     return waitFor(async()=>{const health=await api('/health');return health.ready&&health;});
   }
   const health=await start();const before=await api('/snapshot');
-  const input={action:'create',actionId:'new-member',name:'资料员',role:'资料整理员',instructions:'保留资料来源，按主题整理。',taskTypes:['documents']};
+  const input={action:'create',actionId:'new-member',name:'资料员',role:'资料整理员',instructions:'保留资料来源，按主题整理。'};
   const team=await api('/team-member',input);const member=team.members.find(m=>!m.chief);assert.ok(member);assert.equal(team.chiefBotId,health.botId);
+  assert.ok(team.members.every(m=>!('taskTypes' in m)));
   assert.equal((await api('/team-member',input)).members.length,2);
+  // Even a card with the same title and owner as later execution work stays independent.
+  const board = await api('/team-board');
+  assert.deepEqual(board.items, []);
+  const plan = {title:'整理资料',ownerId:member.id,projectId:before.projects.state.projectId,
+    status:'暂停',priority:'P1',start:'',due:''};
+  const created = await api('/team-board-item',{action:'create',revision:board.revision,item:plan});
+  assert.deepEqual((await api('/background-tasks',{allProjects:true})).tasks, []);
   assert.equal((await api('/snapshot')).messages.length,before.messages.length);
   await api('/ask',{id:'assigned-work',text:'agent:'+JSON.stringify({title:'整理资料',goal:'FIXTURE_DOCUMENT',workspaceMode:'documents',inputFiles:['sample.txt'],assignedBotId:member.id}),source:'voice'});
   await waitFor(async()=>(await api('/result',{id:'assigned-work'})).status==='completed');
@@ -63,8 +71,7 @@ test('team roster, assigned document work, task snapshots and restart use real B
   assert.equal(done.task.mode,'edit');assert.equal(done.task.permission,'full');assert.equal(done.task.policyVersion,2);
   assert.match(done.runs[0].result.text,/employee=true/);assert.equal(done.workspace.kind,'documents');assert.ok(done.runs[0].job.artifacts.length,JSON.stringify(done));assert.equal(done.runs[0].job.artifacts[0].name,'report.md');
   assert.equal(readFileSync(join(b.workspace,'sample.txt'),'utf8'),'original\n');
-  // A research specialty is routing context, not a permission boundary. The
-  // same employee can execute a general task that uses files and a command.
+  // A document researcher can also run a general task that uses files and a command.
   await api('/ask',{id:'general-work',text:'agent:'+JSON.stringify({title:'跨场景处理',goal:'FIXTURE_GENERIC_PIPELINE',inputFiles:['sample.txt'],assignedBotId:member.id}),source:'voice'});
   await waitFor(async()=>(await api('/result',{id:'general-work'})).status==='completed');
   const generic=await waitFor(async()=>{const {tasks}=await api('/background-tasks');return tasks.find(t=>t.requestId==='general-work');});
@@ -76,6 +83,11 @@ test('team roster, assigned document work, task snapshots and restart use real B
   await api('/team-member',{...input,action:'update',actionId:'rename',id:member.id,revision:member.revision,name:'资料专家',role:'新职责'});
   const changed=await api('/background-task',{id:task.id});assert.equal(changed.task.ownerName,'资料专家');assert.equal(changed.runs[0].employee.role,'资料整理员');
   await stop();await start();assert.equal((await api('/team')).members.length,2);assert.equal((await api('/background-task',{id:task.id})).task.status,'completed');
+  const persisted = await api('/team-board');
+  assert.deepEqual(persisted.items, [{id:created.itemId,...plan}]);
+  assert.equal(persisted.members.find(m=>m.id===member.id).name,'资料专家');
+  await api('/team-board-item',{action:'delete',revision:persisted.revision,id:created.itemId});
+  assert.equal((await api('/background-task',{id:task.id})).task.status,'completed');
   await api('/background-task-continue',{id:task.id,runId:task.runId,actionId:'resume-document',text:'RESUME_ONLY'});
   const resumed=await waitFor(async()=>{const d=await api('/background-task',{id:task.id});return d.task.status==='completed'&&d;});assert.equal(resumed.runs.length,2);assert.equal(resumed.runs[1].employee.role,'新职责');
 });

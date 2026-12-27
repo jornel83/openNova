@@ -1,0 +1,219 @@
+import React,{useEffect,useRef,useState} from 'react';
+import {api} from './workbench-data.mjs';
+import {labels} from './api.mjs';
+import {Icon} from './icons.jsx';
+import {looks,ratioLabel,scenes,selectedLooks,running} from './social-image-draft.mjs';
+
+const statusText={pending:'等待生成',running:'正在生成',failed:'生成失败',unknown:'等待核对原任务',cancelled:'已取消'};
+const ready=item=>item.status==='ready' && !!item.file?.id;
+const pixels=file=>file?.width && file?.height ? file.width+' × '+file.height+' px' : '';
+export const message=(error,fallback='请刷新图片记录后再试。')=>{
+  const code=error?.code||error?.message||error;
+  if(['project_asset_changed','social_image_file_changed'].includes(code))return '文件不可用，可能已被移动或更改。';
+  return Object.hasOwn(labels,code)?labels[code]:fallback;
+};
+
+async function verifiedMedia(projectId,id){
+  if(!projectId||!id)throw Error('social_image_file_changed');
+  const media=await api.call('social-image-media',{projectId,id});
+  if(!/^data:image\/(?:png|jpeg|webp);base64,/i.test(media?.url))throw Error('social_image_file_changed');
+  return media;
+}
+
+// Load only nearby rounds. A changed project, file or retry invalidates any
+// pending response and the previous preview is never used as a download.
+export function Photo({projectId,item,alt='',lazy=false,allowRetry=true}){
+  const host=useRef(null);
+  const [inside,show]=useState(!lazy||typeof IntersectionObserver==='undefined');
+  const [result,setResult]=useState(null),[version,retry]=useState(0);
+  const key=item.file||JSON.stringify([projectId,item.id]);
+  useEffect(()=>{
+    if(!lazy||typeof IntersectionObserver==='undefined')return;
+    const observer=new IntersectionObserver(([entry])=>show(entry.isIntersecting),{rootMargin:'320px'});
+    observer.observe(host.current);
+    return ()=>observer.disconnect();
+  },[lazy]);
+  useEffect(()=>{
+    if(!inside){setResult(null);return;}
+    if(item.file){
+      const url=URL.createObjectURL(item.file);
+      setResult({key,url});
+      return ()=>URL.revokeObjectURL(url);
+    }
+    let ignore=false;
+    verifiedMedia(projectId,item.id).then(({url})=>{
+      if(!ignore)setResult({key,url});
+    },error=>{
+      if(!ignore)setResult({key,error:message(error,'暂时无法读取图片。')});
+    });
+    return ()=>{ignore=true;};
+  },[key,projectId,item.file,item.id,inside,version]);
+  const image=result?.key===key?result:null;
+  return <span className="si-photo" ref={host}>
+    {image?.url?<img src={image.url} alt={alt} onError={()=>setResult({key,error:'图片无法显示。'})}/>:
+      image?.error?<span title={image.error} className="si-photo-error">图片不可用</span>:
+        <span className="si-loader" aria-label="正在读取图片"/>}
+    {allowRetry&&image?.error&&<button className="si-reload" aria-label="重新读取图片" title={image.error} onClick={()=>{
+      setResult(null);retry(v=>v+1);
+    }}><Icon name="refresh"/></button>}
+  </span>;
+}
+
+function Download({projectId,file,children,label}){
+  const [waiting,setWaiting]=useState(false),[error,setError]=useState('');
+  const [saved,setSaved]=useState(null);
+  const active=useRef(false);
+  useEffect(()=>{
+    if(!saved)return;
+    const timer=setTimeout(()=>setSaved(null),3500);
+    return ()=>clearTimeout(timer);
+  },[saved]);
+  useEffect(()=>{active.current=true;return ()=>{active.current=false;};},[]);
+  async function download(){
+    if(waiting)return;
+    setWaiting(true);setError('');setSaved(null);
+    try{
+      if(window.webkit?.messageHandlers?.openNovaWindow){
+        const response=await api.call('social-image-save',{projectId,id:file.id,actionId:crypto.randomUUID()});
+        if(response?.cancelled||!active.current)return;
+        if(!response?.saved?.name)throw Error('save_failed');
+        setSaved(response.saved);
+        return;
+      }
+      const {url,name}=await verifiedMedia(projectId,file.id);
+      if(!active.current)return;
+      const link=document.createElement('a');
+      link.href=url;link.download=name||file.name||'图片';
+      document.body.append(link);
+      link.click();link.remove();
+    }catch(e){
+      if(active.current)setError(message(e,'下载未完成，请重试。'));
+    }finally{
+      if(active.current)setWaiting(false);
+    }
+  }
+  return <>
+    <button type="button" className="si-download" aria-label={label} title={label} onClick={download} disabled={waiting}>
+      <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7">
+        <path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>
+      </svg>{children}
+    </button>
+    {saved&&<span role="status" className="si-saved" title={saved.path}>已保存 {saved.name}</span>}
+    {error&&<span role="alert" className="si-download-error">{error}</span>}
+  </>;
+}
+
+function CandidateActions({round,item,preview,context}){
+  const {projectId,busy,run,useReference}=context;
+  const selected=round.selected===item.index;
+  const label=selected?'取消选定':'选定';
+  return <>
+    <button className="si-mark" aria-pressed={selected} title={label}
+      aria-label={preview?label:label+'第 '+(item.index+1)+' 张'} disabled={busy}
+      onClick={()=>run({action:'select',roundId:round.id,index:selected?null:item.index})}>
+      <Icon name="check"/>{preview&&(selected?'已选定':'选定')}
+    </button>
+    <button className="si-reuse" aria-label="用作参考" title="用作参考" disabled={busy}
+      onClick={()=>useReference(round,item.file)}>
+      <Icon name="image"/>{preview&&'用作参考'}
+    </button>
+    <Download key={item.file.id} projectId={projectId} file={item.file} label={preview?'下载':'下载图片'}>
+      {preview&&'下载'}
+    </Download>
+  </>;
+}
+
+export function ImagePreview({round,index,context,close,jump,error}){
+  const dialog=useRef(null);
+  const options=round.candidates.filter(ready).sort((a,b)=>a.index-b.index);
+  const cursor=options.findIndex(item=>item.index===index);
+  const item=options[cursor];
+  const move=offset=>jump(options[(cursor+offset+options.length)%options.length].index);
+  useEffect(()=>{
+    const el=dialog.current;
+    if(!el)return;
+    if(el.showModal)el.showModal();else el.open=true;
+    return ()=>el.close?.();
+  },[]);
+  if(!item)return null;
+  return <dialog ref={dialog} className="si-preview" aria-label="图片预览" onCancel={close}
+    onClick={e=>{if(e.target===e.currentTarget)close();}}
+    onKeyDown={e=>{
+      if(e.key==='Escape')close();
+      if(e.key==='ArrowLeft')move(-1);
+      if(e.key==='ArrowRight')move(1);
+    }}>
+    <header><strong>{index+1} / {round.candidates.length}</strong><span>{pixels(item.file)}</span>
+      <button aria-label="关闭" onClick={close}><Icon name="close"/></button>
+    </header>
+    <div className="si-enlarged">
+      <Photo key={item.file.id} projectId={context.projectId} item={item.file} alt={'第 '+(index+1)+' 张'}/>
+      {options.length>1&&<>
+        <button aria-label="上一张" onClick={()=>move(-1)}><Icon name="chevron"/></button>
+        <button aria-label="下一张" onClick={()=>move(1)}><Icon name="chevron"/></button>
+      </>}
+    </div>
+    <footer><CandidateActions round={round} item={item} preview context={context}/></footer>
+    {error&&<p role="alert" className="wb-error">{error}</p>}
+  </dialog>;
+}
+
+function CandidateStatus({round,item,context}){
+  const recover=item.status==='unknown';
+  const retry=item.status==='failed'||item.status==='cancelled';
+  return <div className={'si-state'+(running(item)?' si-wait':'')}>
+    <strong>第 {item.index+1} 张 · {statusText[item.status]||'结果暂不可用'}</strong>
+    {item.error&&<small>{message(item.error)}</small>}
+    {recover&&<small>仅查询原任务，不会重复生成。</small>}
+    {(recover||retry)&&<button className="wb-btn-secondary"
+      disabled={context.busy||!!context.live}
+      onClick={()=>context.run({action:recover?'recover':'retry',roundId:round.id,index:item.index})}>
+      {recover?'取回结果':'重试第 '+(item.index+1)+' 张'}
+    </button>}
+  </div>;
+}
+
+export function ImageRound({round,context}){
+  const {projectId,open,busy,run,edit,live,uncertain}=context;
+  const {scene,refs,ratio,quality,prompt,count,id}=round;
+  const items=[...round.candidates].sort((a,b)=>a.index-b.index);
+  const chosen=items.find(item=>item.index===round.selected && ready(item));
+  const aspects=round.width && round.height ? round.width/round.height : 0.75;
+  const styles=selectedLooks(round).map(key=>looks[key][round[key]]);
+  const meta=[scenes[scene]?.title||'图片生成',ratioLabel(ratio),quality,count+' 张',...styles].join('　·　');
+  return <article className="si-round" data-round-id={id}>
+    <p>{prompt}</p>
+    <div className="si-meta">
+      {refs.map((ref,i)=><span className="si-reference" key={i} title={'图'+(i+1)+' · '+ref.name}>
+        <Photo projectId={projectId} item={ref} lazy alt={'图'+(i+1)}/>
+      </span>)}
+      <span>{meta}</span>
+    </div>
+    <div className="si-grid" style={{'--cols':Math.min(2,items.length),'--crop':aspects}}>
+      {items.map(item=><div key={item.index} className={'si-tile'+(round.selected===item.index?' si-chosen':'')}>
+        {ready(item)?<>
+          <div className="si-result">
+            <Photo projectId={projectId} item={item.file} lazy alt={'候选图 '+(item.index+1)}/>
+            <button className="si-zoom" aria-label={'放大第 '+(item.index+1)+' 张'} onClick={()=>open(id,item.index)}/>
+            <div className="si-actions">
+              <CandidateActions round={round} item={item} context={context}/>
+            </div>
+          </div>
+          <span className="si-pixels">{pixels(item.file)}</span>
+        </>:<CandidateStatus round={round} item={item} context={context}/>}
+      </div>)}
+    </div>
+    <div className="si-round-actions">
+      <button className="si-small" disabled={busy} onClick={()=>edit(round)}><Icon name="compose"/>重新编辑</button>
+      <button className="si-small" disabled={busy||!!live||uncertain} onClick={()=>run(null,round)}>
+        <Icon name="refresh"/>再来一组
+      </button>
+      {items.some(running)&&<button className="si-small" disabled={busy}
+        aria-label={items.some(i=>i.status==='running')?'停止等待本轮生成':'取消本轮排队'}
+        onClick={()=>run({action:'stop',roundId:id})}>
+        <Icon name="stop"/>{items.some(i=>i.status==='running')?'停止等待':'取消排队'}
+      </button>}
+      {chosen&&<Download key={chosen.file.id} projectId={projectId} file={chosen.file} label="下载已选图">下载已选图</Download>}
+    </div>
+  </article>;
+}

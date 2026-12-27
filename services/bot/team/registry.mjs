@@ -19,8 +19,18 @@ export class TeamRegistry {
   get(id){const r=this.db.prepare('SELECT body FROM team_record WHERE id=?').get(id);return r?JSON.parse(r.body):null;}
   put(id,value){this.db.prepare('INSERT INTO team_record VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body').run(id,JSON.stringify(value));return value;}
   enabled(){return this.get('settings').enabled;}
-  profile(id){return this.get('bot:'+id)??{enabled:id===this.chiefId,revision:1,taskTypes:['code','documents','command']};}
+  profile(id){
+    // Only active settings belong in the roster and the chief's team_list.
+    const stored=this.get('bot:'+id);
+    return stored?{enabled:stored.enabled,revision:stored.revision}:{enabled:id===this.chiefId,revision:1};
+  }
   bot(id){const b=this.rt.botOf(id);if(!b)throw Error('unknown_team_member');return b;}
+  // Planning only needs names and availability, never assignments or private instructions.
+  directory(){
+    return Object.values(this.rt.state.bots).map(({id,name,role})=>({
+      id,name,role:role??'',chief:id===this.chiefId,enabled:this.profile(id).enabled,
+    }));
+  }
   view(){const tasks=this.tasks?.queries?.unfinished()??this.tasks?.all()??[];return {version:1,enabled:this.enabled(),chiefBotId:this.chiefId,members:Object.values(this.rt.state.bots).map(b=>{
     const work=tasks.filter(t=>(t.assignedBotId??this.chiefId)===b.id&&!t.managementReview&&t.closure?.status!=='closed'&&!hasClosedAncestor(this.tasks,t)&&active.has(t.status));
     return {id:b.id,name:b.name,role:b.role,instructions:b.instructions,chief:b.id===this.chiefId,...this.profile(b.id),
@@ -45,10 +55,7 @@ export class TeamRegistry {
     }else{
       if(!this.enabled())throw Error('team_disabled');
       const {name,role,instructions}=input;
-      // Historical taskTypes describe specialties only. They never grant or
-      // remove execution authority; an empty list means general work.
-      const taskTypes=input.taskTypes??(action==='update'?this.profile(input.id).taskTypes:[]);
-      if(typeof name!=='string'||!name.trim()||name.length>40||typeof role!=='string'||role.length>24||typeof instructions!=='string'||instructions.length>4000||!Array.isArray(taskTypes)||taskTypes.some(t=>!['code','documents','command'].includes(t)))throw Error('invalid_team_member');
+      if(typeof name!=='string'||!name.trim()||name.length>40||typeof role!=='string'||role.length>24||typeof instructions!=='string'||instructions.length>4000)throw Error('invalid_team_member');
       if(nameProblem(name)||input.enabled!==undefined&&typeof input.enabled!=='boolean')throw Error('invalid_team_member');
       if(!op&&Object.values(this.rt.state.bots).some(b=>b.name===name.trim()&&(action==='create'||b.id!==input.id)))throw Error('team_name_taken');
       if(action==='create'&&Object.keys(this.rt.state.bots).length>=20)throw Error('team_member_limit');
@@ -63,7 +70,9 @@ export class TeamRegistry {
         this.rt.dropKickoff(bot.id);
         await this.rt.updateBot(bot.id,{model:NOVA_MODEL_REF});
       }else bot=await this.rt.updateBot(input.id,{name,role,instructions});
-      this.put('bot:'+bot.id,{enabled:input.enabled!==false,revision:action==='create'?1:input.revision+1,taskTypes:[...new Set(taskTypes)]});
+      // Keep legacy settings at rest for rollback. Ignore retired fields sent by older clients.
+      const key='bot:'+bot.id;
+      this.put(key,{...this.get(key),enabled:input.enabled!==false,revision:action==='create'?1:input.revision+1});
     }
     this.put('op:'+actionId,{input,fingerprint,status:'completed'});this.changed();return this.view();
   }

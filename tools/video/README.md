@@ -1,6 +1,6 @@
 # openNova 视频工具
 
-视频工具支持方舟 Seedance、Spark 上的 Minimax H3 以及本地 FFmpeg 剪辑。新医美制作任务的人物视频镜头固定使用 MiniMax H3 Veda（本地 Spark），首帧使用本地 PNG/JPEG。
+视频工具支持阿里云百炼 HappyWan、方舟 Seedance、Spark 上的 Minimax H3 以及本地 FFmpeg 剪辑。医美换角的动态镜头在分镜确认时可选 MiniMax H3 Veda（默认，本地 Spark）、HappyWan 标准版或优速版。已确认版本继续使用原模型。
 执行器使用 Python 3.10+。校验和生成交付文件需要 `ffprobe`，裁剪和合成视频需要 `ffmpeg`。
 工具已接入 OpenNova 的任务视频网关；执行员工和任务需加载 `video-production` 技能。
 
@@ -13,7 +13,7 @@ python3 tools/video/tool.py --request tools/video/examples/validate.json
 python3 tools/video/tool.py --catalog
 ```
 
-方舟生成时由执行环境注入 `ARK_API_KEY`。Spark 生成使用执行器的 SSH 连接。
+方舟生成时由执行环境注入 `ARK_API_KEY`。已启用 Spark 直连的工作台通过私网 API 提交 Veda 视频，沿用原图片配对。
 `examples/submit.json` 会产生一条收费的视频任务；用户授权生成后执行：
 
 ```sh
@@ -41,6 +41,20 @@ echo '{"action":"status","output_dir":"output/video-production/example-shot-01"}
 echo '{"action":"wait","output_dir":"output/video-production/example-shot-01","timeout_seconds":60}' | python3 tools/video/tool.py --request -
 echo '{"action":"download","output_dir":"output/video-production/example-shot-01","filename":"opening.mp4"}' | python3 tools/video/tool.py --request -
 ```
+
+## 百炼 HappyWan
+
+在「设置 → 媒体生成 → 阿里云百炼」保存北京地域 API Key，可检查标准版和优速版的推理权限。任务中使用 `video-production` 技能并指定 `config.model` 为 `happywan` 或 `happywan-prime`。工作台自动提供该服务的密钥。独立 CLI 从环境变量 `DASHSCOPE_API_KEY` 读取，密钥不要写入项目文件、工具参数或提示词。
+
+以下命令只在本地验证参数，不上传素材。
+
+```sh
+python3 tools/video/tool.py --request - <<'JSON'
+{"action":"validate","config":{"model":"happywan","prompt":"雪花落在松树上，镜头缓慢拉远。","duration":6,"ratio":"9:16","resolution":"720p"}}
+JSON
+```
+
+授权后将 `action` 改为 `generate`，在请求顶层指定独立的 `output_dir`。参考素材会上传至百炼临时存储，生成可能计费。支持文生视频、首尾帧、图像视频音频参考、编辑和续写，详见[参数与换角示例](../../skills/video-production/references/tool-contract.md#happywan-on-bailian)。工作台和 CLI 均通过原任务编号跟进，默认等待一小时。超时后沿用该编号和输出目录继续查询。回执中保留模型和业务空间，临时签名链接只在下载时获取。
 
 ## 一次调用生成视频
 
@@ -115,9 +129,12 @@ const actions = {
 // 网关先验证工具名、参数 schema、用户身份、成本与文件权限。
 // 禁止 args.action，避免只授权 validate 却通过参数覆盖为 submit。
 if (!Object.hasOwn(actions, name) || Object.hasOwn(args, 'action')) throw new Error('Invalid tool');
+// provider 来自已验证的模型或原任务回执。离线验证、剪辑和 Spark 不传云端密钥。
+const credentialEnv = !userCredential ? {} : provider === 'bailian'
+  ? { DASHSCOPE_API_KEY: userCredential } : provider === 'ark' ? { ARK_API_KEY: userCredential } : {};
 const child = spawn(pythonExecutable, [absoluteToolPath, '--request', '-'], {
   cwd: authorizedWorkspace,
-  env: { ...process.env, ARK_API_KEY: userCredential },
+  env: { PATH: process.env.PATH, ...credentialEnv },
   shell: false,
 });
 child.stdin.end(JSON.stringify({ ...args, action: actions[name] }));
@@ -152,14 +169,26 @@ python3 -m unittest discover -s tools/video/tests -v
 {"model":"minimax-h3-veda","first_frame_path":"贴布.png","prompt":"固定镜头，人物轻轻转头后回正。","duration":4,"ratio":"9:16","seed":1101}
 ```
 
-| 模型 ID | 运行方式 | 竖屏原片规格 |
+横屏镜头使用 `"ratio":"16:9"`，首帧也应准备为横屏。以下文生视频示例可以直接做离线校验。首帧生视频在同一配置中添加 `first_frame_path`。
+
+```json
+{"action":"validate","config":{"model":"minimax-h3-veda","prompt":"厨房里的两人边做饭边交谈。","ratio":"16:9","duration":4}}
+```
+
+| 模型 ID | 运行方式 | 原片规格 |
 |---|---|---|
-| `minimax-h3-veda` | ComfyUI，稀疏率 90% | 576×1024、24 fps、4 步。文生视频和首帧生视频均可请求 4–15 秒的整数时长。模型按 `17k+5` 向上对齐帧数，`video_generate` 自动裁至指定时长。例如，4 秒生成 107 帧、交付 96 帧；15 秒生成 362 帧、交付 360 帧。 |
-| `minimax-h3-spark` | P2 Turbo，vLLM-Omni | 可请求 4、5、6 秒，768×1344，24 fps，5 步。 |
+| `minimax-h3-veda` | ComfyUI，稀疏率 90% | 默认 9:16 竖屏 576×1024，可选 16:9 横屏 1024×576。24 fps、4 步。文生视频和首帧生视频均可请求 4–15 秒的整数时长。模型按 `17k+5` 向上对齐帧数，`video_generate` 自动裁至指定时长。例如，4 秒生成 107 帧、交付 96 帧；15 秒生成 362 帧、交付 360 帧。 |
+| `minimax-h3-spark` | P2 Turbo，vLLM-Omni | 仅 9:16 竖屏，可请求 4、5、6 秒，768×1344，24 fps，5 步。 |
 
-两种模式的默认种子均为 1101。执行器通过非交互 SSH 访问 Spark，别名由 `OPENNOVA_SPARK_SSH_HOST` 指定，默认为 `agent-gpu`。Veda 使用部署好的 ComfyUI 镜像、权重和配置，等待共享 GPU 锁后启动。若 GPU 仍被其他服务占用，可在任务详情中查看失败原因。P2 使用 Spark 的 `127.0.0.1:8000/v1/videos`，下载前需要保持该服务在线。
+未指定比例时保持竖屏。横屏需要 Spark 的 `/v1/capabilities` 返回的 `vedaRatios` 包含 `16:9`，旧服务会在上传前提示更新。横竖屏更改属于新镜头，请另选输出目录。确认过的医美分镜沿用原比例。
 
-Veda 的 Docker 容器内存上限默认 **64 GiB**，不启用额外交换空间。macOS 工作台会在应用数据目录的 `config/veda.json` 中初始化 `{"memoryGiB":64}`，已存在的设置会保留。修改后从下一次新提交起生效，无需重启或重新打包。命令行可通过 `OPENNOVA_VEDA_MEMORY_GIB` 指定上限。两种方式都接受 48 至 80 的整数，超出范围时会在提交前报错。模型生成的镜头配置不接受内存参数。查询或跟进已提交的任务时沿用原上限。
+两种模式的默认种子均为 1101。Veda 使用部署好的 ComfyUI 镜像、权重和配置，等待共享 GPU 锁后启动。若 GPU 仍被其他服务占用，可在任务详情中查看失败原因。
+
+- **私网 API**　在正式版「设置 → 媒体生成 → Spark」测试连接，确认服务提供 H3 Veda。工作台通过专用文件描述符传入凭据，首帧按摘要分片上传，视频和图片在同一队列执行。只传文字时不上传文件。API 首帧只接受静态 PNG/JPEG，最大 30 MiB，单边最多 16384 像素，总像素不超过 3200 万。服务端固定容器内存上限 **64 GiB**。Mac 的内存设置不影响 API 任务。
+- **恢复**　保留原输出目录、任务号和素材。按原回执查询，首帧上传中断后按提示核对并确认续传。原片下载支持按偏移继续并校验整个 MP4。实例、用户或素材不一致时停止。API 失败不会自动改用 SSH 或其他模型。
+- **原有 SSH 模式**　未配置直连时，执行器使用非交互 SSH，别名由 `OPENNOVA_SPARK_SSH_HOST` 指定，默认为 `agent-gpu`。旧 SSH 回执沿用原通道。P2 使用 Spark 的 `127.0.0.1:8000/v1/videos`，下载前需要保持该服务在线。
+
+通过 SSH 新提交的 Veda 任务默认也限制为 64 GiB。macOS 工作台在应用数据目录的 `config/veda.json` 中初始化 `{"memoryGiB":64}`，已存在的设置会保留。命令行可用 `OPENNOVA_VEDA_MEMORY_GIB` 指定上限。两种方式都接受 48 至 80 的整数。镜头配置不接受内存参数，跟进任务时沿用原上限。
 
 对已经确认分镜并明确失败的生成任务，工作台会在分镜卡提供重试。点击后仅为失败镜头建立新目录，保留原记录，校验并复用已生成的片段，继续剩余镜头并自动合成。重试时使用当前视频工具，保留原分镜、首帧和时间线。回执不明时请先核对原任务。
 

@@ -2,13 +2,13 @@ import {isDeepStrictEqual} from 'node:util';
 import {createHash} from 'node:crypto';
 import {closeSync,constants,fstatSync,lstatSync,openSync,readFileSync} from 'node:fs';
 import {filmEditionConfirmation} from '../film-edition-confirmation.mjs';
-import {recastMedia} from '../aesthetic-video-models.mjs';
-import {vedaMemoryGiB} from '../skills/veda.mjs';
+import {recastMedia,sparkVeda,recastTaskModel,isHappyWanModel,isRecastVideoModel,recastMediaFor} from '../aesthetic-video-models.mjs';
+import {checkVedaMemory} from '../skills/video-spark.mjs';
 import {recastRetryInfo,retryRecastStoryboard} from './recast-retry.mjs';
 import {validateRetake,regenerateRecastShot,restoreRecastShot} from './recast-retake.mjs';
-import {pendingDispatch} from './recast-session.mjs';
+import {pendingDispatch,pendingVideoModel} from './recast-session.mjs';
 import {preflightRecast} from './recast-quality.mjs';
-import {planInitialMotions,motionProgress} from './recast-motion.mjs';
+import {lastMotionModel,planInitialMotions,motionProgress} from './recast-motion.mjs';
 import {editionAvailable,editionConstraints} from './recast-edition-records.mjs';
 import {confirmedFilmTimelineSha,prepareFilmEdit} from './film-edit-plan.mjs';
 import {confirmedLayout} from './recast-layouts.mjs';
@@ -47,11 +47,12 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
         !Number.isSafeInteger(input.filmRevision)||input.filmRevision<1)invalid();
     confirm=true;
   }
-  if((!retry&&!regenerate&&!restore&&!keys(input,confirm?['expectedProject','manifestSha256','reviewFrames']:['expectedProject']))||!input.expectedProject||
+  if((!retry&&!regenerate&&!restore&&!keys(input,confirm?['expectedProject','manifestSha256','reviewFrames','videoModel']:['expectedProject']))||!input.expectedProject||
       (confirm&&!/^[0-9a-f]{64}$/.test(input.manifestSha256??'')))invalid();
   // A submitted revision may finish after the user has switched tabs/projects.
   // This internal read is bound to the original project and can never confirm.
   if(revisionProjectId && (confirm||revisionProjectId!==input.expectedProject.projectId))invalid();
+  if(Object.hasOwn(input,'videoModel')&&(!confirm||restore||regenerate||retry||!isRecastVideoModel(input.videoModel)))invalid();
   if(input.reviewFrames!==undefined&&typeof input.reviewFrames!=='boolean')invalid();
   const state=revisionProjectId?{focus:'work',projectId:revisionProjectId}:projects.validateExpected(input.expectedProject);
   const project=projects.store.get(state.projectId);
@@ -97,6 +98,11 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
   const {version,timelinePath,exportPath,target}=manifest,recipes=[];
   if(draftVersion && (version!==draftVersion||timelinePath!=='analysis/'+version+'/timeline.json'||
       exportPath!=='exports/'+version+'/final.mp4'))invalid();
+  // Keep the published template and digest unchanged. Only this confirmation may
+  // opt into cloud motion. All later actions inherit the saved edition.
+  const savedTask=!draftVersion&&filmByVersion(tasks.db,projectId,version);
+  const videoModel=savedTask?.recastStoryboard?recastTaskModel(savedTask):input.videoModel??sparkVeda.id;
+  const mediaProfile=recastMediaFor(videoModel);
   const shots=manifest.shots.map(shot=>{
     if(!shot||typeof shot!=='object')invalid();
     if(shot.kind==='local')return shot;
@@ -104,9 +110,10 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
     if(shot.model!==recastMedia.motion.model||!shot.firstFrame||typeof prompt!=='string'||!prompt.trim()||prompt.length>4000||
         !Number.isInteger(duration)||duration<recastMedia.motion.minSeconds||duration>recastMedia.motion.maxSeconds)invalid();
     recipes.push({id:shot.id,prompt:prompt.trim(),duration});
-    return planShot;
+    return {...planShot,model:videoModel};
   });
   const generateShots=recipes.map(recipe=>recipe.id);
+  if(!generateShots.length&&isHappyWanModel(videoModel))invalid();
   const plan=normalizeFilmPlan({version,timelinePath,exportPath,target,shots,scope:{generateShots,allowEdit:true}});
   task.filmProduction=plan;
   const timelineSha256=confirmedFilmTimelineSha(task);
@@ -169,8 +176,10 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
     const prior=filmByVersion(tasks.db,projectId,version);
     if(!prior)return;
     if(prior.recastStoryboard?.manifestSha256!==manifestSha256)throw Error('film_version_conflict');
+    const approvedModel=recastTaskModel(prior);
+    if(input.videoModel!==undefined&&input.videoModel!==approvedModel)throw Error('recast_video_model_conflict');
     const production=tasks.filmStatus(prior.id,{forReview:true});
-    return {...result,stage:'started',taskId:prior.id,production,
+    return {...result,stage:'started',taskId:prior.id,production,...(generateShots.length?{videoModel:approvedModel}:{}),
       ...(fixed?{canCreateEdition:editionAvailable(prior,production)}:{}),
       ...(production.restoredShot?{}:recastRetryInfo(tasks,prior,production,{plan,recipes,workspace:project.workspace,timelineSha256}))};
   }
@@ -209,8 +218,9 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
         }
       }
     }
-    const planning=generateShots.length?motionProgress(tasks,projectId,manifestSha256):undefined;
-    return {...result,stage:'ready',...(planning?{planning}:{})};
+    const pending=pendingVideoModel(tasks,projectId)??lastMotionModel(tasks,projectId,manifestSha256)??sparkVeda.id;
+    const planning=generateShots.length?motionProgress(tasks,projectId,manifestSha256,pending):undefined;
+    return {...result,stage:'ready',...(planning?{planning:{...planning,videoModel:pending}}:{})};
   }
   const local=await prepareFilmEdit(task,plan,{beforeGeneration:true});
   if(local.timelineSha256!==timelineSha256)throw Error('recast_storyboard_changed');
@@ -239,7 +249,10 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
       if(tasks.closed)throw Error('host_stopping');
       if(revising()||hash(readFile(file,256*1024))!==hash(bytes))throw Error('recast_storyboard_changed');
     }});
-    if(motions.some(m=>m.route!=='local'))vedaMemoryGiB();
+    if(motions.some(m=>m.route!=='local')){
+      if(isHappyWanModel(videoModel))await tasks.video.key('video_generate','bailian');
+      else checkVedaMemory(tasks.home);
+    }
     // A frame edit, a local file replacement or a previous click may have
     // completed while the model was reading the first frames.
     const current=await prepareFilmEdit(task,plan,{beforeGeneration:true});
@@ -248,10 +261,10 @@ export async function recastStoryboard(tasks,projects,input,{confirm=false,retry
     if(submitted)return submitted;
     checkDestinations();
   }
-  const confirmation=filmEditionConfirmation({version,generateShots,timelineSha256},motions);
+  const confirmation=filmEditionConfirmation({version,generateShots,timelineSha256,videoModel},motions);
   tasks.create({id,kind:'agent',title:version+' · 医美换角色成片',goal:'依照已确认的分镜逐镜生成并在本地合成成片。',
     skillNames:['aesthetic-video-workflow','video-production'],permission:'full',managementEnabled:false,filmProduction:plan},
-    {source:'web',filmConfirmation:confirmation,recastStoryboard:{manifestSha256,timelineSha256,recipes,motions,mediaProfile:recastMedia,...(reviewProvider?{reviewProvider}:{}),localInputs:local.inputs,
+    {source:'web',filmConfirmation:confirmation,recastStoryboard:{manifestSha256,timelineSha256,recipes,motions,mediaProfile,...(reviewProvider?{reviewProvider}:{}),localInputs:local.inputs,
       ...(edition?{templateRanges:edition.ranges,parentTaskId:edition.parentTaskId}:{}),...confirmedLayout(tasks,projectId,manifestSha256)}});
-  return {...result,stage:'started',taskId:id,production:tasks.filmStatus(id)};
+  return {...result,stage:'started',taskId:id,production:tasks.filmStatus(id),...(generateShots.length?{videoModel}:{})};
 }

@@ -37,7 +37,7 @@ function readBound(root,segments,limit){
 function parse(bytes){
   try{return JSON.parse(bytes.toString('utf8'));}catch{throw Error('candidate_evidence_json_invalid');}
 }
-function jobSteps(jobDir){
+export function jobSteps(jobDir){
   const names=readdirSync(join(jobDir,'steps')).filter(name=>/^[\w-]+\.json$/.test(name));
   return names.map(name=>{
     const step=parse(readBound(jobDir,['steps',name],256*KiB).bytes);
@@ -45,7 +45,7 @@ function jobSteps(jobDir){
     return step;
   }).sort((a,b)=>a.createdAt-b.createdAt);
 }
-function commandRecord(jobDir,task,run,workspace,step){
+export function commandRecord(jobDir,task,run,workspace,step){
   requireThat(step.tool==='task_command'&&step.taskId===task.id&&step.runId===run.id&&
     resolve(workspace.path,step.arguments.workdir??'.')===workspace.path&&!step.reusedRunId,'step_binding');
   const path=['commands',step.id];

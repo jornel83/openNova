@@ -14,6 +14,7 @@ export const digest=value=>createHash('sha256').update(value).digest('hex');
 const inside=(root,path)=>{const part=relative(root,path);return part!=='..'&&!part.startsWith('../')&&!isAbsolute(part);};
 const MAX_BYTES=4*1024*1024,MAX_FILES=128;
 export const SPARK_TRANSPORT_RESOURCE='tools/spark_transport.py';
+export const SPARK_API_RESOURCE='tools/spark_api.py';
 export const LEGACY_IMAGE_EXECUTOR_RESOURCES=Object.freeze([
   'tools/__init__.py','tools/image/__init__.py','tools/image/tool.py','tools/image/tool-definitions.json',
   'tools/image/schema.py','tools/image/operations.py','tools/image/generation.py','tools/image/gif_generation.py',
@@ -26,15 +27,23 @@ export const LEGACY_SPARK_IMAGE_EXECUTOR_RESOURCES=Object.freeze([
   'tools/image/providers/spark_provider.py','tools/image/providers/spark_worker.py',
   ...['generate.py','portrait_stage.py','edit_probe.py','portrait_pipeline.json'].map(name=>'tools/image/providers/spark_profile/'+name),
 ]);
-export const IMAGE_EXECUTOR_RESOURCES=Object.freeze([
+export const SSH_IMAGE_EXECUTOR_RESOURCES=Object.freeze([
   ...LEGACY_SPARK_IMAGE_EXECUTOR_RESOURCES,SPARK_TRANSPORT_RESOURCE,
 ]);
+export const IMAGE_EXECUTOR_RESOURCES=Object.freeze([...SSH_IMAGE_EXECUTOR_RESOURCES,SPARK_API_RESOURCE]);
 const VEDA_UPLOAD='tools/video/veda_upload.py';
+const HAPPYWAN='tools/video/happywan.py';
 const VIDEO_EXECUTOR_RESOURCES=Object.freeze([
   'tools/video/tool.py','tools/video/spark_h3.py','tools/video/spark_veda.py',
   'tools/video/veda_worker.py','tools/video/veda_workflow.json','tools/video/aesthetic_edit.py',
-  'tools/video/aesthetic_timeline.ass','tools/video/tool-definitions.json',SPARK_TRANSPORT_RESOURCE,VEDA_UPLOAD,
+  'tools/video/aesthetic_timeline.ass','tools/video/tool-definitions.json',SPARK_TRANSPORT_RESOURCE,VEDA_UPLOAD,HAPPYWAN,SPARK_API_RESOURCE,
 ]);
+
+export function supportsSparkVideoApi(root){
+  const veda=join(root,'tools/video/spark_veda.py'),cli=join(root,'tools/video/tool.py');
+  return [join(root,SPARK_API_RESOURCE),veda,cli].every(path=>lstatSync(path,{throwIfNoEntry:false})?.isFile())&&
+    /\bspark_api\b/.test(readFileSync(veda,'utf8'))&&/\bOPENNOVA_SPARK_API_ONLY\b/.test(readFileSync(cli,'utf8'));
+}
 
 // Read only already verified modules from the archived executor. Never infer an
 // older format just because the shared dependency is missing from a manifest.
@@ -120,14 +129,18 @@ export function editedBundle({name,description,content,previous}){
   const invocation={model:previous?.invocation?.model!==false,user:previous?.invocation?.user!==false};
   const document=Buffer.from(skillDocument(name,description,content,invocation));
   files.set('skills/'+name+'/SKILL.md',document);
-  return {name,description:description.trim(),content:content.trim(),files,source:'personal',invocation};
+  return {name,description:description.trim(),content:content.trim(),files,source:'personal',invocation,
+    ...(previous?.programFiles?{programFiles:previous.programFiles,baseSkill:previous.baseSkill}:{})};
 }
 
 export function archiveBundle(home,bundle){
   const resources=[...bundle.files].sort(([a],[b])=>a.localeCompare(b)).map(([path,bytes])=>({path,sha256:digest(bytes),size:bytes.length}));
+  if(resources.length>MAX_FILES||resources.reduce((total,item)=>total+item.size,0)>MAX_BYTES)throw Error('skill_bundle_too_large');
   const version=digest(JSON.stringify(resources)),archiveRoot=join(home,'skills','versions',version),resourceBase={kind:'directory',path:join(archiveRoot,'skills',bundle.name)};
   const value={name:bundle.name,description:bundle.description,version,content:bundle.content,source:bundle.source,
-    invocation:bundle.invocation??{model:true,user:true},resourceBase,archiveRoot,resources,resourceDigest:version};
+    invocation:bundle.invocation??{model:true,user:true},resourceBase,archiveRoot,resources,resourceDigest:version,
+    ...(bundle.programFiles?{programFiles:bundle.programFiles,baseSkill:bundle.baseSkill}:{})};
+  verifyProgramManifest(value);
   if(existsSync(archiveRoot)){verifySkillSnapshot(value);return value;}
   mkdirSync(dirname(archiveRoot),{recursive:true,mode:0o700});
   const stage=archiveRoot+'.'+randomUUID()+'.tmp';mkdirSync(stage,{mode:0o700});
@@ -138,10 +151,22 @@ export function archiveBundle(home,bundle){
   return value;
 }
 
+function verifyProgramManifest(value){
+  if(!value.programFiles)return;
+  const prefix='skills/'+value.name+'/',entries=new Map(value.resources.map(item=>[item.path,item]));
+  const manifest=JSON.stringify({programFiles:value.programFiles,baseSkill:value.baseSkill});
+  if(!Array.isArray(value.programFiles)||entries.get(prefix+'program-evidence.json')?.sha256!==digest(manifest))throw Error('skill_snapshot_changed');
+  for(const file of value.programFiles){
+    const entry=entries.get(prefix+'programs/'+file.name);
+    if(!entry||file.sha256!==entry.sha256||file.size!==entry.size)throw Error('skill_snapshot_changed');
+  }
+}
+
 /** Refuse altered archives rather than loading a later resource into an old run. */
 export function verifySkillSnapshot(value){
   if(!value||!skillNameValid(value.name)||!Array.isArray(value.resources)||value.resources.length>MAX_FILES||value.resourceBase?.kind!=='directory'||!value.archiveRoot)throw Error('invalid_skill_snapshot');
   if(digest(JSON.stringify(value.resources))!==value.version)throw Error('skill_snapshot_changed');
+  verifyProgramManifest(value);
   const root=realpathSync(value.archiveRoot);
   if(lstatSync(value.archiveRoot).isSymbolicLink()||value.resourceBase.path!==join(value.archiveRoot,'skills',value.name))throw Error('skill_snapshot_changed');
   for(const file of value.resources){
@@ -158,7 +183,26 @@ export function verifySkillSnapshot(value){
     const veda='tools/video/spark_veda.py';
     const resumable=files.has(veda)&&/\bveda_upload\b/.test(readFileSync(join(root,veda),'utf8'));
     if(resumable&&!files.has(VEDA_UPLOAD))throw Error('skill_snapshot_changed');
-    if(shared?VIDEO_EXECUTOR_RESOURCES.some(path=>path!==VEDA_UPLOAD&&!files.has(path)):
+    // Old runs predate HappyWan. New runs must load their own verified provider.
+    const cli='tools/video/tool.py';
+    if(!files.has(HAPPYWAN)&&(files.has(cli)&&/\bhappywan\b/.test(readFileSync(join(root,cli),'utf8'))||
+      lstatSync(join(root,HAPPYWAN),{throwIfNoEntry:false})))throw Error('skill_snapshot_changed');
+    const api=files.has(SPARK_API_RESOURCE);
+    if(!api&&(lstatSync(join(root,SPARK_API_RESOURCE),{throwIfNoEntry:false})||
+      [veda,cli].some(path=>files.has(path)&&/\b(spark_api|OPENNOVA_SPARK_API_ONLY)\b/.test(readFileSync(join(root,path),'utf8')))))
+      throw Error('skill_snapshot_changed');
+    if(api){
+      // Isolated Python adds these directories to sys.path. Reject injected
+      // modules (including cached bytecode) before passing a private pipe.
+      for(const dir of ['','tools','tools/video']){
+        for(const entry of readdirSync(join(root,dir),{withFileTypes:true})){
+          const path=join(dir,entry.name);
+          if(entry.isDirectory()&&['skills','tools','tools/video'].includes(path))continue;
+          if(!entry.isFile()||!files.has(path)||!VIDEO_EXECUTOR_RESOURCES.includes(path))throw Error('skill_snapshot_changed');
+        }
+      }
+    }
+    if(shared?VIDEO_EXECUTOR_RESOURCES.some(path=>![VEDA_UPLOAD,HAPPYWAN,SPARK_API_RESOURCE].includes(path)&&!files.has(path)):
         lstatSync(join(root,SPARK_TRANSPORT_RESOURCE),{throwIfNoEntry:false}))throw Error('skill_snapshot_changed');
   }
   const document=parseSkill(readFileSync(join(value.resourceBase.path,'SKILL.md')));

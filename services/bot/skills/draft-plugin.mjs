@@ -5,7 +5,7 @@ import {readJson,saveJson,readSteps} from '../tasks/agent-files.mjs';
 import {skillDocument,SKILL_FIELD_RULES} from './bundle.mjs';
 export const name='opennova-skill-draft';
 export const inject=['tools'];
-export const DRAFT_INSTRUCTIONS='你是 OpenNova 总管的经验整理会话。读取 report.json 的真实任务目标、用户答复、工具步骤和检查证据，再按需要读取成果。提炼能在新输入上复用的方法：说明适用场景、输入参数、步骤顺序、实际有效的检查和已观察到的失败边界。具体人名、活动名、日期、机器目录和输入数据改成参数；不复制密钥、账号、原始私有资料或完整日志。不能仅罗列工具名或写万能模板，也不能把一次成功泛化成所有场景可靠。只调用 skill_draft 提交草稿，不执行原任务、不创建外部请求、不自行启用技能。name '+SKILL_FIELD_RULES.name+'中文标题与说明写入 description/content。若 skill_draft 返回字段校验错误，按提示修正字段，在当前会话再次调用 skill_draft；只有收到 submitted:true 才算草稿已提交。';
+export const DRAFT_INSTRUCTIONS='你是 OpenNova 总管的经验整理会话。读取 report.json 的真实任务目标、用户答复、工具步骤和检查证据，再按需要读取成果。提炼能在新输入上复用的方法：说明适用场景、输入参数、步骤顺序、实际有效的检查和已观察到的失败边界。具体人名、活动名、日期、机器目录和输入数据改成参数；不复制密钥、账号、原始私有资料或完整日志。不能仅罗列工具名或写万能模板，也不能把一次成功泛化成所有场景可靠。若 evidence.skillPrograms 存在，宿主会保存其中列出的程序源码。说明每份程序的用途、输入输出、需按新任务调整的假设与复核方法，以相对路径引用 programs/ 内的文件，不抄录代码。已有 baseSkill 时沿用原技能名，区分沿用和验证过的改动，不编造未验证的能力。只调用 skill_draft 提交草稿，不执行原任务、不创建外部请求、不自行启用技能。name '+SKILL_FIELD_RULES.name+'中文标题与说明写入 description/content。若 skill_draft 返回字段校验错误，按提示修正字段，在当前会话再次调用 skill_draft；只有收到 submitted:true 才算草稿已提交。';
 export async function apply(ctx,config){
   const {defineTool}=await import(pathToFileURL(join(config.harnessRoot,'packages/core/tools/lib/index.js')));
   const source=config.managementReview,path=join(config.runDir,'skill-draft.json');

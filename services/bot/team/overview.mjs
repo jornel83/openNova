@@ -8,7 +8,7 @@ const watchMatch=`a.taskId=+b.id AND a.runId=b.runId AND a.assignmentVersion=b.a
 
 export class TeamOverview {
   constructor({tasks,team,watch,now=Date.now}){Object.assign(this,{tasks,team,watch,now,db:tasks.db});}
-  view({ownerId,limit=6,period='all'}={}){
+  view({ownerId,limit=6,period='all',dashboard=false}={}){
     if(!Number.isInteger(limit)||limit<1||limit>50||!['all','today'].includes(period)||ownerId!==undefined&&(typeof ownerId!=='string'||!/^[\w-]{1,100}$/.test(ownerId)))throw Error('invalid_team_overview');
     const now=this.now(),start=new Date(now);start.setHours(0,0,0,0);
     const since=period==='today'?start.getTime():0,timezone=Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -48,6 +48,19 @@ export class TeamOverview {
       FROM base b WHERE (:owner IS NULL OR ownerId=:owner) AND coalesce(closureStatus,'')<>'closed' AND NOT hiddenByClosedParent
     )`;
     const select=(sql,bindings=args)=>{const stmt=this.db.prepare(cte+sql);stmt.setAllowUnknownNamedParameters(true);return stmt.all(bindings);};
+    if(dashboard===true){
+      // A task can have more than one alert. Keep one compact row per task
+      // for the five counters and open full task evidence only on demand.
+      const watch=this.watch.view({ownerId},true);
+      const tasks=select(`SELECT id,ownerId,status,needsAttention,
+        json_extract(body,'$.title') title,json_extract(body,'$.projectId') projectId,
+        json_extract(body,'$.priority') priority,json_extract(body,'$.dueAt') dueAt,json_extract(body,'$.updatedAt') updatedAt,
+        (reviewStatus='accepted' AND reviewedAt>=:today) acceptedToday
+        FROM population WHERE status IN ('running','queued','blocked','waiting_input','waiting_event')
+        OR needsAttention OR (reviewStatus='accepted' AND reviewedAt>=:today) ORDER BY seq DESC`,
+        {...args,today:start.getTime()});
+      return {watch,tasks};
+    }
     const aggregate=`count(*) total,coalesce(sum(isActive),0) active,coalesce(sum(needsAttention),0) attention,
       coalesce(sum(status='completed' AND finishedAt>=:since),0) completed,
       coalesce(sum(reviewStatus='accepted' AND reviewedAt>=:since),0) accepted,

@@ -2,7 +2,7 @@
 /** Offline state snapshot. It is deliberately not an in-place migration tool. */
 import {DatabaseSync,backup as sqliteBackup} from 'node:sqlite';
 import {createHash,randomUUID} from 'node:crypto';
-import {createReadStream,existsSync,lstatSync,fstatSync,realpathSync,readdirSync,mkdirSync,readFileSync,writeFileSync,copyFileSync,chmodSync,rmSync,unlinkSync,openSync,readSync,closeSync,readlinkSync,symlinkSync} from 'node:fs';
+import {constants,createReadStream,existsSync,lstatSync,fstatSync,realpathSync,readdirSync,mkdirSync,readFileSync,writeFileSync,copyFileSync,chmodSync,rmSync,unlinkSync,openSync,readSync,closeSync,readlinkSync,symlinkSync} from 'node:fs';
 import {join,resolve,dirname,relative,isAbsolute,sep} from 'node:path';
 import {hostname} from 'node:os';
 import {createConnection} from 'node:net';
@@ -28,7 +28,7 @@ function sqliteFile(path){
   const fd=openSync(path,'r'),head=Buffer.alloc(16);try{return readSync(fd,head,0,16,0)===16&&head.toString()==='SQLite format 3\0';}finally{closeSync(fd);}
 }
 function walk(root,{ownedLock=false,sessionLocks=false}={}){
-  const entries=[];
+  const entries=[],movies=new Map();
   function visit(path,name){
     if(ownedLock&&name==='bot/state.lock')return;
     const stat=lstatSync(path);
@@ -37,14 +37,30 @@ function walk(root,{ownedLock=false,sessionLocks=false}={}){
       if(processLock(name))throw Error('state_lock_present: '+name);
       entries.push({path:name,type:'symlink',target:readlinkSync(path)});return;
     }
-    if(!stat.isDirectory()&&!stat.isFile()||stat.isFile()&&stat.nlink!==1)throw Error('unsupported_state_entry: '+name);
+    if(!stat.isDirectory()&&!stat.isFile())throw Error('unsupported_state_entry: '+name);
+    // The replay host makes a second local name for its MP4 so an unmodified
+    // verifier can open it. Only accept a complete, same-directory pair in
+    // offline source state. Backup payloads still require independent files.
+    if(stat.isFile()&&stat.nlink!==1){
+      if(!ownedLock||stat.nlink!==2||!/^tasks\/[\w-]+\/case-[1-9]\d*-(?:baseline|candidate)\/[^/]+\.mp4$/.test(name))
+        throw Error('unsupported_state_entry: '+name);
+      const {dev,ino}=lstatSync(path,{bigint:true}),key=String(dev)+':'+String(ino);
+      if(!movies.has(key))movies.set(key,[]);
+      movies.get(key).push(name);
+    }
     if(stat.mode&0o7000)throw Error('unsupported_state_permissions: '+name);
     if(stat.isFile()&&!(stat.mode&0o400))throw Error('state_file_not_owner_readable: '+name);
     if(processLock(name)&&!(sessionLocks&&name.endsWith('/session.lock')))throw Error('state_lock_present: '+name);
     if(name){if(!safeName(name))throw Error('unsafe_state_path');entries.push({path:name,type:stat.isDirectory()?'directory':'file',size:stat.size,mode:stat.mode&0o777});}
     if(stat.isDirectory())for(const child of readdirSync(path).sort())visit(join(path,child),name?name+'/'+child:child);
   }
-  visit(root,'');return entries;
+  visit(root,'');
+  for(const paths of movies.values()){
+    const dir=dirname(paths[0]);
+    if(paths.length!==2||dirname(paths[1])!==dir||!paths.includes(join(dir,'output.mp4')))
+      throw Error('unsupported_state_entry: '+paths[0]);
+  }
+  return entries;
 }
 async function portClosed(port){
   if(!Number.isInteger(port)||port<1025||port>65535)throw Error('invalid_host_port');
@@ -113,7 +129,11 @@ export async function backupState({home,destination,port=18560,references=[],rep
       if(databases.has(entry.path)){
         const db=checkedDb(join(home,entry.path),{jobs:entry.path==='bridge.sqlite'});try{await sqliteBackup(db,target);}finally{db.close();}
         const copied=new DatabaseSync(target);try{copied.exec('PRAGMA journal_mode=DELETE');if(copied.prepare('PRAGMA quick_check').get().quick_check!=='ok')throw Error('sqlite_integrity_failed');}finally{copied.close();}
-      }else copyFileSync(join(home,entry.path),target);
+      }else{
+        // Keep large replay media independent without duplicating their blocks on
+        // clone-capable volumes. Ordinary copies and the same hash checks apply elsewhere.
+        copyFileSync(join(home,entry.path),target,constants.COPYFILE_FICLONE|constants.COPYFILE_EXCL);
+      }
       // Retain owner read/write/execute bits without widening readonly snapshots.
       const mode=entry.mode&0o700;chmodSync(target,mode);
       files.push({path:entry.path,type:'file',sqlite:databases.has(entry.path),mode,size:lstatSync(target).size,sha256:await digest(target)});

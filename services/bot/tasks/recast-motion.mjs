@@ -6,7 +6,7 @@ import {retakeReferences} from './recast-retake-references.mjs';
 import {checkFilmFirstFrame,filmPlanFingerprint,filmProjectPath} from './film-production.mjs';
 import {join} from 'node:path';
 import {readJson,saveJson} from './agent-files.mjs';
-import {recastMedia} from '../aesthetic-video-models.mjs';
+import {recastMediaFor,sparkVeda} from '../aesthetic-video-models.mjs';
 import {rewriteMotionPlan} from './recast-prompt.mjs';
 
 export const routingVersion='recast-route-v1';
@@ -42,14 +42,14 @@ export function planMotion(tasks,task,shot,input,providerRef=tasks.modelProvider
       throw Object.assign(Error('recast_motion_unreadable'),{code:'recast_motion_unreadable'});
     return reading.content;
   };
-  return rewriteMotionPlan(complete,context,signal,90000,previous);
+  return rewriteMotionPlan(complete,context,signal,90000,previous,shot.model);
 }
 
 // Durable progress belongs to the host. The project can change the manifest
 // but cannot supply a prompt cache or edit a prior approval receipt.
 const progress=new WeakMap();
-function journal(tasks,projectId,manifestSha256,providerRef){
-  const key=filmPlanFingerprint([routingVersion,recastMedia.motion,projectId,manifestSha256,providerRef]);
+function journal(tasks,projectId,manifestSha256,providerRef,model=sparkVeda.id){
+  const key=filmPlanFingerprint([routingVersion,recastMediaFor(model).motion,projectId,manifestSha256,providerRef]);
   const file=tasks.home&&join(tasks.home,'recast-planning',key+'.json');
   return {key,file};
 }
@@ -62,9 +62,14 @@ function loadDone(file,key){
   }catch{ /* A missing or incomplete cache can safely be recomputed. */ }
   return new Map();
 }
-export function motionProgress(tasks,projectId,manifestSha256){
+export function lastMotionModel(tasks,projectId,manifestSha256){
+  const states=progress.get(tasks);
+  if(!states)return;
+  return [...states.values()].findLast(s=>s.projectId===projectId&&s.manifestSha256===manifestSha256)?.model;
+}
+export function motionProgress(tasks,projectId,manifestSha256,model){
   try{
-    const {key,file}=journal(tasks,projectId,manifestSha256,tasks.modelProviderRef());
+    const {key,file}=journal(tasks,projectId,manifestSha256,tasks.modelProviderRef(),model);
     const state=progress.get(tasks)?.get(key);
     const done=state?.done??loadDone(file,key);
     if(state?.flight||done.size)return {completed:done.size,running:!!state?.flight};
@@ -73,17 +78,21 @@ export function motionProgress(tasks,projectId,manifestSha256){
 export async function planInitialMotions(tasks,{task,projectId,manifestSha256,plan,recipes,timeline,check,constraints=new Map(),feedback=new Map()}) {
   if(!recipes.length)return [];
   const providerRef=tasks.modelProviderRef();
-  const {key,file}=journal(tasks,projectId,manifestSha256,providerRef);
+  const model=plan.shots.find(s=>s.kind==='generate')?.model;
+  const {key,file}=journal(tasks,projectId,manifestSha256,providerRef,model);
   let cache=progress.get(tasks);
   if(!cache)progress.set(tasks,cache=new Map());
   if(!cache.has(key)){
     if(cache.size>=8){
       for(const [id,entry] of cache)if(!entry.flight){cache.delete(id);break;}
     }
-    cache.set(key,{done:loadDone(file,key)});
+    cache.set(key,{projectId,manifestSha256,model,done:loadDone(file,key)});
   }
   const state=cache.get(key);
   if(state.flight)return state.flight;
+  // A timeout can finish the HTTP request while the partial plan stays resumable.
+  cache.delete(key);
+  cache.set(key,state);
   const work=async()=>{
     let cursor=0;
     const stop=new AbortController();

@@ -1,12 +1,12 @@
 // The host checks the immutable local inputs before incurring generation cost.
-// A review warning never changes a Spark receipt or retries a GPU job.
+// A review warning never changes a receipt or retries a generation.
 import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {createReadStream} from 'node:fs';
 import {statfs} from 'node:fs/promises';
 import {join,extname,basename} from 'node:path';
 import {promisify} from 'node:util';
-import {filmProjectPath,checkFilmFirstFrame} from './film-production.mjs';
+import {filmProjectPath,checkFilmFirstFrame,matchingTake} from './film-production.mjs';
 import {confirmedFilmTimelineSha} from './film-edit-plan.mjs';
 
 const run=promisify(execFile);
@@ -88,7 +88,7 @@ export async function reviewRecastClip(tasks,record,artifact,signal){
   const task=tasks.row('task',record.taskId);
   if(!task.recastStoryboard)return;
   const shot=task.filmProduction.shots.find(s=>s.outputDir&&filmProjectPath(task,s.outputDir)===record.outputDir);
-  if(!shot||artifact.path!==join(record.outputDir,record.filename))return;
+  if(!shot||!matchingTake(task,shot,record)||artifact.path!==join(record.outputDir,record.filename))return;
   return inspectClip(tasks,task,shot,artifact,signal);
 }
 

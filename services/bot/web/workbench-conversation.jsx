@@ -15,6 +15,7 @@ import { ArkCredentialNotice } from './ark-credential-notice.jsx';
 import { api } from './workbench-data.mjs';
 import { errorText } from './api.mjs';
 import { ComputerReport } from './computer-report.jsx';
+import { DevelopmentRelease } from './development-release.jsx';
 import { buildConversationSpec, filmReviewKey } from './workbench-conversation-spec.mjs';
 import { resolveAestheticVideoModelField } from '../aesthetic-video-models.mjs';
 import { filmEditionButton, filmEditionConfirmation } from '../film-edition-confirmation.mjs';
@@ -23,15 +24,24 @@ import {RecastStoryboardContext, RecastStoryboardSession, matchesRecastEdition} 
 
 const CardVisibility = createContext(null);
 const CardSubmissionContext = createContext(null);
-const ComputerReportContext = createContext(null);
+const ReportContext = createContext(null);
 
 // The embedded card allowlist excludes this host node. Keep the model's summary
 // out of the JSON renderer so its text cannot bind state or define new actions.
 function ComputerReportView({ props }) {
-  const { messages, onRefresh } = useContext(ComputerReportContext);
+  const { messages, onRefresh } = useContext(ReportContext);
   const message = messages?.find(row => row.id === props.requestId);
   return message && <ComputerReport key={message.id} message={message} api={api}
     onRefresh={onRefresh} disabled={props.disabled}/>;
+}
+
+function DevelopmentReleaseView({ props }) {
+  const { tasks, onOpenTask, onRefresh } = useContext(ReportContext);
+  const task = tasks?.find(item => item.id === props.taskId);
+  return task && <DevelopmentRelease task={task} action={(name, body) => api.call(name, body)}
+    disabled={props.disabled} onRefresh={onRefresh}>
+    <button type="button" className="wb-btn-secondary" onClick={() => onOpenTask?.(task.id)}>查看任务详情</button>
+  </DevelopmentRelease>;
 }
 
 function readHiddenCards(storageKey) {
@@ -210,7 +220,7 @@ function trimMediaCache() {
   }
 }
 
-function useWorkspaceMediaUrl(projectId, relPath, revision) {
+export function useWorkspaceMediaUrl(projectId, relPath, revision) {
   const key = projectId && relPath ? JSON.stringify([projectId, relPath, revision]) : null;
   const [state, setState] = useState(null);
 
@@ -222,7 +232,9 @@ function useWorkspaceMediaUrl(projectId, relPath, revision) {
     } else {
       entry = {
         readers: 0,
-        promise: api.call('project-media-preview', { projectId, path: relPath }).then(blob => URL.createObjectURL(blob)),
+        promise: api.call('project-media-preview', {projectId, path:relPath,
+          ...(/^[0-9a-f]{64}$/.test(revision) && {expectedSha256:revision}),
+        }).then(blob => URL.createObjectURL(blob)),
       };
     }
     mediaUrlCache.set(key, entry);
@@ -338,6 +350,7 @@ export const conversationCatalog = defineCatalog(schema, {
         quoteDisabled: z.boolean().optional(),
         projectId: z.string().optional(),
         images: z.array(z.object({id:z.string(),name:z.string()})).optional(),
+        assets: z.array(z.object({id:z.string(),name:z.string(),path:z.string()})).optional(),
         feedbackId: z.string().optional(),
         sourceLabel: z.string().optional(),
         timeLabel: z.string().optional(),
@@ -365,6 +378,10 @@ export const conversationCatalog = defineCatalog(schema, {
     ComputerReport: {
       props: z.object({ requestId: z.string(), disabled: z.boolean() }),
       description: 'Local computer operation status, receipts and recovery actions',
+    },
+    DevelopmentRelease: {
+      props: z.object({ taskId: z.string(), disabled: z.boolean() }),
+      description: 'Native release controls for a verified self-development report',
     },
     TurnStatus: {
       props: z.object({
@@ -734,7 +751,12 @@ function InteractiveFormCardView({ props, children, version }) {
   });
   const [values, setValues] = useState(card.draft ?? initialValues);
   const previewItems = props.previewItems || [];
-  const editionConfirmation = filmEditionConfirmation(props.filmEdition);
+  // Chat templates may describe an edition, but only the native storyboard
+  // can authorize a cloud provider. Keep the legacy confirmation local.
+  const edition = props.filmEdition;
+  const editionConfirmation = filmEditionConfirmation(edition && {
+    version:edition.version, generateShots:edition.generateShots, timelineSha256:edition.timelineSha256,
+  });
   const orderChanged = afterImageOnTop(values.order) !== afterImageOnTop(initialValues.order);
   const framingChanged = storyboardFraming.get(values.framing) !== storyboardFraming.get(initialValues.framing);
   function layoutChanged(item) {
@@ -1039,12 +1061,15 @@ const { registry } = defineRegistry(conversationCatalog, {
             {props.images.map(image=><ImageThumbnail key={JSON.stringify([props.projectId,image.id])}
               projectId={props.projectId} imageId={image.id} name={image.name}/>)}
           </div>}
+          {props.assets?.map(file=><div className="jr-user-file" key={file.id} title={file.path}>
+            <Icon name="file" width="16" height="16"/><span>{file.name}</span>
+          </div>)}
           <div className="jr-user-text">{props.text}</div>
           {props.feedbackId && <DeliveryLink props={{id:props.feedbackId,title:"回看反馈对象"}}/>}
           <div className="jr-turn-meta">
             <span>{[props.sourceLabel, props.timeLabel].filter(Boolean).join(' · ')}</span>
             <button type="button" className="jr-meta-btn" title="填入输入框重新编辑" disabled={props.quoteDisabled} onClick={() => emit('quote')}>
-              {props.images?.length?'复用文字':'复用'}
+              {props.images?.length||props.assets?.length?'复用文字':'复用'}
             </button>
           </div>
         </div>
@@ -1063,6 +1088,7 @@ const { registry } = defineRegistry(conversationCatalog, {
     ),
     MarkdownProse: ({ props }) => <MarkdownView text={props.text} streaming={!!props.streaming} />,
     ComputerReport: ComputerReportView,
+    DevelopmentRelease: DevelopmentReleaseView,
     TurnStatus: ({ props }) => (
       <div className={`jr-status jr-status-${props.tone}`} role="status">
         <div className="jr-status-line">
@@ -1340,7 +1366,7 @@ export function ProjectConversationStream({
         Preview={WorkspaceMediaPreview}>
       <FilmReviewContext.Provider value={{...filmReview,busy,online}}>
         <DeliveryContext.Provider value={{byId,records,proposalIds,feedback:onDeliveryFeedback,focus:onFocusDelivery,onOpenTask,feedbackVersions}}>
-        <ComputerReportContext.Provider value={{messages,onRefresh}}>
+        <ReportContext.Provider value={{messages,tasks,onOpenTask,onRefresh}}>
         <CardSubmissionContext.Provider value={{onSendPrompt,drafts:cardDrafts,messages,onRefresh}}>
         <JSONUIProvider handlers={handlers}>
           <ConversationRenderer project={project} sceneLabel={sceneLabel} messages={messages} tasks={tasks}
@@ -1348,7 +1374,7 @@ export function ProjectConversationStream({
             messageLocked={messageLocked} stopping={stopping} online={online} loading={loading}/>
         </JSONUIProvider>
         </CardSubmissionContext.Provider>
-        </ComputerReportContext.Provider>
+        </ReportContext.Provider>
         </DeliveryContext.Provider>
       </FilmReviewContext.Provider>
       </RecastStoryboardSession>

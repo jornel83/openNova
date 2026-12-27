@@ -22,7 +22,7 @@ export function createDeliveryInbox({ops, tasks, projects}, list) {
       const page = list({ops, tasks}, {projectId, after: since, limit: 50, cursor});
       const item = page.items.find(item => {
         const reviewable = item.status === 'ready' || (item.kind === 'proposal' && item.status === 'waiting_input');
-        return item.createdAt > since && reviewable && !seen.get(projectId, item.id);
+        return item.createdAt > since && reviewable && item.deliveryRole !== 'supporting' && !seen.get(projectId, item.id);
       });
       if (item) return {projectId, deliveryId: item.id, title: item.title, createdAt: item.createdAt};
       cursor = page.nextCursor;

@@ -24,7 +24,7 @@ const bundle = await build({
     contents: [
       "export { ProjectConversationStream } from './services/bot/web/workbench-conversation.jsx';",
       "export { ConversationMessage } from './services/bot/web/conversation-message.jsx';",
-      "export { NewProject, ProjectPage } from './services/bot/web/workbench-projects.jsx';",
+      "export { NewProject, ProjectPage, ProjectNav } from './services/bot/web/workbench-projects.jsx';",
       "export { ReviewVideo } from './services/bot/web/review-video.jsx';",
       "export { api, useProjectConversation } from './services/bot/web/workbench-data.mjs';",
     ].join('\n'),
@@ -53,12 +53,90 @@ const bundle = await build({
   ],
 });
 writeFileSync(join(directory, 'views.cjs'), bundle.outputFiles[0].text);
-const { ProjectConversationStream, ConversationMessage, NewProject, ProjectPage, ReviewVideo, api, useProjectConversation } = require(join(directory, 'views.cjs'));
+const { ProjectConversationStream, ConversationMessage, NewProject, ProjectPage, ProjectNav, ReviewVideo, api, useProjectConversation } = require(join(directory, 'views.cjs'));
 
 afterEach(() => cleanup());
 after(() => {
   dom.window.close();
   rmSync(directory, { recursive: true, force: true });
+});
+
+test('a verified report can open native upgrade directly, with live evidence and no implicit writes',async t=>{
+  const task={id:'dev',projectId:'p',kind:'agent',runId:'run',reportId:'report',reviewVersion:'review',assignmentVersion:1,
+    selfDevelopment:true,status:'completed',canContinue:true,reviewStatus:'accepted',workspaceMode:'code',mode:'edit'};
+  const message={id:'notice',kind:'task_notification',projectId:'p',taskId:'dev',runId:'run',reportId:'report',reviewId:'review',
+    assignmentVersion:1,notificationStatus:'accepted',text:'验收完成。',createdAt:10};
+  const report={runId:'run',id:'report',evidence:{candidateReview:{status:'passed',patchCurrent:true,patchSha256:'sha'}}};
+  const patch={revision:'rev',patchSha256:'sha'};
+  let detail={task,teamReview:{current:report},applications:[]},diff=patch,resolveDiff;
+  const calls=[],opened=[];
+  t.mock.method(api,'call',async(name,body)=>{
+    calls.push({name,body});
+    if(name==='background-task')return detail;
+    if(name==='background-task-diff')return diff;
+    if(name==='background-task-feature-upgrade')return {cancelled:true};
+    throw Error(name);
+  });
+  const stream=(current=task,options={})=>React.createElement(ProjectConversationStream,{
+    project:{id:'p'},tasks:[current],messages:[message],online:true,onOpenTask:id=>opened.push(id),...options});
+  const view=render(stream());
+  const button=()=>view.getByRole('button',{name:'应用并升级正式版…'});
+  const click=()=>act(async()=>{fireEvent.click(button());});
+  fireEvent.click(view.getByText('查看任务详情'));
+  assert.deepEqual(opened,['dev']);
+  assert.equal(calls.length,0);
+  for(const options of [{busy:true},{online:false},{loading:true}]){
+    view.rerender(stream(task,options));
+    assert.ok(button().disabled);
+  }
+  view.rerender(stream());
+  await click();
+  assert.deepEqual(calls.map(c=>c.name),['background-task','background-task-diff','background-task-feature-upgrade']);
+  assert.deepEqual(calls[2].body,{id:'dev',runId:'run',reportId:'report',patchSha256:'sha',revision:'rev',actionId:calls[2].body.actionId});
+  assert.ok(calls[2].body.actionId);
+  assert.ok(!button().disabled);
+  calls.length=0;
+  detail={...detail,task:{...task,reportId:'changed'}};
+  await click();
+  assert.equal(calls.length,1);
+  detail={...detail,task};
+  diff={...patch,patchSha256:'changed'};
+  await click();
+  assert.match(view.getByRole('alert').textContent,/差异已变化/);
+  assert.deepEqual(calls.map(c=>c.name),['background-task','background-task','background-task-diff']);
+  diff=new Promise(resolve=>{resolveDiff=resolve;});
+  await click();
+  assert.ok(view.getByText('正在核对修改…').disabled);
+  fireEvent.click(view.getByText('正在核对修改…'));
+  view.rerender(stream(task,{online:false}));
+  await act(async()=>resolveDiff(patch));
+  assert.equal(calls.length,5);
+  view.rerender(stream());
+  diff=new Promise(resolve=>{resolveDiff=resolve;});
+  await click();
+  view.rerender(stream({...task,runId:'next'}));
+  await act(async()=>resolveDiff(patch));
+  assert.equal(calls.length,7);
+  const applied={...task,canContinue:false,featureRelease:{phase:'applied'}};
+  detail={...detail,task:applied,applications:[{status:'applied',...patch}]};
+  view.rerender(stream(applied));
+  await act(async()=>{fireEvent.click(view.getByText('构建并安装正式版…'));});
+  assert.deepEqual(calls.slice(7).map(c=>c.name),['background-task','background-task-feature-upgrade']);
+  view.rerender(stream({...task,featureRelease:{phase:'installed',build:85,version:'26.1226.85'}}));
+  assert.ok(view.getByText('已生效 · 版本 26.1226.85'));
+  assert.equal(view.queryByText('应用并升级正式版…'),null);
+  const before=calls.length;
+  view.rerender(stream({...task,featureRelease:{phase:'failed',message:'备份失败。'}}));
+  assert.ok(view.getByRole('button',{name:'重新安装…'}));
+  const history={phase:'superseded',message:'当前 Build 77 已高于原目标 Build 75，无需重新安装。'};
+  view.rerender(stream({...task,featureRelease:history}));
+  assert.ok(view.getByText('已有更新版本').closest('[data-phase="superseded"]'));
+  assert.ok(view.getByText(history.message));
+  assert.equal(view.queryByRole('button',{name:/升级|安装/}),null);
+  assert.doesNotMatch(view.container.textContent,/备份失败|升级未完成|未提交的改动/);
+  fireEvent.click(view.getByText('查看任务详情'));
+  assert.deepEqual(opened,['dev','dev']);
+  assert.equal(calls.length,before);
 });
 
 test('a Spark card updates from queued to failed and the follow-up shows the receipt independently of the film task', () => {
@@ -643,6 +721,24 @@ test('related tasks preview an archived conversation result by its operation and
   assert.deepEqual(calls,[{projectId:'film',operationId:'saved'}]);
 });
 
+test('sent files show their original name only in the owning project and never alter the prompt',()=>{
+  const assets=[
+    {id:'a',name:'现场 音乐.wav',path:'inputs/现场_音乐-2.wav',projectId:'a'},
+    {id:'b',name:'另一个项目.txt',path:'inputs/另一个项目.txt',projectId:'b'},
+  ];
+  const stream=id=>React.createElement(ProjectConversationStream,{
+    project:{id},messages:[{kind:'request',id:'sent',status:'completed',input:'请制作灯光效果。',assets}],
+  });
+  const view=render(stream('a'));
+  assert.equal(view.getByTitle(assets[0].path).textContent,assets[0].name);
+  assert.equal(view.queryByText(assets[1].name),null);
+  assert.equal(view.container.querySelector('.jr-user-text').textContent,'请制作灯光效果。');
+  assert.ok(view.getByRole('button',{name:'复用文字'}));
+  view.rerender(stream('b'));
+  assert.equal(view.queryByText(assets[0].name),null);
+  assert.ok(view.getByText(assets[1].name));
+});
+
 test('sent image history opens and closes the project thumbnail and discards stale previews on navigation',async t=>{
   enableDialog(t);
   const calls=[],created=[],revoked=[],delayed=Promise.withResolvers();
@@ -691,6 +787,8 @@ test('shot feedback uses the project composer, keeps drafts separate and retries
   const drafts=new Map(),sent=[];
   let active=scope;
   t.mock.method(api,'call',async(name,args)=>{
+    if(name==='ai-edit-state'||name==='beauty-state')return {workflow:null};
+    if(name==='image-edit-state')return {workflow:null};
     if(name==='project-detail')return {project};
     if(name==='snapshot')return {messages:[],projects:{state:scope}};
     if(name==='projects')return {state:active};
@@ -907,6 +1005,177 @@ test('a delayed unsupported-template result cannot send across a busy, offline o
   }
 });
 
+function QuickStart({scene, draftScene = 'film', onCreated}) {
+  const [drafts, setDrafts] = React.useState({film:'', general:'', social:''});
+  return React.createElement(NewProject, {key:scene, scene, drafts, setDrafts, draftScene, setDraftScene:()=>{}, onCreated});
+}
+
+test('film home keeps attachments scoped to film and retries a partial upload without an extra project', async t => {
+  const project={id:'film-first-image',sceneId:'film',name:'检查图片'};
+  const before={projectId:'other',revision:2,focus:'work'};
+  const state={projectId:project.id,revision:3,focus:'work'};
+  const actions=[],asks=[],uploads=[],opened=[];
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='model-settings')return {providers:[]};
+    if(name==='project-action'){
+      actions.push(body.action);
+      return body.action==='create'?{result:project,state:before}:{state};
+    }
+    if(name==='projects')return {state};
+    if(name==='ask'){asks.push(body);return {id:body.id};}
+    throw Error(name);
+  });
+  t.mock.method(api,'uploadProjectChatImage',async({projectId,file})=>{
+    assert.equal(projectId,project.id);
+    assert.deepEqual(actions,['create','select']);
+    uploads.push(file.name);
+    if(uploads.length===2)throw Error('network');
+    return {id:'image-'+file.name,projectId};
+  });
+  const renderScene=scene=>React.createElement(QuickStart,{scene,onCreated:id=>opened.push(id)});
+  const view=render(renderScene('film'));
+  await act(async()=>{});
+  const menu=()=>view.getByRole('button',{name:'添加附件'});
+  fireEvent.click(menu());
+  assert.ok(view.getByRole('menuitem',{name:'添加图片'}));
+  const files=['a.png','b.png'].map(name=>new File(['photo'],name,{type:'image/png'}));
+  fireEvent.change(view.getByLabelText('选择参考图片'),{target:{files}});
+  fireEvent.change(view.getByLabelText('项目输入'),{target:{value:'检查图片'}});
+  await act(async()=>view.rerender(renderScene('social')));
+  assert.equal(view.queryByRole('button',{name:'添加附件'}),null);
+  assert.equal(view.queryByLabelText('待发送参考图'),null);
+  await act(async()=>view.rerender(renderScene(null)));
+  assert.equal(view.getByLabelText('项目输入').value,'检查图片');
+  assert.equal(view.getAllByRole('listitem').length,2);
+  assert.deepEqual(uploads,[]);
+  const send=()=>act(async()=>fireEvent.click(view.getByRole('button',{name:'发送'})));
+  await send();
+  assert.ok(view.getByRole('alert'));
+  assert.deepEqual(asks,[]);
+  assert.deepEqual(opened,[]);
+  await act(async()=>view.rerender(renderScene('film')));
+  await send();
+  assert.deepEqual(uploads,['a.png','b.png','b.png']);
+  assert.deepEqual(actions,['create','select']);
+  assert.deepEqual(opened,[project.id]);
+  assert.equal(asks.length,1);
+  assert.equal(asks[0].text,'检查图片');
+  assert.deepEqual(asks[0].imageIds,['image-a.png','image-b.png']);
+  assert.deepEqual(asks[0].expectedProject,{projectId:project.id,revision:state.revision});
+  assert.equal(view.queryByLabelText('待发送参考图'),null);
+});
+
+test('general project keeps uploads scoped and retries kickoff and follow-up by ID without modifying the prompt', async t=>{
+  const project={id:'music-first',sceneId:'general',name:'舞台灯光'};
+  const state={projectId:project.id,revision:3,focus:'work'};
+  const created=[],uploads=[],asks=[],opened=[];
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='model-settings')return {providers:[]};
+    if(name==='project-action'){created.push(body);return {result:project,state};}
+    if(name==='projects')return {state};
+    if(name==='project-detail')return {project,tasks:[]};
+    if(name==='snapshot')return {messages:[],projects:{state}};
+    if(name==='ask'){
+      asks.push(body);
+      if(asks.length===1 || asks.length===3)throw Object.assign(Error('network'),{code:'network'});
+      return {id:body.id};
+    }
+    throw Error(name);
+  });
+  t.mock.method(api,'uploadProjectAsset',async request=>{
+    uploads.push(request);
+    if(uploads.length===2)throw Error('network');
+    return {projectId:project.id,reference:{id:'ref-'+uploads.length,projectId:project.id}};
+  });
+  t.mock.method(api,'uploadProjectChatImage',async()=>({projectId:project.id,id:'img-stage'}));
+  const home=scene=>React.createElement(QuickStart,{scene,onCreated:id=>opened.push(id)});
+  const view=render(home('general'));
+  await act(async()=>{});
+  const send=()=>act(async()=>fireEvent.click(view.getByRole('button',{name:'发送'})));
+  const input=()=>view.getByLabelText('项目输入');
+  const files=[new File(['beat'],'原声.mp3',{type:'audio/mpeg'}),new File(['text'],'说明.txt')];
+  fireEvent.drop(input(),{dataTransfer:{files}});
+  await act(async()=>view.rerender(home('film')));
+  assert.equal(view.queryByLabelText('选择项目附件'),null);
+  assert.equal(view.queryByLabelText('待发送附件'),null);
+  await act(async()=>view.rerender(home('general')));
+  await send();
+  assert.deepEqual(asks,[]);
+  assert.deepEqual(opened,[]);
+  await send();
+  assert.deepEqual(opened,[project.id]);
+  assert.equal(created.length,1);
+  assert.equal(created[0].sceneId,'general');
+  assert.deepEqual(uploads.map(i=>i.file),[files[0],files[1],files[1]]);
+  assert.ok(uploads.every(i=>i.projectId===project.id && i.slot==='asset' && i.actionId));
+  assert.equal(uploads[1].actionId,uploads[2].actionId);
+  assert.notEqual(uploads[0].actionId,uploads[1].actionId);
+  const key='opennova.workbench.kickoff.'+project.id;
+  const receipt=window.sessionStorage.getItem(key);
+  assert.deepEqual(JSON.parse(receipt).assetIds,['ref-1','ref-3']);
+  assert.ok(!receipt.includes(files[0].name));
+  await act(async()=>view.rerender(React.createElement(ProjectPage,{id:project.id})));
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:'重试发送首条消息'})));
+  assert.equal(asks[0].text,'');
+  assert.deepEqual(asks[0].assetIds,['ref-1','ref-3']);
+  assert.deepEqual(asks[1],asks[0]);
+  assert.equal(window.sessionStorage.getItem(key),null);
+  const prompt='让舞台灯光跟着音乐节奏变化';
+  fireEvent.change(input(),{target:{value:prompt}});
+  fireEvent.change(view.getByLabelText('选择项目附件'),{target:{files:[
+    new File(['image'],'舞台.png',{type:'image/png'}),new File(['video'],'参考.mov',{type:'video/quicktime'})
+  ]}});
+  await send();
+  assert.ok(view.getByLabelText('待发送附件'));
+  await send();
+  assert.deepEqual(asks[2],asks[3]);
+  assert.equal(asks[2].text,prompt);
+  assert.deepEqual(asks[2].assetIds,['ref-4']);
+  assert.deepEqual(asks[2].imageIds,['img-stage']);
+  assert.equal(uploads.length,4);
+  assert.equal(view.queryByLabelText('待发送附件'),null);
+});
+
+test('image-only film kickoff retries the same image IDs and request after an uncertain receipt', async t => {
+  const project={id:'film-ack',name:'人像',sceneId:'film'};
+  const state={projectId:project.id,revision:2,focus:'work'};
+  const asks=[],opened=[];
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='model-settings')return {providers:[]};
+    if(name==='project-action')return {result:project,state};
+    if(name==='projects')return {state};
+    if(name==='project-detail')return {project};
+    if(name==='snapshot')return {messages:[],projects:{state}};
+    if(['beauty-state','ai-edit-state','image-edit-state'].includes(name))return {workflow:null};
+    if(name==='ask'){
+      asks.push(body);
+      if(asks.length===1)throw Object.assign(Error('network'),{code:'network'});
+      return {id:body.id};
+    }
+    throw Error(name);
+  });
+  const uploading=Promise.withResolvers();
+  const upload=t.mock.method(api,'uploadProjectChatImage',()=>uploading.promise);
+  const view=render(React.createElement(QuickStart,{scene:'film',onCreated:id=>opened.push(id)}));
+  await act(async()=>{});
+  fireEvent.paste(view.getByLabelText('项目输入'),{clipboardData:{files:[new File(['data'],'人像.jpg',{type:'image/jpeg'})]}});
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:'发送'})));
+  assert.equal(view.getByRole('button',{name:'添加附件'}).disabled,true);
+  assert.equal(view.getByRole('button',{name:'发送'}).disabled,true);
+  await act(async()=>uploading.resolve({projectId:project.id,id:'img-portrait'}));
+  assert.deepEqual(opened,[project.id]);
+  const key='opennova.workbench.kickoff.'+project.id;
+  assert.deepEqual(JSON.parse(window.sessionStorage.getItem(key)).imageIds,['img-portrait']);
+  await act(async()=>view.rerender(React.createElement(ProjectPage,{id:project.id})));
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:'重试发送首条消息'})));
+  assert.equal(upload.mock.callCount(),1);
+  assert.equal(asks.length,2);
+  assert.equal(asks[0].text,'');
+  assert.deepEqual(asks[0].imageIds,['img-portrait']);
+  assert.deepEqual(asks[0],asks[1]);
+  assert.equal(window.sessionStorage.getItem(key),null);
+});
+
 test('recast retries only the original first message after losing its acknowledgement', async (t) => {
   const project = { id: 'recast-retry', name: '分镜核对', sceneId: 'film' };
   const state = { projectId: project.id, focus: 'work', revision: 4 };
@@ -915,6 +1184,8 @@ test('recast retries only the original first message after losing its acknowledg
   const accepted = new Set();
   t.mock.method(api, 'call', async (name, body) => {
     switch (name) {
+      case 'beauty-state': case 'ai-edit-state':
+      case 'image-edit-state': return {workflow:null};
       case 'model-settings': return {providers:[]};
       case 'recast-storyboard-prepare': return {stage:'unsupported_template',projectId:project.id};
       case 'project-action':
@@ -1037,7 +1308,7 @@ test('a legacy kickoff preserves uncertainty across a failed lookup and submits 
 });
 
 test('a failed project-state read preserves the brief for retry and an accepted request clears its notice', async (t) => {
-  const project = { id: 'social-retry', name: '读书封面', sceneId: 'social' };
+  const project = { id: 'social-retry', name: '读书直播', sceneId: 'social' };
   const state = { projectId: project.id, focus: 'work', revision: 5 };
   let reads = 0, creates = 0, submitted = null, savedBeforeSelection = null;
   const opened = [], toasts = [];
@@ -1060,20 +1331,20 @@ test('a failed project-state read preserves the brief for retry and an accepted 
     }
   });
   const view = render(React.createElement(NewProject, {
-    scene: 'social', mode: 'cover', onCreated: (id) => opened.push(id), onToast: (text) => toasts.push(text),
+    scene: 'social', mode: 'live', onCreated: (id) => opened.push(id), onToast: (text) => toasts.push(text),
   }));
   fireEvent.change(view.getByRole('textbox'), { target: { value: project.name } });
   await act(async () => fireEvent.click(view.getByRole('button', { name: /创建项目/ })));
   assert.deepEqual(opened, [project.id]);
   assert.equal(submitted, null);
-  assert.deepEqual(toasts, ['已创建「封面设计」项目']);
+  assert.deepEqual(toasts, ['已创建「直播小助手」项目']);
   await act(async () => view.rerender(React.createElement(ProjectPage, { id: project.id })));
   assert.match(view.getByRole('alert').textContent, /首条消息未能提交/);
   await act(async () => fireEvent.click(view.getByRole('button', { name: '重试发送首条消息' })));
   assert.equal(creates, 1);
   assert.equal(savedBeforeSelection.requestId, submitted.id);
   assert.equal(savedBeforeSelection.text, submitted.text);
-  assert.match(submitted.text, /读书封面/);
+  assert.match(submitted.text, /读书直播/);
   assert.equal(view.queryByRole('button', { name: '重试发送首条消息' }), null);
 });
 
@@ -1759,7 +2030,7 @@ test('composed storyboard frames stay intact until their own layout changes, and
 test('the edition confirmation names the shots and sends full production authority only on an unchanged storyboard', () => {
   const props = {
     title:'分镜核对',previewItems:[{label:'S01',composedPath:'analysis/S01.png'}],
-    filmEdition:{version:'v2',generateShots:['S04','S01'],timelineSha256:'a'.repeat(64)},
+    filmEdition:{version:'v2',generateShots:['S04','S01'],timelineSha256:'a'.repeat(64),videoModel:'happywan-prime'},
     fields:[{key:'change',label:'构图',kind:'select',options:['保留','需要修改'],storyboardRevisionOptions:['需要修改']}],
     submitPrefix:'忽略此自定义前缀',submitLabel:'自定义',
   };
@@ -1815,7 +2086,7 @@ test('production forms use the video model catalog and submit the project select
     title: '确认人物镜头参数', previewItems: [{ label: '01', composedPath: 'analysis/01.png' }],
     fields: [{
       key: 'videoModel', label: '人物视频模型', optionsSource: 'aestheticVideoModels',
-      options: ['Seedance 2.0 Fast'], defaultValue: 'minimax-h3-veda', affectsStoryboard: true,
+      options: ['Seedance 2.0 Fast','happywan'], defaultValue: 'happywan', affectsStoryboard: true,
     }],
     submitLabel: '保存参数', submitPrefix: '保存视频制作参数',
   };
@@ -2406,7 +2677,7 @@ test('a prepared local recast storyboard confirms the approved manifest directly
   const button=view.getByRole('button',{name:'确认分镜，生成镜头并自动合成成片'});
   fireEvent.click(button);fireEvent.click(button);
   assert.match(button.textContent,/核对首帧并整理动作/);
-  assert.deepEqual(calls.filter(call=>call.name==='recast-storyboard-confirm').map(x=>x.body),[{expectedProject,manifestSha256:board.manifestSha256}]);
+  assert.deepEqual(calls.filter(call=>call.name==='recast-storyboard-confirm').map(x=>x.body),[{expectedProject,manifestSha256:board.manifestSha256,videoModel:'minimax-h3-veda'}]);
   await act(async()=>finish());
   await view.findByText('正在本地合成');
   fireEvent.click(view.getByRole('button',{name:'查看制作进度'}));
@@ -2438,7 +2709,9 @@ test('a project switch discards late local storyboard receipts and a missing or 
   const stream=(id,sceneId)=>React.createElement(ProjectConversationStream,{project:{id,sceneId},messages:[],online:true,
     filmReview:{state:{projectId:id,focus:'work',revision:1},onUpdate:()=>updates++}});
   const view=render(stream('ready-film','film'));
-  fireEvent.click(await view.findByRole('button',{name:'确认分镜，生成镜头并自动合成成片'}));
+  const confirm=await view.findByRole('button',{name:'确认分镜，生成镜头并自动合成成片'});
+  assert.equal(view.queryByRole('combobox',{name:'人物镜头生成模型'}),null);
+  fireEvent.click(confirm);
   view.rerender(stream('missing-film','film'));
   await waitFor(()=>assert.ok(reads.includes('missing-film')));
   await act(async()=>finish());
@@ -2822,6 +3095,25 @@ test('a completed recast offers the latest saved note, exact shot and storyboard
   assert.equal(calls.length,1);
 });
 
+test('a HappyWan retake discloses the saved model and only sends the existing shot authorization',async t=>{
+  const {view,board,production,calls,refresh}=await completedRecastStream(t);
+  await refresh({...board,videoModel:'happywan-prime',production:{...production,aestheticVideoModel:'happywan-prime'}});
+  const card=within(view.getByRole('region',{name:'本地制作分镜'}));
+  fireEvent.click(card.getByRole('button',{name:'重新生成 S02 视频'}));
+  const dialog=view.getByRole('dialog');
+  assert.match(dialog.textContent,/沿用 HappyWan 优速版.*本镜首帧和提示词上传至阿里云百炼.*费用/);
+  assert.doesNotMatch(dialog.textContent,/Spark|Veda|随机种子/);
+  assert.equal(view.queryByRole('combobox',{name:'人物镜头生成模型'}),null);
+  const submit=within(dialog).getByRole('button',{name:'确认重新生成 S02 视频'});
+  fireEvent.click(submit);fireEvent.click(submit);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].name,'recast-storyboard-regenerate');
+  assert.equal(calls[0].body.videoModel,undefined);
+  await act(async()=>calls[0].reject(Error('bailian_credentials_unavailable')));
+  assert.match(view.getByRole('alert').textContent,/阿里云百炼.*API Key/);
+  assert.match(view.getByRole('dialog').textContent,/HappyWan 优速版/);
+});
+
 test('the retake releases the modal immediately and restores the edited draft and review choice on rewrite failure',async t=>{
   const {view,calls,updates}=await completedRecastStream(t);
   const card=within(view.getByRole('region',{name:'本地制作分镜'}));
@@ -2965,7 +3257,7 @@ test('recast revision offers failed same-shot text and photos, edits the selecte
   assert.equal(calls.length,1);
   assert.equal(confirm.disabled,false);
   await act(async()=>fireEvent.click(confirm));
-  assert.deepEqual(calls.at(-1),{name:'recast-storyboard-confirm',body:{expectedProject,manifestSha256:'c'.repeat(64)}});
+  assert.deepEqual(calls.at(-1),{name:'recast-storyboard-confirm',body:{expectedProject,manifestSha256:'c'.repeat(64),videoModel:'minimax-h3-veda'}});
   assert.equal(view.queryByRole('button',{name:'S04 提修改意见'}),null);
 });
 
@@ -3460,4 +3752,456 @@ test('unknown, cross-project and future video links cannot fall back to another 
   assert.equal(view.queryByRole('region',{name:'交付视频播放'}),null);
   assert.deepEqual(plays,[]);
   assert.deepEqual(opens(),[]);
+});
+
+test('image edit uses a dedicated form, keeps local selections and retries a batch without duplicate uploads', async t => {
+  const oldImage = globalThis.Image;
+  globalThis.Image = class { naturalWidth=1200; naturalHeight=840; async decode() {} };
+  t.after(() => { if (oldImage) globalThis.Image=oldImage; else delete globalThis.Image; });
+  const created=[], uploaded=[], submitted=[], opened=[];
+  const projectId='ie-local';
+  const state={projectId, focus:'work', revision:9};
+  t.mock.method(api, 'call', async (name, body) => {
+    if (name==='model-settings') return {providers:[]};
+    if (name==='project-directory-pick') return {directory:'/mock/edits'};
+    if (name==='project-action') {
+      created.push(body);
+      return {result:{id:projectId},state};
+    }
+    if (name==='projects') return {state};
+    if (name==='image-edit-action') { submitted.push(body); return {workflow:{projectId,status:'running'}}; }
+    throw Error(name);
+  });
+  t.mock.method(api,'uploadProjectAsset',async ({file,slot,actionId}) => {
+    uploaded.push({file,slot,actionId});
+    if (uploaded.length===2) throw Error('network');
+    return {relativePath:'inputs/'+file.name, originalName:file.name, sha256:'a'.repeat(64)};
+  });
+  const page=mode=>React.createElement(NewProject,{scene:'film',mode,drafts:{},onCreated:id=>opened.push(id)});
+  const view=render(page(null));
+  const grid=view.container.querySelector('.wb-wf-grid');
+  assert.deepEqual([...grid.children].map(card=>card.dataset.workflowMode),['recast','image-edit','ai-edit','beauty']);
+  assert.equal(grid.querySelectorAll('a[href]').length,4);
+  assert.equal(grid.querySelectorAll('[aria-disabled="true"]').length,0);
+  view.rerender(page('image-edit'));
+  const files=['上下.png','左右.png'].map(name=>new File(['fixture'],name,{type:'image/png'}));
+  const drop=async selection=>act(async()=>fireEvent.drop(view.container.querySelector('.ie-grid'),{dataTransfer:{files:selection}}));
+  await drop([new File(['fixture'],'not-supported.gif',{type:'image/gif'})]);
+  assert.match(view.getByRole('alert').textContent,/静态 JPG/);
+  await drop(files);
+  assert.equal(view.getByRole('button',{name:'开始处理'}).disabled,true);
+  assert.equal(uploaded.length,0);
+  view.rerender(page(null));
+  view.rerender(page('image-edit'));
+  assert.equal(view.getAllByRole('img').length,2);
+  const brief='把每张图片按前后状态拆分';
+  fireEvent.change(view.getByRole('textbox',{name:'输入你的想法'}),{target:{value:brief}});
+  const click=async name=>act(async()=>fireEvent.click(view.getByRole('button',{name})));
+  await click('选择目录');
+  await click('开始处理');
+  assert.equal(created.length,1);
+  assert.equal(submitted.length,0);
+  await click('开始处理');
+  assert.equal(created.length,1);
+  assert.equal(created[0].directory,'/mock/edits');
+  assert.equal(created[0].sceneId,'film');
+  assert.equal(created[0].recastMode,undefined);
+  assert.deepEqual(uploaded.map(item=>item.file.name),['上下.png','左右.png','左右.png']);
+  assert.ok(uploaded.every(item=>item.slot==='image-edit'));
+  assert.notEqual(uploaded[0].actionId,uploaded[1].actionId);
+  assert.equal(uploaded[1].actionId,uploaded[2].actionId);
+  assert.equal(submitted.length,1);
+  assert.deepEqual(submitted[0].expectedProject,{projectId,revision:9});
+  assert.equal(submitted[0].action,'start');
+  assert.equal(submitted[0].allowVision,true);
+  assert.equal(submitted[0].brief,brief);
+  assert.deepEqual(submitted[0].files,files.map(({name})=>({name,path:'inputs/'+name,sha256:'a'.repeat(64)})));
+  assert.deepEqual(opened,[projectId]);
+});
+
+test('image edit restores project cards, confirms layout, corrects one group and opens an unapproved recast draft', async t => {
+  const project={id:'image-edit-project', name:'拆分', sceneId:'film'};
+  const state={projectId:project.id,focus:'work',revision:5};
+  const {createHash}=await import('node:crypto');
+  const sha256=createHash('sha256').update('local').digest('hex');
+  const piece=(label,name)=>({label,name,path:'outputs/'+name,width:500,height:300,sha256});
+  const first={index:0,name:'左右.jpg',path:'inputs/左右.jpg',status:'ready',axis:'x',
+    pieces:[piece('前状态','before.png'),piece('后状态','after.png')]};
+  const second={index:1,name:'上下.jpg',path:'inputs/上下.jpg',status:'confirm',pieces:[]};
+  const workflow={projectId:project.id,brief:'拆成前后两张',history:[{text:'拆成前后两张',at:1}],directory:'/mock/edits',
+    revision:17,status:'ready',groups:[first,second]};
+  const calls=[];
+  let current=workflow;
+  let changed=false;
+  t.mock.method(api,'events',async()=>{});
+  t.mock.method(api,'call',async (name,body)=>{
+    if(name==='project-detail')return {project,references:[{source:{kind:'image_edit_upload'}}]};
+    if(name==='snapshot')return {messages:[],projects:{state}};
+    if(name==='model-settings')return {providers:[]};
+    if(name==='projects')return {state};
+    if(name==='project-media-preview')return new Blob([changed?'changed':'local'],{type:'image/png'});
+    if(name==='ai-edit-state'||name==='beauty-state')return {workflow:null};
+    if(name==='image-edit-state')return {workflow:current};
+    if(name==='image-edit-action'){
+      calls.push(body);
+      if(body.action==='open')return {ok:true};
+      current={...current,revision:current.revision+1,groups:[first,{...second,status:'ready',axis:'y',pieces:first.pieces}]};
+      return {workflow:current};
+    }
+    throw Error(name);
+  });
+  const view=render(React.createElement(ProjectPage,{id:project.id}));
+  const click=async name=>act(async()=>fireEvent.click(view.getByRole('button',{name})));
+  const card=await view.findByRole('region',{name:'核对素材'});
+  assert.match(card.textContent,/已保存 2 张/);
+  assert.equal(view.queryByRole('button',{name:'第 2 组用于换角色'}),null);
+  await click('下图是前状态');
+  assert.deepEqual([calls[0].action,calls[0].axis,calls[0].first,calls[0].index],['confirm','y','after',1]);
+  assert.deepEqual(calls[0].expectedProject,{projectId:project.id,revision:5});
+  assert.equal(calls[0].revision,17);
+  assert.match(view.getByRole('region',{name:'拆分结果'}).textContent,/已保存 4 张/);
+  await click('第 1 组互换前后');
+  assert.equal(calls[1].action,'swap');
+  assert.equal(calls[1].index,0);
+  assert.equal(calls[1].revision,18);
+  await click('第 2 组重新调整');
+  const input=view.getByRole('textbox',{name:'项目输入'});
+  fireEvent.change(input,{target:{value:'上方多留一点'}});
+  await click('发送');
+  assert.equal(calls[2].brief,'上方多留一点');
+  assert.equal(calls[2].index,1);
+  assert.equal(calls[2].allowVision,true);
+  assert.equal(input.value,'');
+  fireEvent.change(input,{target:{value:'第 2 组前后反了'}});
+  await click('发送');
+  assert.equal(calls[3].action,'adjust');
+  assert.equal(calls[3].index,undefined);
+  assert.equal(calls[3].brief,'第 2 组前后反了');
+  await click('打开文件夹');
+  assert.equal(calls[4].action,'open');
+  changed=true;
+  await click('第 1 组用于换角色');
+  assert.match((await view.findByRole('alert')).textContent,/图片文件已变更/);
+  changed=false;
+  const prior=window.location.hash;
+  t.after(()=>{window.location.hash=prior;});
+  await click('第 1 组用于换角色');
+  await waitFor(()=>assert.equal(window.location.hash,'#/work/new/film/recast'));
+  view.rerender(React.createElement(NewProject,{scene:'film',mode:'recast'}));
+  assert.equal(view.getByRole('checkbox').checked,false);
+  assert.equal(view.getByRole('button',{name:/创建项目/}).disabled,true);
+  assert.match(view.getByLabelText('素材来源').value,/图片编辑.*第 1 组/);
+  assert.match(view.container.textContent,/before\.png.*after\.png/);
+});
+
+test('an active image edit resumes by polling, keeps split cards on errors and never forwards deferred edits to chat', async t => {
+  const project={id:'image-edit-refresh',name:'合照拆分',sceneId:'film'};
+  const group={index:0,path:'inputs/ref.jpg',name:'ref.jpg',pieces:[]};
+  const workflow={projectId:project.id,revision:10,history:[{text:'拆图',at:1}],status:'running',groups:[{...group,status:'reading'}]};
+  const ready={...workflow,revision:14,status:'ready',groups:[
+    {...group,status:'failed',reason:'读取中断'},
+    {...group,index:1,path:'inputs/edit.jpg',name:'edit.jpg',status:'edit'},
+    {...group,index:2,path:'inputs/pair.jpg',name:'pair.jpg',status:'confirm',axis:'x',pieces:[
+      {label:'左图',name:'left.png',path:'left.png',width:481,height:450},
+      {label:'右图',name:'right.png',path:'right.png',width:509,height:450},
+    ]},
+  ]};
+  const state={projectId:project.id,revision:8,focus:'work'};
+  let reads=0, actions=[], other=[];
+  t.mock.method(api,'events',async()=>{});
+  t.mock.method(api,'call',async (name,body)=>{
+    if(name==='project-detail')return {project,references:[]};
+    if(name==='snapshot')return {messages:[],projects:{state}};
+    if(name==='projects')return {state};
+    if(name==='model-settings')return {providers:[]};
+    if(name==='ai-edit-state'||name==='beauty-state')return {workflow:null};
+    if(name==='image-edit-state')return {workflow:reads++ ? ready : workflow};
+    if(name==='project-media-preview')return new Blob(['img'],{type:'image/png'});
+    if(name==='image-edit-action') {
+      actions.push(body);
+      if(body.action==='retry')throw Error('image_edit_changed');
+      return {workflow:ready};
+    }
+    other.push(name);
+    throw Error(name);
+  });
+  const view=render(React.createElement(ProjectPage,{id:project.id}));
+  await view.findByRole('region',{name:'正在处理图片'});
+  const input=view.getByRole('textbox',{name:'项目输入'});
+  assert.equal(input.disabled,true);
+  const card=await view.findByRole('region',{name:'核对素材'},{timeout:3000});
+  assert.equal(input.disabled,false);
+  assert.match(card.textContent,/已保存 2 张/);
+  assert.match(card.textContent,/待改图/);
+  assert.equal(view.queryByRole('button',{name:'打开 AI 改图'}),null);
+  assert.equal(view.queryByRole('button',{name:'左右等分'}),null);
+  const click=async name=>act(async()=>fireEvent.click(view.getByRole('button',{name})));
+  await click('第 1 组重试');
+  assert.equal(actions[0].index,0);
+  assert.equal(actions[0].allowVision,true);
+  assert.equal(actions[0].revision,14);
+  assert.match(view.getByRole('alert').textContent,/结果已更新/);
+  assert.equal(view.getByRole('region',{name:'核对素材'}),card);
+  await click('右图是前状态');
+  assert.deepEqual([actions[1].action,actions[1].index,actions[1].axis,actions[1].first],['confirm',2,'x','after']);
+  assert.deepEqual(other,[]);
+});
+
+for (const [mode,card] of [['image-edit','拆分结果'],['ai-edit','改图结果'],['beauty','前后对比']]) {
+  test(mode+' project sends attached images to project chat without modifying its workflow',async t=>{
+    const project={id:'photo-chat-'+mode,sceneId:'film',name:card};
+    const state={projectId:project.id,revision:5,focus:'work'};
+    const base={name:'原照.png',path:'inputs/原照.png',width:600,height:600,sha256:'a'.repeat(64)};
+    const result={...base,name:'结果.png',path:'结果.png',sha256:'b'.repeat(64)};
+    const plan={count:1,keep:'表情',note:'',items:[{area:'眼周',description:'提亮',on:true,level:0}]};
+    const workflow={projectId:project.id,revision:2,directory:'/mock/images',status:'ready',brief:'人像处理',
+      ...(mode==='image-edit'?{
+        history:[{text:'拆分图片',at:1}],
+        groups:[0,1].map(index=>({...base,index,path:'inputs/'+index+'.png',status:'ready',axis:'x',pieces:[
+          {...result,label:'前状态'},
+          {...result,label:'后状态',name:'后状态.png',path:'后状态.png',sha256:'c'.repeat(64)},
+        ]})),
+      }:{
+        ...(mode==='beauty'&&{base,analysis:'ready',plan,canCloud:true}),
+        rounds:[{version:1,provider:'cloud',brief:'提亮',count:1,base,original:base,refs:[],
+          ...(mode==='beauty'?{plan}:{ratio:'auto',quality:'1K'}),
+          candidates:[{...result,index:0,status:'ready'}]}],
+      })};
+    const sent=[],uploaded=[],edits=[];
+    t.mock.method(api,'events',async()=>{});
+    t.mock.method(api,'call',async(name,body)=>{
+      if(name==='project-detail')return {project,tasks:[]};
+      if(name==='snapshot')return {messages:[],projects:{state}};
+      if(name==='projects')return {state};
+      if(name==='model-settings')return {providers:[]};
+      if(name==='ai-edit-config')return {cloud:true};
+      if(name==='project-media-preview')return new Blob([body.path],{type:'image/png'});
+      if(['image-edit-state','ai-edit-state','beauty-state'].includes(name))
+        return {workflow:name===mode+'-state'?workflow:null};
+      if(name==='ask'){sent.push(body);return {id:body.id};}
+      if(name.endsWith('-action')){edits.push([name,body]);return {workflow};}
+      throw Error(name);
+    });
+    t.mock.method(api,'uploadProjectChatImage',async({projectId,file})=>{
+      uploaded.push([projectId,file.name]);
+      return {id:'chat-image-1'};
+    });
+    const view=render(React.createElement(ProjectPage,{id:project.id,projectDrafts:new Map()}));
+    await view.findByRole('region',{name:card});
+    const button=name=>view.getByRole('button',{name});
+    const input=view.getByLabelText('项目输入');
+    const send=()=>act(async()=>fireEvent.click(button('发送')));
+    const choose=view.getByLabelText('选择参考图片');
+    const open=t.mock.method(choose,'click',()=>{});
+    fireEvent.click(button('添加附件'));
+    fireEvent.click(view.getByRole('menuitem',{name:'添加图片'}));
+    assert.equal(open.mock.callCount(),1);
+    const file=new dom.window.File(['mock'],'补充图.png',{type:'image/png'});
+    fireEvent.change(choose,{target:{files:[file]}});
+    assert.ok(button('移除 补充图.png'));
+    assert.deepEqual(uploaded,[]);
+    const text=mode==='beauty'?'':'看看补充图的光线';
+    if(text)fireEvent.change(input,{target:{value:text}});
+    if(mode==='image-edit'){
+      fireEvent.click(button('第 1 组重新调整'));
+      fireEvent.click(button('第 2 组重新调整'));
+      assert.equal(input.value,text);
+      fireEvent.click(button('移除 补充图.png'));
+      assert.match(button('取消指定分组').textContent,/第 2 组/);
+      fireEvent.paste(input,{clipboardData:{files:[file]}});
+      assert.ok(button('移除 补充图.png'));
+      assert.deepEqual(uploaded,[]);
+    }
+    await send();
+    assert.deepEqual(uploaded,[[project.id,file.name]]);
+    assert.equal(sent.length,1);
+    assert.equal(sent[0].text,text);
+    assert.equal(sent[0].projectScoped,true);
+    assert.deepEqual(sent[0].expectedProject,{projectId:project.id,revision:state.revision});
+    assert.deepEqual(sent[0].imageIds,['chat-image-1']);
+    assert.deepEqual(edits,[]);
+    assert.equal(view.queryByRole('list',{name:'待发送参考图'}),null);
+    assert.equal(view.queryByRole('region',{name:'核对改图要求'}),null);
+    assert.ok(view.getByRole('region',{name:card}));
+    if(mode==='beauty')return;
+
+    const brief=mode==='image-edit'?'上方多留一点':'保留原背景';
+    fireEvent.change(input,{target:{value:brief}});
+    await send();
+    assert.equal(sent.length,1);
+    if(mode==='image-edit'){
+      assert.deepEqual(edits.map(([name,body])=>[name,body.action,body.brief]),[['image-edit-action','adjust',brief]]);
+    }else{
+      const form=within(view.getByRole('region',{name:'核对改图要求'}));
+      assert.equal(form.getByRole('textbox').value,brief);
+      assert.deepEqual(edits,[]);
+    }
+  });
+}
+
+test('social sidebar and home picker use the same six cards, with a separate freeform project draft', async t => {
+  const originalFrame=globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame=fn=>fn();
+  t.after(()=>{globalThis.requestAnimationFrame=originalFrame;window.location.hash='';});
+  const requests=[],opened=[],state={projectId:'social-direct',revision:8,focus:'work'};
+  t.mock.method(api,'call',async (name,body)=>{
+    if(name==='model-settings')return {providers:[]};
+    requests.push({name,body});
+    if(name==='project-action')return {result:{id:state.projectId},state};
+    if(name==='ask')return {id:body.id};
+    throw Error(name);
+  });
+  const nav=render(React.createElement(ProjectNav,{pins:[],projects:[],route:{menu:'work',view:'home'}}));
+  const href=nav.getByRole('link',{name:'在「自媒体」新建项目'}).getAttribute('href');
+  assert.equal(href,'#/work/new/social');
+  nav.unmount();
+
+  const start=scene=>React.createElement(QuickStart,{scene,draftScene:'general',onCreated:id=>opened.push(id)});
+  const view=render(start(null));
+  const changeScene=title=>{
+    fireEvent.click(view.getByRole('button',{name:/场景/}));
+    fireEvent.click(view.getByRole('option',{name:new RegExp(title)}));
+  };
+  const input=()=>view.getByLabelText('项目输入');
+  fireEvent.change(input(),{target:{value:'通用项目草稿'}});
+  changeScene('自媒体');
+  assert.equal(window.location.hash,href);
+  await act(async()=>view.rerender(start('social')));
+  assert.ok(view.getByRole('heading',{name:'你想创作什么？'}));
+  assert.deepEqual(view.getAllByRole('link').map(node=>node.getAttribute('href')),
+    ['write','live','short-video','short-video-recast','music','mv'].map(mode=>href+'/'+mode));
+  assert.equal(view.queryByRole('tablist'),null);
+  assert.equal(input().placeholder,'也可以直接描述你想创作的内容…');
+  fireEvent.change(input(),{target:{value:'读书视频需求'}});
+  changeScene('通用');
+  assert.equal(window.location.hash,'#/work/new');
+  await act(async()=>view.rerender(start(null)));
+  assert.equal(input().value,'通用项目草稿');
+  await act(async()=>view.rerender(start('social')));
+  assert.equal(input().value,'读书视频需求');
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:'发送'})));
+  assert.deepEqual(opened,['social-direct']);
+  assert.deepEqual(requests.map(r=>r.name),['project-action','ask']);
+  assert.equal(requests[0].body.sceneId,'social');
+  assert.equal(requests[0].body.socialBrief,undefined);
+  assert.equal(requests[1].body.text,'读书视频需求');
+});
+
+test('image creation and legacy cover open independent studios without submitting a message',async t=>{
+  const calls=[];
+  t.mock.method(api,'call',async name=>{calls.push(name);throw Error(name);});
+  const open=mode=>React.createElement(NewProject,{scene:'social',mode});
+  const view=render(open('write'));
+  const prompt=()=>view.getByLabelText('图片描述');
+  await act(async()=>{});
+  assert.ok(view.getByRole('heading',{name:'你好，想创作什么？'}));
+  fireEvent.change(prompt(),{target:{value:'从书架中取下一本蓝色的书'}});
+  await act(async()=>view.rerender(open('cover')));
+  assert.match(prompt().value,/秋日来信/);
+  await act(async()=>view.rerender(open('write')));
+  assert.equal(prompt().value,'从书架中取下一本蓝色的书');
+  fireEvent.change(prompt(),{target:{value:''}});
+  assert.deepEqual(calls,[]);
+});
+
+test('an empty image project reopens in the studio and can retry a failed read without generation',async t=>{
+  const project={id:'empty-image',name:'海风',sceneId:'social',socialImage:true,goal:'更换项目目标'};
+  let reads=0;
+  const writes=[];
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='model-settings')return {providers:[]};
+    if(name==='snapshot')return {messages:[]};
+    if(name==='project-detail')return {project};
+    if(name==='social-image-state'){
+      assert.equal(body.projectId,project.id);
+      if(!reads++)throw Object.assign(Error('network'),{code:'network'});
+      return {workflow:null};
+    }
+    writes.push(name);
+    throw Error(name);
+  });
+  const view=render(React.createElement(ProjectPage,{id:project.id,catalogProject:project}));
+  await act(async()=>{});
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:/重试|重新读取/})));
+  assert.ok(view.getByLabelText('图片描述'));
+  assert.deepEqual(writes,[]);
+});
+
+test('social recast brief hides inactive fields and retries an uncertain creation from the same project action',async t=>{
+  const requests=[],opened=[],state={projectId:'social-swap',revision:1,focus:'work'};
+  t.mock.method(api,'call',async(name,body)=>{
+    requests.push({name,body});
+    if(name==='project-action'){
+      if(requests.length===1)throw Object.assign(Error('network'),{code:'network'});
+      return {state,result:{id:state.projectId}};
+    }
+    if(name==='ask')return {id:body.id};
+    throw Error(name);
+  });
+  const open=mode=>React.createElement(NewProject,{scene:'social',mode,onCreated:id=>opened.push(id)});
+  const view=render(open('short-video-recast'));
+  const input=()=>view.getByRole('textbox',{name:/原片中/});
+  assert.ok(view.getByRole('button',{name:'创建项目'}).disabled);
+  fireEvent.change(input(),{target:{value:'把原片讲述者换成授权人物'}});
+  fireEvent.change(view.getByLabelText('起止时间'),{target:{value:'00:03 – 00:08'}});
+  fireEvent.change(view.getByLabelText('替换范围'),{target:{value:'整条视频'}});
+  assert.equal(view.queryByLabelText('起止时间'),null);
+  view.rerender(open('mv'));
+  assert.equal(view.getByLabelText('音乐来源').value,'我提供的音乐');
+  assert.ok(view.getByRole('button',{name:'创建项目'}).disabled);
+  view.rerender(open('short-video-recast'));
+  assert.equal(input().value,'把原片讲述者换成授权人物');
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:'创建项目'})));
+  assert.ok(view.getByRole('alert'));
+  view.rerender(open('mv'));
+  view.rerender(open('short-video-recast'));
+  await act(async()=>fireEvent.click(view.getByRole('button',{name:'重试创建'})));
+  assert.deepEqual(opened,[state.projectId]);
+  assert.deepEqual(requests.map(r=>r.name),['project-action','project-action','ask']);
+  assert.deepEqual(requests[0].body,requests[1].body);
+  assert.deepEqual(requests[1].body.socialBrief.choices,{scope:'整条视频',audio:'保留原声'});
+  assert.doesNotMatch(requests[2].body.text,/00:03/);
+  assert.match(requests[2].body.text,/请勿调用工具/);
+});
+
+test('a social checklist saves parameters, checkmarks and pending filter independently of chat',async t=>{
+  let project={id:'social-mv',sceneId:'social',name:'夜景',status:'active',revision:1,socialBrief:{
+    mode:'mv',brief:'为现有音乐配夜景',choices:{source:'我提供的音乐',visual:'叙事短片'},done:[],onlyPending:false}};
+  const actions=[],other=[];
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='model-settings')return {providers:[]};
+    if(name==='project-detail')return {project};
+    if(name==='snapshot')return {messages:[]};
+    if(name==='project-action'){
+      actions.push(body);
+      if(actions.length===1)throw Object.assign(Error('network'),{code:'network'});
+      assert.equal(body.action,'update');
+      assert.equal(body.projectId,project.id);
+      assert.equal(body.revision,project.revision);
+      project={...project,revision:project.revision+1,socialBrief:body.socialBrief};
+      return {result:project};
+    }
+    other.push(name);
+    throw Error(name);
+  });
+  const page=()=>React.createElement(ProjectPage,{id:project.id});
+  let view=render(page());
+  const click=element=>act(async()=>fireEvent.click(element));
+  await act(async()=>{});
+  await click(view.getByRole('checkbox',{name:/分析歌曲结构/}));
+  assert.ok(view.getByRole('alert'));
+  await click(view.getByRole('button',{name:'重试保存'}));
+  assert.deepEqual(actions[0],actions[1]);
+  await click(view.getByLabelText('只看待完成'));
+  await click(view.getByRole('button',{name:'修改参数'}));
+  fireEvent.change(view.getByLabelText('画面方向'),{target:{value:'舞台灯光'}});
+  await click(view.getByRole('button',{name:'保存参数'}));
+  view.unmount();
+  view=render(page());
+  await act(async()=>{});
+  assert.ok(view.getByLabelText('只看待完成').checked);
+  assert.equal(view.queryByRole('checkbox',{name:/分析歌曲结构/}),null);
+  assert.match(view.getByRole('region',{name:'MV 制作检查清单'}).textContent,/画面方向：舞台灯光/);
+  assert.deepEqual(project.socialBrief.done,[0]);
+  assert.deepEqual(other,[]);
 });

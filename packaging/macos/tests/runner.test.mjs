@@ -79,6 +79,21 @@ test('Finder environment uses bundled executables and private authorization',t=>
   saveSettings(l,{proxy:'http://127.0.0.1:7897'});
   assert.equal(appEnvironment(l,{}).HTTPS_PROXY,'http://127.0.0.1:7897');
 });
+test('candidate startup drops the entire inherited Git override set before filtering credentials',t=>{
+  const home=mkdtempSync(join(tmpdir(),'opennova-candidate-git-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const layout=controllerLayout(['--native-windows','--bundle-id=local.opennova.workbench-candidate'],
+    join(home,'OpenNova.app/Contents/Resources/app'),home,{});
+  ensureConfiguration(layout);
+  const inherited={GIT_CONFIG_COUNT:'10',GIT_CONFIG_PARAMETERS:"'test.override=unused'",GIT_DIR:'/another/.git'};
+  for(let i=0;i<10;i++){
+    inherited['GIT_CONFIG_KEY_'+i]='test.setting'+i;
+    inherited['GIT_CONFIG_VALUE_'+i]='private-'+i;
+  }
+  const env=appEnvironment(layout,Object.freeze(inherited));
+  for(const key of Object.keys(inherited))assert.ok(!(key in env),key);
+  assert.equal(env.GIT_EXEC_PATH,join(layout.runtime,'libexec/git-core'));
+});
 test('initialization leaves existing user settings and unrelated credentials intact',t=>{
   const l=fixture(t);
   writeFileSync(l.secrets,JSON.stringify({doubao:{api_key:'test-only'},web:{deepseek_api_key:'other-test-only'}}));

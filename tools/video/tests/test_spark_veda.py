@@ -32,6 +32,23 @@ class VedaVideoTest(unittest.TestCase):
                 with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                     tool.invoke('video_validate', {'config': {**self.config, **invalid}}, self.root)
 
+    def test_landscape_only_for_veda_and_both_workflow_nodes(self):
+        for config in (self.config, dict(model=spark_veda.MODEL, prompt='远山')):
+            for ratio, size in [('16:9', (1024, 576)), ('9:16', (576, 1024))]:
+                frame, fields = spark_veda.prepare(dict(config, ratio=ratio), self.root)
+                self.assertEqual((fields['width'], fields['height']), size)
+                files = dict(spark_veda._files('veda_' + 'a' * 32, frame, fields))
+                graph = json.loads(files['workflow.json'])
+                self.assertEqual(json.loads(files['job.json']).get('ratio', '9:16'), ratio)
+                for node in ('conditioning', 'summary'):
+                    args = graph[node]['inputs']
+                    self.assertEqual((args['width'], args['height']), size)
+            for bad in ('adaptive', '1:1', '4:3', None, ['16:9']):
+                with self.assertRaises(ValueError):
+                    spark_veda.prepare(dict(config, ratio=bad), self.root)
+        with self.assertRaisesRegex(ValueError, '9:16'):
+            spark_h3.prepare(dict(self.config, model=spark_h3.MODEL, ratio='16:9'), self.root)
+
     def test_rejects_invalid_duration_before_submit_in_both_modes(self):
         text = {'prompt': self.config['prompt'], 'model': spark_veda.MODEL}
         with patch.object(spark_h3, 'run_ssh', side_effect=AssertionError('invalid duration reached Spark')):

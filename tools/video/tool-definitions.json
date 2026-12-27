@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "video_validate",
-      "description": "Validate a Seedance, Minimax H3 or Spark P2 generation config offline. Ark checks asset permissions at submission.",
+      "description": "Validate Seedance, HappyWan, Minimax H3 or Spark P2 generation locally. Cloud permissions are checked at submission.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -16,7 +16,7 @@
             "properties": {
               "model": {
                 "type": "string",
-                "description": "Seedance is the default. Use an enabled Ark model or endpoint ID, minimax-h3-veda for local Minimax H3, or minimax-h3-spark for the P2 first-frame profile."
+                "description": "Default Seedance on Ark, an enabled Ark endpoint ID, happywan or happywan-prime on Bailian, minimax-h3-veda on Spark, or minimax-h3-spark for P2 first-frame generation."
               },
               "prompt": {
                 "type": "string",
@@ -25,10 +25,9 @@
               },
               "duration": {
                 "type": "integer",
-                "minimum": 4,
-                "maximum": 30,
-                "default": 10,
-                "description": "Spark defaults to 4 seconds. Minimax H3 text and first-frame generation accept integer durations from 4 to 15 seconds. P2 first-frame generation accepts 4, 5 or 6 seconds."
+                "minimum": -1,
+                "maximum": 45,
+                "description": "HappyWan accepts -1 (automatic) or 2–45 seconds, defaults to 5 and requires -1 for edit. Seedance accepts 4–30 and defaults to 10. Spark defaults to 4, H3 accepts 4–15 and P2 accepts 4–6."
               },
               "ratio": {
                 "type": "string",
@@ -39,18 +38,26 @@
                   "1:1",
                   "3:4",
                   "9:16",
-                  "adaptive"
+                  "adaptive",
+                  "UHD",
+                  "DCI"
                 ],
-                "description": "Defaults to 9:16 for text/reference generation, adaptive for first_frame. Seedance 2.5 first-frame requests require adaptive."
+                "description": "HappyWan defaults to adaptive and requires it for edit or extend. UHD and DCI require Prime 4K. Seedance defaults to 9:16 or adaptive with a first frame. Spark H3 Veda defaults to 9:16 (576×1024) and accepts 16:9 (1024×576) for standalone clips. P2 and aesthetic storyboards require 9:16."
               },
               "resolution": {
                 "type": "string",
                 "enum": [
                   "480p",
                   "720p",
-                  "1080p"
+                  "1080p",
+                  "480P",
+                  "720P",
+                  "1080P",
+                  "4K",
+                  "4k"
                 ],
-                "default": "720p"
+                "default": "720p",
+                "description": "4K requires happywan-prime. Uppercase P is accepted for HappyWan only."
               },
               "generate_audio": {
                 "type": "boolean",
@@ -58,10 +65,11 @@
               },
               "reference_images": {
                 "type": "array",
-                "maxItems": 30,
+                "maxItems": 50,
                 "items": {
                   "type": "string"
-                }
+                },
+                "description": "Local reference images in prompt order, up to 50 for HappyWan or 30 for Seedance."
               },
               "reference_videos": {
                 "type": "array",
@@ -69,14 +77,14 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Local MP4/MOV paths; uploaded to official Ark Files at submit."
+                "description": "Local MP4/MOV paths. HappyWan allows 2–45 seconds per video and at most 45 seconds in total."
               },
               "omni_reference_task_type": {
                 "type": "string",
                 "enum": [
                   "reference"
                 ],
-                "description": "Only new reference-based generation is supported."
+                "description": "Seedance reference generation only."
               },
               "first_frame": {
                 "type": "string",
@@ -86,7 +94,7 @@
               },
               "watermark": {
                 "type": "boolean",
-                "description": "Forward the explicit watermark setting to Ark; omitted keeps the provider default."
+                "description": "Set the output watermark for Seedance or HappyWan."
               },
               "return_last_frame": {
                 "type": "boolean",
@@ -96,13 +104,46 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 4096,
-                "description": "A local PNG/JPEG first frame for Seedance, Minimax H3 or P2. Resolve relative paths from the config file or workspace."
+                "description": "Local first-frame image. Paths resolve relative to the config file or workspace."
               },
               "seed": {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 2147483647,
                 "description": "Spark H3 random seed; defaults to 1101."
+              },
+              "last_frame_path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "description": "HappyWan local last-frame image, alone or with first_frame_path. Frame inputs exclude all reference arrays."
+              },
+              "reference_audios": {
+                "type": "array",
+                "maxItems": 10,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "HappyWan only. Local WAV or MP3 paths, 2–45 seconds each and at most 45 seconds in total."
+              },
+              "reference_task_type": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "reference",
+                  "edit",
+                  "extend"
+                ],
+                "description": "HappyWan defaults to reference with references and auto for text or frame inputs. Edit requires video, adaptive ratio and duration -1. Extend accepts only videos with adaptive ratio."
+              },
+              "dynamic_range": {
+                "type": "string",
+                "enum": [
+                  "sdr",
+                  "hdr"
+                ],
+                "description": "HappyWan defaults to sdr. hdr requires happywan-prime at 4K."
               }
             },
             "allOf": [
@@ -215,7 +256,10 @@
                   },
                   "properties": {
                     "ratio": {
-                      "const": "9:16"
+                      "enum": [
+                        "9:16",
+                        "16:9"
+                      ]
                     }
                   }
                 },
@@ -269,6 +313,9 @@
                         5,
                         6
                       ]
+                    },
+                    "ratio": {
+                      "const": "9:16"
                     }
                   }
                 }
@@ -374,6 +421,290 @@
                       }
                     }
                   ]
+                }
+              },
+              {
+                "if": {
+                  "required": [
+                    "model"
+                  ],
+                  "properties": {
+                    "model": {
+                      "enum": [
+                        "happywan",
+                        "happywan-prime"
+                      ]
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "prompt": {
+                      "maxLength": 25000
+                    },
+                    "duration": {
+                      "anyOf": [
+                        {
+                          "const": -1
+                        },
+                        {
+                          "minimum": 2
+                        }
+                      ]
+                    },
+                    "first_frame": false,
+                    "omni_reference_task_type": false,
+                    "return_last_frame": false
+                  },
+                  "allOf": [
+                    {
+                      "if": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "first_frame_path"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "last_frame_path"
+                            ]
+                          }
+                        ]
+                      },
+                      "then": {
+                        "properties": {
+                          "reference_task_type": {
+                            "const": "auto"
+                          },
+                          "reference_images": {
+                            "maxItems": 0
+                          },
+                          "reference_videos": {
+                            "maxItems": 0
+                          },
+                          "reference_audios": {
+                            "maxItems": 0
+                          }
+                        },
+                        "not": {
+                          "required": [
+                            "resolution",
+                            "ratio"
+                          ],
+                          "properties": {
+                            "resolution": {
+                              "enum": [
+                                "4K",
+                                "4k"
+                              ]
+                            },
+                            "ratio": {
+                              "enum": [
+                                "UHD",
+                                "DCI",
+                                "16:9"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "reference_task_type"
+                        ],
+                        "properties": {
+                          "reference_task_type": {
+                            "enum": [
+                              "reference"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "reference_images"
+                            ],
+                            "properties": {
+                              "reference_images": {
+                                "minItems": 1
+                              }
+                            }
+                          },
+                          {
+                            "required": [
+                              "reference_videos"
+                            ],
+                            "properties": {
+                              "reference_videos": {
+                                "minItems": 1
+                              }
+                            }
+                          },
+                          {
+                            "required": [
+                              "reference_audios"
+                            ],
+                            "properties": {
+                              "reference_audios": {
+                                "minItems": 1
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "reference_task_type"
+                        ],
+                        "properties": {
+                          "reference_task_type": {
+                            "enum": [
+                              "edit",
+                              "extend"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "required": [
+                          "reference_videos"
+                        ],
+                        "properties": {
+                          "reference_videos": {
+                            "minItems": 1
+                          },
+                          "ratio": {
+                            "const": "adaptive"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "reference_task_type"
+                        ],
+                        "properties": {
+                          "reference_task_type": {
+                            "enum": [
+                              "edit"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "properties": {
+                          "duration": {
+                            "const": -1
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "reference_task_type"
+                        ],
+                        "properties": {
+                          "reference_task_type": {
+                            "enum": [
+                              "extend"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "properties": {
+                          "reference_images": {
+                            "maxItems": 0
+                          },
+                          "reference_audios": {
+                            "maxItems": 0
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "resolution"
+                        ],
+                        "properties": {
+                          "resolution": {
+                            "enum": [
+                              "4K",
+                              "4k"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "properties": {
+                          "model": {
+                            "const": "happywan-prime"
+                          }
+                        }
+                      },
+                      "else": {
+                        "properties": {
+                          "dynamic_range": {
+                            "const": "sdr"
+                          },
+                          "ratio": {
+                            "enum": [
+                              "21:9",
+                              "16:9",
+                              "4:3",
+                              "1:1",
+                              "3:4",
+                              "9:16",
+                              "adaptive"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "else": {
+                  "properties": {
+                    "duration": {
+                      "minimum": 4,
+                      "maximum": 30
+                    },
+                    "ratio": {
+                      "enum": [
+                        "21:9",
+                        "16:9",
+                        "4:3",
+                        "1:1",
+                        "3:4",
+                        "9:16",
+                        "adaptive"
+                      ]
+                    },
+                    "resolution": {
+                      "enum": [
+                        "480p",
+                        "720p",
+                        "1080p"
+                      ]
+                    },
+                    "reference_images": {
+                      "maxItems": 30
+                    },
+                    "last_frame_path": false,
+                    "reference_audios": false,
+                    "reference_task_type": false,
+                    "dynamic_range": false
+                  }
                 }
               }
             ]
@@ -413,7 +744,7 @@
     "type": "function",
     "function": {
       "name": "video_submit",
-      "description": "Submit one authorized generation and return its task ID. Seedance uses ARK_API_KEY. The local Spark profiles minimax-h3-veda and minimax-h3-spark use a first_frame_path over SSH. Resume a recorded job after an interrupted submission.",
+      "description": "Submit one authorized video. Seedance uses ARK_API_KEY, HappyWan uses DASHSCOPE_API_KEY, and local Spark profiles use SSH. Resume the saved task after interruption.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -426,7 +757,7 @@
             "properties": {
               "model": {
                 "type": "string",
-                "description": "Seedance is the default. Use an enabled Ark model or endpoint ID, minimax-h3-veda for local Minimax H3, or minimax-h3-spark for the P2 first-frame profile."
+                "description": "Default Seedance on Ark, an enabled Ark endpoint ID, happywan or happywan-prime on Bailian, minimax-h3-veda on Spark, or minimax-h3-spark for P2 first-frame generation."
               },
               "prompt": {
                 "type": "string",
@@ -435,10 +766,9 @@
               },
               "duration": {
                 "type": "integer",
-                "minimum": 4,
-                "maximum": 30,
-                "default": 10,
-                "description": "Spark defaults to 4 seconds. Minimax H3 text and first-frame generation accept integer durations from 4 to 15 seconds. P2 first-frame generation accepts 4, 5 or 6 seconds."
+                "minimum": -1,
+                "maximum": 45,
+                "description": "HappyWan accepts -1 (automatic) or 2–45 seconds, defaults to 5 and requires -1 for edit. Seedance accepts 4–30 and defaults to 10. Spark defaults to 4, H3 accepts 4–15 and P2 accepts 4–6."
               },
               "ratio": {
                 "type": "string",
@@ -449,18 +779,26 @@
                   "1:1",
                   "3:4",
                   "9:16",
-                  "adaptive"
+                  "adaptive",
+                  "UHD",
+                  "DCI"
                 ],
-                "description": "Defaults to 9:16 for text/reference generation, adaptive for first_frame. Seedance 2.5 first-frame requests require adaptive."
+                "description": "HappyWan defaults to adaptive and requires it for edit or extend. UHD and DCI require Prime 4K. Seedance defaults to 9:16 or adaptive with a first frame. Spark H3 Veda defaults to 9:16 (576×1024) and accepts 16:9 (1024×576) for standalone clips. P2 and aesthetic storyboards require 9:16."
               },
               "resolution": {
                 "type": "string",
                 "enum": [
                   "480p",
                   "720p",
-                  "1080p"
+                  "1080p",
+                  "480P",
+                  "720P",
+                  "1080P",
+                  "4K",
+                  "4k"
                 ],
-                "default": "720p"
+                "default": "720p",
+                "description": "4K requires happywan-prime. Uppercase P is accepted for HappyWan only."
               },
               "generate_audio": {
                 "type": "boolean",
@@ -468,10 +806,11 @@
               },
               "reference_images": {
                 "type": "array",
-                "maxItems": 30,
+                "maxItems": 50,
                 "items": {
                   "type": "string"
-                }
+                },
+                "description": "Local reference images in prompt order, up to 50 for HappyWan or 30 for Seedance."
               },
               "reference_videos": {
                 "type": "array",
@@ -479,14 +818,14 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Local MP4/MOV paths; uploaded to official Ark Files at submit."
+                "description": "Local MP4/MOV paths. HappyWan allows 2–45 seconds per video and at most 45 seconds in total."
               },
               "omni_reference_task_type": {
                 "type": "string",
                 "enum": [
                   "reference"
                 ],
-                "description": "Only new reference-based generation is supported."
+                "description": "Seedance reference generation only."
               },
               "first_frame": {
                 "type": "string",
@@ -496,7 +835,7 @@
               },
               "watermark": {
                 "type": "boolean",
-                "description": "Forward the explicit watermark setting to Ark; omitted keeps the provider default."
+                "description": "Set the output watermark for Seedance or HappyWan."
               },
               "return_last_frame": {
                 "type": "boolean",
@@ -506,13 +845,46 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 4096,
-                "description": "A local PNG/JPEG first frame for Seedance, Minimax H3 or P2. Resolve relative paths from the config file or workspace."
+                "description": "Local first-frame image. Paths resolve relative to the config file or workspace."
               },
               "seed": {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 2147483647,
                 "description": "Spark H3 random seed; defaults to 1101."
+              },
+              "last_frame_path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "description": "HappyWan local last-frame image, alone or with first_frame_path. Frame inputs exclude all reference arrays."
+              },
+              "reference_audios": {
+                "type": "array",
+                "maxItems": 10,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "HappyWan only. Local WAV or MP3 paths, 2–45 seconds each and at most 45 seconds in total."
+              },
+              "reference_task_type": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "reference",
+                  "edit",
+                  "extend"
+                ],
+                "description": "HappyWan defaults to reference with references and auto for text or frame inputs. Edit requires video, adaptive ratio and duration -1. Extend accepts only videos with adaptive ratio."
+              },
+              "dynamic_range": {
+                "type": "string",
+                "enum": [
+                  "sdr",
+                  "hdr"
+                ],
+                "description": "HappyWan defaults to sdr. hdr requires happywan-prime at 4K."
               }
             },
             "allOf": [
@@ -625,7 +997,10 @@
                   },
                   "properties": {
                     "ratio": {
-                      "const": "9:16"
+                      "enum": [
+                        "9:16",
+                        "16:9"
+                      ]
                     }
                   }
                 },
@@ -679,6 +1054,9 @@
                         5,
                         6
                       ]
+                    },
+                    "ratio": {
+                      "const": "9:16"
                     }
                   }
                 }
@@ -784,6 +1162,290 @@
                       }
                     }
                   ]
+                }
+              },
+              {
+                "if": {
+                  "required": [
+                    "model"
+                  ],
+                  "properties": {
+                    "model": {
+                      "enum": [
+                        "happywan",
+                        "happywan-prime"
+                      ]
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "prompt": {
+                      "maxLength": 25000
+                    },
+                    "duration": {
+                      "anyOf": [
+                        {
+                          "const": -1
+                        },
+                        {
+                          "minimum": 2
+                        }
+                      ]
+                    },
+                    "first_frame": false,
+                    "omni_reference_task_type": false,
+                    "return_last_frame": false
+                  },
+                  "allOf": [
+                    {
+                      "if": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "first_frame_path"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "last_frame_path"
+                            ]
+                          }
+                        ]
+                      },
+                      "then": {
+                        "properties": {
+                          "reference_task_type": {
+                            "const": "auto"
+                          },
+                          "reference_images": {
+                            "maxItems": 0
+                          },
+                          "reference_videos": {
+                            "maxItems": 0
+                          },
+                          "reference_audios": {
+                            "maxItems": 0
+                          }
+                        },
+                        "not": {
+                          "required": [
+                            "resolution",
+                            "ratio"
+                          ],
+                          "properties": {
+                            "resolution": {
+                              "enum": [
+                                "4K",
+                                "4k"
+                              ]
+                            },
+                            "ratio": {
+                              "enum": [
+                                "UHD",
+                                "DCI",
+                                "16:9"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "reference_task_type"
+                        ],
+                        "properties": {
+                          "reference_task_type": {
+                            "enum": [
+                              "reference"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "reference_images"
+                            ],
+                            "properties": {
+                              "reference_images": {
+                                "minItems": 1
+                              }
+                            }
+                          },
+                          {
+                            "required": [
+                              "reference_videos"
+                            ],
+                            "properties": {
+                              "reference_videos": {
+                                "minItems": 1
+                              }
+                            }
+                          },
+                          {
+                            "required": [
+                              "reference_audios"
+                            ],
+                            "properties": {
+                              "reference_audios": {
+                                "minItems": 1
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "reference_task_type"
+                        ],
+                        "properties": {
+                          "reference_task_type": {
+                            "enum": [
+                              "edit",
+                              "extend"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "required": [
+                          "reference_videos"
+                        ],
+                        "properties": {
+                          "reference_videos": {
+                            "minItems": 1
+                          },
+                          "ratio": {
+                            "const": "adaptive"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "reference_task_type"
+                        ],
+                        "properties": {
+                          "reference_task_type": {
+                            "enum": [
+                              "edit"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "properties": {
+                          "duration": {
+                            "const": -1
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "reference_task_type"
+                        ],
+                        "properties": {
+                          "reference_task_type": {
+                            "enum": [
+                              "extend"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "properties": {
+                          "reference_images": {
+                            "maxItems": 0
+                          },
+                          "reference_audios": {
+                            "maxItems": 0
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "resolution"
+                        ],
+                        "properties": {
+                          "resolution": {
+                            "enum": [
+                              "4K",
+                              "4k"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "properties": {
+                          "model": {
+                            "const": "happywan-prime"
+                          }
+                        }
+                      },
+                      "else": {
+                        "properties": {
+                          "dynamic_range": {
+                            "const": "sdr"
+                          },
+                          "ratio": {
+                            "enum": [
+                              "21:9",
+                              "16:9",
+                              "4:3",
+                              "1:1",
+                              "3:4",
+                              "9:16",
+                              "adaptive"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "else": {
+                  "properties": {
+                    "duration": {
+                      "minimum": 4,
+                      "maximum": 30
+                    },
+                    "ratio": {
+                      "enum": [
+                        "21:9",
+                        "16:9",
+                        "4:3",
+                        "1:1",
+                        "3:4",
+                        "9:16",
+                        "adaptive"
+                      ]
+                    },
+                    "resolution": {
+                      "enum": [
+                        "480p",
+                        "720p",
+                        "1080p"
+                      ]
+                    },
+                    "reference_images": {
+                      "maxItems": 30
+                    },
+                    "last_frame_path": false,
+                    "reference_audios": false,
+                    "reference_task_type": false,
+                    "dynamic_range": false
+                  }
                 }
               }
             ]
@@ -830,7 +1492,7 @@
     "type": "function",
     "function": {
       "name": "video_status",
-      "description": "Read and persist the status of an existing Seedance or Spark H3 job from its output directory.",
+      "description": "Read and persist the status of an existing Seedance, HappyWan or Spark task from its output directory.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -972,9 +1634,13 @@
                       "type": "object",
                       "description": "Transparent PNG, same dimensions as the output, composited after panel placement.",
                       "additionalProperties": false,
-                      "required": ["path"],
+                      "required": [
+                        "path"
+                      ],
                       "properties": {
-                        "path": {"type": "string"}
+                        "path": {
+                          "type": "string"
+                        }
                       }
                     },
                     "leftWidth": {
@@ -1010,7 +1676,9 @@
                     },
                     "topCrop": {
                       "type": "string",
-                      "enum": ["top"],
+                      "enum": [
+                        "top"
+                      ],
                       "description": "Take the upper panel from the top of the full-height primary frame."
                     },
                     "bottomCrop": {
@@ -1199,7 +1867,7 @@
     "type": "function",
     "function": {
       "name": "video_generate",
-      "description": "Generate one video from text or a first frame, wait within the requested timeout, and deliver the downloaded MP4. Resume the same task_id and output_dir after a pending result.",
+      "description": "Generate a video from text or local media and download the MP4. HappyWan also supports last frames, audio references, video edits and extensions. Resume a pending task with the same task_id and output_dir.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1212,7 +1880,7 @@
             "properties": {
               "model": {
                 "type": "string",
-                "description": "Seedance is the default. Use an enabled Ark model or endpoint ID, minimax-h3-veda for local Minimax H3, or minimax-h3-spark for the P2 first-frame profile."
+                "description": "Default Seedance on Ark, an enabled Ark endpoint ID, happywan or happywan-prime on Bailian, minimax-h3-veda on Spark, or minimax-h3-spark for P2 first-frame generation."
               },
               "prompt": {
                 "type": "string",
@@ -1221,10 +1889,9 @@
               },
               "duration": {
                 "type": "integer",
-                "minimum": 4,
-                "maximum": 30,
-                "default": 10,
-                "description": "Spark defaults to 4 seconds. Minimax H3 text and first-frame generation accept integer durations from 4 to 15 seconds. P2 first-frame generation accepts 4, 5 or 6 seconds."
+                "minimum": -1,
+                "maximum": 45,
+                "description": "HappyWan accepts -1 (automatic) or 2–45 seconds, defaults to 5 and requires -1 for edit. Seedance accepts 4–30 and defaults to 10. Spark defaults to 4, H3 accepts 4–15 and P2 accepts 4–6."
               },
               "ratio": {
                 "type": "string",
@@ -1235,18 +1902,26 @@
                   "1:1",
                   "3:4",
                   "9:16",
-                  "adaptive"
+                  "adaptive",
+                  "UHD",
+                  "DCI"
                 ],
-                "description": "Defaults to 9:16 for text/reference generation, adaptive for first_frame. Seedance 2.5 first-frame requests require adaptive."
+                "description": "HappyWan defaults to adaptive and requires it for edit or extend. UHD and DCI require Prime 4K. Seedance defaults to 9:16 or adaptive with a first frame. Spark H3 Veda defaults to 9:16 (576×1024) and accepts 16:9 (1024×576) for standalone clips. P2 and aesthetic storyboards require 9:16."
               },
               "resolution": {
                 "type": "string",
                 "enum": [
                   "480p",
                   "720p",
-                  "1080p"
+                  "1080p",
+                  "480P",
+                  "720P",
+                  "1080P",
+                  "4K",
+                  "4k"
                 ],
-                "default": "720p"
+                "default": "720p",
+                "description": "4K requires happywan-prime. Uppercase P is accepted for HappyWan only."
               },
               "generate_audio": {
                 "type": "boolean",
@@ -1254,10 +1929,11 @@
               },
               "reference_images": {
                 "type": "array",
-                "maxItems": 30,
+                "maxItems": 50,
                 "items": {
                   "type": "string"
-                }
+                },
+                "description": "Local reference images in prompt order, up to 50 for HappyWan or 30 for Seedance."
               },
               "reference_videos": {
                 "type": "array",
@@ -1265,14 +1941,14 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Local MP4/MOV paths; uploaded to official Ark Files at submit."
+                "description": "Local MP4/MOV paths. HappyWan allows 2–45 seconds per video and at most 45 seconds in total."
               },
               "omni_reference_task_type": {
                 "type": "string",
                 "enum": [
                   "reference"
                 ],
-                "description": "Only new reference-based generation is supported."
+                "description": "Seedance reference generation only."
               },
               "first_frame": {
                 "type": "string",
@@ -1282,7 +1958,7 @@
               },
               "watermark": {
                 "type": "boolean",
-                "description": "Forward the explicit watermark setting to Ark; omitted keeps the provider default."
+                "description": "Set the output watermark for Seedance or HappyWan."
               },
               "return_last_frame": {
                 "type": "boolean",
@@ -1292,13 +1968,46 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 4096,
-                "description": "A local PNG/JPEG first frame for Seedance, Minimax H3 or P2. Resolve relative paths from the config file or workspace."
+                "description": "Local first-frame image. Paths resolve relative to the config file or workspace."
               },
               "seed": {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 2147483647,
                 "description": "Spark H3 random seed; defaults to 1101."
+              },
+              "last_frame_path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "description": "HappyWan local last-frame image, alone or with first_frame_path. Frame inputs exclude all reference arrays."
+              },
+              "reference_audios": {
+                "type": "array",
+                "maxItems": 10,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "HappyWan only. Local WAV or MP3 paths, 2–45 seconds each and at most 45 seconds in total."
+              },
+              "reference_task_type": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "reference",
+                  "edit",
+                  "extend"
+                ],
+                "description": "HappyWan defaults to reference with references and auto for text or frame inputs. Edit requires video, adaptive ratio and duration -1. Extend accepts only videos with adaptive ratio."
+              },
+              "dynamic_range": {
+                "type": "string",
+                "enum": [
+                  "sdr",
+                  "hdr"
+                ],
+                "description": "HappyWan defaults to sdr. hdr requires happywan-prime at 4K."
               }
             },
             "allOf": [
@@ -1411,7 +2120,10 @@
                   },
                   "properties": {
                     "ratio": {
-                      "const": "9:16"
+                      "enum": [
+                        "9:16",
+                        "16:9"
+                      ]
                     }
                   }
                 },
@@ -1465,6 +2177,9 @@
                         5,
                         6
                       ]
+                    },
+                    "ratio": {
+                      "const": "9:16"
                     }
                   }
                 }
@@ -1571,6 +2286,290 @@
                     }
                   ]
                 }
+              },
+              {
+                "if": {
+                  "required": [
+                    "model"
+                  ],
+                  "properties": {
+                    "model": {
+                      "enum": [
+                        "happywan",
+                        "happywan-prime"
+                      ]
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "prompt": {
+                      "maxLength": 25000
+                    },
+                    "duration": {
+                      "anyOf": [
+                        {
+                          "const": -1
+                        },
+                        {
+                          "minimum": 2
+                        }
+                      ]
+                    },
+                    "first_frame": false,
+                    "omni_reference_task_type": false,
+                    "return_last_frame": false
+                  },
+                  "allOf": [
+                    {
+                      "if": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "first_frame_path"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "last_frame_path"
+                            ]
+                          }
+                        ]
+                      },
+                      "then": {
+                        "properties": {
+                          "reference_task_type": {
+                            "const": "auto"
+                          },
+                          "reference_images": {
+                            "maxItems": 0
+                          },
+                          "reference_videos": {
+                            "maxItems": 0
+                          },
+                          "reference_audios": {
+                            "maxItems": 0
+                          }
+                        },
+                        "not": {
+                          "required": [
+                            "resolution",
+                            "ratio"
+                          ],
+                          "properties": {
+                            "resolution": {
+                              "enum": [
+                                "4K",
+                                "4k"
+                              ]
+                            },
+                            "ratio": {
+                              "enum": [
+                                "UHD",
+                                "DCI",
+                                "16:9"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "reference_task_type"
+                        ],
+                        "properties": {
+                          "reference_task_type": {
+                            "enum": [
+                              "reference"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "reference_images"
+                            ],
+                            "properties": {
+                              "reference_images": {
+                                "minItems": 1
+                              }
+                            }
+                          },
+                          {
+                            "required": [
+                              "reference_videos"
+                            ],
+                            "properties": {
+                              "reference_videos": {
+                                "minItems": 1
+                              }
+                            }
+                          },
+                          {
+                            "required": [
+                              "reference_audios"
+                            ],
+                            "properties": {
+                              "reference_audios": {
+                                "minItems": 1
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "reference_task_type"
+                        ],
+                        "properties": {
+                          "reference_task_type": {
+                            "enum": [
+                              "edit",
+                              "extend"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "required": [
+                          "reference_videos"
+                        ],
+                        "properties": {
+                          "reference_videos": {
+                            "minItems": 1
+                          },
+                          "ratio": {
+                            "const": "adaptive"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "reference_task_type"
+                        ],
+                        "properties": {
+                          "reference_task_type": {
+                            "enum": [
+                              "edit"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "properties": {
+                          "duration": {
+                            "const": -1
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "reference_task_type"
+                        ],
+                        "properties": {
+                          "reference_task_type": {
+                            "enum": [
+                              "extend"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "properties": {
+                          "reference_images": {
+                            "maxItems": 0
+                          },
+                          "reference_audios": {
+                            "maxItems": 0
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "required": [
+                          "resolution"
+                        ],
+                        "properties": {
+                          "resolution": {
+                            "enum": [
+                              "4K",
+                              "4k"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "properties": {
+                          "model": {
+                            "const": "happywan-prime"
+                          }
+                        }
+                      },
+                      "else": {
+                        "properties": {
+                          "dynamic_range": {
+                            "const": "sdr"
+                          },
+                          "ratio": {
+                            "enum": [
+                              "21:9",
+                              "16:9",
+                              "4:3",
+                              "1:1",
+                              "3:4",
+                              "9:16",
+                              "adaptive"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "else": {
+                  "properties": {
+                    "duration": {
+                      "minimum": 4,
+                      "maximum": 30
+                    },
+                    "ratio": {
+                      "enum": [
+                        "21:9",
+                        "16:9",
+                        "4:3",
+                        "1:1",
+                        "3:4",
+                        "9:16",
+                        "adaptive"
+                      ]
+                    },
+                    "resolution": {
+                      "enum": [
+                        "480p",
+                        "720p",
+                        "1080p"
+                      ]
+                    },
+                    "reference_images": {
+                      "maxItems": 30
+                    },
+                    "last_frame_path": false,
+                    "reference_audios": false,
+                    "reference_task_type": false,
+                    "dynamic_range": false
+                  }
+                }
               }
             ]
           },
@@ -1596,8 +2595,7 @@
             "type": "number",
             "minimum": 0,
             "maximum": 3600,
-            "default": 900,
-            "description": "Maximum polling time. Zero checks once."
+            "description": "Maximum polling time in seconds. Defaults to 3600 for HappyWan and 900 for other models. Zero checks once."
           },
           "poll_seconds": {
             "type": "number",

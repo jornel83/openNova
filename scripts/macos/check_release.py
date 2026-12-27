@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only, offline preflight for this checkout's signed macOS workbench builds."""
 import argparse
+from datetime import date
 import json
 from pathlib import Path
 import plistlib
@@ -65,9 +66,17 @@ def metadata(bundle, expected_channel=None):
             '应用标识、通道或双窗配置不符')
     require(manifest['architecture'] == 'arm64' and manifest['minimumMacOS'] == info['LSMinimumSystemVersion'] == '15.0',
             '目标架构或最低系统版本不符')
-    require(isinstance(build, str) and build.isdecimal() and int(build) >= minimum
-            and info['CFBundleShortVersionString'] == manifest['version'] == json.loads((code / 'package.json').read_text())['version'],
-            '应用版本或构建号不符')
+    require(isinstance(build, str) and build.isdecimal() and int(build) >= minimum, '应用构建号不符')
+    package_version = json.loads((code / 'package.json').read_text())['version']
+    expected_version = package_version
+    # Older rollback bundles used the source package version as their display version.
+    if channel == BUILD['CANDIDATE'] and int(build) >= 85:
+        day = manifest.get('releaseDate')
+        require(isinstance(day, str) and day == info.get('OpenNovaReleaseDate')
+                and day == date.fromisoformat(day).isoformat(), '应用发布日期不符')
+        require(manifest.get('packageVersion') == package_version, '源码包版本不符')
+        expected_version = BUILD['public_version'](day, build)
+    require(info['CFBundleShortVersionString'] == manifest['version'] == expected_version, '应用版本不符')
     for field, expected in [('build', build), ('bundleIdentifier', identifier)]:
         require(manifest.get(field, expected if build == '38' else None) == expected, f'发布清单 {field} 不符')
     return manifest, build
@@ -91,6 +100,14 @@ def check(bundle, release=False):
     require(trusted.is_file() and trusted.resolve() == trusted and launcher.resolve() == launcher
             and BUILD['sha'](trusted) == BUILD['sha'](launcher), '无法匹配本工程的签名启动器，拒绝执行诊断')
     BUILD['verify_application'](bundle, identifier, 'OpenNova')
+    if channel == BUILD['CANDIDATE'] and int(build) >= 75:
+        for minimum, name in [(75, 'opennova-upgrade-progress'), (76, 'opennova-project-trash')]:
+            if int(build) < minimum:
+                continue
+            helper = resources / 'runtime/bin' / name
+            require(helper.resolve() == helper and helper.is_file() and helper.stat().st_mode & 0o100
+                    and BUILD['sha'](helper) == manifest['runtimeFiles'].get('bin/' + name),
+                    f'{name} 缺失或与签名清单不符')
     artifacts = json.loads((code / 'output/build/manifest.json').read_text())['artifacts']
     for name in OUTPUTS:
         path = code / 'output' / name

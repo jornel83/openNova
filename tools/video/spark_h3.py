@@ -23,7 +23,7 @@ LORA = {'name': 'h3-turbo-v1.0', 'path': '/models/Minimax-H3-Turbo/minimax_h3_fl
         'scale': 1.0}
 
 
-def first_frame_settings(config, directory, max_duration, profile, *, optional_frame=False):
+def first_frame_settings(config, directory, max_duration, profile, *, optional_frame=False, ratios=('9:16',)):
     allowed = {'model', 'prompt', 'first_frame_path', 'duration', 'ratio', 'seed'}
     if set(config) - allowed:
         raise ValueError('Spark H3 accepts model, prompt, first_frame_path, duration, ratio and seed.')
@@ -32,8 +32,9 @@ def first_frame_settings(config, directory, max_duration, profile, *, optional_f
         raise ValueError('prompt must contain 1–30000 characters.')
     duration = config.get('duration', 4)
     seed = config.get('seed', 1101)
-    if type(duration) is not int or not 4 <= duration <= max_duration or config.get('ratio', '9:16') != '9:16':
-        raise ValueError(f'The Spark {profile} profile requires 9:16 and an integer duration from 4 to {max_duration} seconds.')
+    if type(duration) is not int or not 4 <= duration <= max_duration or config.get('ratio', '9:16') not in ratios:
+        raise ValueError(f'The Spark {profile} profile requires {" or ".join(ratios)} and an integer duration '
+                         f'from 4 to {max_duration} seconds.')
     if type(seed) is not int or not 0 <= seed <= 2147483647:
         raise ValueError('seed must be a nonnegative 32-bit signed integer.')
     if optional_frame and 'first_frame_path' not in config:

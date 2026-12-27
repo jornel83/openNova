@@ -13,6 +13,7 @@ import {createTaskRuntimeBridge} from '../tasks/bridge.mjs';
 import {TaskManager} from '../tasks/manager.mjs';
 import {noteRecastFailure} from '../tasks/recast-recovery.mjs';
 import {recastStoryboard} from '../tasks/recast-storyboard.mjs';
+import {offlineSparkVideo} from './fixtures/spark-video-api.mjs';
 
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 test('a first upload conflict stays blocked even before a retry has run',()=>{
@@ -59,7 +60,7 @@ async function terminal(tasks,taskId){
   assert.fail(JSON.stringify(status));
 }
 
-async function fixture(t){
+async function fixture(t,api){
   const home=realpathSync(mkdtempSync(join(tmpdir(),'nova-recast-retry-'))),workspace=join(home,'work');
   mkdirSync(workspace);
   const ops=new Operations({home,workspace}),tasks=new TaskManager({ops,home,workspace});
@@ -67,8 +68,9 @@ async function fixture(t){
   const projects=tasks.projects={taskBinding:()=>({...expectedProject,cwd:workspace,projectRevision:1}),
     store:{get:()=>project},validateExpected:()=>({...expectedProject,focus:'work'})};
   let version='original';
-  tasks.skills={snapshot:()=>[{name:'aesthetic-video-workflow',version},{name:'video-production',version}],recordUsage(){},candidates:()=>[]};
-  const video=tasks.video=new VideoService({db:ops.db,home,tasks,credential:()=>assert.fail('unexpected remote credential'),
+  const archive=api?.setup({home,workspace});
+  tasks.skills={snapshot:()=>[{name:'aesthetic-video-workflow',version},archive??{name:'video-production',version}],recordUsage(){},candidates:()=>[]};
+  const video=tasks.video=new VideoService({db:ops.db,home,tasks,spawn:api?.spawn,credential:()=>assert.fail('unexpected remote credential'),
     onReady:record=>tasks.resumeVideo(record),pollMs:5});
   const server=createBridge({token:'fixture',taskRuntime:createTaskRuntimeBridge({tasks}),handle:()=>assert.fail('unexpected control')});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -210,8 +212,8 @@ test('recast retry keeps completed shots, archives a failed attempt and finishes
   assert.deepEqual(edits,['check','export']);
 });
 
-async function confirmed(t){
-  const f=await fixture(t);
+async function confirmed(t,api){
+  const f=await fixture(t,api);
   const {tasks,projects,expectedProject}=f;
   const read=()=>recastStoryboard(tasks,projects,{expectedProject});
   const {manifestSha256}=await read();
@@ -222,6 +224,36 @@ async function confirmed(t){
   }
   return {...f,read,retry,taskId};
 }
+
+for(const mode of ['interrupted','lost'])test('native Veda API retry keeps one job across '+mode+' handoff',async t=>{
+  const api=offlineSparkVideo();
+  api.setMode(mode);
+  const {read,retry,tasks,taskId}=await confirmed(t,api);
+  tasks.runtimeBridge={hostTools:[]};
+  tasks.tick();
+  const initial=await terminal(tasks,taskId);
+  assert.equal(initial.taskStatus,'failed');
+  const board=await read();
+  const id=board.production.shots[0].remoteTaskId;
+  assert.match(id,/^veda_[0-9a-f]{32}$/);
+  assert.equal(board.retry.remoteTaskId,id);
+  if(mode==='interrupted'){
+    assert.equal(board.retry.uploadResume,true);
+    assert.equal(api.calls().some(line=>line.startsWith('PUT jobs/')),false);
+    await assert.rejects(retry({...board.retry,uploadResume:undefined}),/recast_retry_stale/);
+  }else{
+    assert.equal(board.retry.uploadResume,undefined);
+    assert.ok(api.calls().includes('PUT jobs/'+id));
+    await assert.rejects(retry({...board.retry,uploadResume:true}),/recast_retry_stale/);
+  }
+  api.setMode('failed');
+  await retry(board.retry);
+  const done=await terminal(tasks,taskId);
+  assert.equal(done.shots[0].status,'failed');
+  assert.equal(done.shots[0].remoteTaskId,id);
+  assert.deepEqual(api.calls().filter(line=>line.startsWith('PUT jobs/')),['PUT jobs/'+id]);
+  assert.equal(api.calls().at(-1),'GET jobs/'+id);
+});
 
 for(const legacy of [true,false])test('only an explicit same-ID repair may resume a Veda upload, legacy='+legacy,async t=>{
   const {read,retry,tasks,video,taskId,update}=await confirmed(t);

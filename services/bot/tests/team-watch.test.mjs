@@ -196,3 +196,23 @@ test('shared SQL expires blocked and no-progress alerts immediately when their w
   f.set(running,{status:'waiting_input'});assert.deepEqual(sqlCurrent(f),[]);
   f.set(blocked,{status:'waiting_event'});assert.deepEqual(sqlCurrent(f),[wait.id]);
 });
+
+test('undo is bound to the acknowledged alert, survives reopen and ignores old retries',t=>{
+  const f=fixture(t),task=f.add({dueAt:f.at});f.watch.tick();
+  const alert=f.watch.view().alerts[0];
+  const body={...ack(alert),actionId:'mark',ackRevision:0};
+  const undo={...ack(alert),actionId:'undo',undoOf:'mark'};
+  f.watch.acknowledge(body);
+  assert.throws(()=>f.watch.acknowledge({...undo,undoOf:'other'}),/watch_alert_stale/);
+  f.reopen().acknowledge(undo);
+  assert.equal(f.watch.view().unacknowledged,1);
+  f.watch.acknowledge(body);
+  assert.equal(f.watch.view().unacknowledged,1);
+  assert.throws(()=>f.watch.acknowledge({...body,actionId:'stale'}),/watch_alert_stale/);
+  f.watch.acknowledge({...body,actionId:'again',ackRevision:2});
+  f.watch.acknowledge(undo);
+  assert.equal(f.watch.view().unacknowledged,0);
+  assert.throws(()=>f.watch.acknowledge({...undo,actionId:'stale-undo'}),/watch_alert_stale/);
+  assert.deepEqual(f.tasks.row('task',task.id),task);
+  assert.deepEqual(f.changes,[]);
+});

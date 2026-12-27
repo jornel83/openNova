@@ -45,6 +45,11 @@ test('default Darwin tests include the controller, packaging and smoke groups on
   const mac=['packaging/macos/tests','scripts/macos/tests','scripts/tests/test_macos_smoke.py'];
   assert.deepEqual(names('darwin').filter(name=>mac.includes(name)),mac);
   assert.ok(names('linux').every(name=>!mac.includes(name)));
+  for(const platform of ['linux','darwin']){
+    const host=testPlan({root,env,platform}).runs.filter(r=>r.name==='deploy/spark/tests');
+    assert.equal(host.length,1);
+    assert.ok(host[0].args.includes('-I'));
+  }
   const standalone=testPlan({root,env,platform:'darwin',scope:'macos'}).runs;
   assert.deepEqual(standalone.map(r=>r.name),mac);
   assert.ok(standalone[0].args.includes(join(root,mac[0],'sample.test.mjs')));

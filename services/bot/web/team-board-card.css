@@ -1,0 +1,80 @@
+.plan-grid .plan-card {
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 10px;
+  gap: 5px;
+  border-radius: 10px;
+  border-color: var(--line-soft);
+}
+
+.plan-grid .plan-card:hover,
+.plan-grid .plan-card:focus-within {
+  border-color: var(--accent);
+}
+
+.plan-grid .plan-card .plan-title {
+  min-width: 0;
+  margin-bottom: 2px;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.plan-grid .plan-card .plan-title::after { border-radius: 9px; }
+
+.plan-grid .plan-card .plan-row {
+  color: var(--ink-secondary);
+  line-height: 18px;
+}
+
+.plan-grid .plan-card .plan-row svg { color: var(--ink-muted); }
+
+.plan-grid .plan-card .plan-priority {
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--ink-secondary);
+  background: var(--surface-hover);
+}
+
+.plan-grid .plan-card .plan-priority[data-level="P0"] {
+  color: var(--danger-ink);
+  background: var(--danger-bg);
+}
+
+.plan-grid .plan-card .plan-priority[data-level="P1"] {
+  color: var(--amber-ink);
+  background: var(--amber-bg);
+}
+
+/* Keep the native select above the title's full-card edit target. */
+.plan-grid .plan-card .plan-status {
+  z-index: 1;
+  flex: none;
+  padding: 3px 7px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--ink-body);
+  background: var(--surface-hover);
+}
+
+.plan-grid .plan-card .plan-status[data-status="进行中"] {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+
+.plan-grid .plan-card .plan-status[data-status="完成"] {
+  color: var(--emerald-ink);
+  background: var(--emerald-bg);
+}
+
+.plan-grid .plan-card .plan-status[data-status="暂停"] {
+  color: var(--amber-ink);
+  background: var(--amber-bg);
+}
+
+.plan-grid .plan-card .plan-status:hover { box-shadow: inset 0 0 0 1px currentColor; }
+.plan-grid .plan-card .plan-status select:enabled { cursor: pointer; }

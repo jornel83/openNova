@@ -6,6 +6,30 @@ export function runSkills(detail,currentRun){
   if(currentRun?.id===detail?.task?.runId&&Array.isArray(detail?.skills))return detail.skills;
   return [];
 }
+// A run snapshot is the available catalog. Loading a skill and executing a
+// particular source copy each require their own successful step in this run.
+export function skillUsage(skill,run){
+  const copies=new Map(),reused=new Set(),modified=new Set();
+  let loaded=false;
+  for(const step of run?.jobs??[]){
+    if(step.status!=='completed'||step.runId&&step.runId!==run.id)continue;
+    if(step.tool==='skill'){
+      const receipt=step.skillPrograms;
+      if((step.arguments?.name??receipt?.name)!==skill.name||
+        receipt&&(receipt.name!==skill.name||receipt.version!==skill.version))continue;
+      loaded=true;
+      if(receipt&&step.id&&!receipt.reusedStepId)copies.set(step.id,receipt.files);
+    }else if(step.tool==='task_command'&&step.exitCode===0){
+      for(const input of step.programInputs??[]){
+        const file=copies.get(input.skillStepId)?.find(entry=>entry.path===input.path);
+        if(!file?.sha256||!input.sha256||!(file.size>0&&input.size>0))continue;
+        if(file.sha256===input.sha256&&file.size===input.size)reused.add(file.name);
+        else if(file.sha256!==input.sha256)modified.add(file.name);
+      }
+    }
+  }
+  return {loaded,reused:[...reused],modified:[...modified]};
+}
 export function reportCandidates(detail,report,review){
   return (detail?.skillCandidates??[]).filter(candidate=>candidate.source?.taskId===detail?.task?.id&&candidate.source?.runId===report?.runId&&candidate.source?.reportId===report?.id&&(!review?.id||candidate.source?.reviewId===review.id));
 }

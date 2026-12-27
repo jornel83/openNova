@@ -1,0 +1,95 @@
+/* H2 自媒体新建页 */
+.wb-social-home {
+  container: social-home / inline-size;
+  padding: 28px clamp(18px, 3.4vw, 48px) 38px;
+}
+.wb-social-home .wb-hero-inner { width:min(100%,862px); }
+.wb-social-home .wb-wf-grid {
+  gap:14px;
+  grid-template-columns:repeat(3,minmax(0,1fr));
+  margin:22px 0;
+}
+.wb-social-home .wb-photo-card {
+  min-height:clamp(128px,19.5vh,176px);
+  border-radius:15px;
+  background-color:#233447;
+}
+.wb-social-home .wb-photo-card::before {
+  background:linear-gradient(180deg,rgba(8,12,22,.02) 12%,rgba(6,10,19,.18) 36%,rgba(5,10,21,.79) 79%,rgba(5,10,19,.94)),linear-gradient(33deg,rgba(4,9,18,.55),transparent 78%);
+}
+.wb-social-home .wb-photo-copy {
+  padding:12px 16px 14px;
+  gap:4px;
+  min-width:0;
+}
+.wb-social-home .wb-photo-copy strong { display:flex; align-items:center; gap:7px; font-size:16px; }
+.wb-social-home .wb-photo-copy svg { margin:0; color:#fff; }
+.wb-social-home .wb-photo-copy small { color:#f5f7fedb; }
+.wb-social-home .wb-photo-card:focus-visible { outline:3px solid var(--accent); outline-offset:3px; }
+.wb-social-home [data-workflow-mode=write] { background-position:50% 44%; }
+.wb-social-home [data-workflow-mode=short-video] { background-position:50% 27%; }
+.wb-social-art { position:absolute;inset:0;z-index:-2;width:100%;height:100%;pointer-events:none; }
+.wb-social-pair { display:flex; }
+.wb-social-pair::before,.wb-social-pair::after { content:"";width:50%;background-size:cover; }
+.wb-social-pair::before { background-position:26% 25%; }
+.wb-social-pair::after { background-position:50% 21%; border-left:2px solid #ffffffa1; }
+.wb-social-home [data-workflow-mode=music] { background:linear-gradient(115deg,#322f62 3%,#7762a2 50%,#ebac94); }
+.wb-social-record {
+  position:absolute;
+  z-index:-2;
+  right:-7%;
+  top:38%;
+  width:73%;
+  aspect-ratio:1;
+  transform:translateY(-50%);
+  border-radius:50%;
+  box-shadow:-8px 13px 28px #10142570,inset 0 0 0 3px #171428,inset 0 0 0 4px #cac7fd50;
+  background:
+    radial-gradient(circle,#17172c 2%,#f7c8aa 2.6%,#e77c71 20%,#ef9984 20.4% 21%,#23162e 21.4% 24%,transparent 24.5%),
+    repeating-radial-gradient(circle,#1113224a 0 1px,transparent 1px 2.8px),
+    conic-gradient(from 24deg,#191a33,#7f87bf 7%,#272440 12%,#17172d 29%,#5b5479 37%,#161728 43%,#161728 58%,#7d81b7 69%,#191a33 75%,#15142b);
+}
+@media (max-height:700px) {
+  .wb-social-home { padding-block:16px; }
+  .wb-social-home .wb-hero-eyebrow { display:none; }
+  .wb-social-home .wb-hero-title { font-size:24px; }
+  .wb-social-home .wb-wf-grid { margin-block:14px 16px; gap:10px; }
+  .wb-social-home .wb-composer { padding-block:9px; }
+  .wb-social-home .wb-composer-input { min-height:38px; }
+  .wb-social-home .wb-composer-bar { margin-top:3px; padding-top:6px; }
+}
+@container social-home (max-width:745px) {
+  .wb-social-home .wb-photo-copy { padding:11px 12px; }
+  .wb-social-home .wb-photo-copy strong { font-size:15px; }
+  .wb-social-home .wb-photo-copy small { font-size:12px; }
+}
+@container social-home (max-width:606px) {
+  .wb-social-home .wb-wf-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+  .wb-social-home .wb-photo-card { min-height:clamp(106px,15.5vh,140px); }
+}
+@container social-home (max-width:400px) {
+  .wb-social-home .wb-wf-grid { grid-template-columns:1fr; }
+  .wb-social-home .wb-photo-card { min-height:105px; }
+  .wb-social-home .wb-photo-copy { padding:12px 15px; }
+  .wb-social-home .wb-composer { padding:12px; }
+  .wb-social-home .wb-scene-popover { width:min(312px, calc(100cqi - 12px)); }
+}
+@media (prefers-reduced-motion:reduce) {
+  .wb-social-home .wb-photo-card[href]:hover { transform:none; }
+}
+
+.wb-social-brief .wb-form-row-2 { grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); }
+.wb-social-brief .wb-field-label { min-width:0; }
+.wb-social-brief .wb-field-control { font-weight:420; }
+.wb-social-brief button[type=submit] { margin-left:auto; }
+
+.wb-social-brief .rc-launch-bar, .wb-social-checklist .wb-gen-head { flex-wrap:wrap; }
+.wb-social-brief .rc-launch-bar > span { flex:1 1 220px; }
+.wb-social-checklist { color:var(--ink-body);font-size:13px;line-height:1.6;overflow-wrap:anywhere; }
+.wb-social-checklist .wb-gen-body { grid-template-columns:minmax(0,1fr);gap:12px; }
+.wb-social-brief-text { white-space:pre-wrap;max-height:10em;overflow:auto; }
+.wb-social-row { display:flex;flex-wrap:wrap;align-items:center;gap:10px; }
+.wb-social-row > span { flex:1 1 200px;min-width:0; }
+.wb-social-check { display:flex;align-items:baseline;gap:8px; }
+.wb-social-check input { flex:none;accent-color:var(--accent); }
+.wb-social-checklist small { font-size:12px;color:var(--ink-secondary); }

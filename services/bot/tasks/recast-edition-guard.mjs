@@ -16,7 +16,7 @@ function ready(sample){
 
 // One budget for a single explicit edition shot, shared by vision and Spark.
 // Never reconstruct an automatic retry on startup or from a stored error code.
-export function editionGuard({check,signal,onProgress,waitMs,readNative,
+export function editionGuard({home,check,signal,onProgress,waitMs,readNative,
   readMemory=readSparkImageMemory,sleep=delay,now=Date.now}){
   let retried=false;
   const deadline=now()+waitMs;
@@ -58,7 +58,7 @@ export function editionGuard({check,signal,onProgress,waitMs,readNative,
       if(timeoutMs<=0)throw Error('spark_image_memory_busy');
       onProgress?.('memory_check');
       let sample;
-      try{sample=await readMemory({snapshot,signal,timeoutMs});}
+      try{sample=await readMemory({home,snapshot,signal,timeoutMs});}
       catch{
         active();
         throw Error('spark_image_memory_unavailable');

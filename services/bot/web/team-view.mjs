@@ -9,9 +9,9 @@ export function reviewView(detail,runId=detail?.task?.runId){
   const reviews=(team.reviews??[]).filter(r=>r.reportId===report?.id).sort((a,b)=>(b.createdAt??0)-(a.createdAt??0));
   const latest=!!report&&report.id===team.current?.id&&report.runId===task.runId&&report.assignmentVersion===task.assignmentVersion;
   const review=latest&&team.currentReview?.reportId===report.id?team.currentReview:reviews[0]??null;
-  const {covered,evidenceChanged,verificationFailed}=reportReadiness(report,review,latest);
+  const {covered,recovered,verifications,manifestReads,evidenceChanged,verificationFailed}=reportReadiness(report,review,latest);
   const actionable=latest&&!taskUnavailable(task)&&!evidenceChanged&&['completed','failed','waiting_input'].includes(task.status)&&report.evidence?.execution?.cleanupConfirmed===true;
-  return {report,review,reviews,covered,management:team.management??task.management??null,latest,actionable,evidenceChanged,verificationFailed,
+  return {report,review,reviews,covered,recovered,verifications,manifestReads,management:team.management??task.management??null,latest,actionable,evidenceChanged,verificationFailed,
     canAccept:actionable&&!verificationFailed&&report.status==='completed'&&review?.status!=='accepted',
     binding:report?{id:task.id,runId:report.runId,reportId:report.id,assignmentVersion:report.assignmentVersion}:null};
 }

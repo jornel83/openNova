@@ -1,5 +1,6 @@
 // Private records contain edit instructions and source provenance. Public boards
 // contain only progress and version references, never the draft prompt cache.
+import {recastTaskModel} from '../aesthetic-video-models.mjs';
 import {closeSync,constants,fstatSync,openSync,readFileSync} from 'node:fs';
 import {readJson,saveJson} from './agent-files.mjs';
 import {filmByVersion,filmProjectPath,filmArtifactFileStatus,checkFilmFirstFrame} from './film-production.mjs';
@@ -133,7 +134,8 @@ function editionHistory(tasks,projects,project,board){
       const task=completed(tasks,id,project);
       if(id!==board.taskId&&!readJson(privateFile(projects,project.id,task.recastStoryboard.manifestSha256))?.rawSha)continue;
       const status=tasks.filmStatus(id,task.status==='failed'?{forReview:true}:{verify:false});
-      if(editionAvailable(task,status))history.push({taskId:id,version:status.version,outputSha256:status.output.sha256});
+      if(editionAvailable(task,status))history.push({taskId:id,version:status.version,outputSha256:status.output.sha256,
+        ...(status.shots?.some(s=>s.kind==='generate')?{videoModel:recastTaskModel(task)}:{})});
     }catch{ /* A missing historical output does not prevent editing another edition. */ }
   }
   return history;

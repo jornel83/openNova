@@ -1,22 +1,30 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {TeamPanel,AssigneeSelect} from './team.jsx';
+import {TaskViewBoundary} from './task-view-boundary.jsx';
 import {AgentTaskForm,AgentTaskDetail,useTaskProjectBinding,TaskProjectNotice} from './agent-tasks.jsx';
 import {TeamOverview,TeamWatch} from './team-overview.jsx';
 import {taskPages} from './team-overview-view.mjs';
 import {TeamResults,TaskCoordination} from './team-results.jsx';
 import {reviewLabels,reviewConflict,employeeTask} from './team-view.mjs';
 import {errorText} from './api.mjs';
-import {taskLabels,activeTask,taskReason,taskDuration,appendTaskLog,taskActivityText,taskClosureStatus,taskClosureLabel,taskUnavailable,filmTaskSummary} from './task-view.mjs';
+import {taskStatusLabel,taskLabels,activeTask,taskReason,taskDuration,appendTaskLog,taskActivityText,taskClosureStatus,taskClosureLabel,taskUnavailable,filmTaskSummary} from './task-view.mjs';
 import {SkillLibrary,TaskVideoProgress} from './skills.jsx';
 import {FilmProduction} from './film-production.jsx';
+import {DevelopmentExperience} from './development-experience.jsx';
+
+function statusClass(task){
+  const phase=task.featureRelease?.phase;
+  if(phase==='superseded')return 'task-status superseded';
+  return 'task-status '+(phase==='failed'?'failed':phase==='installing'?'running':task.status);
+}
 
 export function TaskCard({task,onOpen}){
   return <button type="button" className="task-card" onClick={()=>onOpen(task.id)}>
     <span className="task-card-title">{task.title}{task.unread&&<i aria-label="未读结果"/>}</span>
     {task.filmProduction&&<span className="task-card-hint">{task.filmProduction.progress?.label&&<strong>{task.filmProduction.progress.label} · </strong>}{filmTaskSummary(task)}</span>}
     {task.ownerName&&<span className="task-card-hint">负责人：{task.ownerName}{!employeeTask(task)?' · 总管亲自执行':''}{task.ownershipOrigin==='legacy'?' · 历史任务':''}</span>}
-    <span className={'task-status '+task.status}>{taskClosureLabel(task)&&taskClosureLabel(task)+' · '}{task.kind==='agent'?'Agent · ':''}{taskLabels[task.status]||task.status} · {taskDuration(task)}</span>
-    {task.reviewStatus&&<span className={'team-review-status '+task.reviewStatus}>{reviewLabels[task.reviewStatus]||task.reviewStatus}</span>}
+    <span className={statusClass(task)}>{taskClosureLabel(task)&&taskClosureLabel(task)+' · '}{task.kind==='agent'?'Agent · ':''}{taskStatusLabel(task)} · {taskDuration(task)}</span>
+    {task.reviewStatus&&!(task.selfDevelopment&&task.featureRelease)&&<span className={'team-review-status '+task.reviewStatus}>{reviewLabels[task.reviewStatus]||task.reviewStatus}</span>}
     {task.blockedReason&&<span className="task-card-hint">等待前置任务或交接完成</span>}
     <span className="task-card-hint">{taskReason(task)||'查看详情与日志'}<span aria-hidden="true"> →</span></span>
   </button>;
@@ -24,6 +32,8 @@ export function TaskCard({task,onOpen}){
 
 export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,projects,workbenchSection,onRequestShotChange}){
   const [detail,setDetail]=useState(null),[error,setError]=useState(''),[pending,setPending]=useState(false);
+  const [releaseSlot,setReleaseSlot]=useState(null);
+  const [detailRetry,setDetailRetry]=useState(0);
   const [connectionError,setConnectionError]=useState(''),[notice,setNotice]=useState('');
   const [owner,setOwner]=useState('all');
   const [filter,setFilter]=useState(workbenchSection||'all'),[page,setPage]=useState(null),[pageLimit,setPageLimit]=useState(50);
@@ -83,7 +93,7 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
       if(!stopped)timer=setTimeout(refresh,lastFull?.filmProduction?3000:1000);
     };
     void refresh();return()=>{stopped=true;clearTimeout(timer);};
-  },[selectedId]);
+  },[selectedId,detailRetry]);
   const currentRun=detail?.runs.find(run=>run.id===(runId||detail.task.runId));
   const logRun=currentRun?.id;
   useEffect(()=>{
@@ -190,8 +200,9 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
         {currentPage?.hasMore&&<button className="task-more" type="button" disabled={listLoading} onClick={()=>setPageLimit(n=>n+50)}>{listLoading?'正在读取…':'加载更多任务'}</button>}
       </details>
       {!workbenchSection&&createForms}
-    </>:detail?<>
+    </>:detail?<TaskViewBoundary key={detail.task.id} title="任务详情" reload={()=>{setDetail(null);setDetailRetry(n=>n+1);}}>
       <h3 className="task-title">{detail.task.title}</h3>
+      {detail.task.selfDevelopment&&<div ref={setReleaseSlot}/>}
       {detail.filmProduction&&<FilmProduction key={detail.task.id+':'+detail.filmProduction.version} api={api} task={detail.task} production={detail.filmProduction} projects={projects} disabled={!online||pending} busy={busy} onRequestShotChange={onRequestShotChange} onUpdate={production=>{
         detailVersion.current++;
         setDetail(current=>current?.task.id===production.taskId?{...current,filmProduction:production}:current);
@@ -201,7 +212,8 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
         {detail.task.documentOutputPath&&<p>指定交付位置：{detail.task.documentOutputPath}</p>}</details>}
       {detail.task.ownerName&&<p>负责人：{detail.task.ownerName} · {employeeTask(detail.task)?'员工任务':'总管亲自执行'}</p>}
       {currentRun?.employee&&<details className="task-command"><summary>本轮职责快照</summary><p>{currentRun.employee.name} · {currentRun.employee.role}</p><p>{currentRun.employee.instructions}</p></details>}
-      <p className={'task-status '+detail.task.status} role="status">{taskClosureLabel(detail.task)&&taskClosureLabel(detail.task)+' · '}{taskLabels[detail.task.status]} · {taskDuration(detail.task,clock)}</p>
+      <DevelopmentExperience detail={detail} run={currentRun}/>
+      <p className={statusClass(detail.task)} role="status">{taskClosureLabel(detail.task)&&taskClosureLabel(detail.task)+' · '}{taskStatusLabel(detail.task)} · {taskDuration(detail.task,clock)}</p>
       {taskReason(detail.task)&&<p className="task-intro">{taskReason(detail.task)}</p>}
       {!detail.filmProduction&&detail.task.awaiting?.kind==='video'&&currentRun?.id===detail.task.runId&&<TaskVideoProgress api={api} detail={detail} currentRun={currentRun}/>}
       <div className="task-actions">
@@ -220,7 +232,7 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
       </div>)}
       <TeamResults api={api} detail={detail} currentRun={currentRun} action={action} disabled={!online||pending} busy={busy}/>
       <TaskCoordination key={'coordination:'+detail.task.id} detail={detail} team={team} tasks={choices} action={action} disabled={!online||pending}/>
-      {detail.task.kind==='agent'&&<AgentTaskDetail api={api} key={detail.task.id} detail={detail} currentRun={currentRun} action={action} disabled={!online||pending} busy={busy} onSelect={onSelect}/>}
+      {detail.task.kind==='agent'&&<AgentTaskDetail api={api} key={detail.task.id} detail={detail} currentRun={currentRun} action={action} disabled={!online||pending} busy={busy} onSelect={onSelect} releaseSlot={releaseSlot}/>}
       <h4>运行日志</h4>
       {log?.earlier&&<p className="subtle">显示最近的日志；完整已保存日志可按下方路径查看。</p>}
       {(log?.truncated||currentRun?.job.truncated)&&<p className="subtle">日志已达到 8 MB 保存上限，后续输出仍会读取，命令继续执行。</p>}
@@ -229,6 +241,6 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
       {currentRun?.job.exitCode!=null&&<p className="subtle">退出码：{currentRun.job.exitCode}</p>}
       {![detail.teamReview?.current,...(detail.teamReview?.history??[])].some(report=>report?.runId===currentRun?.id)&&(detail.task.kind!=='agent'||['general','documents'].includes(detail.task.workspaceMode))&&<><h4>结果文件</h4>
       {currentRun?.job.artifacts?.length?<ul className="task-artifacts">{currentRun.job.artifacts.map(file=><li key={file.id}><span>{file.name}</span>{file.status==='available'?<button type="button" disabled={!online||busy||pending} onClick={()=>void action('background-task-open',{id:detail.task.id,runId:currentRun.id,artifactId:file.id,actionId:crypto.randomUUID()})}>打开文件</button>:<small>未生成或不可读取</small>}</li>)}</ul>:<p className="subtle">{detail.task.kind==='agent'?'本轮暂无交付文件；任务结束后在此展示，文字结果可查看本轮报告。':detail.task.artifacts.length?'任务结束后核对结果文件。':'未指定结果文件。执行结果可查看上方日志。'}</p>}</>}
-    </>:<p className="task-empty">正在读取任务…</p>}
+    </TaskViewBoundary>:<p className="task-empty">正在读取任务…</p>}
   </section>;
 }

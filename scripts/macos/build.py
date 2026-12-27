@@ -7,6 +7,7 @@ the developer's Homebrew installation; target machines do not run installers.
 """
 import argparse
 from contextlib import contextmanager
+from datetime import date, datetime
 import fcntl
 import fnmatch
 import hashlib
@@ -33,7 +34,7 @@ PRACTICE_ID = 'local.opennova.computer-practice'
 INTERNAL = 'internal'
 CANDIDATE = 'workbench-candidate'
 TRIAL = 'workbench-trial'
-WORKBENCH_BUILD = '50'
+WORKBENCH_BUILD = '85'
 STAGE = Path('stage.noindex/OpenNova.payload')
 
 
@@ -431,13 +432,20 @@ def runtime():
     print('Runtime prepared.', flush=True)
 
 
-def bundle_info(channel):
+def public_version(release_date, build):
+    return f'{date.fromisoformat(release_date):%y.%m%d}.{build}'
+
+
+def bundle_info(channel, release_date=None):
     info = plistlib.loads((ROOT / 'packaging/macos/Info.plist').read_bytes())
     if channel in (CANDIDATE, TRIAL):
         info.update(CFBundleIdentifier='local.opennova.' + channel, CFBundleVersion=WORKBENCH_BUILD,
                     OpenNovaNativeWindows=True, NSAppTransportSecurity={'NSAllowsLocalNetworking': True})
         if channel == TRIAL:
             info.update(CFBundleName='OpenNova 试用版', CFBundleDisplayName='OpenNova 试用版')
+        else:
+            day = release_date or date.today().isoformat()
+            info.update(OpenNovaReleaseDate=day, CFBundleShortVersionString=public_version(day, WORKBENCH_BUILD))
     elif channel != INTERNAL:
         raise ValueError('Unknown packaging channel')
     return info
@@ -522,6 +530,11 @@ def assemble(channel=INTERNAL):
         print('Compiling ' + name, flush=True)
         run(['/usr/bin/xcrun', 'swiftc', '-O', '-target', 'arm64-apple-macos15.0',
              *[ROOT / source for source in sources], '-o', BIN / name])
+    if channel == CANDIDATE:
+        for source, name in [('UpgradeProgress.swift', 'opennova-upgrade-progress'),
+                             ('ProjectTrash.swift', 'opennova-project-trash')]:
+            run(['/usr/bin/xcrun', 'swiftc', '-O', '-parse-as-library', '-target', 'arm64-apple-macos15.0',
+                 ROOT / 'packaging/macos' / source, '-o', BIN / name])
     helper = CODE / 'output/bin/siwc-keychain'
     helper.parent.mkdir(parents=True, exist_ok=True)
     run(['/usr/bin/xcrun', 'swiftc', '-O', '-target', 'arm64-apple-macos15.0',
@@ -539,7 +552,7 @@ def finalize(channel=INTERNAL):
     print('Auditing relocatability and applying local signatures...', flush=True)
     system_artifact(CODE)
     info = plistlib.loads((APP / 'Contents/Info.plist').read_bytes())
-    if info != bundle_info(channel):
+    if info != bundle_info(channel, info.get('OpenNovaReleaseDate')):
         raise RuntimeError('Staged metadata does not match channel/build. Run assemble for this channel first.')
     candidate = info.get('OpenNovaNativeWindows', False)
     nested = (CODE / CUA_NATIVE / 'bin' / CUA_PLATFORM, APP / 'Contents/Helpers' / PRACTICE)
@@ -602,6 +615,9 @@ def finalize(channel=INTERNAL):
     if candidate:
         manifest['computerUse'] = {'helperBundle': sealed[0].parent.name, 'practiceBundleId': PRACTICE_ID,
                                    'signing': 'ad-hoc', 'swiftLanguageMode': '5'}
+    if channel == CANDIDATE:
+        manifest.update(version=info['CFBundleShortVersionString'], releaseDate=info['OpenNovaReleaseDate'],
+                        packageVersion=version, builtAt=datetime.now().astimezone().isoformat(timespec='seconds'))
     (RESOURCES / 'release.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
     (OUT / 'deployment-targets.json').write_text(json.dumps(deployment, indent=2) + '\n')
     for path in APP.rglob('*'):
@@ -613,6 +629,16 @@ def finalize(channel=INTERNAL):
     run(['/usr/bin/codesign', '--verify', '--deep', '--strict', '--verbose=2', APP])
     if candidate and verify_computer_use(*nested) != sealed:
         raise RuntimeError('Computer Use generation changed during packaging.')
+    if channel == CANDIDATE:
+        # Keep a small identity record even after staging is replaced by the next build.
+        record = {key: manifest[key] for key in ('version', 'build', 'releaseDate', 'builtAt', 'channel', 'packageVersion')}
+        record['sourceDigest'] = json.loads((CODE / 'output/build/manifest.json').read_text())['sourceDigest']
+        record['launcherSha256'] = sha(APP / 'Contents/MacOS/OpenNova')
+        history = OUT / 'releases'
+        history.mkdir(exist_ok=True)
+        receipt = history / f"{record['version']}-{record['launcherSha256'][:12]}.json"
+        receipt.write_text(json.dumps(record, indent=2) + '\n')
+        print('OpenNova ' + record['version'] + ' · ' + str(receipt), flush=True)
     print('App signature and dependency checks passed.', flush=True)
 
 
@@ -638,7 +664,9 @@ def disk_image():
 
 
 def main():
+    global WORKBENCH_BUILD
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--feature-build', type=int, help='Build number for a confirmed local main workbench upgrade.')
     parser.add_argument('--phase', choices=['runtime', 'computer-use', 'assemble', 'finalize', 'dmg', 'all'], default='all')
     variants = parser.add_mutually_exclusive_group()
     variants.add_argument('--candidate', dest='channel', action='store_const', const=CANDIDATE,
@@ -647,6 +675,10 @@ def main():
                           help='Build a daily trial .app with its own bundle ID, data directory and ports.')
     parser.set_defaults(channel=INTERNAL)
     args = parser.parse_args()
+    if args.feature_build is not None:
+        if args.channel != CANDIDATE or args.phase != 'all' or not int(WORKBENCH_BUILD) <= args.feature_build < 2**31:
+            parser.error('--feature-build requires a complete --candidate build and a current or newer build number.')
+        WORKBENCH_BUILD = str(args.feature_build)
     if sys.platform != 'darwin' or capture(['/usr/bin/uname', '-m']) != 'arm64':
         parser.error('This internal builder requires Apple Silicon macOS.')
     if args.channel != INTERNAL and args.phase == 'dmg':

@@ -16,6 +16,8 @@ import {TaskManager,taskTools} from '../tasks/manager.mjs';
 import {VideoService} from '../skills/video.mjs';
 import {TeamSupervisor} from '../team/supervisor.mjs';
 import {filmNativeSpecAnswer} from '../film-spec-answer.mjs';
+import {filmEditionConfirmation} from '../film-edition-confirmation.mjs';
+import {recastMediaFor} from '../aesthetic-video-models.mjs';
 import {authorizeFilmTool} from '../tasks/film-production.mjs';
 import {correctFilmHistory} from '../../../scripts/correct-film-submission.mjs';
 
@@ -74,6 +76,65 @@ test('new productions with the aesthetic skill pin Veda across creation, plan ed
   const snapshot=f.calls[0].args.config.first_frame_path;
   assert.notEqual(snapshot,join(f.workspace,'approved.png'));
   assert.deepEqual(readFileSync(snapshot),bytes);
+});
+
+test('native HappyWan allows only the approved motion and first frame, then only the original job ID on retrieval',async t=>{
+  const f=fixture(t),model='happywan',skillNames=['aesthetic-video-workflow','video-production'];
+  f.tasks.skills.snapshot=()=>skillNames.map(name=>({name}));
+  f.video.bailianCredential=()=>'bailian-test';
+  const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+  const bytes=Buffer.from('89504e470d0a1a0a','hex'),firstFrame={path:'approved.png',sha256:sha(bytes)};
+  const first_frame_path=join(f.workspace,firstFrame.path);
+  writeFileSync(first_frame_path,bytes);
+  const version='cloud-v1',shot={kind:'generate',id:'S01',model,outputDir:'shots/one',firstFrame};
+  const timeline=JSON.stringify({kind:'film_edit_v1',version,firstFrames:{S01:firstFrame},
+    segments:[{shot:shot.id,inFrame:0,outFrame:24,source:{shotId:shot.id}}]});
+  writeFileSync(join(f.workspace,'timeline.json'),timeline);
+  const filmProduction={version,shots:[shot],scope:{generateShots:[shot.id],allowEdit:true},timelinePath:'timeline.json',
+    target:{duration:1,width:576,height:1024,fps:24},exportPath:'cut.mp4'};
+  const spec={...input,id:'cloud-film',skillNames,filmProduction},prompt='The camera moves slowly.';
+  const approved={timelineSha256:sha(timeline),mediaProfile:recastMediaFor(model),recipes:[{id:shot.id,prompt:'缓慢运镜',duration:4}],
+    motions:[{id:shot.id,sha256:firstFrame.sha256,prompt,route:'veda'}]};
+  const edition={version,timelineSha256:sha(timeline),generateShots:[shot.id]};
+  const filmConfirmation=filmEditionConfirmation({...edition,videoModel:model});
+  assert.throws(()=>f.tasks.create(spec,{filmConfirmation}),/film_edition_confirmation_mismatch/);
+  assert.throws(()=>f.tasks.create(spec,{filmConfirmation:filmEditionConfirmation(edition),recastStoryboard:approved}),/film_edition_confirmation_mismatch/);
+  f.tasks.create(spec,{filmConfirmation,recastStoryboard:approved});
+  const {task,run}=f.setStatus(spec.id,'running');
+  const output_dir=join(f.workspace,shot.outputDir);
+  const config={model,prompt,first_frame_path,duration:4,ratio:'9:16',resolution:'720p',generate_audio:false,watermark:false};
+  const authorize=(args,live=task,execution=run)=>authorizeFilmTool(f.ops.db,live,execution,'video_generate',{output_dir,...args});
+  assert.deepEqual(f.tasks.filmStatus(task.id,{shotId:shot.id}).modelSwitchOptions,[]);
+  for(const override of [{model:'happywan-prime'},{prompt:'Other'},{duration:5},{ratio:'1:1'},{resolution:'1080p'},
+    {watermark:true},{generate_audio:true},{seed:1101},{reference_images:[]},{reference_task_type:'auto'},
+    {reference_audios:['sound.wav']},{reference_videos:['template.mp4']},{last_frame_path:first_frame_path}]){
+    assert.throws(()=>authorize({config:{...config,...override}}),/film_shot_not_authorized/);
+  }
+  assert.throws(()=>authorize({config,filename:'other.mp4'}),/film_shot_not_authorized/);
+  assert.throws(()=>authorize({config},{...task,aestheticVideoModel:'happywan-prime'}),/recast_video_model_conflict/);
+  assert.throws(()=>authorize({config},task,{...run,recastGeneration:false}),/film_shot_not_authorized/);
+  assert.throws(()=>authorize({config},{...task,recastStoryboard:{...approved,motions:[]}}),/recast_storyboard_changed/);
+  assert.throws(()=>authorize({config:{...config,first_frame_path:'other.png'}}),/film_first_frame_mismatch/);
+  assert.throws(()=>authorizeFilmTool(f.ops.db,task,run,'video_submit',{output_dir,config}),/film_use_video_generate/);
+  const call=(stepId,args)=>f.video.execute({taskId:task.id,runId:run.id,stepId,name:'video_generate',args:{output_dir,...args}});
+  const result=await call('submit',{config});
+  const record=f.video.get('remote',result.videoRecordId);
+  assert.equal(record.provider,'bailian');
+  assert.equal(record.model,model);
+  f.video.put('remote',{...record,following:false,resumeCode:'video_poll_stalled'});
+  const resume={shotId:shot.id,recordId:record.id,remoteTaskId:record.remoteTaskId};
+  const next={...run,status:'running',recastResume:resume};
+  const get={task_id:record.remoteTaskId};
+  assert.throws(()=>authorize(get),/recast_retry_stale/);
+  assert.throws(()=>authorize({task_id:'different'},task,next),/recast_retry_stale/);
+  assert.throws(()=>authorize(get,task,{...next,recastResume:{...resume,uploadResume:true}}),/recast_retry_stale/);
+  assert.throws(()=>authorize({config},task,next),/film_shot_not_authorized/);
+  f.tasks.put('run',next);
+  await call('retrieve',get);
+  assert.equal(f.calls.length,2);
+  assert.equal(f.calls[1].args.config,undefined);
+  assert.equal(f.calls[1].args.task_id,record.remoteTaskId);
+  assert.equal(f.ops.db.prepare('SELECT COUNT(*) AS n FROM task_video_remote').get().n,1);
 });
 
 test('the medical film scene pins single shots while generally available employee skills leave other projects unrestricted',t=>{
@@ -735,6 +796,13 @@ test('saving first-submission models is atomic, scoped to this edition and grant
   await assert.rejects(update({runId:'old'}),/task_run_changed/);
   await assert.rejects(update({shotIds:['S01','S03']}),/film_shot_not_found/);
   await assert.rejects(update({model:'unavailable'}),/model_unsupported/);
+  const options=()=>f.tasks.filmStatus(id,{shotId:'S01'}).modelSwitchOptions.map(item=>item.model);
+  assert.ok(options().includes('minimax-h3-spark'));
+  mkdirSync(join(f.home,'credentials'),{recursive:true,mode:0o700});
+  writeFileSync(join(f.home,'credentials','spark-api.json'),'{"disabled":true}',{mode:0o600});
+  assert.ok(!options().includes('minimax-h3-spark'));
+  assert.ok(options().includes(newModel));
+  await assert.rejects(update({model:'minimax-h3-spark'}),/model_unsupported/);
   const journal=join(f.workspace,'exports/S04/task.json');
   mkdirSync(join(f.workspace,'exports/S04'),{recursive:true});writeFileSync(journal,'{}');
   await assert.rejects(update({}),/film_shot_already_attempted/);

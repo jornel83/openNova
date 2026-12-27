@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""openNova video tools: Ark and Spark generation with local FFmpeg editing."""
+"""openNova video tools: Ark, Bailian and Spark generation with local FFmpeg editing."""
 import argparse
 import base64
 from contextlib import contextmanager, ExitStack
@@ -21,9 +21,12 @@ import tempfile
 import time
 import uuid
 if __package__:
-    from . import aesthetic_edit, spark_h3, spark_veda
+    from . import aesthetic_edit, happywan, spark_h3, spark_veda
 else:
+    # The archived tool runs with Python's isolated mode (-I).
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     import aesthetic_edit
+    import happywan
     import spark_h3
     import spark_veda
 from urllib.error import HTTPError, URLError
@@ -54,13 +57,19 @@ class ArkSubmissionRejected(VideoError):
     code = 'InputImageSensitiveContentDetected.PrivacyInformation'
 
 
+def redact_credentials(message, key):
+    for secret in (key, os.environ.get('DASHSCOPE_API_KEY', '').strip()):
+        if secret:
+            message = message.replace(secret, '[REDACTED]')
+    return message
+
+
 def safe_message(value, key=''):
-    message = str(value)
-    if key:
-        message = message.replace(key, '[REDACTED]')
+    message = redact_credentials(str(value), key)
     # Input media URLs can contain short-lived storage credentials.
     message = re.sub(r'https?://[^\s\'"<>]+\?[^\s\'"<>]+', '[SIGNED_URL_REDACTED]', message)
     message = re.sub(r'data:image/[\w.+-]+;base64,[A-Za-z0-9+/=]+', '[IMAGE_DATA_REDACTED]', message)
+    message = re.sub(r'data:(?:audio|video)/[\w.+-]+;base64,[A-Za-z0-9+/=]+', '[MEDIA_DATA_REDACTED]', message)
     return message[:1500]
 
 
@@ -99,17 +108,19 @@ def request_json(method, path, key, payload=None):
 
 
 def safe_message_json(value, key):
-    serialized = json.dumps(value, ensure_ascii=False)
-    return serialized.replace(key, '[REDACTED]') if key else serialized
+    return redact_credentials(json.dumps(value, ensure_ascii=False), key)
 
 
 def save_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
-                                     suffix='.tmp', delete=False) as file:
-        temporary = Path(file.name)
-        json.dump(value, file, ensure_ascii=False, indent=2)
+    file = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                      suffix='.tmp', delete=False)
+    temporary = Path(file.name)
     try:
+        with file:
+            json.dump(value, file, ensure_ascii=False, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -148,6 +159,8 @@ def build_payload(config, directory):
     model = config.get('model', 'doubao-seedance-2-5-260628')
     if not isinstance(model, str) or not model:
         raise VideoError('model must be an enabled Ark model or endpoint ID.')
+    if model.strip().lower().startswith('happywan'):
+        raise VideoError('Choose happywan or happywan-prime for Bailian generation.')
     for field in ('watermark', 'return_last_frame'):
         if field in config and not isinstance(config[field], bool):
             raise VideoError(f'{field} must be boolean.')
@@ -300,7 +313,7 @@ def resolve_task(request, directory):
         raise VideoError('task_id differs from the saved task; use its own output_dir.')
     task_id = task_id or saved.get('id')
     if not isinstance(task_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', task_id):
-        raise VideoError('No valid task ID; check Ark task history before submitting again.')
+        raise VideoError('No valid task ID; check the original provider task history before submitting again.')
     return task_id
 
 
@@ -316,26 +329,38 @@ VEDA_METRICS = ('error_code', 'memory_limit_gib', 'memory_peak_bytes', 'exit_cod
 SparkError = spark_h3.transport.SparkError
 
 
-def veda_metrics(task):
+def provider_metrics(task):
+    if task.get('provider') == 'bailian':
+        return {key: task[key] for key in ('usage', 'error_code') if key in task}
     if task.get('provider') != spark_veda.MODEL:
         return {}
     return {key: task[key] for key in VEDA_METRICS if key in task}
 
 
 def spark_result(task, directory):
-    return {'task_id': task['id'], 'status': task['status'], 'task': task, 'output_dir': str(directory),
-            **veda_metrics(task), **({'error': safe_message(task['error'])} if task.get('error') else {})}
+    public = {k: v for k, v in task.items() if k != 'sparkApi'}
+    return {'task_id': task['id'], 'status': task['status'], 'task': public, 'output_dir': str(directory),
+            **provider_metrics(task), **({'error': safe_message(task['error'])} if task.get('error') else {})}
 
 
-def record_spark_status(task_id, directory, spark, remote):
+def record_spark_status(task_id, directory, spark, remote, *, api=None):
     status = spark_h3.STATES.get(remote.get('status'))
+    if api and remote.get('status') == 'cancelled':
+        status = 'cancelled'
     if remote.get('id') != task_id or status is None:
         raise SparkError('spark_invalid_response')
+    if api:
+        # The API adapter has validated and allowlisted the complete receipt.
+        task = {**remote, 'status': status}
+        save_json(directory / 'task.json', task)
+        return spark_result(task, directory)
     task = {name: remote[name] for name in ('id', 'model', 'created_at', 'completed_at',
             'inference_time_s', 'stage_durations', 'peak_memory_mb', 'error', 'request_id',
             'first_frame_sha256', 'image_id', 'veda_runs', 'sha256') if name in remote}
     task.update(provider=spark.MODEL, host=spark_h3.host(), status=status)
     if spark is spark_veda:
+        if 'ratio' in remote:
+            task['ratio'] = remote['ratio']
         task.update({key: remote[key] for key in (*VEDA_METRICS, 'container_id') if key in remote})
         # Older, already submitted workers only saved a numeric Docker exit and log tail.
         if status == 'failed' and str(task.get('error', '')).startswith('Spark Veda exited 137:'):
@@ -345,12 +370,25 @@ def record_spark_status(task_id, directory, spark, remote):
     return spark_result(task, directory)
 
 
-def query_task(task_id, key, directory, spark=None):
+def query_task(task_id, key, directory, spark=None, bailian=None, *, api=None):
+    if bailian:
+        remote = happywan.status(key, bailian['workspace_id'], task_id)
+        if remote.get('id') != task_id:
+            raise VideoError('Bailian returned a different task ID.')
+        task = {**remote, 'provider': 'bailian', 'model': bailian['model'], 'workspace_id': bailian['workspace_id']}
+        save_json(directory / 'task.json', task)
+        return {'task_id': task_id, 'status': task['status'], 'task': task, 'output_dir': str(directory),
+                **provider_metrics(task), **({'error': task['error']} if task.get('error') else {})}
     if spark:
         if spark is spark_veda:
             saved = json.loads((directory / 'task.json').read_text())
+            check_video_transport(saved, api)
+            if saved.get('id') != task_id:
+                raise SparkError('spark_api_invalid_job' if api else 'spark_invalid_response')
             if saved.get('not_accepted') is True and saved.get('status') == 'failed':
                 return spark_result(saved, directory)
+            if api:
+                return record_spark_status(task_id, directory, spark, api.status(saved), api=api)
         remote = spark.status(spark_h3.host(), task_id)
         if spark is spark_veda and remote.get('id') == task_id and remote.get('status') == 'missing':
             # A later read cannot prove an earlier submission never ran. Do
@@ -358,6 +396,12 @@ def query_task(task_id, key, directory, spark=None):
             if saved.get('status') == 'failed':
                 return spark_result(saved, directory)
             raise SparkError('spark_submit_unconfirmed')
+        if spark is spark_veda:
+            # A pending SSH handoff can return only the ID and "queued".
+            if remote.get('status') == 'queued' and 'ratio' in saved:
+                remote.setdefault('ratio', saved['ratio'])
+            if remote.get('ratio', '9:16') != saved.get('ratio', '9:16'):
+                raise SparkError('spark_invalid_response')
         return record_spark_status(task_id, directory, spark, remote)
     task = request_json('GET', f'{TASKS}/{task_id}', key)
     task['id'] = task_id
@@ -710,7 +754,19 @@ def edit_video(plan):
                 'size_bytes': output.stat().st_size}
 
 
-def run(request, base_dir=None):
+def check_video_transport(record, api):
+    """A saved task can never select a different transport or supply credentials."""
+    if spark_veda.api_record(record):
+        if not api:
+            raise SparkError('spark_api_disconnected')
+        api.origin(record)
+    elif api or (spark_provider(record.get('provider')) and os.environ.get('OPENNOVA_SPARK_API_ONLY') == '1'):
+        raise SparkError('spark_api_invalid_job')
+    elif spark_provider(record.get('provider')) and record.get('host') != spark_h3.host():
+        raise VideoError('Use the same Spark SSH host that accepted this task.')
+
+
+def run(request, base_dir=None, *, _api=None, _intent=None):
     """Synchronous dispatch; submit returns immediately; wait is bounded.
 
     Relative request paths resolve from base_dir (CLI: request JSON's directory).
@@ -722,8 +778,11 @@ def run(request, base_dir=None):
     action = request.get('action')
     if VEDA_RESUME_ENV in os.environ and action != 'generate':
         raise _upload_conflict()
+    api = _api
+    if api is None and spark_veda.api_enabled() and action in ('generate', 'submit', 'status', 'wait', 'download'):
+        api = spark_veda.Api()
     if action == 'generate':
-        return generate_video(request, directory)
+        return generate_video(request, directory, api=api)
     if action not in ('validate', 'submit', 'status', 'wait', 'download', 'edit'):
         raise VideoError('Unknown action.')
     fields = {
@@ -740,7 +799,7 @@ def run(request, base_dir=None):
         raise VideoError('dry_run must be boolean.')
     if action not in ('validate', 'edit') and not isinstance(request.get('output_dir'), str):
         raise VideoError('output_dir is required.')
-    spark = None
+    spark = prepared = bailian = None
     if action in ('validate', 'submit', 'edit'):
         if ('config' in request) == ('config_path' in request):
             raise VideoError('Supply exactly one of config and config_path.')
@@ -754,8 +813,22 @@ def run(request, base_dir=None):
         if action == 'edit':
             plan = plan_edit(config, config_dir)
             return {'status': 'validated', 'plan': plan} if request.get('dry_run', False) else edit_video(plan)
-        spark = spark_provider(config.get('model')) if isinstance(config, dict) else None
-        if spark:
+        model = config.get('model') if isinstance(config, dict) else None
+        spark = spark_provider(model)
+        if (api or spark_veda.api_enabled()) and spark is not spark_veda:
+            raise SparkError('spark_api_model_unsupported', before_dispatch=True)
+        if spark and action == 'submit' and not api and os.environ.get('OPENNOVA_SPARK_API_ONLY') == '1':
+            raise SparkError('spark_api_disconnected', before_dispatch=True)
+        if model in happywan.MODELS:
+            try:
+                prepared = happywan.prepare(config, config_dir)
+            except (ValueError, OSError) as error:
+                if action == 'submit':
+                    raise VideoPreflightError(str(error)) from None
+                raise
+            if action == 'validate':
+                return {'status': 'validated', **{k: v for k, v in prepared.items() if k != 'config'}}
+        elif spark:
             frame, fields = spark.prepare(config, config_dir)
             if action == 'validate':
                 return {'status': 'validated', 'generation_mode': 'first_frame' if frame else 'text',
@@ -780,36 +853,82 @@ def run(request, base_dir=None):
     state = output / 'task.json'
     if action != 'submit' and state.exists():
         record = json.loads(state.read_text())
+        check_video_transport(record, api)
+        if record.get('provider') == 'bailian' or record.get('model') in happywan.MODELS or 'workspace_id' in record:
+            if api:
+                raise SparkError('spark_api_invalid_job')
+            if (record.get('provider') != 'bailian' or record.get('model') not in happywan.MODELS
+                    or not record.get('id') or not happywan.valid_workspace(record.get('workspace_id'))):
+                raise VideoRecoveryError('video_receipt_invalid', 'Use the original Bailian task record with its ID and workspace.')
+            bailian = record
         spark = spark_provider(record.get('provider'))
-        if spark and record.get('host') != spark_h3.host():
-            raise VideoError('Use the same Spark SSH host that accepted this task.')
-    if not spark and action != 'submit' and str(request.get('task_id', '')).startswith('veda_'):
-        raise VideoError('Use the output_dir containing the saved Spark Veda task record.')
-    key = '' if spark else credential()
+    elif action != 'submit' and api:
+        raise SparkError('spark_api_invalid_job')
+    if not spark and not bailian and action != 'submit':
+        supplied_id = str(request.get('task_id', ''))
+        if supplied_id.startswith('veda_'):
+            raise VideoError('Use the output_dir containing the saved Spark Veda task record.')
+        if not state.exists() and re.fullmatch(r'[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}', supplied_id):
+            raise VideoRecoveryError('video_receipt_invalid', 'Use the output_dir containing the saved Bailian task record.')
+    if prepared or bailian:
+        key = happywan.credential()
+    else:
+        key = '' if spark else credential()
     if action == 'submit':
-        origin = {'provider': spark.MODEL, 'host': spark_h3.host()} if spark else {}
+        origin = {'provider': spark.MODEL, 'host': spark_h3.host()} if spark and not api else {}
+        if prepared:
+            origin = {'provider': 'bailian', 'model': model}
         if spark is spark_veda:
-            # The ID is chosen before the SSH handoff so even a lost acknowledgement can be reconciled.
+            # Choose the ID before any handoff, including the first upload part.
             origin['id'] = 'veda_' + uuid.uuid4().hex
             origin['memory_limit_gib'] = fields['memory_limit_gib']
+            if 'ratio' in fields:
+                origin['ratio'] = fields['ratio']
+            if api:
+                image = _upload_bytes(frame, 30 * 1024 * 1024) if frame else None
+                origin = spark_veda.api_origin(api.binding, origin['id'], image, fields)
+                hashes = {str(frame): origin['first_frame_sha256']} if frame else {}
+                if _intent is not None and generation_fingerprint(config, hashes) != _intent['fingerprint']:
+                    raise _upload_conflict()
         try:
             with state.open('x') as file:
                 json.dump({**origin, 'status': 'submitting'}, file)
         except FileExistsError:
             raise VideoError('Task record already exists; query or resume it instead of submitting again.') from None
         try:
+            if prepared:
+                # Persist local inputs and settings only. Upload URLs and encoded media
+                # are assembled in memory by the provider after reserving this task.
+                save_json(output / 'config.json', json.loads(safe_message_json(prepared['config'], key)))
+                save_json(output / 'request.json', prepared['settings'])
+                origin['workspace_id'] = happywan.workspace(key, model)
+                task = happywan.submit(key, origin['workspace_id'], prepared)
+                task_id = task.get('id')
+                if not isinstance(task_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', task_id):
+                    raise VideoError('No valid task ID; check Bailian task history before trying again.')
+                save_json(state, {**task, **origin, 'status': 'submitted'})
+                return {'task_id': task_id, 'status': 'submitted', 'output_dir': str(output)}
             if spark:
                 save_json(output / 'config.json', {**config, **({'first_frame_path': str(frame)} if frame else {})})
                 save_json(output / 'request.json', {**fields, **({'input_reference': str(frame)} if frame else {})})
                 if spark is spark_veda:
                     task_id = origin['id']
-                    receipt = spark.submit(origin['host'], task_id, frame, fields)
+                    if api:
+                        if _intent is not None:
+                            _intent['task_id'] = task_id
+                            save_json(output / 'generate.json', _intent)
+                        pending = {**origin, 'status': 'submission_not_confirmed', 'not_accepted': False,
+                                   'error_code': 'spark_upload_interrupted' if image else 'spark_submit_unconfirmed'}
+                        save_json(state, pending)
+                        receipt = _api_handoff(api, output, pending, image, fields)
+                    else:
+                        receipt = spark.submit(origin['host'], task_id, frame, fields)
                     if receipt.get('id') != task_id or receipt.get('status') == 'missing':
                         raise SparkError('spark_submit_unconfirmed')
-                    if receipt.get('status') == 'failed':
+                    if receipt.get('status') in ('failed', 'cancelled'):
                         # Lost acknowledgement, followed by a real worker
                         # failure (e.g. OOM). Preserve that actual receipt.
-                        result = record_spark_status(task_id, output, spark, receipt)
+                        result = record_spark_status(task_id, output, spark, receipt, api=api)
                         result.pop('task')
                         return result
                 else:
@@ -817,7 +936,7 @@ def run(request, base_dir=None):
                     if not isinstance(task_id, str) or not re.fullmatch(r'video_gen_[a-fA-F0-9]{32}', task_id):
                         raise VideoError('Unconfirmed Spark task ID; check existing Spark jobs before resubmitting.')
                 save_json(state, {**origin, 'id': task_id, 'status': 'submitted'})
-                return {'task_id': task_id, 'status': 'submitted', 'output_dir': str(output), **veda_metrics(origin)}
+                return {'task_id': task_id, 'status': 'submitted', 'output_dir': str(output), **provider_metrics(origin)}
             saved_config = dict(config)
             if 'first_frame_path' in config:
                 saved_config['first_frame_path'] = str((config_dir/config['first_frame_path']).resolve())
@@ -842,6 +961,13 @@ def run(request, base_dir=None):
             task_id = task.get('id') if isinstance(task, dict) else None
             if not isinstance(task_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', task_id):
                 raise VideoError('No valid task ID; check Ark task history before trying again.')
+        except happywan.HappyWanError as error:
+            if error.before_dispatch:
+                # Workspace discovery or a media upload failed before a generation POST.
+                state.unlink()
+                raise VideoPreflightError(safe_message(error, key)) from None
+            save_json(state, {**origin, 'status': 'submission_not_confirmed', 'error': safe_message(error, key)})
+            raise
         except ArkSubmissionRejected as error:
             rejection = {'provider': 'ark', 'http_status': 400, 'code': error.code}
             receipt = {'status': 'failed', 'submission_rejection': rejection, 'error': safe_message(error, key)}
@@ -858,9 +984,15 @@ def run(request, base_dir=None):
             if spark is not spark_veda:
                 raise
             return {'task_id': origin['id'], 'output_dir': str(output), 'error': error.code,
-                    'status': 'failed' if known else 'running', **veda_metrics(record),
+                    'status': 'failed' if known else 'running', **provider_metrics(record),
                     **({} if known else {'phase': 'uploading' if interrupted_upload else 'polling'})}
+        except VideoRecoveryError:
+            raise
         except Exception as error:
+            if api:
+                # A local write error must not undo a durable upload or
+                # dispatch marker, or replace it with arbitrary diagnostics.
+                raise
             save_json(state, {**origin, 'status': 'submission_not_confirmed', 'error': safe_message(error, key)})
             raise
         save_json(state, {'id': task_id, 'status': 'submitted'})
@@ -871,7 +1003,7 @@ def run(request, base_dir=None):
         timeout = number(request.get('timeout_seconds', 60), 0, 3600, 'timeout_seconds')
         deadline = time.monotonic() + timeout
         while True:
-            result = query_task(task_id, key, output, spark=spark)
+            result = query_task(task_id, key, output, spark=spark, bailian=bailian, api=api)
             if result['status'] not in ('queued', 'running', 'pending', 'submitted'):
                 return result
             remaining = deadline - time.monotonic()
@@ -879,7 +1011,7 @@ def run(request, base_dir=None):
                 result['timed_out'] = True
                 return result
             time.sleep(min(poll, remaining))
-    result = query_task(task_id, key, output, spark=spark)
+    result = query_task(task_id, key, output, spark=spark, bailian=bailian, api=api)
     if action == 'download':
         if result['status'] != 'succeeded':
             raise VideoError(f'Task is {result["status"]}; download requires succeeded.')
@@ -887,22 +1019,59 @@ def run(request, base_dir=None):
         if not isinstance(filename, str) or Path(filename).name != filename or not filename.endswith('.mp4'):
             raise VideoError('filename must be an MP4 basename.')
         destination = output / filename
-        fetch_clip(result, destination, spark)
+        if api:
+            # Raw downloads share the resumable .part with generate_video.
+            with (output / '.generate.lock').open('a+b') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                fetch_clip(result, destination, spark, api=api)
+        else:
+            fetch_clip(result, destination, spark)
         result.update(path=str(destination), size_bytes=destination.stat().st_size)
     return result
 
-def fetch_clip(result, destination, spark):
-    if spark is None:
+
+def check_veda_format(task, metadata):
+    ratio = task.get('ratio', '9:16')
+    if (ratio not in tuple(spark_veda.SIZES)
+            or (metadata['width'], metadata['height']) != spark_veda.SIZES[ratio]
+            or metadata['fps'] != 24
+            or not math.isfinite(metadata['duration']) or not 0 < metadata['duration'] <= 16):
+        raise VideoRecoveryError('video_clip_unreadable', 'Unexpected Veda video format.')
+
+
+def fetch_clip(result, destination, spark, *, api=None):
+    task = result['task']
+    bailian = task.get('provider') == 'bailian'
+    if not spark and not bailian:
         download_video(result['task'].get('content', {}).get('video_url'), destination)
         return
     if destination.exists():
         raise VideoError('Video output already exists; choose another filename.')
+    if api:
+        partial = Path(result['output_dir']) / ('.' + task['id'] + '.mp4.part')
+        api.download(task, partial)
+        if partial.stat().st_size != task['bytes'] or digest_file(partial) != task['sha256']:
+            partial.unlink()
+            raise SparkError('spark_api_invalid_response')
+        try:
+            metadata = probe_video(partial, local_mp4=True)
+        except (VideoError, ValueError, KeyError):
+            raise VideoRecoveryError('video_clip_unreadable', 'Spark returned an unreadable MP4.') from None
+        check_veda_format(task, metadata)
+        result['metadata'] = metadata
+        publish(partial, destination)
+        return
     with tempfile.NamedTemporaryFile(dir=destination.parent, suffix='.mp4') as temp:
-        spark.download(spark_h3.host(), result['task_id'], temp)
+        if bailian:
+            happywan.download(happywan.credential(), task['workspace_id'], result['task_id'], temp)
+        else:
+            spark.download(spark_h3.host(), result['task_id'], temp)
         temp.flush()
         if spark is spark_veda and digest_file(Path(temp.name)) != result['task'].get('sha256'):
             raise RetryableVideoError('Spark Veda download digest mismatch; retry download for the same task.')
-        result['metadata'] = probe_video(Path(temp.name))
+        result['metadata'] = probe_video(Path(temp.name), local_mp4=bailian)
+        if spark is spark_veda and 'ratio' in task:
+            check_veda_format(task, result['metadata'])
         os.link(temp.name, destination)
 
 
@@ -927,19 +1096,20 @@ def generate_input(request, directory):
     # Include file content in operation identity: replacing a frame at the same
     # path must not return an earlier clip as if it had used the replacement.
     hashes = {}
-    for field in ('reference_images', 'reference_videos', 'first_frame_path'):
+    for field in ('reference_images', 'reference_videos', 'reference_audios', 'first_frame_path', 'last_frame_path'):
         if field not in config:
             continue
-        names = [config[field]] if field == 'first_frame_path' else config[field]
+        frame = field in ('first_frame_path', 'last_frame_path')
+        names = [config[field]] if frame else config[field]
         if not isinstance(names, list) or not all(isinstance(n, str) and n and '://' not in n for n in names):
             raise VideoError(f'Invalid local media in {field}.')
         paths = [(directory / n).resolve() for n in names]
-        size_limit = 200 if field == 'reference_videos' else 30
+        size_limit = {'reference_videos': 200, 'reference_audios': 15}.get(field, 30)
         for path in paths:
             if not path.is_file() or not 0 < path.stat().st_size <= size_limit * 1024 * 1024:
                 raise VideoError(f'Missing, empty or oversized reference file: {path.name}')
             hashes[str(path)] = digest_file(path)
-        config[field] = str(paths[0]) if field == 'first_frame_path' else list(map(str, paths))
+        config[field] = str(paths[0]) if frame else list(map(str, paths))
     return config, generation_fingerprint(config, hashes)
 
 
@@ -981,6 +1151,16 @@ def _upload_bytes(path, limit=512 * 1024):
     return data
 
 
+def _api_handoff(api, output, state, frame, fields):
+    def commit():
+        path = output / 'task.json'
+        if json.loads(_upload_bytes(path)) != state:
+            raise _upload_conflict()
+        state.update(error_code='spark_submit_unconfirmed', error='spark_submit_unconfirmed')
+        save_json(path, state)
+    return api.submit(state, frame, fields, before_put=commit)
+
+
 def _upload_inputs(output, task_id, filename, frame_sha256, config_sha256):
     """Match a pre-dispatch receipt, including Build 42's incomplete tar uploads."""
     spark_veda.job_directory(task_id)
@@ -993,7 +1173,7 @@ def _upload_inputs(output, task_id, filename, frame_sha256, config_sha256):
     config = json.loads(raw)
     if (not all(isinstance(v, dict) for v in (state, journal, config, request))
             or state.get('id') != task_id or state.get('provider') != spark_veda.MODEL
-            or state.get('host') != spark_h3.host() or state.get('status') != 'submission_not_confirmed'
+            or state.get('status') != 'submission_not_confirmed'
             or state.get('not_accepted') is not False or state.get('error_code') not in VEDA_RECOVERABLE
             or config.get('model') != spark_veda.MODEL or not config.get('first_frame_path')
             or filename not in ('video.mp4', 'base.mp4')
@@ -1005,7 +1185,18 @@ def _upload_inputs(output, task_id, filename, frame_sha256, config_sha256):
             or journal != {'task_id': task_id, 'filename': filename,
                            'fingerprint': generation_fingerprint(config, {path: frame_sha256})}):
         raise _upload_conflict()
-    original, fields = spark_veda.prepare(config, output)
+    original, fields = spark_veda.prepare(config, output, api=spark_veda.api_record(state))
+    if state.get('ratio', '9:16') != fields.get('ratio', '9:16'):
+        raise _upload_conflict()
+    if spark_veda.api_record(state):
+        expected_origin = spark_veda.api_origin(state.get('sparkApi'), task_id, frame, fields)
+        if (state.get('error_code') != 'spark_upload_interrupted' or 'host' in state
+                or not isinstance(state.get('sparkApi'), dict)
+                or any(state.get(k) != v for k, v in expected_origin.items())):
+            raise _upload_conflict()
+    elif (spark_veda.api_enabled() or os.environ.get('OPENNOVA_SPARK_API_ONLY') == '1'
+          or state.get('host') != spark_h3.host()):
+        raise _upload_conflict()
     if type(state.get('memory_limit_gib')) is not int or state['memory_limit_gib'] != request.get('memory_limit_gib'):
         raise _upload_conflict()
     if state['memory_limit_gib'] != fields['memory_limit_gib']:
@@ -1039,13 +1230,16 @@ def verify_veda_upload(output, task_id, *, frame_sha256, config_sha256, filename
 def stage_veda_upload(output, task_id, *, frame_sha256, config_sha256, filename='video.mp4'):
     """Repair only the existing remote upload. Never start the worker or mark it accepted."""
     with _locked_upload(Path(output), task_id, filename, frame_sha256, config_sha256) as (state, frame, fields):
-        receipt = spark_veda.resume_upload(state['host'], task_id, frame, fields, stage_only=True)
+        if spark_veda.api_record(state):
+            receipt = spark_veda.Api().submit(state, frame, fields)
+        else:
+            receipt = spark_veda.resume_upload(state['host'], task_id, frame, fields, stage_only=True)
         if not isinstance(receipt, dict) or receipt.get('id') != task_id or receipt.get('status') != 'staged':
             raise _upload_conflict()
         return {'id': task_id, 'status': 'staged'}
 
 
-def _resume_veda_upload(output, task_id, filename):
+def _resume_veda_upload(output, task_id, filename, *, api=None):
     """Only an explicit, host-bound resume can finish an interrupted first frame."""
     if (os.environ.get('OPENNOVA_SPARK_BRIDGE') != '1' or not task_id
             or task_id != os.environ[VEDA_RESUME_ENV]):
@@ -1054,19 +1248,23 @@ def _resume_veda_upload(output, task_id, filename):
     config_sha = os.environ.get('OPENNOVA_VEDA_RESUME_CONFIG_SHA256')
     result = {'task_id': task_id, 'output_dir': str(output)}
     with _locked_upload(output, task_id, filename, frame_sha, config_sha) as (state, frame, fields):
+        check_video_transport(state, api)
         try:
-            receipt = spark_veda.resume_upload(state['host'], task_id, frame, fields)
+            receipt = (_api_handoff(api, output, state, frame, fields) if api else
+                       spark_veda.resume_upload(state['host'], task_id, frame, fields))
             if (not isinstance(receipt, dict) or receipt.get('id') != task_id
-                    or 'status' in receipt and receipt['status'] not in spark_h3.STATES):
+                    or 'status' in receipt and receipt['status'] not in (*spark_h3.STATES, 'cancelled')):
                 raise SparkError('spark_submit_unconfirmed')
         except SparkError as error:
             if error.code == 'spark_upload_conflict':
                 raise _upload_conflict() from None
-            return {**result, 'status': 'running', 'phase': 'uploading',
+            phase = 'polling' if api and state['error_code'] == 'spark_submit_unconfirmed' else 'uploading'
+            return {**result, 'status': 'running', 'phase': phase,
                     'error': error.code, 'error_code': error.code}
         # Even if the job finished while reconnecting, use the normal follower
         # to obtain, trim and validate the clip under its own transport budget.
-        accepted = {k: state[k] for k in ('provider', 'host', 'id', 'memory_limit_gib')}
+        accepted = api.origin(state) if api else {
+            k: state[k] for k in ('provider', 'host', 'id', 'memory_limit_gib', 'ratio') if k in state}
         try:
             # A long transfer must not overwrite a receipt updated by a separate status reader.
             if json.loads(_upload_bytes(output / 'task.json')) != state:
@@ -1076,7 +1274,7 @@ def _resume_veda_upload(output, task_id, filename):
             raise VideoRecoveryError('video_storage_unavailable', 'Could not save the Spark receipt.') from error
         except ValueError:
             raise _upload_conflict() from None
-        return {**result, 'status': 'submitted', **veda_metrics(accepted)}
+        return {**result, 'status': 'submitted', **provider_metrics(accepted)}
 
 
 def replay_clip(record, destination, task_id):
@@ -1089,7 +1287,12 @@ def replay_clip(record, destination, task_id):
     return {**artifact, 'status': 'succeeded', 'output_dir': str(destination.parent), 'path': str(destination)}
 
 
-def generate_video(request, directory):
+def check_followup_error(error):
+    if isinstance(error, happywan.HappyWanError) and not error.retryable:
+        raise VideoRecoveryError(error.code, str(error)) from None
+
+
+def generate_video(request, directory, *, api=None):
     allowed = {'action', 'config', 'config_path', 'task_id', 'output_dir', 'filename', 'timeout_seconds', 'poll_seconds'}
     if set(request) - allowed or sum(k in request for k in ('config', 'config_path', 'task_id')) != 1:
         raise VideoError('Supply config or config_path to generate, or task_id to resume.')
@@ -1099,16 +1302,21 @@ def generate_video(request, directory):
     if (not isinstance(filename, str) or Path(filename).name != filename or '\\' in filename
             or not filename.endswith('.mp4') or len(filename) <= 4):
         raise VideoError('filename must be an MP4 basename.')
-    timeout = number(request.get('timeout_seconds', 900), 0, 3600, 'timeout_seconds')
+    timeout = number(request['timeout_seconds'], 0, 3600, 'timeout_seconds') if 'timeout_seconds' in request else None
     poll = number(request.get('poll_seconds', 15), 1, 60, 'poll_seconds')
     if VEDA_RESUME_ENV in os.environ:
-        return _resume_veda_upload(directory / request['output_dir'], request.get('task_id'), filename)
-    config, fingerprint = (None, None) if 'task_id' in request else generate_input(request, directory)
+        return _resume_veda_upload(directory / request['output_dir'], request.get('task_id'), filename, api=api)
     output = (directory / request['output_dir']).resolve()
+    journal, state, destination = output/'generate.json', output/'task.json', output/filename
+    try:
+        config, fingerprint = (None, None) if 'task_id' in request else generate_input(request, directory)
+    except (VideoError, OSError, ValueError) as error:
+        if os.path.lexists(state) or os.path.lexists(journal):
+            raise
+        raise VideoPreflightError(str(error)) from None
     if 'task_id' in request and not output.is_dir():
         raise VideoRecoveryError('video_receipt_invalid', 'Resume requires the output_dir and task_id of the original task.')
     output.mkdir(parents=True, exist_ok=True)
-    journal, state, destination = output/'generate.json', output/'task.json', output/filename
     with (output/'.generate.lock').open('a+b') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if 'task_id' in request:
@@ -1121,15 +1329,34 @@ def generate_video(request, directory):
                 raise VideoError('Existing video generation has a different configuration or filename.')
             if not state.is_file():
                 raise VideoError('The recorded submission is missing its task state. Check the original job before retrying.')
+            saved = json.loads(state.read_text())
+            if (not api and os.environ.get('OPENNOVA_SPARK_API_ONLY') == '1'
+                    and saved.get('provider') == spark_veda.MODEL and saved.get('transport') == 'api'
+                    and 'host' not in saved and isinstance(saved.get('sparkApi'), dict)
+                    and saved.get('status') == 'succeeded' and saved.get('id') == record.get('task_id')
+                    and isinstance(saved.get('id'), str) and re.fullmatch('veda_[a-f0-9]{32}', saved['id'])):
+                # Disconnected clients may replay a locally verified artifact.
+                # No credential or network call is needed to inspect its digest.
+                local = replay_clip(record, destination, saved['id'])
+                if local:
+                    return local
+            check_video_transport(saved, api)
         else:
+            if state.is_file():
+                check_video_transport(json.loads(state.read_text()), api)
             if fingerprint and state.exists():
                 raise VideoError('This directory already has a task; resume it by its task_id.')
             if destination.exists() or destination.is_symlink():
                 raise VideoError('Destination already exists; choose another output path.')
             if config is not None:
+                if (not api and spark_provider(config.get('model'))
+                        and os.environ.get('OPENNOVA_SPARK_API_ONLY') == '1'):
+                    raise SparkError('spark_api_disconnected', before_dispatch=True)
                 try:
                     run({'action': 'validate', 'config': config}, directory)
-                    if not spark_provider(config.get('model')):
+                    if config.get('model') in happywan.MODELS:
+                        happywan.credential()
+                    elif not spark_provider(config.get('model')):
                         credential()
                 except (VideoError, OSError, ValueError) as error:
                     raise VideoPreflightError(str(error)) from None
@@ -1140,19 +1367,26 @@ def generate_video(request, directory):
             if config is None:
                 raise VideoError('Cannot create a new video task from a resume request.')
             try:
-                submitted = run({'action': 'submit', 'config': config, 'output_dir': str(output)}, directory)
+                submitted = run({'action': 'submit', 'config': config, 'output_dir': str(output)}, directory,
+                                _api=api, _intent=record)
                 if submitted.get('submission_rejection'):
                     return submitted
-                if submitted.get('status') in ('running', 'failed'):
+                if submitted.get('status') in ('running', 'failed', 'cancelled'):
                     immediate = submitted
-                elif (not timeout and config.get('model') == spark_veda.MODEL and config.get('first_frame_path')
+                elif (timeout == 0 and config.get('model') == spark_veda.MODEL and config.get('first_frame_path')
                       and submitted.get('status') == 'submitted' and os.environ.get('OPENNOVA_SPARK_BRIDGE') == '1'):
                     # The upload may outlive the ordinary CLI query budget.
                     # Yield the verified ID to the host's independent follower.
                     immediate = submitted
+            except VideoPreflightError:
+                if not state.exists():
+                    journal.unlink()
+                raise
+            except VideoRecoveryError:
+                raise
             except (VideoError, OSError):
                 # Spark assigns the job ID before dispatch. Reconcile a lost SSH reply;
-                # Ark POST without a returned ID remains unconfirmed and cannot be replayed.
+                # a cloud POST without a returned ID is unconfirmed and cannot be replayed.
                 if not state.exists() or not json.loads(state.read_text()).get('id'):
                     raise
         task_id = resolve_task(request, output)
@@ -1166,19 +1400,23 @@ def generate_video(request, directory):
         replayed = replay_clip(record, destination, task_id)
         if replayed:
             return replayed
+        if timeout is None:
+            timeout = 3600 if json.loads(state.read_text()).get('provider') == 'bailian' else 900
     args = {'task_id': task_id, 'output_dir': str(output)}
     query = {**args, 'action': 'status'}
     if timeout:
         query.update(action='wait', poll_seconds=poll, timeout_seconds=timeout)
     try:
-        result = run(query, directory)
+        result = run(query, directory, _api=api)
     except (RetryableVideoError, OSError) as error:
-        return {**args, 'status': 'running', 'phase': 'polling', 'error': safe_message(error),
+        check_followup_error(error)
+        uploading = isinstance(error, SparkError) and error.code in ('spark_upload_interrupted', 'spark_upload_conflict')
+        return {**args, 'status': 'running', 'phase': 'uploading' if uploading else 'polling', 'error': safe_message(error),
                 **({'error_code': error.code} if isinstance(error, SparkError) else {})}
     status = result['status']
     if status != 'succeeded':
         detail = result.get('error') or result['task'].get('error')
-        return {**args, 'status': status, **veda_metrics(result['task']),
+        return {**args, 'status': status, **provider_metrics(result['task']),
                 **({'timed_out': True} if result.get('timed_out') else {}),
                 **({'error': safe_message(detail)} if detail else {})}
     with (output/'.generate.lock').open('a+b') as lock:
@@ -1191,8 +1429,9 @@ def generate_video(request, directory):
             clip = Path(tmp)/'raw.mp4'
             spark = spark_provider(result['task'].get('provider'))
             try:
-                fetch_clip(result, clip, spark)
+                fetch_clip(result, clip, spark, api=api)
             except (RetryableVideoError, OSError) as error:
+                check_followup_error(error)
                 return {**args, 'status': 'running', 'phase': 'downloading', 'error': safe_message(error),
                         **({'error_code': error.code} if isinstance(error, SparkError) else {})}
             try:
@@ -1202,12 +1441,13 @@ def generate_video(request, directory):
             if spark:
                 # Native H3 emits extra tail frames. The public artifact has the
                 # requested playback duration; video_download still returns the raw clip.
-                seconds = json.loads((output/'config.json').read_text()).get('duration', 4)
+                seconds = result['task']['seconds'] if api else json.loads((output/'config.json').read_text()).get('duration', 4)
                 if metadata['duration'] < seconds - 0.001:
                     raise VideoRecoveryError('video_clip_too_short', 'Spark output is shorter than the requested duration.')
                 if metadata['duration'] > seconds + 0.001:
                     trimmed = Path(tmp)/'delivery.mp4'
-                    command = [binary('ffmpeg'), '-nostdin', '-v', 'error', '-i', str(clip),
+                    options = ['-protocol_whitelist', 'file', '-f', 'mov'] if api else []
+                    command = [binary('ffmpeg'), '-nostdin', '-v', 'error', *options, '-i', str(clip),
                                '-t', str(seconds), '-c:v', 'libx264', '-crf', '17', '-pix_fmt', 'yuv420p',
                                '-c:a', 'aac', '-movflags', '+faststart', str(trimmed)]
                     encoded = subprocess.run(command, capture_output=True, text=True)
@@ -1215,10 +1455,12 @@ def generate_video(request, directory):
                         raise VideoRecoveryError('video_clip_trim_failed', 'FFmpeg could not trim the Spark clip: ' + encoded.stderr[:500])
                     clip = trimmed
                     metadata = probe_video(clip)
+                    if spark is spark_veda and (api or 'ratio' in result['task']):
+                        check_veda_format(result['task'], metadata)
                     if abs(metadata['duration'] - seconds) > 0.001:
                         raise VideoRecoveryError('video_clip_trim_failed', 'Trimmed Spark output differs from the requested duration.')
             artifact = {'task_id': task_id, 'metadata': metadata, 'sha256': digest_file(clip),
-                        'size_bytes': clip.stat().st_size, **veda_metrics(result['task'])}
+                        'size_bytes': clip.stat().st_size, **provider_metrics(result['task'])}
             # Save proof before publishing. A crash on either side of link() can be
             # recovered without trusting some other pre-existing MP4.
             save_json(journal, {**record, 'artifact': artifact})
@@ -1257,6 +1499,12 @@ def main():
         result = {'ok': False, 'error': safe_message(error, os.environ.get('ARK_API_KEY', ''))}
         if isinstance(error, VideoPreflightError):
             result['before_submit'] = True
+        elif isinstance(error, happywan.HappyWanError):
+            result['error_code'] = error.code
+            if not error.retryable and request.get('action') in ('status', 'wait', 'download'):
+                result['resume_code'] = error.code
+            if error.before_dispatch and request.get('action') == 'submit':
+                result['before_submit'] = True
         elif isinstance(error, VideoRecoveryError):
             result['resume_code'] = error.code
         elif isinstance(error, SparkError):

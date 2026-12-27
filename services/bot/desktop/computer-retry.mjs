@@ -8,7 +8,7 @@ function firstReadTimeout(record){
     record.status==='cancelled'&&record.tool==='computer_use'&&
     record.computerOutcome?.status==='not_executed'&&record.computerOutcome.reason==='timeout'&&
     !record.computerReceipts&&!record.computerSummary&&!record.continuationOf&&
-    !record.images&&!record.deliveryRef&&!record.filmShot&&!record.networkWait&&
+    !record.images&&!record.assets&&!record.deliveryRef&&!record.filmShot&&!record.networkWait&&
     typeof record.input==='string'&&record.input.trim()&&record.projectId&&
     record.entryProject?.focus==='work'&&record.entryProject.projectId===record.projectId&&
     record.binding?.focus==='work'&&record.binding.projectId===record.projectId&&

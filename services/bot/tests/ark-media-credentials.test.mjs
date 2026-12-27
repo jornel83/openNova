@@ -80,13 +80,19 @@ test('invalid input and unsafe file types never expose a token or overwrite a li
   assert.equal(statSync(real).mode&0o777,0o600);
 });
 
-test('the running host exposes credential status and keeps it after a restart',{timeout:30_000},async t=>{
+test('the running host keeps independent Ark and Bailian settings after a restart',{timeout:30_000},async t=>{
   const env=sandbox(t);
-  const host=await lifecycleHost(t,{hostEnv:{OPENNOVA_IMAGE_ARK_KEY_FILE:join(env.HOME,'ark.key')}});
+  const host=await lifecycleHost(t,{hostEnv:{OPENNOVA_IMAGE_ARK_KEY_FILE:join(env.HOME,'ark.key'),DASHSCOPE_API_KEY:'',OPENNOVA_BOT_HOME:env.HOME}});
+  const bailian={provider:'bailian'};
   await host.start();
   assert.deepEqual(await host.api('/media-credentials'),missing);
   assert.deepEqual(await host.api('/media-credential-save',{apiKey:'offline-fixture-key'}),configured);
+  assert.deepEqual(await host.api('/media-credentials',bailian),{...missing,managed:false});
+  assert.deepEqual(await host.api('/media-credential-save',{...bailian,apiKey:'offline-second-key'}),{...configured,managed:false});
+  assert.equal(readFileSync(join(host.home,'credentials','bailian.key'),'utf8'),'offline-second-key');
   await host.stop();
   await host.start();
+  assert.deepEqual(await host.api('/media-credentials',bailian),{...configured,managed:false});
+  assert.deepEqual(await host.api('/media-credential-clear',bailian),{...missing,managed:false});
   assert.deepEqual(await host.api('/media-credentials'),configured);
 });

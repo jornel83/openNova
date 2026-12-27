@@ -9,7 +9,7 @@ export function layout(area){
  if(width<1000){const h=Math.floor((height-gap)/2);return {work:{left,top,width,height:h},chat:{left,top:top+h+gap,width,height:height-h-gap}};}
  const right=400;return {work:{left,top,width:width-right-gap,height},chat:{left:left+width-right,top,width:right,height}};
 }
-export function createWindowManager(chrome){
+export function createWindowManager(chrome,isObservation=()=>false){
  let queue=Promise.resolve(),popup=null,creatingWork=false;
  const destinations=new Map();
  const serial=fn=>{const p=queue.then(fn);queue=p.catch(()=>{});return p;};
@@ -20,7 +20,7 @@ export function createWindowManager(chrome){
   // Keep the surviving work window when only one of its tabs was removed.
   const tabs=Number.isInteger(b.workWindowId)&&b.workWindowId!==b.chatWindowId
    ?await chrome.tabs.query({windowId:b.workWindowId}).catch(()=>[]):[];
-  const eligible=tabs.filter(t=>!isChatPage(t.url,b.chatUrl));
+  const eligible=tabs.filter(t=>!isObservation(t.id)&&!isChatPage(t.url,b.chatUrl));
   const next=eligible.find(t=>t.active)||eligible[0];
   const {bindingId,workWindowId,workTabId,...rest}=b;
   popup=null;destinations.clear();
@@ -43,7 +43,7 @@ export function createWindowManager(chrome){
   let target;
   if(options.workbench){
    const normal=await chrome.windows.getAll({populate:true,windowTypes:['normal']});
-   const tabs=normal.filter(w=>w.type==='normal').flatMap(w=>w.tabs||[]);
+   const tabs=normal.filter(w=>w.type==='normal').flatMap(w=>w.tabs||[]).filter(t=>!isObservation(t.id));
    target=tabs.find(t=>t.windowId===b.workWindowId&&isWorkbench(t))||tabs.find(isWorkbench);
   }
   if(target){
@@ -89,7 +89,7 @@ export function createWindowManager(chrome){
   if(options.activate){for(const id of (options.workbench?[b.chatWindowId,b.workWindowId]:[b.workWindowId,b.chatWindowId])){const w=await chrome.windows.get(id);await chrome.windows.update(id,{focused:true,...(w.state==='minimized'?{state:'normal'}:{})});}}
   return {workWindowId:b.workWindowId,workTabId:b.workTabId,chatWindowId:b.chatWindowId,...(options.workbench?{workbench:true}:{}),...(taskId?{taskId}:{}),...(hasDelivery?{projectId,deliveryId}:{})};
  }
- async function bind(tab){const b=await get();if(tab.windowId===b.chatWindowId||isChatPage(tab.url,b.chatUrl))throw Error('chat_page_cannot_be_work_page');if(!/^https?:\/\//.test(tab.url||''))throw Error('unsupported_page');return save({...b,bindingId:crypto.randomUUID(),workWindowId:tab.windowId,workTabId:tab.id});}
+ async function bind(tab){if(isObservation(tab.id))throw Error('unsupported_page');const b=await get();if(tab.windowId===b.chatWindowId||isChatPage(tab.url,b.chatUrl))throw Error('chat_page_cannot_be_work_page');if(!/^https?:\/\//.test(tab.url||''))throw Error('unsupported_page');return save({...b,bindingId:crypto.randomUUID(),workWindowId:tab.windowId,workTabId:tab.id});}
  return {binding:get,bind:tab=>serial(()=>bind(tab)),
   navigationBinding(){return serial(async()=>{
    const b=await get(),tab=await chrome.tabs.get(b.workTabId);

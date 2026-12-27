@@ -20,7 +20,8 @@ function fixture(t,{video=false}={}){
     writeFileSync(join(root,'skills','video-production','scripts','video_tool.py'),readFileSync(new URL('../../../skills/video-production/scripts/video_tool.py',import.meta.url)));
     writeFileSync(join(root,'tools','video','tool.py'),"def main():\n print('original bundled video')\n return 0\n");
     writeFileSync(join(root,'tools/spark_transport.py'),readFileSync(join(ROOT,'tools/spark_transport.py')));
-    for(const file of ['spark_h3.py','spark_veda.py','veda_upload.py','veda_worker.py','veda_workflow.json','aesthetic_edit.py','aesthetic_timeline.ass'])
+    writeFileSync(join(root,'tools/spark_api.py'),readFileSync(join(ROOT,'tools/spark_api.py')));
+    for(const file of ['happywan.py','spark_h3.py','spark_veda.py','veda_upload.py','veda_worker.py','veda_workflow.json','aesthetic_edit.py','aesthetic_timeline.ass'])
       writeFileSync(join(root,'tools','video',file),readFileSync(new URL('../../../tools/video/'+file,import.meta.url)));
     writeFileSync(join(root,'tools','video','tool-definitions.json'),'[]');
   }
@@ -82,8 +83,23 @@ test('frozen video CLI uses the bundled Spark transport and old executors never 
   });
   assert.equal(result.status,0,result.stderr||result.stdout);
   assert.equal(JSON.parse(result.stdout).result.status,'validated');
+  const provider='tools/video/happywan.py',cli='tools/video/tool.py',currentCli=bundle.files.get(cli);
+  bundle.files.delete(provider);
+  assert.throws(()=>verifySkillSnapshot(archiveBundle(f.home,bundle)),/skill_snapshot_changed/);
+  bundle.files.set(cli,Buffer.from('# previous CLI without the new provider\n'));
+  verifySkillSnapshot(archiveBundle(f.home,bundle));
+  bundle.files.set(cli,currentCli);
+  bundle.files.set(provider,readFileSync(join(ROOT,provider)));
   const upload='tools/video/veda_upload.py',veda='tools/video/spark_veda.py';
   const original=bundle.files.get(veda),helperBytes=bundle.files.get(upload);
+  const api='tools/spark_api.py',apiBytes=bundle.files.get(api);
+  const injected=join(current.archiveRoot,'tools/video/sitecustomize.py');
+  writeFileSync(injected,'# unlisted module\n');
+  assert.throws(()=>verifySkillSnapshot(current),/skill_snapshot_changed/);
+  rmSync(injected);
+  bundle.files.delete(api);
+  assert.throws(()=>verifySkillSnapshot(archiveBundle(f.home,bundle)),/skill_snapshot_changed/);
+  bundle.files.set(api,apiBytes);
   bundle.files.delete(upload);
   assert.throws(()=>verifySkillSnapshot(archiveBundle(f.home,bundle)),/skill_snapshot_changed/);
   bundle.files.set(veda,Buffer.from('# previous Veda archive with shared transport\n'));
@@ -91,6 +107,7 @@ test('frozen video CLI uses the bundled Spark transport and old executors never 
   bundle.files.set(veda,original);
   bundle.files.set(upload,helperBytes);
   bundle.files.delete(helper);
+  bundle.files.delete(api);
   const incomplete=archiveBundle(f.home,bundle);
   assert.throws(()=>verifySkillSnapshot(incomplete),/skill_snapshot_changed/);
   for(const file of ['tool','spark_h3','spark_veda'])bundle.files.set('tools/video/'+file+'.py',Buffer.from('# prior embedded transport\n'));
@@ -233,4 +250,28 @@ test('usage records bind the exact run and version and do not count repeated com
   const first=f.store.recordUsage(body);assert.deepEqual(f.store.recordUsage(body),first);assert.equal(f.store.rows('usage').length,1);
   f.store.recordUsage({...body,status:'accepted',reviewId:'review-1'});assert.equal(f.store.rows('usage').length,1);assert.equal(f.store.rows('usage')[0].status,'accepted');
   assert.throws(()=>f.store.recordUsage({...body,skills:[]}),/skill_usage_conflict/);
+});
+
+test('program versions refuse unrelated replacement and preserve original resources through edits',async t=>{
+  const {archiveExperience}=await import('../skills/program-learning.mjs');
+  const f=fixture(t),name='count-rows',content='Count the rows of the new input.',description='Count rows';
+  const candidate={source:{reportId:'report1'}},bytes=Buffer.from('print(1)\n');
+  const {digest,editedBundle}=await import('../skills/bundle.mjs');
+  const programs=[{name:'main.py',sha256:digest(bytes),size:bytes.length,stepIds:['step1'],change:'added',bytes}];
+  const original=archiveExperience(f.home,{name,description,content,candidate,programs});
+  verifySkillSnapshot(original);
+  assert.throws(()=>verifySkillSnapshot({...original,programFiles:[{...original.programFiles[0],name:'other.py'}]}),/skill_snapshot_changed/);
+  assert.throws(()=>archiveExperience(f.home,{name,description,content,candidate,programs,previous:original}),/skill_program_conflict/);
+  const previous=archiveBundle(f.home,editedBundle({name,description,content:content+' Check the total.',previous:original}));
+  assert.deepEqual(previous.programFiles,original.programFiles);
+  verifySkillSnapshot(previous);
+  const baseSkill={name,version:original.version};
+  assert.throws(()=>archiveExperience(f.home,{name,description,content,previous,candidate:{...candidate,baseSkill},programs}),/skill_program_base_changed/);
+  const fork=archiveExperience(f.home,{name:'new-count-rows',description,content,candidate:{...candidate,baseSkill},programs});
+  verifySkillSnapshot(fork);
+  assert.equal(readFileSync(join(fork.resourceBase.path,'programs','main.py'),'utf8'),bytes.toString());
+  const path=join(original.resourceBase.path,'programs','main.py');
+  chmodSync(path,0o600);writeFileSync(path,'changed');
+  assert.throws(()=>verifySkillSnapshot(original),/skill_snapshot_changed/);
+  assert.equal(verifySkillSnapshot(fork),fork);
 });

@@ -42,6 +42,91 @@ class MediaOperationTests(unittest.TestCase):
             call()
         self.assertEqual(captured.exception.code, code)
 
+    def photo_context(self):
+        return dict(expected_reference_hashes={str(self.source.resolve()): operations.sha(self.source)},
+                    expected_output_parent_identity=operations.identity(self.root))
+
+    def test_private_crop_is_local_and_replays_after_crash_without_recapture(self):
+        args = dict(action='crop_region', sourcePath='input.png', outputPath='right.png',
+                    region=dict(left=5000, top=0, right=10000, bottom=10000))
+        context = self.photo_context()
+        def crash(phase):
+            if phase == 'after_publish':
+                raise Crash()
+        with self.assertRaises(Crash):
+            self.run_tool(args, hook=crash, **context)
+        self.source.unlink()
+        with patch('tools.image.export.render_export', side_effect=AssertionError('must reuse published crop')):
+            result = self.run_tool(args, **context)
+            self.assertEqual(self.run_tool(args, **context), result)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(result['generation']['remoteCalls'], 0)
+        self.assertIn('crop_pixels', result['fileValidation']['checks'])
+        self.assertEqual(result['artifact']['pixelRegion'], dict(left=8, top=0, right=16, bottom=8))
+        self.assertEqual(result['artifact']['sha256'], operations.sha(self.root / 'right.png'))
+        self.assert_code('operation_id_conflict', lambda: self.run_tool(
+            {**args, 'region': {**args['region'], 'left': 6000}}, **context))
+
+    def test_private_exports_require_bound_workbench_and_are_not_public_tool_actions(self):
+        public = json.dumps(tool_definitions())
+        for args in [dict(action='image_preview', sourcePath='input.png', outputPath='vision.jpg'),
+                     dict(action='crop_region', sourcePath='input.png', outputPath='left.png',
+                          region=dict(left=0, top=0, right=5000, bottom=10000))]:
+            self.assertNotIn(args['action'], public)
+            for context in [dict(expected_reference_hashes=None), dict(expected_output_parent_identity=None),
+                            dict(binding={'projectId': 'project-one', 'taskId': 'task', 'runId': 'run'})]:
+                self.assert_code('invalid_host_context', lambda: self.run_tool(args, **{**self.photo_context(), **context}))
+        self.assertFalse((self.root / 'state').exists())
+
+    def test_private_export_rejects_unsafe_paths_tampering_and_overwriting(self):
+        context = self.photo_context()
+        args = dict(action='image_preview', sourcePath='input.png', outputPath='preview.jpg')
+        for path in ['../other-project.jpg', 'state/internal.jpg']:
+            self.assert_code('invalid_project_media_path',
+                             lambda: self.run_tool({**args, 'outputPath': path}, **context))
+        alias = self.root.resolve() / 'link.png'
+        alias.symlink_to(self.source)
+        self.assert_code('invalid_project_media_path', lambda: self.run_tool(
+            {**args, 'sourcePath': str(alias)}, expected_reference_hashes={str(alias): operations.sha(self.source)},
+            expected_output_parent_identity=operations.identity(self.root)))
+        Image.new('RGB', (10, 12), 'red').save(self.source)
+        self.assertEqual(self.run_tool(args, **context)['error']['code'], 'input_reference_changed')
+        preview = self.root / 'preview.jpg'
+        self.assertFalse(preview.exists())
+        preview.write_bytes(b'keep this file')
+        result = self.run_tool(args, operation_id='new-photo', **self.photo_context())
+        self.assertEqual(result['error']['code'], 'media_target_exists')
+        self.assertEqual(preview.read_bytes(), b'keep this file')
+
+    def test_private_export_arguments_are_strict(self):
+        region = dict(left=0, top=0, right=5000, bottom=10000)
+        args = dict(action='crop_region', sourcePath='input.png', outputPath='left.png', region=region)
+        for invalid in [dict(left=-1), dict(top=0.1), dict(right=True), dict(bottom=10001), dict(extra=1)]:
+            self.assert_code('invalid_arguments', lambda: self.run_tool({**args, 'region': {**region, **invalid}}))
+        for invalid in [dict(width=10, height=10), dict(fit='cover'), dict(background='#FFFFFF')]:
+            self.assert_code('invalid_arguments', lambda: self.run_tool({**args, **invalid}))
+        self.assert_code('invalid_crop_region', lambda: self.run_tool({**args, 'region': {**region, 'left': 5000}}))
+        self.assert_code('output_format_mismatch', lambda: self.run_tool({**args, 'outputPath': 'left.jpg'}))
+        self.assert_code('output_format_mismatch', lambda: self.run_tool(
+            dict(action='image_preview', sourcePath='input.png', outputPath='preview.png')))
+
+    def test_private_export_cannot_follow_an_input_directory_replaced_after_validation(self):
+        folder = self.root.resolve() / 'inputs'
+        folder.mkdir()
+        self.source = self.source.rename(folder / 'input.png')
+        context = self.photo_context()
+        args = dict(action='image_preview', sourcePath='inputs/input.png', outputPath='preview.jpg')
+        freeze = operations.freeze_reference
+        def swap_then_capture(*args):
+            original = folder.rename(folder.with_name('replaced'))
+            folder.symlink_to(original, target_is_directory=True)
+            return freeze(*args)
+        with patch('tools.image.operations.freeze_reference', side_effect=swap_then_capture):
+            result = self.run_tool(args, **context)
+        self.assertEqual(result['status'], 'failed')
+        self.assertFalse((self.root / 'preview.jpg').exists())
+        self.assertFalse(list((self.root / 'state/test-action/inputs').iterdir()))
+
     def test_export_receipt_manifest_and_actual_pixels_agree(self):
         receipt = self.run_tool()
         self.assertEqual(receipt['status'], 'completed')

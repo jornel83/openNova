@@ -43,12 +43,22 @@ export async function apply(ctx,config){
             tool='review_decide';args={action:'accept',summary:'已读取宿主保存的生成证明，媒体文件已实际生成。默认不要求画面或审美判断。',evidenceIds:media.map(artifact=>artifact.id)};
           }else text='独立验收已结束。';
         }
-      }else if(!prior){
+      }else if(!prior&&JSON.stringify(options.messages).includes('MEDIA_MISSING_PROBE')){
+        tool='task_command';args={command:"python3 -c 'import opennova_absent_fixture_dependency'",timeoutMs:10000};
+      }else if(!prior||prior===1&&JSON.stringify(options.messages).includes('MEDIA_MISSING_PROBE')){
         const prompt=JSON.stringify(options.messages);
         const format=prompt.includes('MEDIA_FIXTURE_PNG')?'png':'mp4';
         tool='task_command';args={command:format==='png'
           ?'ffmpeg -v error -f lavfi -i color=c=blue:s=160x90 -frames:v 1 result.png'
           :'ffmpeg -v error -f lavfi -i color=c=blue:s=160x90:r=24 -t 0.5 -c:v libx264 result.mp4',timeoutMs:15000};
+        if(prompt.includes('MEDIA_COMMAND_VIDEO'))args.command=[
+          'mkdir -p output',
+          'printf "int main(){}" > stage.cpp',
+          'printf "tempo" > beats.txt',
+          'printf "\\000bin" > stage',
+          'ffmpeg -v error -f lavfi -i color=c=blue:s=160x90 -frames:v 1 still.png',
+          'ffmpeg -v error -f lavfi -i color=c=blue:s=160x90:r=24 -f lavfi -i sine -t 0.5 -c:v libx264 -c:a aac output/final.mp4',
+        ].join(' && ');
       }
       const output=tool?[{type:'function_call',id:'fc_'+randomUUID(),call_id:'call_'+randomUUID(),name:tool,arguments:JSON.stringify(args),status:'completed'}]
         :[{type:'message',id:'msg_'+randomUUID(),role:'assistant',phase:'final_answer',status:'completed',content:[{type:'output_text',text,annotations:[]}]}];

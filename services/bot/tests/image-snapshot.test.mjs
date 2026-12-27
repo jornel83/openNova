@@ -111,6 +111,7 @@ test('the image executor and provider fingerprints both include the frozen share
 test('old Spark manifests remain self-contained and incomplete or extended executors are rejected',t=>{
   const {root,home}=fixtures(t),helper='tools/spark_transport.py';
   const bundle=captureBundle(join(root,'skills/image-production'),{root,source:'bundled'});
+  bundle.files.delete('tools/spark_api.py');
   bundle.files.delete(helper);
   const check=()=>pinImageRuntime(archiveBundle(home,bundle),{spark:true});
   assert.throws(check,/invalid_image_executor_snapshot/);

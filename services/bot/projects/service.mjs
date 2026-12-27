@@ -34,7 +34,7 @@ export class ProjectService {
     if(expected!==undefined&&(!expected||expected.projectId!==state.projectId||expected.revision!==state.revision))throw Error('project_state_changed');
     return state;
   }
-  admit({expectedProject,projectScoped,continuationOf,filmShot,deliveryRef,deliveryTitle,deliveryContext,images}){
+  admit({expectedProject,projectScoped,continuationOf,filmShot,deliveryRef,deliveryTitle,deliveryContext,images,assets}){
     const state=this.validateExpected(expectedProject);
     if(projectScoped&&(!expectedProject||state.focus!=='work'||this.store.get(state.projectId).status!=='active'))throw Error('project_state_changed');
     if(continuationOf){
@@ -45,7 +45,7 @@ export class ProjectService {
         session.sessionId!==(latest.sessionId??latest.binding.sessionId))throw Error('project_continuation_unavailable');
     }
     const context=this.context.capture();
-    return frozen({...projectScoped?{projectScoped:true}:{},...continuationOf?{continuationOf}:{},...filmShot?{filmShot}:{},...deliveryRef?{deliveryRef,deliveryTitle,deliveryContext}:{},...images?{images}:{},entryProject:{...state,projectRevision:this.store.get(state.projectId).revision},entryContext:context,context});
+    return frozen({...projectScoped?{projectScoped:true}:{},...continuationOf?{continuationOf}:{},...filmShot?{filmShot}:{},...deliveryRef?{deliveryRef,deliveryTitle,deliveryContext}:{},...images?{images}:{},...assets?{assets}:{},entryProject:{...state,projectRevision:this.store.get(state.projectId).revision},entryContext:context,context});
   }
   latestWorkRequest(projectId){
     const row=this.ops.db.prepare(`SELECT body FROM records WHERE kind='request' AND json_extract(body,'$.source') IS NOT 'project-panel'
@@ -87,6 +87,21 @@ export class ProjectService {
     if(this.store.db.prepare('SELECT id FROM opennova_project_action WHERE id=?').get(actionId))return this.store.select(input);
     const before=this.validateExpected({projectId:this.state().projectId,revision});
     const project=this.store.get(projectId);
+    return this.activateProject({project,focus,before,signal},()=>this.store.select(input));
+  }
+  async openDevelopment(input){
+    const {project,commit,replay}=this.store.prepareDevelopment(input);
+    const before=this.state();
+    if(replay){
+      if(before.projectId!==replay.result.id||before.focus!=='work'||before.revision!==input.revision+1)
+        throw Error('project_state_changed');
+      return {...this.view(),result:replay.result,replayed:true};
+    }
+    const {result}=await this.activateProject({project,focus:'work',before},commit);
+    return {...this.view(),result};
+  }
+  async activateProject({project,focus,before,signal},commit){
+    const projectId=project.id;
     if(focus==='work'&&project.status!=='active')throw Error('project_archived');
     if(focus==='work'&&this.availability(project)!=='available')throw Error('project_directory_unavailable');
     signal?.throwIfAborted();
@@ -95,7 +110,7 @@ export class ProjectService {
     let result;
     try{
       await this.sessions.activate({project,focus,signal});signal?.throwIfAborted();
-      result=this.store.select(input);
+      result=commit();
     }catch(error){
       if(checkpoint)await this.sessions.restore(checkpoint);
       else await this.sessions.activate({project:this.store.get(before.projectId),focus:before.focus});
@@ -114,6 +129,10 @@ export class ProjectService {
   async action(input){
     const {id,...clean}=input,projectId=input.projectId??id;input={...clean,...(projectId?{projectId}:{})};
     if(input.action==='select')return this.transition({...input,projectId});
+    // Checklist progress is project metadata. Never reactivate the agent session for a checkbox.
+    if(input.action==='update'&&Object.hasOwn(input,'socialBrief')&&
+      Object.keys(input).every(key=>['action','actionId','projectId','revision','socialBrief'].includes(key)))
+      return this.store.mutate(input);
     if(this.store.db.prepare('SELECT id FROM opennova_project_action WHERE id=?').get(input.actionId))return this.store.mutate(input);
     const before=this.state(),previous=this.store.get(before.projectId);
     this.saveContext(before);
@@ -224,7 +243,7 @@ export class ProjectService {
     if(!projectId)throw Error('project_required');
     if(!same(entry,{projectId,focus:route.focus}))await this.transition({projectId,focus:route.focus,revision:entry.revision,actionId:'route-'+record.id,signal:active.signal});
     const project=this.store.get(projectId),session=this.sessions.capture();
-    if(record.projectScoped&&!record.filmShot&&!record.deliveryRef&&!record.images?.length&&(documentReviews.length||documentUndos.length))
+    if(record.projectScoped&&!record.filmShot&&!record.deliveryRef&&!record.images?.length&&!record.assets?.length&&(documentReviews.length||documentUndos.length))
       active.documentChoices=frozen({documentReviews,documentUndos});
     const binding=frozen({...session,focus:route.focus,projectId:route.focus==='work'?projectId:null,
       resumableProjectId:projectId,revision:this.state().revision,projectRevision:project.revision,

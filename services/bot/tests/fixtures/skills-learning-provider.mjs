@@ -41,8 +41,16 @@ export async function apply(ctx,config){
         if(names.some(name=>!['glob','grep','read','review_decide'].includes(name)))throw Error('review_exposed_mutation_tool');
         if(prior===0){tool='read';args={file_path:'report.json'};}
         else if(prior===1){tool='read';args={file_path:history.match(/artifacts\/\d{3}-summary\.md/)?.[0]??'artifacts/001-summary.md'};}
-        else if(prior===2){const artifact=history.match(/artifact-[0-9a-f]{64}/)?.[0];if(!artifact)throw Error('learning_fixture_artifact_missing');tool='review_decide';args={action:'accept',summary:'已读取金额汇总报告并核对实际检查记录。',evidenceIds:[artifact]};}
+        else if(prior===2){const artifact=history.match(/(artifact-[0-9a-f]{64})[^{}]{0,120}summary\.md/)?.[1]??history.match(/artifact-[0-9a-f]{64}/)?.[0];if(!artifact)throw Error('learning_fixture_artifact_missing');tool='review_decide';args={action:'accept',summary:'已读取金额汇总报告并核对实际检查记录。',evidenceIds:[artifact]};}
         else text='总管验收通过。';
+      }else if(history.includes('LEARN_PROGRAM')){
+        const revise=history.includes('LEARN_PROGRAM_REVISE'),path=revise?'skill-work/'+DRAFT.name+'/total.py':'total.py';
+        const steps=revise?[
+          ['skill',{name:DRAFT.name}],['read',{file_path:path}],
+          ['edit',{file_path:path,old_string:'print(text)',new_string:'assert total.is_finite()\nprint(text)'}],
+        ]:[['write',{file_path:path,content:script}]];
+        steps.push(['task_command',{command:'python3 '+path}],['read',{file_path:'summary.md'}]);
+        if(steps[prior])[tool,args]=steps[prior];
       }else{
         const useSkill=history.includes('USE_LEARNED_SKILL');
         if(useSkill&&!names.includes('skill'))throw Error('learned_skill_tool_missing');

@@ -1,14 +1,18 @@
 import {createHash} from 'node:crypto';
 import {realpathSync,statSync} from 'node:fs';
 import {extname,isAbsolute,relative,sep} from 'node:path';
-import {resolveDeliveries,resolveDelivery} from './deliveries.mjs';
+import {maxDeliveryMediaBytes,resolveDeliveries,resolveDelivery} from './deliveries.mjs';
 import {acceptDeliveryVersions,priorDeliveryAction} from './delivery-decisions.mjs';
 import {pdfExcerpt} from '../desktop/pdf-evidence.mjs';
 import {officeExcerpt} from '../desktop/office-evidence.mjs';
 import {readPreviewBytes} from '../images/preview.mjs';
 import {filmArtifactFileStatus} from '../tasks/film-production.mjs';
 
-const mime=new Map(Object.entries({'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif','.mp4':'video/mp4','.webm':'video/webm','.mov':'video/quicktime','.pdf':'application/pdf'}));
+const mime=new Map(Object.entries({
+  '.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif','.pdf':'application/pdf',
+  '.mp4':'video/mp4','.m4v':'video/mp4','.webm':'video/webm','.mov':'video/quicktime',
+  '.mp3':'audio/mpeg','.wav':'audio/wav','.m4a':'audio/mp4','.aac':'audio/aac','.flac':'audio/flac','.ogg':'audio/ogg',
+}));
 const textFile=new Set('.md .txt .csv .tsv .log .diff .patch .json .jsonl .js .mjs .cjs .ts .tsx .jsx .py .sh .bash .zsh .yaml .yml .toml .xml .html .css .scss .c .h .cpp .hpp .rs .go .java .swift .sql .rb .php'.split(' '));
 const textResult=text=>({bytes:Buffer.from(text),contentType:'text/plain; charset=utf-8'});
 const validString=(v,n)=>typeof v==='string'&&v.length>0&&v.length<=n&&v.trim()===v&&!/[\u0000-\u001f]/.test(v);
@@ -172,6 +176,27 @@ function taskAction(deps,body,projectId,action){
   const result={status};
   ops.db.prepare('UPDATE project_delivery_action SET result=? WHERE action_id=? AND fingerprint=?').run(JSON.stringify(result),body.actionId,fingerprint);
   return result;
+}
+
+// Host-only descriptor for a short-lived same-origin media URL. The HTTP
+// handler checks this exact file identity again on every range request.
+export function resolveDeliveryMedia(deps,body){
+  if(!validString(body?.projectId,128)||Object.keys(body).some(key=>!['id','version','projectId'].includes(key)))
+    throw Error('invalid_delivery_action');
+  const ref=reference(body);
+  const {item,file}=checkAction(deps,ref,'preview',resolveDelivery(deps,body.projectId,ref));
+  const contentType=mime.get('.'+item.format);
+  if(!file||!['video','audio'].includes(item.kind)||!contentType?.startsWith(item.kind+'/')||
+      file.size>maxDeliveryMediaBytes)throw Error('delivery_preview_unavailable');
+  let stat;
+  try{stat=statSync(file.path);}catch{throw Error('delivery_version_changed');}
+  const {dev,ino,size,mtimeMs,ctimeMs}=stat;
+  const version={dev,ino,size,mtimeMs,ctimeMs};
+  if(file.version && typeof file.version==='object' &&
+      Object.keys(version).some(key=>file.version[key]!==undefined && file.version[key]!==version[key]))
+    throw Error('delivery_version_changed');
+  if(filmArtifactFileStatus(file)!=='available')throw Error('delivery_version_changed');
+  return {path:file.path,size,sha256:file.sha256,contentType,version};
 }
 
 export async function deliveryControl(path,deps,body){

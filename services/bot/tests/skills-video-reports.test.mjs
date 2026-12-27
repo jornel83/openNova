@@ -6,6 +6,7 @@ import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,appendFileSync,rmSync,r
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
+import {videoBaseline,observeVideos,commandVideos,videoSupport,intermediateVideos} from '../tasks/command-video.mjs';
 import {TeamReports} from '../team/reports.mjs';
 import {VideoService} from '../skills/video.mjs';
 import {normalizeReviewDecision,prepareReviewEvidence} from '../team/review.mjs';
@@ -126,4 +127,123 @@ test('typed image deliveries archive only verified artifacts at ordinary file li
   assert.equal(report.evidence.media[0].id,'task-media-origin');
   assert.equal(report.artifacts.find(file=>file.name==='animation.gif').mediaRole,'gif');
   assert.throws(()=>f.reports.assertCurrent(f.task,report.id),/artifact_changed/);
+});
+
+function commandFixture(t){
+  const f=fixture(t),{task,run,job,tasks}=f,agentHome=tasks.agentHome(),jobDir=tasks.directory();
+  const root=join(agentHome,'workspace'),workspace={kind:'general',path:root};
+  mkdirSync(join(root,'output'),{recursive:true});saveJson(join(agentHome,'workspace.json'),workspace);
+  Object.assign(task,{workspaceMode:'general',goal:'交付音乐可视化动画。',inputFiles:['input.mp4']});
+  const config={...task,taskId:task.id,workspace:root,agentHome};
+  const worker={jobId:'make-video',runId:run.id,status:'completed',exitCode:0,cleanupConfirmed:true};
+  const step={id:worker.jobId,taskId:task.id,runId:run.id,tool:'task_command',status:'completed',exitCode:0,createdAt:Date.now()};
+  const result=join(jobDir,'commands',step.id,'result.json');
+  saveJson(result,worker);
+  return {...f,root,config,worker,step,result,save:()=>saveJson(join(jobDir,'steps',step.id+'.json'),step),
+    candidates:()=>commandVideos({task,run,job,jobDir,workspace,agentHome,steps:[step]})};
+}
+
+test('an observed command export survives an overflow of frame files and keeps its own 21 MiB receipt',t=>{
+  const f=commandFixture(t),path=join(f.root,'output','灯光.mp4'),before=videoBaseline(f.config);
+  largePlayableVideo(path);
+  f.step.videoExports=observeVideos(f.config,before,f.worker);f.save();
+  for(let i=0;i<51;++i){
+    const name='frame-'+i+'.png',path=join(f.root,name);
+    writeFileSync(path,'frame');f.job.artifacts.push({name,path});
+  }
+  const report=f.capture(),[file]=report.artifacts,[receipt]=report.evidence.commandVideos;
+  assert.equal(file.name,'output/灯光.mp4');assert.equal(file.size,21*MiB);assert.equal(file.media,true);
+  assert.equal(receipt.sha256,file.sha256);assert.equal(receipt.artifactId,file.id);assert.equal(receipt.duration,.5);
+  assert.equal(report.evidence.captureIncomplete,false);assert.equal(report.evidence.workingFilesTruncated,true);
+  assert.equal(normalizeReviewDecision({action:'accept',summary:'成片已生成',evidenceIds:[file.id]},report).action,'accept');
+  assert.throws(()=>normalizeReviewDecision({action:'accept',summary:'只看了命令',evidenceIds:[f.step.id]},report),/review_concrete_evidence_required/);
+  rmSync(report.artifacts[1].sourcePath);
+  assert.doesNotThrow(()=>f.reports.assertCurrent(f.task,report.id,{deliveryOnly:true}));
+  assert.throws(()=>f.reports.assertCurrent(f.task,report.id),/artifact_changed/,'hand-off still requires the entire archive');
+  rmSync(path);
+  assert.throws(()=>f.reports.assertCurrent(f.task,report.id,{deliveryOnly:true}),/artifact_changed/);
+  assert.equal(f.reports.artifact({id:f.task.id,reportId:report.id,artifactId:file.id}).size,21*MiB);
+});
+
+test('only current, successful command receipts for actual decodable output can enter the local media budget',t=>{
+  const f=commandFixture(t),path=join(f.root,'output','final.mp4');
+  const generate=color=>{
+    const result=spawnSync('ffmpeg',['-v','error','-y','-f','lavfi','-i','color=c='+color+':s=160x90:r=24','-t','0.5','-c:v','libx264',path],{encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);
+  };
+  generate('red');const before=videoBaseline(f.config);
+  assert.deepEqual(observeVideos(f.config,before,f.worker),[],'a prior delivery and an unrelated command cannot qualify');
+  writeFileSync(path,readFileSync(path));
+  assert.deepEqual(observeVideos(f.config,before,f.worker),[],'an unchanged copy under the same name is still the previous delivery');
+  generate('blue');
+  const bytes=readFileSync(path);
+  writeFileSync(join(f.root,'input.mp4'),bytes);
+  symlinkSync(path,join(f.root,'linked.mp4'));
+  writeFileSync(join(f.root,'bad.mp4'),Buffer.concat([bytes.subarray(0,32),Buffer.alloc(3*1024)]));
+  assert.deepEqual(observeVideos(f.config,before,{...f.worker,status:'failed'}),[]);
+  assert.equal(videoBaseline({...f.config,permission:'read-only'}),undefined);
+  const receipts=observeVideos(f.config,before,f.worker);
+  assert.deepEqual(receipts.map(file=>file.name),['output/final.mp4']);
+  f.step.videoExports=receipts;
+  assert.equal(f.candidates().size,1);
+  for(const override of [{taskId:'other'},{runId:'older'},{stepId:'other'},{assignmentVersion:2},{name:'../outside.mp4'}]){
+    f.step.videoExports=[{...receipts[0],...override}];assert.equal(f.candidates().size,0);
+  }
+  f.step.videoExports=receipts;
+  saveJson(f.result,{...f.worker,runId:'old'});assert.equal(f.candidates().size,0);
+  saveJson(f.result,f.worker);writeFileSync(path,Buffer.alloc(bytes.length));
+  assert.equal(f.candidates().size,0,'a same-size replacement loses the original receipt');
+});
+
+test('explicit source delivery and unrelated tasks retain the ordinary review gate',()=>{
+  const task={goal:'制作视频，另交付完整源代码。'};
+  assert.equal(videoSupport(task,{},'stage.cpp'),false);
+  assert.equal(videoSupport({goal:'写一个编译器测试'},{},'stage.cpp'),false);
+  assert.equal(videoSupport({goal:'制作视频'},{instruction:'另外交付源码'},'stage.cpp'),false);
+  assert.equal(videoSupport({goal:'制作视频和封面'},{},'cover.png'),false);
+  assert.equal(videoSupport({goal:'制作视频，可自行编写脚本。'},{},'stage.cpp'),true);
+  assert.equal(videoSupport({goal:'Make a stage lighting video'},{},'stage'),true);
+});
+
+test('a revision keeps an unchanged 21 MiB v1 in its own report and reviews only the new sound export',t=>{
+  const f=commandFixture(t),v1=join(f.root,'v1.mp4'),v2=join(f.root,'v2.mp4'),silent=join(f.root,'silent.mp4');
+  const before=videoBaseline(f.config);
+  largePlayableVideo(v1);
+  f.step.videoExports=observeVideos(f.config,before,f.worker);f.save();
+  const first=f.capture(),original=first.artifacts[0];
+  assert.equal(original.size,21*MiB);assert.equal(original.deliveryRole,'primary');
+  f.run.id='revision';
+  for(const item of [f.task,f.config,f.worker,f.step,f.job])item.runId=f.run.id;
+  saveJson(f.result,f.worker);
+  const previous=videoBaseline(f.config);
+  writeFileSync(silent,readFileSync(v1));
+  const result=spawnSync('ffmpeg',['-v','error','-i',silent,'-f','lavfi','-i','sine','-shortest','-c:v','copy','-c:a','aac',v2],{encoding:'utf8'});
+  assert.equal(result.status,0,result.stderr);
+  f.step.videoExports=observeVideos(f.config,previous,f.worker);f.save();
+  f.job.artifacts=['v1.mp4','silent.mp4','v2.mp4'].map(name=>({name,path:join(f.root,name)}));
+  const latest=f.capture();
+  assert.deepEqual(latest.artifacts.map(a=>[a.name,a.deliveryRole]),[['v2.mp4','primary'],['silent.mp4','supporting']]);
+  assert.equal(f.reports.get(first.id).artifacts[0].status,'available');
+  assert.equal(normalizeReviewDecision({action:'accept',summary:'第二版已生成',evidenceIds:[latest.artifacts[0].id]},latest).action,'accept');
+  f.run.id='next-revision';
+  for(const item of [f.task,f.config,f.worker,f.step,f.job])item.runId=f.run.id;
+  saveJson(f.result,f.worker);
+  writeFileSync(v1,Buffer.alloc(original.size));
+  const redo=videoBaseline(f.config);
+  const v3=join(f.root,'v3.mp4');writeFileSync(v3,readFileSync(v2));
+  f.step.videoExports=observeVideos(f.config,redo,f.worker);f.save();
+  const third=f.capture();
+  assert.deepEqual(third.artifacts.map(a=>[a.name,a.status]),[['v3.mp4','available'],['v1.mp4','too_large']]);
+});
+
+test('ambiguous edits, silent-only renders, and requested variants stay in the delivery gate',()=>{
+  const videos=new Map([['draft',{name:'output/preview.mp4'}],['full',{name:'final.mp4'}]]);
+  const classify=goal=>intermediateVideos({goal},{},videos);
+  assert.deepEqual(classify('制作视频'),[]);
+  videos.get('full').audioCodec='aac';
+  assert.deepEqual(classify('制作视频'),['output/preview.mp4']);
+  assert.deepEqual(classify('制作样片和正式成片'),[]);
+  assert.deepEqual(classify('交付两个版本'),[]);
+  videos.set('alternative',{name:'other.mp4',audioCodec:'aac'});
+  assert.deepEqual(classify('制作视频'),[]);
 });

@@ -132,8 +132,33 @@ test('pause a waiting shot and continue by its original ID, then submit the next
   assert.equal(final.controls.canCancel,false);
 });
 
-test('cancelling a single retake never edits the film and an explicit restart resumes only that take',async t=>{
-  const f=await fixture(t),initial=await f.settled(),shot=initial.shots[1];
+test('losing credentials while paused keeps the original HappyWan ID available for recovery',async t=>{
+  const f=await fixture(t,{videoModel:'happywan'}),release=holdPoll(f);
+  const active=await waitFor(f,s=>s.taskStatus==='waiting_event');
+  await send(f,active,'pause');
+  const paused=await waitFor(f,s=>s.controls.canResume);
+  const key=f.video.bailianCredential;
+  f.video.bailianCredential=()=>undefined;
+  release();
+  await send(f,paused,'resume');
+  const failed=await f.settled();
+  assert.equal(failed.taskStatus,'failed');
+  assert.equal(f.submitted.length,1);
+  const {retry}=await f.read();
+  assert.equal(retry?.mode,'resume',JSON.stringify(failed.shots[0]));
+  assert.equal(retry.remoteTaskId,paused.shots[0].remoteTaskId);
+  f.video.bailianCredential=key;
+  const {runId,filmRevision,shotId}=retry;
+  await f.control('/recast-storyboard-retry',{expectedProject:f.expectedProject,taskId:f.taskId,
+    manifestSha256:f.manifestSha256,runId,filmRevision,shotId});
+  const final=await f.settled();
+  assert.equal(final.outputStatus,'available');
+  assert.equal(final.shots[0].recordId,paused.shots[0].recordId);
+  assert.equal(f.submitted.length,2);
+});
+
+for(const videoModel of ['minimax-h3-veda','happywan-prime'])test('cancelling a retake preserves the film and restarts only that take for '+videoModel,async t=>{
+  const f=await fixture(t,{videoModel}),initial=await f.settled(),shot=initial.shots[1];
   const release=holdPoll(f);
   await f.regenerate({expectedProject:f.expectedProject,taskId:f.taskId,manifestSha256:f.manifestSha256,
     runId:initial.runId,filmRevision:initial.revision,shotId:shot.id,sha256:shot.artifact.sha256,
@@ -148,6 +173,10 @@ test('cancelling a single retake never edits the film and an explicit restart re
   assert.equal(stopped.controls.canResume,false);
   assert.equal(stopped.shots[1].following,false);
   assert.equal(stopped.progress.canRequestEdit,false);
+  const receipt=f.video.get('remote',stopped.shots[1].recordId);
+  f.video.put('remote',{...receipt,model:'happywan'});
+  assert.equal(f.tasks.filmStatus(f.taskId).controls.canRestart,false);
+  f.video.put('remote',receipt);
   await assert.rejects(send(f,stopped,'resume'),/recast_control_unavailable/);
   await send(f,stopped,'restart');
   const final=await f.settled();
@@ -155,6 +184,7 @@ test('cancelling a single retake never edits the film and an explicit restart re
   assert.equal(final.shots[0].recordId,initial.shots[0].recordId);
   assert.equal(final.shots[1].recordId,active.shots[1].recordId);
   assert.equal(final.shots[1].remoteTaskId,active.shots[1].remoteTaskId);
+  assert.equal(final.shots[1].model,videoModel);
   assert.equal(final.outputStatus,'outdated');
   assert.equal(final.progress.canRequestEdit,true);
   assert.equal(f.submitted.length,3);

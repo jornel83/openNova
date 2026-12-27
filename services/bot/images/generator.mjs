@@ -1,7 +1,7 @@
 import {isFixedRecast} from '../fixed-recast-policy.mjs';
 import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
-import {usesSparkImage,hasSparkImageJob} from './providers.mjs';
+import {usesSparkImage,hasSparkImageJob,sparkApiPaused} from './providers.mjs';
 import {constants,openSync,closeSync,fstatSync,readSync,readFileSync,statSync,realpathSync} from 'node:fs';
 import {basename,dirname,extname,isAbsolute,join,relative,resolve} from 'node:path';
 import {ROOT} from '../../runtime/sources.mjs';
@@ -79,8 +79,8 @@ export function mediaModelParameters(schema){
     ...(s.description?{description:s.description}:{}),...(schema.required.includes(name)?{required:true}:{})
   }]));
 }
-const cleanGeneration=g=>g&&Object.fromEntries(['status','provider','model','mode','size','remoteCalls','taskId','requestId','httpStatus','errorCode','category','reason','responseMetadata','usage'].filter(k=>g[k]!==undefined).map(k=>[k,g[k]]));
-function complete(record,result){
+const cleanGeneration=g=>g&&Object.fromEntries(['status','provider','model','transport','mode','size','remoteCalls','taskId','requestId','httpStatus','errorCode','category','reason','responseMetadata','usage'].filter(k=>g[k]!==undefined).map(k=>[k,g[k]]));
+export function complete(record,result){
   const a=result.artifact,path=record.targetPath;
   if(result.tool!=='image_generate'||result.operationId!==record.id||result.binding?.projectId!==record.projectId||
       result.binding?.requestId!==record.requestId||a?.path!==path||!path||projectPath(record.workspace,path)!==path||
@@ -132,10 +132,11 @@ export function createImageGenerator({home,ops,context,projects,getRequest,getRu
       while(record.status==='pending'&&!lifetime.signal.aborted){
         await delay(retryDelayMs,undefined,{signal:lifetime.signal});
         try{
-          const result=await runner(envelope,{recoverOnly:true,signal:lifetime.signal,snapshot});
+          const result=await runner(envelope,{home,recoverOnly:true,signal:lifetime.signal,snapshot});
           record=acceptSparkReceipt(record,result);
+          if(record.status==='pending'&&sparkApiPaused(record.error))throw Error(record.error);
           unavailable=record.status==='pending'&&['spark_image_submit_unconfirmed','spark_image_status_unavailable',
-            'spark_image_download_pending'].includes(record.error)?unavailable+1:0;
+            'spark_image_download_pending','spark_api_unavailable'].includes(record.error)?unavailable+1:0;
         }catch(error){
           if(lifetime.signal.aborted)return;
           if(error.message==='operation_in_progress')continue;
@@ -170,7 +171,7 @@ export function createImageGenerator({home,ops,context,projects,getRequest,getRu
         if(saved?.status==='running'&&['receiving','delivering'].includes(saved.stage)){
           const payload={tool:'image_generate',arguments:saved.request,context:{operationId:row.id,workspace:row.workspace,stateDir,binding:saved.binding,
             ...(saved.expectedReferenceHashes?{expectedReferenceHashes:saved.expectedReferenceHashes}:{})}};
-          result=await runner(payload,{recoverOnly:true,snapshot:row.skillVersion?getRuntime(row.skillVersion):undefined});
+          result=await runner(payload,{home,recoverOnly:true,snapshot:row.skillVersion?getRuntime(row.skillVersion):undefined});
         }
         if(hasSparkImageJob(row.generation)&&result&&['completed','failed','unknown','cancelled'].includes(result.status)){
           acceptSparkReceipt(row,result);continue;
@@ -232,9 +233,10 @@ export function createImageGenerator({home,ops,context,projects,getRequest,getRu
         const envelope={tool:'image_generate',arguments:args.arguments,context:{operationId:id,workspace:binding.cwd,stateDir,
           binding:{projectId:binding.projectId,requestId:request.id},...(Object.keys(args.expectedReferenceHashes).length?{expectedReferenceHashes:args.expectedReferenceHashes}:{})}};
         const signals=[lifetime.signal,request.signal,signal].filter(Boolean);
-        const result=await runner(envelope,{signal:signals.length?AbortSignal.any(signals):undefined,snapshot});
+        const result=await runner(envelope,{home,signal:signals.length?AbortSignal.any(signals):undefined,snapshot});
         if(usesSparkImage(args.arguments)&&result.status!=='completed'){
           const row=acceptSparkReceipt(record,result);
+          if(row.status==='pending'&&sparkApiPaused(row.error))return ops.put({...row,status:'interrupted',finishedAt:Date.now()});
           if(row.status==='pending')follow(row,envelope,snapshot);
           return row;
         }

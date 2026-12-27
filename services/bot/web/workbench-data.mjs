@@ -19,7 +19,7 @@ function projectConversationSnapshot(previous,projectId,next){
 }
 
 // Keep the last successful read visible during refreshes, only for the same query.
-export function useWorkbenchRead(name,body={}){
+export function useWorkbenchRead(name,body={},interval=8000){
   const query=JSON.stringify(body),key=name+'/'+query;
   const [record,setRecord]=useState(null),[version,reload]=useReducer(n=>n+1,0);
   useEffect(()=>{
@@ -35,14 +35,14 @@ export function useWorkbenchRead(name,body={}){
         if(!stopped)setRecord(previous=>({key,value:previous?.key===key?previous.value:null,error:errorText(error)}));
       }finally{
         busy=false;
-        if(!stopped)timer=setTimeout(read,document.hidden?30000:8000);
+        if(!stopped)timer=setTimeout(read,document.hidden?30000:interval);
       }
     }
     const visible=()=>{if(!document.hidden)void read();};
     void read();
     document.addEventListener('visibilitychange',visible);window.addEventListener('focus',visible);
     return ()=>{stopped=true;clearTimeout(timer);document.removeEventListener('visibilitychange',visible);window.removeEventListener('focus',visible);};
-  },[name,query,key,version]);
+  },[name,query,key,version,interval]);
   const current=record?.key===key?record:null;
   return {value:current?.value,error:current?.error,loading:!!name&&!current,reload};
 }

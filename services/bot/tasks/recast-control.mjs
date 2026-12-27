@@ -1,7 +1,8 @@
 // A pause belongs to an approved edition. It never revokes the ownership of a
 // submitted remote job or grants permission to replace a failed shot.
 import {lstatSync} from 'node:fs';
-import {filmProjectPath,unsubmittedDestination} from './film-production.mjs';
+import {recastTaskModel} from '../aesthetic-video-models.mjs';
+import {filmProjectPath,matchingTake,unsubmittedDestination} from './film-production.mjs';
 import {isRecastTaskBusy} from '../recast-activity.mjs';
 
 const stageOf=run=>run.filmEditPlan?'compose':run.recastGeneration?(run.recastRetake?'retake':'generation'):undefined;
@@ -34,6 +35,7 @@ function continuation(tasks,task,run,production){
   const stop=task.recastStop;
   if(stop&&(stop.runId!==run.id||stop.revision!==task.filmRevision))return {reason:'edition_changed'};
   if(!timelineSha256||timelineSha256!==approval?.timelineSha256)return {reason:'timeline_changed'};
+  recastTaskModel(task);
   const generated=shots.filter(s=>s.kind==='generate');
   if(generated.some(s=>s.following))return {reason:'cleanup_pending'};
   if(generated.some(s=>s.status==='succeeded'&&s.fileStatus!=='available'))return {reason:'source_changed'};
@@ -69,7 +71,7 @@ function continuation(tasks,task,run,production){
     }
     const record=shot.recordId&&tasks.video?.get('remote',shot.recordId);
     if(shot!==pending[0]||!record?.autoGenerate||record.taskId!==task.id||record.artifact||
-        record.assignmentVersion!==(task.assignmentVersion??1)||record.model!==shot.model||
+        record.assignmentVersion!==(task.assignmentVersion??1)||!matchingTake(task,shot,record)||
         record.outputDir!==filmProjectPath(task,shot.outputDir))return {reason:'submission_unconfirmed'};
     // Return an already terminal failure through the ordinary retry/restore
     // card. Never replace it, even if it arrived just as the user paused.
