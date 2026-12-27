@@ -22,6 +22,14 @@ const png=(w=160,h=120)=>execFileSync(python,['-I','-B','-c',
   'import sys;from PIL import Image;Image.new("RGB",('+w+','+h+'),"red").save(sys.stdout.buffer,"PNG")']);
 const defaults={prompt:'做一张旅行封面，标题写「秋日来信」',ratio:'auto',quality:'1K',count:2,scene:2,
   camera:1,tone:3,style:2,refs:[]};
+const portrait={...defaults,prompt:'画一组国风人像。长发女子身穿月白色衣衫，侧身低头，窗外的阳光洒进书房，安静自然。',
+  scene:0,ratio:'3:4',camera:0,tone:0,style:0};
+const nextIdea=(prompt,fields)=>({...portrait,scene:-1,prompt,ratio:'auto',count:1,...fields});
+const portraitPlan={intent:'create',textMode:'none',
+  visual:'长发女子身穿月白色衣衫，侧身低头，书房窗光柔和。竖幅构图，交替呈现侧颜近景、半身与环境人像，适当留白，浅景深。'};
+const editPlan={intent:'edit',textMode:'remove',visual:'清除图片上覆盖的文字，自然补全被遮挡的衣料纹理，不添加新字样。'};
+const leakedInstructions=/自然补全|不添加新字样|逐字保留|安全区|突出主体|指定文案|创作用途|成品比例/;
+
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const id=()=>randomUUID();
 async function fixture(t,plan){
@@ -192,18 +200,24 @@ test('bad, changed, revoked and cross-project references cannot leave the projec
   assert.equal(f.calls.length,2);
 });
 
-test('known failure retries only its own slot, keeping the earlier receipt and no automatic resubmission',async t=>{
-  const f=await fixture(t);
+test('known failure retries only its own frozen composition, keeping the earlier receipt across restart',async t=>{
+  let plans=0;
+  const f=await fixture(t,async()=>{plans++;return portraitPlan;});
   f.settings.fail=n=>n===2;
-  await f.submit('generate');
+  await f.submit('generate',portrait);
   const r=await f.wait();
   assert.deepEqual(r.candidates.map(c=>c.status),['ready','failed']);
+  await f.restart();
+  assert.equal(f.calls.length,2);
   await assert.rejects(f.submit('retry',{roundId:r.id,index:0}),/social_image_invalid/);
   await f.submit('retry',{roundId:r.id,index:1});
   const fixed=await f.wait();
   assert.deepEqual(fixed.candidates.map(c=>c.status),['ready','ready']);
   assert.deepEqual(fixed.candidates[0],r.candidates[0]);
   assert.equal(f.calls.length,3);
+  assert.equal(plans,1);
+  assert.match(f.calls[1].args.prompt,/半身/);
+  assert.equal(f.calls[2].args.prompt,f.calls[1].args.prompt);
   assert.notEqual(f.calls[1].operationId,f.calls[2].operationId);
   assert.equal(f.ops.list('social_image')[0].rounds[0].candidates[1].attempts[0].taskId,f.calls[1].taskId);
 });
@@ -235,8 +249,9 @@ test('stop cancels locally queued images, prevents deletion while active and onl
   assert.equal(f.calls[1].recoverOnly,true);
 });
 
-test('restart checks only the interrupted task, never posts the second one, and ignores a replacement directory',async t=>{
-  const f=await fixture(t),start=Promise.withResolvers();
+test('restart recovers the legacy frozen request only, never posts the second one, and ignores a replacement directory',async t=>{
+  let plans=0;
+  const f=await fixture(t,async()=>{plans++;return portraitPlan;}),start=Promise.withResolvers();
   f.settings.before=({options})=>{
     if(options.recoverOnly)return;
     return new Promise((_,reject)=>{
@@ -244,13 +259,26 @@ test('restart checks only the interrupted task, never posts the second one, and 
       start.resolve();
     });
   };
-  await f.submit('generate');
+  await f.submit('generate',portrait);
   await start.promise;
+  await f.service.close();
+  // Simulate a pre-upgrade record with a submitted receipt and the old multi-view wording.
+  const saved=f.ops.list('social_image')[0],round=saved.rounds[0];
+  const legacy=portraitPlan.visual;
+  round.candidates[0].prompt=legacy;
+  round.candidates[0].taskId=f.calls[0].taskId;
+  f.ops.put(saved);
   await f.restart();
   const r=await f.wait();
   assert.deepEqual(r.candidates.map(c=>c.status),['ready','cancelled']);
   assert.deepEqual(f.calls.map(x=>x.recoverOnly),[false,true]);
   assert.equal(f.calls[0].operationId,f.calls[1].operationId);
+  assert.equal(f.calls[1].args.prompt,legacy);
+  assert.equal(f.ops.list('social_image')[0].rounds[0].candidates[0].taskId,f.calls[0].taskId);
+  await f.restart();
+  await f.wait();
+  assert.equal(f.calls.length,2);
+  assert.equal(plans,1);
   const directory=f.projects.project().workspace;
   renameSync(directory,directory+'.old');mkdirSync(directory);
   await assert.rejects(f.media(r.candidates[0].file.id),/social_image_project_unavailable/);
@@ -316,16 +344,26 @@ test('a revoked attachment cannot be re-read for the next operation in the same 
   await assert.rejects(f.submit('retry',{roundId:r.id,index:1}),/project_asset_changed/);
 });
 
-const portrait={...defaults,prompt:'画一组国风人像。长发女子身穿月白色衣衫，侧身低头，窗外的阳光洒进书房，安静自然。',
-  scene:0,ratio:'3:4',camera:0,tone:0,style:0};
-const nextIdea=(prompt,fields)=>({...portrait,scene:-1,prompt,ratio:'auto',count:1,...fields});
-const editPlan={intent:'edit',textMode:'remove',visual:'清除图片上覆盖的文字，自然恢复衣料纹理。'};
+function assertPortraitPair(calls,firstView,light){
+  assert.equal(calls.length,2);
+  for(const [i,{args}] of calls.entries()){
+    assert.equal(args.mode,'create');
+    assert.deepEqual(args.references,[]);
+    assert.match(args.prompt,/长发女子.*月白色衣衫.*侧身低头/);
+    assert.match(args.prompt,light);
+    assert.match(args.prompt,/单幅完整画面/);
+    assert.match(args.prompt,i===0?firstView:/半身/);
+    assert.doesNotMatch(args.prompt,i===0?/半身/:/近景/);
+    assert.doesNotMatch(args.prompt,/交替|环境人像|拼图|宫格|分屏|一组|安全区|逐字保留|指定文案|创作用途|成品比例|3:4/);
+  }
+}
 
-test('portrait: use a single planner call for the group, bind 图1 on direct follow-up and honor explicit reuse',async t=>{
+test('portrait: plan once per group and send identical edits for direct 图1 and manual reuse after planner failure',async t=>{
   const plans=[];
   const f=await fixture(t,async input=>{
     plans.push(input);
-    return input.hint==='create'?{intent:'create',textMode:'none',visual:'长发女子身穿月白色衣衫，窗光柔和。'}:editPlan;
+    // Direct follow-up has a verbose plan. Manually reusing the same source falls back locally.
+    return plans.length===1?portraitPlan:plans.length===2?editPlan:null;
   });
   await f.submit('generate',portrait);
   const first=await f.wait();
@@ -333,11 +371,7 @@ test('portrait: use a single planner call for the group, bind 图1 on direct fol
   assert.equal(first.intent,'create');
   assert.equal(first.textMode,'none');
   assert.equal(first.prompt,portrait.prompt);
-  for(const {args} of f.calls){
-    assert.equal(args.mode,'create');
-    assert.match(args.prompt,/窗光柔和/);
-    assert.doesNotMatch(args.prompt,/安全区|逐字保留|指定文案|创作用途|成品比例|3:4/);
-  }
+  assertPortraitPair(f.calls,/侧颜近景/,/窗光柔和/);
   await f.restart();
   const target=first.candidates[0].file;
   const follow=nextIdea('帮我将上面图1里的文字删掉');
@@ -351,13 +385,15 @@ test('portrait: use a single planner call for the group, bind 图1 on direct fol
   await f.submit('generate',nextIdea('帮我将图片里的文字删掉',{refs:[target.id]}));
   const manual=await f.wait();
   assert.equal(manual.refs[0].id,target.id);
+  assert.equal(manual.textMode,'remove');
   assert.equal(plans.length,3);
   assert.equal(f.calls.length,4);
+  assert.equal(f.calls[2].args.prompt,f.calls[3].args.prompt);
   for(const {args} of f.calls.slice(2)){
     assert.deepEqual(args.references,[join(f.projects.project().workspace,target.name)]);
     assert.equal(args.mode,'edit');
-    assert.match(args.prompt,/清除图片上覆盖的文字/);
-    assert.doesNotMatch(args.prompt,/逐字保留|安全区|突出主体|指定文案/);
+    assert.match(args.prompt,/去除叠加文字.*人物.*服饰.*背景.*构图保持原样/);
+    assert.doesNotMatch(args.prompt,leakedInstructions);
   }
   assert.deepEqual(f.state().rounds[0],first);
 });
@@ -566,15 +602,19 @@ test('fallback preserves the original and sends consistent negative and affirmat
   const f=await fixture(t,async()=>null);
   await f.submit('generate',portrait);
   const r=await f.wait();
+  assertPortraitPair(f.calls,/近景/,/窗外的阳光洒进书房/);
   await f.submit('select',{roundId:r.id,index:0});
   const second=r.candidates[1].file;
-  for(const [prompt,mode] of [
-    ['第2张去文字','remove'],
-    ['国风人像，不要在图上添加文字','preserve'],
-    ['不要显示任何文字','remove'],
-    ['删掉标题，不要在图片里加上其他文字','remove'],
-    ['不要删除原图上的文字','preserve'],
-    ['将标题改为「春日」','add'],
+  const clearAll=/去除叠加文字.*人物.*构图保持原样/;
+  for(const [prompt,mode,expected] of [
+    ['第2张去文字','remove',clearAll],
+    ['国风人像，不要在图上添加文字','preserve',/不要在图上添加文字/],
+    ['不要显示任何文字','remove',clearAll],
+    ['删掉标题，不要在图片里加上其他文字','remove',/删掉标题.*其余区域保持原样/],
+    ['删掉右上角标题，保留瓶身上的文字「豆豉」','remove',/右上角标题.*保留瓶身.*豆豉.*其余区域保持原样/],
+    ['保留瓶身上写着‘豆豉’的标签，去掉字幕','remove',/保留瓶身.*豆豉.*标签.*去掉字幕.*其余区域保持原样/],
+    ['不要删除原图上的文字','preserve',/不要删除原图上的文字/],
+    ['将标题改为「春日」','add',/春日/],
   ]){
     const fields=prompt==='第2张去文字'?{}:{refs:[second.id]};
     await f.submit('generate',nextIdea(prompt,fields));
@@ -584,11 +624,30 @@ test('fallback preserves the original and sends consistent negative and affirmat
     assert.equal(round.textMode,mode,prompt);
     assert.equal(args.mode,'edit');
     assert.deepEqual(args.references,[join(f.projects.project().workspace,second.name)]);
-    if(mode==='add')assert.match(args.prompt,/春日/);
-    else assert.doesNotMatch(args.prompt,/写入新文案|只写指定|仅显示指定/);
-    if(mode==='remove')assert.match(args.prompt,/自然补全/);
-    if(mode==='preserve')assert.doesNotMatch(args.prompt,/自然补全|写入新文案/);
+    assert.match(args.prompt,expected);
+    assert.doesNotMatch(args.prompt,leakedInstructions);
+    if(expected!==clearAll)assert.doesNotMatch(args.prompt,/去除叠加文字/);
+    if(mode!=='add')assert.doesNotMatch(args.prompt,/写入新文案|只写指定|仅显示指定/);
   }
+});
+
+test('explicit panels, reference order, physical lettering and requested titles reach the generator intact',async t=>{
+  const f=await fixture(t,async()=>portraitPlan);
+  await f.submit('generate',portrait);
+  const r=await f.wait(),[a,b]=r.candidates.map(c=>c.file);
+  const prompt='用 @图2 的人物和 @图1 的背景，保留瓶身上的文字「豆豉」，加上标题「春日」';
+  await f.submit('generate',nextIdea(prompt,{refs:[a.id,b.id]}));
+  const edit=await f.wait(),{args}=f.calls.at(-1);
+  assert.equal(edit.textMode,'add');
+  assert.deepEqual(args.references,[b,a].map(file=>join(f.projects.project().workspace,file.name)));
+  assert.match(args.prompt,/图1.*人物.*图2.*背景.*保留瓶身.*豆豉.*标题.*春日/);
+  assert.doesNotMatch(args.prompt,/去除叠加文字|无文字/);
+  await f.submit('generate',nextIdea('画一张国风人像四宫格拼图',{detached:true}));
+  await f.wait();
+  const collage=f.calls.at(-1).args;
+  assert.equal(collage.mode,'create');
+  assert.match(collage.prompt,/四宫格拼图/);
+  assert.doesNotMatch(collage.prompt,/单幅完整画面/);
 });
 
 test('an explicit history selection survives @ upload through the composer, host, and generator',local,async t=>{
