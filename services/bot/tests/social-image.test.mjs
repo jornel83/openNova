@@ -392,10 +392,163 @@ test('portrait: plan once per group and send identical edits for direct 图1 and
   for(const {args} of f.calls.slice(2)){
     assert.deepEqual(args.references,[join(f.projects.project().workspace,target.name)]);
     assert.equal(args.mode,'edit');
-    assert.match(args.prompt,/去除叠加文字.*人物.*服饰.*背景.*构图保持原样/);
-    assert.doesNotMatch(args.prompt,leakedInstructions);
+    assertFullRemoval(args.prompt);
+    assert.match(args.prompt,/人物五官.*神态.*姿势.*服饰/);
+    assert.doesNotMatch(args.prompt,/风景|天空/);
   }
   assert.deepEqual(f.state().rounds[0],first);
+});
+
+function assertFullRemoval(prompt){
+  assert.match(prompt,/^擦除.*文字.*笔画.*纹理.*构图.*保持不变/);
+  assert.doesNotMatch(prompt,leakedInstructions);
+}
+
+// Check both the public source selection and the executor's persisted input hash.
+async function removeFrom(f,file,request=nextIdea('去掉图片上的文字',{refs:[file.id]})){
+  const before=f.calls.length,path=join(f.projects.project().workspace,file.name);
+  const sha256=sha(readFileSync(path));
+  await f.submit('generate',request);
+  const round=await f.wait(),{args,operationId,taskId}=f.calls.at(-1);
+  assert.equal(f.calls.length,before+1);
+  assert.equal(round.textMode,'remove');
+  assert.deepEqual(round.refs.map(r=>r.id),request.refs.length?request.refs:[file.id]);
+  assert.equal(round.candidates[0].status,'ready');
+  assert.equal(args.mode,'edit');
+  assert.deepEqual(args.references,[path]);
+  const receipt=f.ops.list('tool').find(r=>r.operationId===operationId);
+  assert.equal(receipt.generation.taskId,taskId);
+  assert.deepEqual(receipt.inputs,[{path,sha256}]);
+  assert.equal(sha(readFileSync(path)),sha256);
+  return args.prompt;
+}
+
+async function travelPair(f){
+  await f.submit('generate',nextIdea('用秋日旅行的风景做一张笔记封面',{count:2}));
+  const r=await f.wait();
+  assert.deepEqual(r.candidates.map(c=>c.status),['ready','ready']);
+  await f.submit('select',{roundId:r.id,index:1});
+  return r.candidates[0].file;
+}
+
+async function compareTravelEdits(f,first){
+  const original=f.ops.list('social_image')[0].rounds[0];
+  const direct=await removeFrom(f,first,nextIdea('去掉图1的文字'));
+  await f.restart();
+  const manual=await removeFrom(f,first);
+  assert.equal(f.calls.length,4);
+  assert.equal(direct,manual);
+  assertFullRemoval(direct);
+  assert.match(direct,/风景/);
+  assert.doesNotMatch(direct,/人物|五官|服饰|秋日旅行|图1|图2/);
+  assert.deepEqual(f.ops.list('social_image')[0].rounds[0],original);
+  return direct;
+}
+
+test('travel cover follows 图1 even when 图2 is selected and manual reuse has no planner',async t=>{
+  const f=await fixture(t,async({text})=>text==='去掉图1的文字'
+    ?{intent:'edit',textMode:'remove',visual:'移除人物头顶天空上方的文字。'}:null);
+  const first=await travelPair(f);
+  assert.doesNotMatch(await compareTravelEdits(f,first),/天空|上方/);
+});
+
+test('legacy travel cover keeps a concrete sky title location despite a conflicting no-text suffix',async t=>{
+  for(const mode of ['none',undefined])await t.test('textMode='+mode,async t=>{
+    const f=await fixture(t,async input=>{
+      assert.ok(!Object.hasOwn(input,'source'));
+      assert.doesNotMatch(JSON.stringify(input.history),/虚构测试标题|远山对照|天空/);
+      return null;
+    });
+    const first=await travelPair(f);
+    // Reproduce old planner output in this temporary database only.
+    const saved=f.ops.list('social_image')[0],original=saved.rounds[0];
+    if(mode===undefined)delete original.textMode;
+    else original.textMode=mode;
+    const suffix='纯净画面，无文字、字幕或水印。';
+    original.candidates[0].prompt='秋日旅行风景，画面上方以开阔的晴蓝天空为底，横向写着米白色手写大标题「虚构测试标题」。'+suffix;
+    original.candidates[1].prompt='秋日旅行风景，右下角写上标题「远山对照」。'+suffix;
+    f.ops.put(saved);
+    const prompt=await compareTravelEdits(f,first);
+    assert.match(prompt,/上方/);
+    assert.match(prompt,/天空/);
+    assert.match(prompt,/手写.*标题/);
+    assert.doesNotMatch(prompt,/虚构测试标题|远山对照|右下|无文字/);
+  });
+});
+
+test('the bound cover supplies the title location, never the adjacent candidate or another round',async t=>{
+  const brief='风景封面，标题写「秋山」';
+  const f=await fixture(t,async({text})=>text===brief?{intent:'create',textMode:'add',
+    visual:'风景封面，第一张天空上方写上标题「秋山」，第二张右下角写上标题「秋山」。'}:null);
+  await f.submit('generate',nextIdea(brief,{count:2}));
+  const r=await f.wait(),[sky,corner]=r.candidates.map(c=>c.file);
+  assert.match(f.calls[0].args.prompt,/天空上方.*秋山/);
+  assert.match(f.calls[1].args.prompt,/右下角.*秋山/);
+  await f.submit('select',{roundId:r.id,index:1});
+  const direct=await removeFrom(f,sky,nextIdea('去掉图1的文字'));
+  await f.submit('generate',nextIdea('画一张人像海报，左上角写上标题「春晓」'));
+  await f.wait();
+  await f.restart();
+  const bottom=await removeFrom(f,corner);
+  // The draft retains both files but @图2 sends only the second one to the image model.
+  const mentioned=await removeFrom(f,corner,nextIdea('去掉@图2的文字',{refs:[sky.id,corner.id]}));
+  assert.equal(mentioned,bottom);
+  const top=await removeFrom(f,sky);
+  assert.equal(direct,top);
+  for(const prompt of [top,bottom]){
+    assertFullRemoval(prompt);
+    assert.match(prompt,/风景/);
+    assert.doesNotMatch(prompt,/秋山|春晓|人物|左上/);
+  }
+  assert.match(top,/天空上方/);
+  assert.doesNotMatch(top,/右下/);
+  assert.match(bottom,/右下/);
+  assert.doesNotMatch(bottom,/天空|上方/);
+  const local=await removeFrom(f,sky,nextIdea('只去掉左下角的文字',{refs:[sky.id]}));
+  assert.match(local,/左下角.*其余区域保持原样/);
+  assert.doesNotMatch(local,/天空|上方|右下|秋山|春晓|所有叠加文字/);
+});
+
+test('retry reuses the frozen cover edit after a different round and restart, retaining the failed receipt',async t=>{
+  let plans=0;
+  const f=await fixture(t,async()=>{plans++;return null;});
+  await f.submit('generate',nextIdea('风景封面，天空上方写上标题「秋山」'));
+  await f.wait();
+  f.settings.fail=n=>n===2;
+  await f.submit('generate',nextIdea('去掉图1的文字'));
+  const failed=await f.wait(),sent=f.calls[1];
+  assert.equal(failed.candidates[0].status,'failed');
+  await f.submit('generate',nextIdea('画一张国风人像，右下角写上标题「春晓」'));
+  await f.wait();
+  await f.restart();
+  assert.equal(f.calls.length,3);
+  const planned=plans;
+  await f.submit('retry',{roundId:failed.id,index:0});
+  await f.service.idle();
+  const retry=f.calls[3],saved=f.ops.list('social_image')[0].rounds[1].candidates[0];
+  assert.equal(plans,planned);
+  assert.equal(f.calls.length,4);
+  assert.equal(saved.status,'ready');
+  assert.equal(saved.attempts[0].taskId,sent.taskId);
+  assert.equal(saved.taskId,retry.taskId);
+  assert.notEqual(retry.taskId,sent.taskId);
+  assert.deepEqual(retry.args.references,sent.args.references);
+  assert.equal(retry.args.prompt,sent.args.prompt);
+  assert.match(retry.args.prompt,/天空上方/);
+  assert.doesNotMatch(retry.args.prompt,/春晓|秋山|人物|右下/);
+});
+
+test('an uploaded image with no source description cannot inherit a previous portrait or title',local,async t=>{
+  const f=await fixture(t,async()=>null);
+  await f.submit('generate',nextIdea('画一张国风人像，右上角写上标题「春晓」'));
+  await f.wait();
+  const upload=await f.upload(png());
+  await f.submit('generate',nextIdea('去掉图片上的文字',{refs:[upload.reference.id]}));
+  const edit=await f.wait(),{args}=f.calls.at(-1);
+  assert.deepEqual(edit.refs.map(ref=>ref.id),[upload.reference.id]);
+  assert.deepEqual(args.references,[upload.path]);
+  assertFullRemoval(args.prompt);
+  assert.doesNotMatch(args.prompt,/天空|风景|人物|五官|服饰|右上|春晓/);
 });
 
 test('history selection: ambiguity stops before a reservation, explicit group, selected and single targets take precedence',async t=>{
@@ -634,7 +787,7 @@ test('fallback preserves the original and sends consistent negative and affirmat
   assertPortraitPair(f.calls,/近景/,/窗外的阳光洒进书房/);
   await f.submit('select',{roundId:r.id,index:0});
   const second=r.candidates[1].file;
-  const clearAll=/去除叠加文字.*人物.*构图保持原样/;
+  const clearAll=/^擦除.*人物/;
   for(const [prompt,mode,expected] of [
     ['第2张去文字','remove',clearAll],
     ['国风人像，不要在图上添加文字','preserve',/不要在图上添加文字/],
@@ -655,7 +808,8 @@ test('fallback preserves the original and sends consistent negative and affirmat
     assert.deepEqual(args.references,[join(f.projects.project().workspace,second.name)]);
     assert.match(args.prompt,expected);
     assert.doesNotMatch(args.prompt,leakedInstructions);
-    if(expected!==clearAll)assert.doesNotMatch(args.prompt,/去除叠加文字/);
+    if(expected===clearAll)assertFullRemoval(args.prompt);
+    else assert.doesNotMatch(args.prompt,/去除叠加文字|所有叠加文字|手写标题的笔画/);
     if(mode!=='add')assert.doesNotMatch(args.prompt,/写入新文案|只写指定|仅显示指定/);
   }
 });
@@ -704,7 +858,7 @@ test('unbound product lettering never gets a conflicting no-text directive in ei
   for(const prompt of ['国风海报，保留产品上的文字','保留杯身上的文字']){
     for(const visual of await independentPair(f,prompt)){
       assert.ok(visual.includes(prompt.split('，').at(-1)),visual);
-      assert.doesNotMatch(visual,/无文字|不要文字|去除叠加文字|禁止文字/);
+      assert.doesNotMatch(visual,/无文字|不要文字|去除叠加文字|擦除|禁止文字/);
     }
   }
 });
@@ -719,7 +873,7 @@ test('explicit panels, reference order, physical lettering and requested titles 
   assert.equal(edit.textMode,'add');
   assert.deepEqual(args.references,[b,a].map(file=>join(f.projects.project().workspace,file.name)));
   assert.match(args.prompt,/图1.*人物.*图2.*背景.*保留瓶身.*豆豉.*标题.*春日/);
-  assert.doesNotMatch(args.prompt,/去除叠加文字|无文字/);
+  assert.doesNotMatch(args.prompt,/去除叠加文字|擦除|无文字/);
   await f.submit('generate',nextIdea('画一张国风人像四宫格拼图',{detached:true}));
   await f.wait();
   const collage=f.calls.at(-1).args;

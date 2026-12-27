@@ -2,6 +2,7 @@
 import {createTextCompletion} from '../../agent/text-completion.mjs';
 import {socialLooks,socialScenes} from '../images/social-image-spec.mjs';
 import {compositionFor} from './social-image-composition.mjs';
+import {eraseOverlays} from './social-image-removal.mjs';
 
 const system=[
   '你是图像创作指导。仅输出一个 JSON 对象，字段为 intent、textMode、visual，不加其他字段和解释。',
@@ -141,16 +142,16 @@ function usable(plan,text,textMode,refCount,intent){
 // and compound edits must retain their exact scope, even when planning fails.
 const priorSlot=/(?:上面|刚才|之前|上一[轮组]的?)?(?:第[\d一二两三四五六七八九十]+[组轮批]的?)?(?:第[\d一二两三四五六七八九十]+[张幅](?:图片|照片|图像|图(?!案))?|@?图[\d一二两三四五六七八九十]+)/u;
 const inputName=/(?:这张|这幅|上一张|上面那张)?(?:参考图|原图|图片|照片|画面|图像|图(?=上|里|中|的))|上面(?=的?文字|的?字(?!幕))|这张|上一张/u;
-const boundSource=new RegExp('^('+erase+')?\\s*(?:'+priorSlot.source+'|'+inputName.source+')\\s*(?:里面?|上面?(?!方|半|边)|中(?!间|央))?的?\\s*','u');
+const boundSource=new RegExp('^('+erase+')?\\s*(?:'+priorSlot.source+'|'+inputName.source+')\\s*(?:(?:里面?|上面?|中)(?=的|文字|所有|全部|原有|叠加|字|标题|字幕))?的?\\s*','u');
 const entireText=new RegExp('^(?:'+erase+'|不要(?:显示|出现|保留)?|不显示)?(?:所有|全部|任何|原有|原来|现有|叠加|覆盖)*的?(?:文字|字)(?:都|全部)?(?:'+erase+'|不要显示)?$','u');
-function removalPrompt(text,refCount){
+function removalPrompt(text,refCount,source){
   const request=refCount===1?text.replace(/^(?:请(?!勿)|麻烦)?(?:帮我|给我)?(?:把|将)?\s*/u,'').replace(boundSource,'$1'):text;
   const simple=request.replace(/\s+/gu,'').replace(/[。！!]+$/u,'')
     .replace(/[，,。](?:其余|其他|其它)(?:内容|部分|区域)?(?:都)?(?:保持)?(?:不变|原样)$/u,'');
   if(refCount===1&&(entireText.test(simple)||/^(?:remove|erase) (?:all |the )?text[.!]?$/iu.test(request))){
-    return '去除叠加文字，原图人物五官、神态、姿势、服饰、背景和构图保持原样。';
+    return eraseOverlays(source);
   }
-  return request.replace(/[。！!]+$/u,'')+'。其余区域保持原样。';
+  return request.replace(/[。！!]+$/u,'')+'。按周围纹理和光影修复指定文字覆盖处，其余区域保持原样。';
 }
 
 export function socialImagePrompts(options){
@@ -159,7 +160,7 @@ export function socialImagePrompts(options){
   const local=hint==='edit'||edits.test(text)||replace||(refCount===1&&['add','preserve','remove'].includes(explicit));
   const intent=!refCount?'create':local||plan?.intent==='edit'?'edit':'reference';
   const textMode=intent==='reference'&&explicit==='remove'?'none':explicit??(intent==='edit'?'preserve':'none');
-  if(textMode==='remove')return {intent,textMode,prompts:Array(count).fill(removalPrompt(text.trim(),refCount))};
+  if(textMode==='remove')return {intent,textMode,prompts:Array(count).fill(removalPrompt(text.trim(),refCount,options.source))};
   const visual=!retained&&!replace&&!scoped&&usable(plan,text,textMode,refCount,intent)?plan.visual:text.trim();
   const styles=looks(options);
   // Edits have independent seeds already. A random art direction would alter protected details.
