@@ -721,7 +721,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       .finally(()=>workers.delete(w.projectId));
     workers.set(w.projectId,{w,promise});
   }
-  function action(b){
+  function action(b,documents){
     signal.throwIfAborted();
     ensure(b.expectedProject&&Number.isSafeInteger(b.revision));
     const {projectId,focus}=projects.validateExpected(b.expectedProject);
@@ -739,6 +739,18 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     const data=current??{...binding,projectId,id:rowId(projectId),kind:'short_video',revision:0,status:'ready',createdAt:Date.now(),
       stage:'brief',groups:[],savedBoards:{},history:[],assets:{},versions:[],receipts:{},captions:true,music:false};
     ensure(current||b.action==='research');
+    if(b.action==='revealExport'){
+      const saved=current.versions.find(v=>v.number===b.number)?.saved;
+      ensure(saved?.mp4&&documents,'short_video_export_unavailable');
+      // Resolve the verified export of this version, never a path supplied by the page.
+      const file=materialLibrary(projects,current).get(saved.mp4);
+      return documents.open({id:'short-video-reveal-'+digest(b.actionId),path:file.path},{
+        selectContext:false,allowVideo:true,reveal:true,deliveryVersion:JSON.stringify([projectId,b.number,file.sha256])
+      }).then(result=>{
+        ensure(result.status==='dispatched','short_video_export_unavailable');
+        return state({projectId});
+      });
+    }
     const worker=workers.get(projectId);
     if(b.action==='skipVideo'){
       const browser=browsers.get(projectId);

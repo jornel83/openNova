@@ -1,5 +1,6 @@
 import React,{useState} from 'react';
 import {Btn,Dialog,Media,Segment,total} from './short-video-shared.jsx';
+import {ExportFiles} from './short-video-exports.jsx';
 
 import {Inspection,Timings,estimate,generated,videoJobs,videoApproval} from './short-video-production.jsx';
 
@@ -21,9 +22,7 @@ function Version({w,act,disabled}){
       <Btn disabled={disabled} onClick={()=>act('restore',{number})}>恢复此版</Btn>
       <Btn primary disabled={disabled||w.final===number} onClick={()=>act('export',{number})}>
         {w.final===number?'已定稿导出':'定稿并导出'}</Btn></div>
-    {v.saved&&<div className="sv-tip sv-stack"><strong>已保存到项目目录</strong><small>{v.saved.folder}</small>
-      <div className="sv-row">{[['mp4','成片 MP4'],['clean','无新增字幕版'],['csv','生成耗时 CSV'],['cover','封面 JPG'],['srt','字幕 SRT'],['plan','制作单 JSON']].filter(([key])=>v.saved[key]).map(([key,name])=>
-        <Media key={key} w={w} id={v.saved[key]} download={name}/>)}</div></div>}
+    {v.saved&&<ExportFiles key={v.saved.mp4} w={w} version={v} act={act}/>}
   </article>;
 }
 

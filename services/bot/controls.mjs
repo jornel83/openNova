@@ -84,7 +84,7 @@ export function createControls({home,ops,requests,tasks,team,skills,notification
       if(interactiveWeb!==true||!shortVideo)throw Error('short_video_unavailable');
       if(path==='/short-video-state')return shortVideo.state(body);
       if(path==='/short-video-media')return shortVideo.media(body);
-      return trash.writing(body,()=>shortVideo.action(body));
+      return trash.writing(body,()=>shortVideo.action(body,documents));
     }
     if(['/social-image-config','/social-image-state','/social-image-action','/social-image-media','/social-image-save'].includes(path)){
       if(interactiveWeb!==true||!socialImage)throw Error('social_image_unavailable');

@@ -24,7 +24,7 @@ const clip=Buffer.from('000000146674797069736f6d0000020069736f6d','hex');
 const shots=()=>[1,2,3].map(i=>({title:'镜头 '+i,prompt:'第 '+i+' 个画面',dialogue:'对白 '+i,seconds:4}));
 const brief={topic:'图1是阿简，图3是厨房。阿简和小蓝讨论煎蛋粘锅。',ratio:'9:16',quality:720,seconds:null};
 
-async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,arkCredential}={}){
+async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,arkCredential,documents}={}){
   const home=realpathSync(mkdtempSync(join(tmpdir(),'nova-short-video-'))),workspace=join(home,'default');
   const ops=new Operations({home,workspace}),store=new ProjectStore({ops,home,workspace});
   const projects=new ProjectService({store,ops,sessions:{activate:async()=>({sessionId:'test'}),capture:()=>({sessionId:'old'})},
@@ -93,7 +93,7 @@ async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,a
   async function restart(){
     await service?.close();
     service=createShortVideoService({home,ops,projects,music,modelContext,audit,arkCredential,plan:planner??(modelContext?undefined:plan),generate,compose:realCut?undefined:compose});
-    handle=createControls({home,ops,projects,shortVideo:service,requests:{exclusive:fn=>fn()}});
+    handle=createControls({home,ops,projects,shortVideo:service,documents,requests:{exclusive:fn=>fn()}});
     service.recover();
   }
   await restart();
@@ -173,7 +173,9 @@ test('short video: retry disabled research after enabling native web, retain bot
 });
 
 test('short video: numbered uploads, recommendation, individual preview, retake, review and project export',async t=>{
-  const {workspace,projectId,plans,renders,cuts,hooks,upload,act,media,call,body,board,restart,state}=await fixture(t);
+  const opened=[];
+  const documents={async open(command,options){opened.push({command,options});return {status:'dispatched'};}};
+  const {workspace,projectId,plans,renders,cuts,hooks,upload,act,media,call,body,board,restart,state}=await fixture(t,{documents});
   const actor=await upload('阿简.png',picture);
   const scene=await upload('厨房.png',picture);
   const main=await upload('文稿.md',Buffer.from('# 为什么鸡蛋粘锅'));
@@ -250,6 +252,18 @@ test('short video: numbered uploads, recommendation, individual preview, retake,
   assert.ok(sheet.sources.some(s=>s.id===replacement.reference.id&&s.origin==='用户上传'));
   assert.ok(!JSON.stringify(sheet).includes(workspace));
   assert.equal((await call('short-video-state',{projectId})).workflow.final,1);
+  const reveal=body('revealExport',{number:1,path:'/not/a/requestable/path'});
+  await assert.rejects(call('short-video-action',reveal,false),/short_video_unavailable/);
+  await assert.rejects(call('short-video-action',body('revealExport',{number:2})),/short_video_export_unavailable/);
+  await call('short-video-action',reveal);
+  assert.equal(opened.length,1);
+  assert.equal(opened[0].command.path,join(folder,'成片.mp4'));
+  assert.equal(opened[0].options.reveal,true);
+  assert.equal(opened[0].options.selectContext,false);
+  assert.deepEqual(state(),w);
+  writeFileSync(join(folder,'成片.mp4'),'changed');
+  await assert.rejects(call('short-video-action',body('revealExport',{number:1})),/project_asset_changed/);
+  assert.equal(opened.length,1);
 });
 
 test('short video: no characters uses keyframes, source offset and stills without generating clips',async t=>{

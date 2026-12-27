@@ -1,4 +1,4 @@
-import React,{useEffect,useRef,useState} from 'react';
+import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {api} from './workbench-data.mjs';
 import {errorText} from './api.mjs';
 import {Icon} from './icons.jsx';
@@ -12,6 +12,7 @@ const messages={
   short_video_seedance_confirmation:'请确认将 Seedance 镜头的参考图和提示词发送至火山方舟。',
   short_video_cut_invalid:'请核对镜头时长、素材和输出规格。',
   short_video_cut_save:'无法保存审阅版，请检查项目目录和磁盘空间。',
+  short_video_export_unavailable:'无法打开导出文件夹，请检查此版本的成片是否仍在项目目录中。',
   short_video_cut_dialogue:'字幕过长，请精简台词或延长镜头。',
   short_video_interrupted:'工作台曾中断。可从当前进度继续。',
   short_video_plan_invalid:'请检查简报、图片编号和镜头时长。',
@@ -110,8 +111,9 @@ export function Dialog({title,children,footer,close}){
     {footer&&<footer className="sv-row">{footer}</footer>}
   </dialog>;
 }
-export function Media({w,id,alt='',download}){
+export function MediaSource({w,id,children}){
   const asset=w.assets[id],projectId=w.projectId;
+  const fail=useCallback(()=>setItem({id,failed:true}),[id]);
   const [attempt,retry]=useState(0),[item,setItem]=useState(null);
   useEffect(()=>{
     let alive=true;
@@ -120,12 +122,15 @@ export function Media({w,id,alt='',download}){
     },()=>{if(alive)setItem({id,failed:true});});
     return()=>{alive=false;};
   },[projectId,id,attempt]);
-  if(!asset||item?.id!==id)return <span className="sv-placeholder">{id?'载入中…':'待生成'}</span>;
-  if(item.failed)return <Btn onClick={()=>{setItem(null);retry(n=>n+1);}}>重新载入{download||''}</Btn>;
-  const fail=()=>setItem({id,failed:true});
-  return download?<a className="sv-btn" href={item.url} download={asset.name}>{download}</a>:
-    asset.type.startsWith('video/')?<video aria-label={alt} controls playsInline preload="metadata" src={item.url} onError={fail}/>:
-    <img src={item.url} alt={alt} onError={fail}/>;
+  if(!asset&&id)return <span role="alert">项目中找不到该文件。</span>;
+  if(!id||item?.id!==id)return <span className="sv-placeholder">{id?'载入中…':'待生成'}</span>;
+  if(item.failed)return <Btn onClick={()=>{setItem(null);retry(n=>n+1);}}>重新载入</Btn>;
+  return children({asset,url:item.url,fail});
+}
+export function Media({w,id,alt=''}){
+  return <MediaSource w={w} id={id}>{({asset,url,fail})=>asset.type.startsWith('video/')?
+    <video aria-label={alt} controls playsInline preload="metadata" src={url} onError={fail}/>:
+    <img src={url} alt={alt} onError={fail}/>}</MediaSource>;
 }
 export function FileButton({accept,multiple=false,choose,children,disabled=false}){
   const input=useRef(null);

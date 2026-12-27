@@ -376,6 +376,11 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             decisionHandler(.allow)
             return
         }
+        // A media ticket is a resource for the player or preview, never a replacement for the app.
+        if local(url) && action.targetFrame?.isMainFrame == true && url.path.hasPrefix("/web/media/") {
+            decisionHandler(.cancel)
+            return
+        }
         if local(url) && action.targetFrame != nil { decisionHandler(.allow); return }
         if action.targetFrame == nil && local(url) && (url.path == "/workbench" || url.path == "/workbench/") { showWorkbench() }
         else if action.navigationType == .linkActivated && ["https", "http"].contains(url.scheme ?? "") && !local(url) {

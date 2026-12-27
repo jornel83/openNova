@@ -34,11 +34,12 @@ const shots=['云层','雨滴','彩虹'].map((title,i)=>({title,prompt:`特写${
   method:i===2?'still':'h3',locked:i===0,media:'part'+i,offset:0}));
 const versions=[1,2].map(number=>({number,video:'film'+number,subtitles:'captions'+number,
   width:720,height:1280,seconds:number===1?15:14,request:number===1?'':'第二镜缩短一秒',createdAt:1770000000000+number}));
-const saved={mp4:'export',cover:'cover',srt:'subtitles',plan:'sheet',folder:'/mock/project/short-video/v1'};
+const saved={mp4:'export',clean:'clean',csv:'csv',cover:'cover',srt:'subtitles',plan:'sheet',folder:'/mock/project/short-video/v1'};
 const assets=Object.fromEntries([
   ['part0','开头.mp4','video/mp4'],['part1','特写.mp4','video/mp4'],['part2','结尾.png','image/png'],
   ...versions.flatMap(v=>[[v.video,v.video+'.mp4','video/mp4'],[v.subtitles,v.subtitles+'.srt','application/x-subrip']]),
   [saved.cover,'封面.jpg','image/jpeg'],[saved.mp4,'成片.mp4','video/mp4'],[saved.srt,'字幕.srt','application/x-subrip'],[saved.plan,'制作单.json','application/json'],
+  [saved.clean,'无新增字幕版.mp4','video/mp4'],[saved.csv,'逐镜生成耗时.csv','text/csv'],
 ].map(([id,name,type])=>[id,{id,name,type}]));
 const request='把第 2 镜改成逆光拍摄，保留雨滴特写。';
 const proposal={request,summary:'仅重做雨滴镜头，保留其他镜头。',changed:[1],captions:true,music:false,
@@ -211,21 +212,66 @@ test('review: switching the preview alone is read-only, restore and export targe
   assert.deepEqual(calls[1],['export',{number:1}]);
 });
 
-test('review: exported version offers the project MP4, SRT and production sheet without repeating export',async t=>{
-  const {view,button,calls,reads,change}=await openReview(t,{versions:[{...versions[0],saved},versions[1]],final:1});
+test('review: macOS export previews stay inside the selected conversation, including the full timing table',async t=>{
+  document.documentElement.dataset.desktopApp='macos';
+  t.after(()=>{delete document.documentElement.dataset.desktopApp;});
+  const text={
+    csv:'\ufeff任务,镜号,耗时秒\r\n主镜,8,452\r\n本地合成,,6.602\r\n',
+    subtitles:'1\n00:00:00,000 --> 00:00:01,000\n<字幕>',
+    sheet:'{"text":"<img src=x>"}',
+  };
+  t.mock.method(globalThis,'fetch',async url=>new Response(text[url.split('/').at(-1)]));
+  const {view,button,calls,reads,change,click}=await openReview(t,{versions:[{...versions[0],saved},versions[1]],final:1});
   const select=view.getByRole('combobox',{name:'审阅版本'});
   assert.equal(select.value,'2');
   assert.equal(view.queryByRole('link'),null);
   await act(async()=>{change(select,'1');});
   assert.ok(button('已定稿导出').disabled);
   assert.ok(view.getByText(saved.folder));
-  for(const [name,id] of [['成片 MP4',saved.mp4],['封面 JPG',saved.cover],['字幕 SRT',saved.srt],['制作单 JSON',saved.plan]]){
-    const link=view.getByRole('link',{name});
-    assert.equal(link.getAttribute('href'),'/media/'+id);
-    assert.equal(link.download,assets[id].name);
+  assert.ok(!reads.some(r=>Object.values(saved).includes(r.id)));
+  for(const [name,id] of [['成片 MP4',saved.mp4],['生成耗时 CSV',saved.csv],['封面 JPG',saved.cover],
+    ['字幕 SRT',saved.srt],['制作单 JSON',saved.plan],['无新增字幕版',saved.clean]]){
+    await click(name);
+    const dialog=view.getByRole('dialog',{name:name+' · 第 1 版'});
+    assert.equal(reads.at(-1).id,id);
+    assert.equal(dialog.querySelector('a'),null);
+    if(id===saved.mp4||id===saved.clean){
+      const video=dialog.querySelector('video');
+      assert.equal(video.getAttribute('src'),'/media/'+id);
+      assert.ok(video.controls&&video.playsInline);
+    }else if(id===saved.csv){
+      const rows=within(dialog).getAllByRole('row');
+      assert.equal(rows.length,3);
+      assert.equal(rows[1].cells[1].textContent,'8');
+      assert.equal(rows[2].cells[2].textContent,'6.602');
+    }else if(id===saved.cover)assert.equal(dialog.querySelector('img').getAttribute('src'),'/media/'+id);
+    else{
+      assert.ok(dialog.querySelector('pre').textContent.includes(id===saved.plan?'<img src=x>':'<字幕>'));
+      assert.equal(dialog.querySelector('img'),null);
+    }
+    if(id===saved.csv)fireEvent(dialog,new dom.window.Event('cancel',{cancelable:true}));
+    else await click(id===saved.mp4?'返回项目对话':'关闭',within(dialog));
+    assert.equal(view.queryByRole('dialog'),null);
+    assert.equal(select.value,'1');
+    assert.equal(window.location.pathname,'/');
   }
   assert.ok(reads.every(r=>r.name==='short-video-media'&&r.projectId===base.projectId));
   assert.equal(calls.length,0);
+  await click('打开所在文件夹');
+  assert.deepEqual(calls,[['revealExport',{number:1}]]);
+});
+
+test('review: expired timing ticket retries with a fresh URL and browser users can still download a copy',async t=>{
+  let attempts=0;
+  t.mock.method(globalThis,'fetch',async()=>++attempts===1?new Response('',{status:404}):new Response('任务,耗时秒\n主镜,420'));
+  const {view,click,reads,calls}=await openReview(t,{versions:[{...versions[0],saved}],final:1});
+  await click('生成耗时 CSV');
+  const dialog=within(view.getByRole('dialog'));
+  await click('重新载入',dialog);
+  assert.equal(reads.filter(r=>r.id===saved.csv).length,2);
+  assert.ok(dialog.getByRole('table'));
+  assert.equal(dialog.getByRole('link',{name:'下载副本'}).download,assets.csv.name);
+  assert.deepEqual(calls,[]);
 });
 
 test('review: retry a preview after player failure without regenerating a shot or a version',async t=>{

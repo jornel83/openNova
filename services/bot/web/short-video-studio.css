@@ -138,6 +138,15 @@ html[data-theme="dark"] .sv{--ink-muted:var(--ink-secondary)}
 .sv-dialog header button{font-size:22px;color:var(--ink-secondary);line-height:1;padding:4px}
 .sv-dialog footer{justify-content:flex-end;border-top:1px solid var(--line-soft);border-bottom:0}
 .sv-dialog-body{padding:20px;overflow:auto}
+.sv-dialog:has(.sv-export-preview){width:min(920px,94vw)}
+.sv-export-preview .sv-player video{max-height:62vh}
+.sv-export-text{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.65 ui-monospace,monospace;margin:0}
+.sv-export-table{overflow:auto;max-height:58vh;border:1px solid var(--line-soft);border-radius:10px}
+.sv-export-table table{border-spacing:0;width:100%;font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.sv-export-table :is(th,td){padding:8px 12px;text-align:left;border-bottom:1px solid var(--line-soft)}
+.sv-export-table th{position:sticky;top:0;background:var(--surface-subtle);color:var(--ink-strong)}
+.sv-export-table tr>:first-child{position:sticky;left:0;background:var(--surface-elevated)}
+.sv-export-table thead th:first-child{background:var(--surface-subtle);z-index:1}
 .sv-dialog .sv-tip,.sv-dialog .sv-hint{margin-top:14px}
 .sv-dialog .sv-prompt{grid-template-columns:minmax(130px,30%) 1fr;gap:20px}
 .sv-current img,.sv-compare>div>img{width:100%;height:clamp(155px,32vh,350px);object-fit:contain}
