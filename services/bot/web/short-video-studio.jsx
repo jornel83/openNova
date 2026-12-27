@@ -1,4 +1,4 @@
-import React,{useEffect,useRef,useState} from 'react';
+import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {api} from './workbench-data.mjs';
 import {Btn,Dialog,Steps,explain,upload,Media} from './short-video-shared.jsx';
 import {ShortVideoStudio} from './short-video-brief.jsx';
@@ -88,26 +88,35 @@ export function useShortVideoActions({read,selectProject,onChange}){
   const [saved,remember]=useState(null);
   const w=saved?.projectId===incoming?.projectId&&saved?.revision>incoming?.revision?saved:incoming;
   const [error,warn]=useState(''),[waiting,wait]=useState(false);
-  const busy=useRef(false),mounted=useRef(true);
+  const active=useRef(null);
   const {reload}=read;
-  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+  // A selection is a write. Invalidate the previous page synchronously, even
+  // if another project is mounted while the projects request is in flight.
+  useLayoutEffect(()=>{
+    active.current={projectId:w?.projectId,busy:false};
+    wait(false);
+    return ()=>{active.current=null;};
+  },[w?.projectId]);
   async function act(action,fields={},file){
-    if(busy.current||!w)return;
-    busy.current=true;wait(true);warn('');
+    const page=active.current;
+    if(!w||page?.projectId!==w.projectId||page.busy)return;
+    page.busy=true;wait(true);warn('');
     try{
       const asset=file?await upload(w.projectId,file):undefined;
-      if(!mounted.current)return;
-      const expectedProject=await selectProject(w.projectId,(await api.call('projects',{})).state,onChange);
-      if(!mounted.current)return;
+      if(active.current!==page)return;
+      const {state}=await api.call('projects',{});
+      if(active.current!==page)return;
+      const expectedProject=await selectProject(w.projectId,state,onChange);
+      if(active.current!==page)return;
       if(fields.shots)fields={...fields,shots:fields.shots.map(({title,seconds,method,prompt,dialogue,locked,offset,cast,actions,lines,generationSeconds})=>
         ({title,seconds,method,prompt,dialogue,locked,offset,cast,actions,lines,generationSeconds}))};
       const result=await api.call('short-video-action',{action,actionId:crypto.randomUUID(),revision:w.revision,expectedProject,...fields,asset});
-      if(mounted.current&&result.workflow?.projectId===w.projectId){remember(result.workflow);return true;}
+      if(active.current===page&&result.workflow?.projectId===w.projectId){remember(result.workflow);return true;}
     }catch(e){
-      if(mounted.current)warn(explain(e));
+      if(active.current===page)warn(explain(e));
     }finally{
-      busy.current=false;
-      if(mounted.current){wait(false);reload();}
+      page.busy=false;
+      if(active.current===page){wait(false);reload();}
     }
   }
   return {w,error,warn,waiting,act};
