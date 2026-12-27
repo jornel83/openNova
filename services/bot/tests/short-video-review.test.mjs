@@ -32,7 +32,7 @@ const {Review,api}=require(join(directory,'review.cjs'));
 
 const shots=['云层','雨滴','彩虹'].map((title,i)=>({title,prompt:`特写${title}`,dialogue:`观察${title}`,seconds:5,
   method:i===2?'still':'h3',locked:i===0,media:'part'+i,offset:0}));
-const versions=[1,2].map(number=>({number,video:'film'+number,subtitles:'captions'+number,
+const versions=[1,2].map(number=>({number,shotSeconds:number===1?[5,5,5]:[5,4,5],fps:24,video:'film'+number,subtitles:'captions'+number,
   width:720,height:1280,seconds:number===1?15:14,request:number===1?'':'第二镜缩短一秒',createdAt:1770000000000+number}));
 const saved={mp4:'export',clean:'clean',csv:'csv',cover:'cover',srt:'subtitles',plan:'sheet',folder:'/mock/project/short-video/v1'};
 const assets=Object.fromEntries([
@@ -47,13 +47,13 @@ const proposal={request,summary:'仅重做雨滴镜头，保留其他镜头。',
 const base={projectId:'short-video-review',brief:{ratio:'9:16',quality:720,files:[]},stage:'chat',
   direction:{title:'雨从哪里来'},board:{shots,looks:{}},assets,history:[],captions:true,music:false,versions:[]};
 
-async function openReview(t,patch={}){
+async function openReview(t,patch={},props={}){
   const calls=[],navigation=[],reads=[],w=structuredClone({...base,...patch});
   t.mock.method(api,'call',async(name,body)=>{
     reads.push({name,...body});
     return {url:'/media/'+body.id};
   });
-  const view=render(React.createElement(Review,{w,act:(...args)=>calls.push(args),go:page=>navigation.push(page)}));
+  const view=render(React.createElement(Review,{w,act:(...args)=>calls.push(args),go:page=>navigation.push(page),...props}));
   await act(async()=>{});
   const button=(name,scope=view)=>scope.getByRole('button',{name});
   const click=(name,scope)=>act(async()=>{fireEvent.click(button(name,scope));});
@@ -63,14 +63,17 @@ async function openReview(t,patch={}){
 
 test('review: project chat exposes captions and soundtrack, no manual tempo control',async t=>{
   const {view,w,calls,navigation,reads,button,click}=await openReview(t);
-  assert.ok(view.getByText('项目对话'));
+  assert.equal(view.queryByText('项目对话'),null);
+  assert.ok(view.getByText('镜头已就绪'));
+  assert.equal(view.queryByRole('textbox'),null);
+  fireEvent.click(view.getByText('基础剪辑'));
   assert.ok(view.getByText('9:16 · 720p · 15 秒'));
   assert.deepEqual(view.getAllByRole('group',{name:/.+/}).map(el=>el.getAttribute('aria-label')),['字幕','配乐']);
   assert.equal(button('开启').getAttribute('aria-pressed'),'true');
   assert.equal(button('不添加').getAttribute('aria-pressed'),'true');
   assert.ok(view.getByText(/保留原声，在本机合成/));
   assert.equal(view.queryByRole('combobox',{name:'审阅版本'}),null);
-  assert.deepEqual(reads,shots.map(s=>({name:'short-video-media',projectId:w.projectId,id:s.media})));
+  assert.deepEqual(reads,[]);
   await click('查看定妆');
   await click('查看分镜');
   assert.deepEqual(navigation,['looks','shots']);
@@ -79,24 +82,28 @@ test('review: project chat exposes captions and soundtrack, no manual tempo cont
   assert.deepEqual(calls,[['compose',{captions:true,music:false,allowGeneration:true}]]);
 });
 
-test('review: a suggestion or custom prompt requests a proposal without immediately generating media',async t=>{
-  const {view,button,click,calls,change}=await openReview(t);
-  const field=view.getByRole('textbox',{name:'剪辑要求'});
-  assert.ok(button('发送').disabled);
-  await click('结尾多停一秒');
-  assert.equal(field.value,'结尾多停一秒');
-  change(field,'    ');
-  assert.ok(button('发送').disabled);
-  fireEvent.keyDown(field,{key:'Enter'});
+async function openClips(view){
+  fireEvent.click(view.getByText(/镜头检查与单独重做/));
+  fireEvent.click(view.getByText('镜头预览与单独重做'));
+  await view.findByLabelText('雨滴');
+}
+
+test('review: only one composer, settings flow back to chat without an automatic edit or render',async t=>{
+  const settings=[];
+  const {view,calls,click}=await openReview(t,{versions},{onSettingsChange:state=>settings.push(state)});
+  assert.equal(view.queryByRole('textbox',{name:'剪辑要求'}),null);
+  assert.equal(view.queryByRole('button',{name:'发送'}),null);
+  assert.equal(view.queryByText('结尾多停一秒'),null);
+  assert.equal(settings.length,0);
+  const header=view.getByText('基础剪辑');
+  assert.equal(header.parentNode.open,false);
+  fireEvent.click(header);
   await click('关闭');
   await click('自动搭配');
+  await click('1080p');
   assert.ok(view.getByText(/可用时复用配乐/));
-  change(field,'  '+request+'  ');
-  fireEvent.keyDown(field,{key:'Enter',shiftKey:true});
-  fireEvent.keyDown(field,{key:'Enter',isComposing:true});
+  assert.deepEqual(settings.at(-1),{captions:false,music:true,quality:1080});
   assert.equal(calls.length,0);
-  fireEvent.keyDown(field,{key:'Enter'});
-  assert.deepEqual(calls,[['edit',{request,captions:false,music:true}]]);
 });
 
 test('review: an edit proposal lists locked, changed and reused shots, blocks conflicting actions and waits for approval',async t=>{
@@ -108,12 +115,14 @@ test('review: an edit proposal lists locked, changed and reused shots, blocks co
   assert.ok(view.getByText('需重新生成'));
   assert.ok(view.getByText(/逆光拍摄雨滴/));
   assert.ok(view.getByText('沿用画面'));
+  fireEvent.click(view.getByText('基础剪辑'));
   assert.ok(view.getByText('Spark 生成 1 个镜头'));
   assert.equal(button('开启').getAttribute('aria-pressed'),'true');
   assert.equal(button('不添加').getAttribute('aria-pressed'),'true');
   assert.equal(view.queryByRole('textbox',{name:'剪辑要求'}),null);
+  fireEvent.click(view.getByText('回看已合成版本'));
   for(const name of ['查看定妆','查看分镜','恢复此版','定稿并导出'])assert.ok(button(name).disabled);
-  fireEvent.click(view.getByText('镜头预览与单独重做'));
+  await openClips(view);
   for(const btn of view.getAllByRole('button',{name:'重做此镜头'}))assert.ok(btn.disabled);
   assert.equal(calls.length,0);
   await click('确认并合成');
@@ -135,7 +144,7 @@ test('review: read a local timing proposal and discard it without overwriting th
 
 test('review: lock prevents retakes, cancelled changes stay local and a confirmed retake targets one shot',async t=>{
   const {view,w,button,calls,click,change}=await openReview(t);
-  fireEvent.click(view.getByText('镜头预览与单独重做'));
+  await openClips(view);
   assert.ok(button('已锁定').disabled);
   assert.equal(view.getByLabelText('雨滴').getAttribute('src'),'/media/part1');
   assert.equal(view.getByRole('img',{name:'彩虹'}).getAttribute('src'),'/media/part2');
@@ -163,7 +172,7 @@ for(const [method,flag,provider] of [['seedance','allowSeedance','火山方舟']
   test('review: '+method+' retake explains the provider and only authorizes that provider',async t=>{
     const rows=shots.map((s,i)=>i===1?{...s,method}:s);
     const {view,click,calls}=await openReview(t,{board:{shots:rows,looks:{}}});
-    fireEvent.click(view.getByText('镜头预览与单独重做'));
+    await openClips(view);
     fireEvent.click(view.getAllByRole('button',{name:'重做此镜头'})[0]);
     const modal=within(view.getByRole('dialog'));
     assert.ok(modal.getByText(new RegExp(provider+'.*计费')));
@@ -187,6 +196,7 @@ test('review: a mixed edit separately discloses both providers and a local-to-H3
 test('review: retained Seedance clips support inspection and never authorize a new cloud job during local composition',async t=>{
   const rows=[{...shots[1],method:'seedance'}];
   const {view,calls,click}=await openReview(t,{board:{shots:rows,looks:{}},timings:[]});
+  fireEvent.click(view.getByText(/镜头检查与单独重做/));
   assert.ok(view.getByText(/0 \/ 1 已分析/));
   await click('检查画面与台词');
   assert.ok(view.getByRole('button',{name:'确认检查 1 镜'}));
@@ -227,6 +237,7 @@ test('review: macOS export previews stay inside the selected conversation, inclu
   assert.equal(view.queryByRole('link'),null);
   await act(async()=>{change(select,'1');});
   assert.ok(button('已定稿导出').disabled);
+  fireEvent.click(view.getByText('查看导出文件与位置'));
   assert.ok(view.getByText(saved.folder));
   assert.ok(!reads.some(r=>Object.values(saved).includes(r.id)));
   for(const [name,id] of [['成片 MP4',saved.mp4],['生成耗时 CSV',saved.csv],['封面 JPG',saved.cover],
@@ -265,6 +276,7 @@ test('review: expired timing ticket retries with a fresh URL and browser users c
   let attempts=0;
   t.mock.method(globalThis,'fetch',async()=>++attempts===1?new Response('',{status:404}):new Response('任务,耗时秒\n主镜,420'));
   const {view,click,reads,calls}=await openReview(t,{versions:[{...versions[0],saved}],final:1});
+  fireEvent.click(view.getByText('查看导出文件与位置'));
   await click('生成耗时 CSV');
   const dialog=within(view.getByRole('dialog'));
   await click('重新载入',dialog);
@@ -286,7 +298,9 @@ test('review: retry a preview after player failure without regenerating a shot o
 });
 
 test('review: subtitle-only edits and resizing are staged until the next local compose',async t=>{
-  const {view,change,click,calls}=await openReview(t,{versions});
+  const settings=[];
+  const {view,change,click,calls}=await openReview(t,{versions},{onSettingsChange:state=>settings.push(state)});
+  fireEvent.click(view.getByText('基础剪辑'));
   await click('1080p');
   await click('编辑字幕');
   const modal=within(view.getByRole('dialog',{name:'编辑字幕'}));
@@ -298,5 +312,126 @@ test('review: subtitle-only edits and resizing are staged until the next local c
   assert.equal(calls[0][0],'compose');
   assert.equal(calls[0][1].quality,1080);
   assert.equal(calls[0][1].subtitles[1],'第二镜新字幕');
+  assert.equal(settings.at(-1).subtitles[1],'第二镜新字幕');
 });
 
+function videoFixture(t){
+  const frames=[],draws=[],pauses=[];
+  const canvas=dom.window.HTMLCanvasElement.prototype;
+  t.mock.method(canvas,'getContext',()=>({drawImage:(...args)=>draws.push(args)}));
+  t.mock.method(canvas,'toBlob',function(callback,type){
+    frames.push({width:this.width,height:this.height,type,finish:callback});
+  });
+  function ready(player,at,settings={}){
+    for(const [name,value] of Object.entries({readyState:2,currentTime:at,videoWidth:1080,videoHeight:1920,...settings}))
+      Object.defineProperty(player,name,{value,configurable:true});
+    t.mock.method(player,'pause',()=>pauses.push(player));
+    return player;
+  }
+  const complete=(i,blob=new Blob(['test'],{type:'image/jpeg'}))=>act(async()=>frames[i].finish(blob));
+  return {frames,ready,draws,pauses,complete};
+}
+
+test('review: pauses the selected edition and attaches a scaled JPEG without sending or authorizing any work',async t=>{
+  const feedback=[],f=videoFixture(t);
+  const {view,button,click,calls,change}=await openReview(t,{versions,currentVersion:2,proposal},{onFrame:ref=>feedback.push(ref)});
+  const comment='对此处提意见';
+  const replay=view.getByText('回看已合成版本');
+  assert.equal(replay.parentElement.open,false);
+  assert.equal(view.getByText(/逐镜调整/).parentElement.open,false);
+  fireEvent.click(replay);
+  const player=f.ready(view.getByLabelText('第 2 版'),9);
+  await click(comment);
+  assert.deepEqual(f.pauses,[player]);
+  assert.deepEqual(f.draws,[[player,0,0,900,1600]]);
+  assert.equal(f.frames[0].type,'image/jpeg');
+  assert.ok(button('正在取帧…').disabled);
+  assert.equal(feedback.length,0);
+  await f.complete(0);
+  const {file,...target}=feedback[0];
+  assert.deepEqual(target,{version:2,video:'film2',time:9,shotIndex:2});
+  assert.equal(file.type,'image/jpeg');assert.equal(file.size,4);
+  assert.equal(file.name,'第2版-第3镜-9.000秒.jpg');
+  await act(async()=>change(view.getByRole('combobox',{name:'审阅版本'}),'1'));
+  assert.ok(view.getByText(/仅供讨论.*先恢复/));
+  f.ready(view.getByLabelText('第 1 版'),9,{videoWidth:1280,videoHeight:720});
+  await click(comment);
+  assert.deepEqual(f.draws[1].slice(1),[0,0,1280,720]);
+  await f.complete(1);
+  assert.equal(feedback[1].shotIndex,1);
+  assert.equal(feedback[1].version,1);
+  assert.equal(feedback[1].video,'film1');
+  assert.equal(calls.length,0);
+});
+
+test('review: async capture cannot send a stale frame after switching versions, player failure or leaving the project',async t=>{
+  const feedback=[],f=videoFixture(t);
+  const {view,click,change,calls}=await openReview(t,{versions,currentVersion:2},{onFrame:ref=>feedback.push(ref)});
+  f.ready(view.getByLabelText('第 2 版'),1);
+  await click('对此处提意见');
+  await act(async()=>change(view.getByRole('combobox',{name:'审阅版本'}),'1'));
+  await f.complete(0);
+  const old=f.ready(view.getByLabelText('第 1 版'),1.5);
+  await click('对此处提意见');
+  fireEvent.error(old);
+  await click('重新载入');
+  await f.complete(1);
+  f.ready(view.getByLabelText('第 1 版'),1.5);
+  await click('对此处提意见');
+  view.unmount();
+  await f.complete(2);
+  assert.equal(feedback.length,0);assert.equal(calls.length,0);
+});
+
+test('review: unavailable or cross-origin media, encoding failures and incomplete legacy timelines never add a wrong screenshot',async t=>{
+  const feedback=[],f=videoFixture(t);
+  const {view,click,change,calls}=await openReview(t,{versions:[{...versions[0],shotSeconds:[]},versions[1]],
+    currentVersion:2,unsavedCut:true},{onFrame:ref=>feedback.push(ref)});
+  const comment='对此处提意见';
+  assert.ok(view.getByText(/尚未包含当前修改.*仅供讨论/));
+  const player=f.ready(view.getByLabelText('第 2 版'),3,{readyState:1});
+  await click(comment);
+  assert.match(view.getByRole('alert').textContent,/画面尚未就绪/);
+  Object.defineProperties(player,{readyState:{value:2},seeking:{value:true,configurable:true}});
+  await click(comment);assert.equal(f.draws.length,0);
+  Object.defineProperties(player,{seeking:{value:false},currentSrc:{value:'https://example.org/media',configurable:true}});
+  await click(comment);assert.equal(f.draws.length,0);
+  assert.match(view.getByRole('alert').textContent,/来源已变化/);
+  Object.defineProperty(player,'currentSrc',{value:player.src});
+  await click(comment);await f.complete(0,null);
+  assert.match(view.getByRole('alert').textContent,/未能保存/);
+  await act(async()=>change(view.getByRole('combobox',{name:'审阅版本'}),'1'));
+  assert.equal(view.queryByRole('alert'),null);
+  f.ready(view.getByLabelText('第 1 版'),2.14);
+  await click(comment);
+  assert.match(view.getByRole('alert').textContent,/无法定位/);
+  assert.equal(feedback.length,0);assert.equal(calls.length,0);
+});
+
+test('review: shot boundaries are half open, while the player endpoint targets the last visible frame',async()=>{
+  const {framePosition}=await import('../web/short-video-frame.mjs');
+  const v=versions[1];
+  assert.deepEqual(framePosition(v,0),{shotIndex:0,time:0});
+  assert.deepEqual(framePosition(v,4.9999),{shotIndex:0,time:4.999});
+  assert.deepEqual(framePosition(v,5),{shotIndex:1,time:5});
+  assert.deepEqual(framePosition(v,8.9999),{shotIndex:1,time:8.999});
+  assert.deepEqual(framePosition(v,9),{shotIndex:2,time:9});
+  assert.deepEqual(framePosition(v,13.99),{shotIndex:2,time:13.99});
+  assert.deepEqual(framePosition(v,14),{shotIndex:2,time:13.958});
+  assert.deepEqual(framePosition({...v,fps:30},14),{shotIndex:2,time:13.966});
+  assert.throws(()=>framePosition(v,NaN));
+  assert.throws(()=>framePosition({...v,seconds:1},1));
+  assert.throws(()=>framePosition({...v,shotSeconds:[5,9,0]},1));
+});
+
+
+test('review: a resumed old cut keeps persisted feedback and delivered files collapsed without replaying any request',async t=>{
+  const {view,calls,reads}=await openReview(t,{versions:[{...versions[0],saved},versions[1]],currentVersion:1,final:1,
+    history:[{request:'旧版意见',summary:'以当前版本为准'}]});
+  assert.equal(view.getByText('查看导出文件与位置').parentElement.open,false);
+  assert.equal(view.getByText('对比最近两版').parentElement.open,false);
+  assert.equal(view.getByText('旧版意见').closest('details').open,false);
+  assert.ok(view.getByText('以当前版本为准'));
+  assert.equal(calls.length,0);
+  assert.deepEqual(reads.map(r=>r.id),['film1']);
+});

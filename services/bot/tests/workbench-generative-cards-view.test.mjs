@@ -4205,3 +4205,292 @@ test('a social checklist saves parameters, checkmarks and pending filter indepen
   assert.deepEqual(project.socialBrief.done,[0]);
   assert.deepEqual(other,[]);
 });
+
+function savedVideoProject(){
+  const project={id:'video-project',sceneId:'social',name:'麻婆豆腐 · 兼容性测试'};
+  const projectId=project.id,state={projectId,revision:3,focus:'work'};
+  const shotSeconds=[3,3,2,2,4,2,2,2,3,2,2,3],shots=shotSeconds.map((seconds,i)=>({
+    title:'场景 '+(i+1),seconds,media:'clip'+i,method:'h3',dialogue:'',prompt:'厨房'
+  }));
+  const cut={video:'cut',number:1,width:720,height:1280,seconds:30,shotSeconds,fps:24};
+  const assets=Object.fromEntries(['cut',...shots.map(s=>s.media)].map(id=>[id,{type:'video/mp4'}]));
+  let workflow={projectId,revision:9,stage:'chat',status:'ready',updatedAt:100,groups:[],fps:24,assets,
+    currentVersion:1,versions:[cut],direction:{title:'麻婆豆腐'},board:{shots,looks:{scene:{}}},brief:{ratio:'9:16',quality:720,files:[]},
+    captions:false,music:false,history:[]};
+  const messages=[],actions=[],uploaded=[];
+  async function mockApi(name,args){
+    if(name==='project-detail')return {project};
+    if(name==='projects')return {state};
+    if(name==='snapshot')return {messages:[...messages],projects:{state}};
+    if(name==='social-image-state')return {workflow:null};
+    if(name==='short-video-state')return {workflow};
+    if(name==='short-video-media')return {url:'/cut.mp4'};
+    if(name==='music-state')return {versions:[]};
+    if(name==='model-settings')return {providers:[]};
+    if(name==='project-chat-image-preview')return uploaded[Number(args.id)-1];
+    if(name==='ask'){
+      messages.push({id:args.id,kind:'request',projectId,createdAt:workflow.updatedAt+5+messages.length,
+        input:args.text,shortVideoRef:args.shortVideoRef,status:'completed',imageIds:args.imageIds,
+        images:args.imageIds?.map(id=>({id,projectId,name:uploaded[Number(id)-1].name})),
+        text:'可以只调整第 5 镜，保留其他镜头和原声。'});
+      return {id:args.id};
+    }
+    if(name==='short-video-action'&&args.action==='edit'){
+      actions.push(args);
+      workflow={...workflow,revision:workflow.revision+1,updatedAt:workflow.updatedAt+100,
+        proposal:{shots,changed:[],music:false,captions:false,request:messages.at(-1).input,summary:'保留其他镜头和原声'}};
+      return {workflow};
+    }
+    throw Error(name);
+  }
+  return {project,projectId,state,workflow,messages,actions,uploaded,mockApi};
+}
+
+test('a saved social video opens in ordinary chat, preserves pasted images and plans only after discussion',async t=>{
+  const {projectId,state,messages,actions,uploaded,mockApi}=savedVideoProject();
+  const pending=Promise.withResolvers();
+  let active={projectId:'another',revision:2,focus:'work'};
+  t.mock.method(api,'call',async(name,args)=>{
+    if(name==='short-video-state')await pending.promise;
+    if(name==='projects')return {state:active};
+    if(name==='project-action'){
+      assert.equal(args.action,'select');
+      assert.equal(args.projectId,projectId);
+      assert.equal(args.revision,active.revision);
+      active=state;
+      return {state};
+    }
+    if(name==='ask')assert.deepEqual(args.expectedProject,{projectId,revision:3});
+    return mockApi(name,args);
+  });
+  t.mock.method(api,'uploadProjectChatImage',async({file})=>({id:String(uploaded.push(file)),projectId}));
+  t.mock.method(dom.window.HTMLCanvasElement.prototype,'getContext',()=>({drawImage(){}}));
+  t.mock.method(dom.window.HTMLCanvasElement.prototype,'toBlob',fn=>fn(new Blob(['frame'],{type:'image/jpeg'})));
+  const projectDrafts=new Map();
+  const view=render(React.createElement(ProjectPage,{id:projectId,projectDrafts}));
+  const input=()=>view.getByLabelText('项目输入');
+  const click=async name=>act(async()=>fireEvent.click(view.getByRole('button',{name})));
+  await act(async()=>fireEvent.change(input(),{target:{value:'先确认版本'}}));
+  assert.equal(view.getByRole('button',{name:'发送'}).disabled,true);
+  await act(async()=>pending.resolve());
+  await view.findByLabelText('第 1 版');
+  await click('自动搭配');
+  await click('查看分镜');
+  assert.ok(view.getByRole('navigation',{name:'镜头列表'}));
+  await click('返回项目对话');
+  await act(async()=>view.rerender(React.createElement(ProjectPage,{id:projectId,projectDrafts,deliveryId:'unread'})));
+  const player=await view.findByLabelText('第 1 版');
+  assert.equal(view.getByRole('button',{name:'自动搭配'}).getAttribute('aria-pressed'),'true');
+  assert.equal(input().value,'先确认版本');
+  assert.equal(view.queryByPlaceholderText('告诉 Nova 你的剪辑要求…'),null);
+  assert.ok(view.getByRole('button',{name:'添加附件'}));
+  Object.defineProperties(player,{videoWidth:{value:720},videoHeight:{value:1280},readyState:{value:4}});
+  const pause=t.mock.method(player,'pause',()=>{});
+  const reference=new File(['image'],'参考.png',{type:'image/png'});
+  fireEvent.paste(input(),{clipboardData:{files:[reference]}});
+  fireEvent.change(input(),{target:{value:'这个镜头可以参考图一吗？'}});
+  player.currentTime=4;
+  await click('对此处提意见');
+  assert.ok(view.getByText('第 1 版 · 第 2 镜 · 00:04.000'));
+  player.currentTime=12.36;
+  await click('对此处提意见');
+  assert.equal(pause.mock.callCount(),2);
+  assert.equal(input().value,'这个镜头可以参考图一吗？');
+  assert.equal(view.getByLabelText('待发送参考图').children.length,2);
+  assert.equal(uploaded.length,0);
+  await click('移除画面');
+  assert.equal(view.getByLabelText('待发送参考图').children.length,1);
+  await click('对此处提意见');
+  assert.equal(messages.length,0);
+  await click('发送');
+  assert.deepEqual(uploaded.map(f=>f.name),['参考.png','第1版-第5镜-12.360秒.jpg']);
+  assert.deepEqual(messages[0].shortVideoRef,{revision:9,version:1,video:'cut',shotIndex:4,time:12.36,imageIndex:1});
+  assert.deepEqual(messages[0].imageIds,['1','2']);
+  assert.equal(input().value,'');
+  assert.ok(view.getByText(/第 1 版 · 第 5 镜 · 00:12\.360/));
+  assert.equal(actions.length,0);
+  await click('生成修改方案');
+  assert.equal(actions[0].feedbackId,messages[0].id);
+  assert.equal(actions[0].music,true);
+  assert.equal(actions[0].allowGeneration,undefined);
+  assert.ok(view.getByRole('button',{name:'确认并合成'}));
+  fireEvent.change(input(),{target:{value:'再保留原声。'}});
+  await click('发送');
+  assert.deepEqual(messages[1].shortVideoRef,{revision:10,version:1});
+  assert.equal(actions.length,1);
+  await click('更新修改方案');
+  assert.equal(actions[1].feedbackId,messages[1].id);
+  assert.equal(view.getAllByRole('region',{name:'短视频审阅'}).length,1);
+  await click('本轮不关联短片');
+  fireEvent.change(input(),{target:{value:'普通项目问题'}});
+  await click('发送');
+  assert.equal(messages[2].shortVideoRef,undefined);
+  assert.ok(view.getByRole('button',{name:'本轮不关联短片'}));
+  assert.equal(actions.length,2);
+});
+
+function videoDraftPage(t,intercept=()=>{}){
+  const f=savedVideoProject(),projectDrafts=new Map(),asks=[],writes=[];
+  t.mock.method(api,'call',async(name,args)=>{
+    if(name==='ask')asks.push(args);
+    if(name==='short-video-action'||name==='project-action')writes.push({name,args});
+    return intercept(name,args,f)??f.mockApi(name,args);
+  });
+  t.mock.method(api,'uploadProjectChatImage',async({file})=>({id:String(f.uploaded.push(file)),projectId:f.projectId}));
+  const page=(patch={})=>React.createElement(ProjectPage,{id:f.projectId,key:f.projectId,projectDrafts,...patch});
+  const view=render(page());
+  const change=async (patch={})=>act(async()=>view.rerender(page(patch)));
+  const input=()=>view.getByLabelText('项目输入');
+  const button=name=>view.getByRole('button',{name});
+  const click=async name=>act(async()=>fireEvent.click(button(name)));
+  const type=text=>fireEvent.change(input(),{target:{value:text}});
+  const image=new File(['photo'],'角色.png',{type:'image/png'});
+  const paste=()=>fireEvent.paste(input(),{clipboardData:{files:[image]}});
+  return {...f,view,asks,writes,change,input,button,click,type,paste,image};
+}
+
+for(const showInfo of ['info','tasks'])for(const photo of [false,true]){
+  test('a linked video draft stays in review in '+showInfo+' with '+(photo?'a photo':'text'),async t=>{
+    const {view,click,type,paste,image,uploaded,input,change,asks}=videoDraftPage(t);
+    await view.findByLabelText('第 1 版');
+    type('这个镜头怎么修？');
+    if(photo)paste();
+    await change({showInfo});
+    await change();
+    await change({showInfo});
+    assert.equal(input().value,'这个镜头怎么修？');
+    await click('发送');
+    assert.equal(asks.length,1);
+    assert.deepEqual(asks[0].shortVideoRef,{revision:9,version:1});
+    assert.deepEqual(uploaded,photo?[image]:[]);
+    assert.deepEqual(asks[0].imageIds,photo?['1']:undefined);
+    assert.ok(view.getByRole('button',{name:'本轮不关联短片'}));
+    await click('本轮不关联短片');
+    type('这个问题与短片无关');
+    await change();
+    await click('发送');
+    assert.equal(asks[1].shortVideoRef,undefined);
+  });
+}
+
+test('an unresolved video draft cannot escape review on offline re-entry, missing detail or a missing workflow',async t=>{
+  let mode='initial';
+  const pending=Promise.withResolvers();
+  const {view,click,button,type,paste,image,uploaded,input,change,asks,project}=videoDraftPage(t,(name)=>{
+    if(mode==='offline'&&['project-detail','snapshot','short-video-state'].includes(name))throw Error('network');
+    if(name==='short-video-state'){
+      if(mode==='initial')return pending.promise;
+      if(mode==='absent')return {workflow:null};
+    }
+  });
+  await act(async()=>{type('保留原声');paste();});
+  assert.equal(button('发送').disabled,true);
+  await act(async()=>{pending.resolve({workflow:savedVideoProject().workflow});});
+  await view.findByLabelText('第 1 版');
+  for(const [i,catalogProject] of [project,undefined].entries()){
+    mode='offline';
+    await change({key:'offline'+i,catalogProject,showInfo:'tasks'});
+    mode='restored'; // Service is reachable again, but the view has not refreshed yet.
+    assert.equal(input().value,'保留原声');
+    assert.equal(button('发送').disabled,true);
+    fireEvent.keyDown(input(),{key:'Enter'});
+    assert.equal(view.queryByRole('button',{name:'继续普通对话'}),null);
+    assert.equal(asks.length,0);
+    assert.equal(uploaded.length,0);
+  }
+  mode='absent';
+  await change({key:'missing'});
+  type('保留原声，不要改动作');
+  assert.equal(button('发送').disabled,true);
+  await click('发送');
+  assert.equal(asks.length,0);
+  mode='restored';
+  await change({key:'recovered'});
+  await view.findByLabelText('第 1 版');
+  await click('发送');
+  assert.deepEqual(asks[0].shortVideoRef,{revision:9,version:1});
+  assert.deepEqual(uploaded,[image]);
+});
+
+test('a late video action cannot select a project that has already been left',async t=>{
+  const pending=Promise.withResolvers();
+  let delayed=false,reads=0;
+  const {view,click,type,writes,change}=videoDraftPage(t,(name,args)=>{
+    if(name==='projects'&&delayed){reads++;return pending.promise;}
+    if(name==='project-action')return {state:{projectId:'video-project',focus:'work',revision:5}};
+    if(name==='project-detail'&&args.projectId==='b')return {project:{id:'b',name:'另一个项目',sceneId:'general'}};
+  });
+  await view.findByLabelText('第 1 版');
+  type('第 5 镜能否缩短一点？');
+  await click('发送');
+  delayed=true;
+  await click('生成修改方案');
+  assert.equal(reads,1);
+  await change({key:'b',id:'b'});
+  await act(async()=>pending.resolve({state:{projectId:'b',focus:'work',revision:4}}));
+  assert.deepEqual(writes,[]);
+});
+
+test('a video draft remains protected while viewing tasks before the first workflow read',async t=>{
+  const pending=Promise.withResolvers();
+  const {button,type,click,change,workflow,asks}=videoDraftPage(t,name=>name==='short-video-state'?pending.promise:undefined);
+  await change({showInfo:'tasks'});
+  type('把动作放慢一点');
+  assert.equal(button('发送').disabled,true);
+  await click('发送');
+  assert.equal(asks.length,0);
+  await act(async()=>pending.resolve({workflow}));
+  await click('发送');
+  assert.deepEqual(asks[0].shortVideoRef,{revision:9,version:1});
+});
+
+test('a video draft returning to an earlier stage needs review, and a different cut needs confirmation',async t=>{
+  const {workflow,type,paste,view,change,click,button,asks,uploaded,image}=videoDraftPage(t);
+  await view.findByLabelText('第 1 版');
+  type('这个镜头提亮一点。');
+  paste();
+  workflow.stage='shots';
+  await change({key:'planning',showInfo:'info'});
+  assert.equal(button('发送').disabled,true);
+  await click('发送');
+  assert.equal(asks.length,0);
+  assert.equal(uploaded.length,0);
+  workflow.stage='chat';
+  workflow.currentVersion=2;
+  workflow.revision++;
+  workflow.versions.push({...workflow.versions[0],number:2});
+  await change({key:'new-cut'});
+  await view.findByLabelText('第 2 版');
+  assert.equal(button('发送').disabled,true);
+  await click('关联当前版本');
+  await click('发送');
+  assert.deepEqual(asks[0].shortVideoRef,{revision:10,version:2});
+  assert.deepEqual(uploaded,[image]);
+});
+
+test('an ordinary project draft stays ordinary, and unresolved sends cannot silently cross into a video draft',async t=>{
+  let video=false,retry=false;
+  const {type,click,view,change,asks}=videoDraftPage(t,name=>{
+    if(name==='short-video-state'&&!video)return {workflow:null};
+    if(name==='ask'&&retry)throw Object.assign(Error('network'),{code:'network'});
+  });
+  await change({showInfo:'info'});
+  type('普通自媒体项目');
+  await click('发送');
+  assert.equal(asks.length,1);
+  assert.equal(asks[0].shortVideoRef,undefined);
+  retry=true;
+  type('另一条普通消息');
+  await click('发送');
+  assert.equal(asks.length,2);
+  retry=false;
+  video=true;
+  await change({key:'video'});
+  await view.findByLabelText('第 1 版');
+  await click('发送');
+  assert.equal(asks.length,2);
+  assert.ok(view.getByText(/上次发送的短片关联状态不同/));
+  type('新一轮审阅');
+  await click('发送');
+  assert.deepEqual(asks[2].shortVideoRef,{revision:9,version:1});
+});

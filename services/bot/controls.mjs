@@ -7,6 +7,7 @@ import {createTeamBoard} from './team/board.mjs';
 import {listProjectDeliveries} from './projects/deliveries.mjs';
 import {validDesktopDestination} from './projects/delivery-destination.mjs';
 import {randomUUID,createHash} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
 import {supportsChatImages} from '../agent/chat-vision.mjs';
 import {generatedImageVersion} from './images/preview.mjs';
 import {readDocumentProposal} from './documents/proposals.mjs';
@@ -15,7 +16,7 @@ import {readProjectEdition,readProjectEditionArtifact} from './projects/edition-
 import {readChatImage,requestChatImages,uploadChatImage} from './projects/chat-images.mjs';
 import {uploadProjectAsset,readProjectMediaPreview,requestProjectAssets} from './projects/assets.mjs';
 import {experimentControl} from './experiments/service.mjs';
-import {isProjectResult} from './operations.mjs';
+import {isProjectResult,publicRequest} from './operations.mjs';
 import {modelSettingsRoutes} from './model-settings-controls.mjs';
 import {appVersion} from './tasks/feature-release.mjs';
 import {mediaCredentialControl,mediaCredentialRoutes} from './images/ark-credentials.mjs';
@@ -300,7 +301,7 @@ export function createControls({home,ops,requests,tasks,team,skills,notification
     if(path==='/task-notification-claim')return notifications?.claim(body)??{notification:null};
     if(path==='/task-notification-active')return notifications?.active(body)??{valid:false};
     if(path==='/task-notification-ack')return notifications?.ack(body)??{acknowledged:false};
-    if(path==='/voice/cancel-request')return requests.cancel(body.id);
+    if(path==='/voice/cancel-request')return publicRequest(await requests.cancel(body.id));
     if(path==='/voice-control'){
       if(!voice)throw Error('voice_unavailable');
       // Device changes go through inventory validation and durable settings first.
@@ -318,7 +319,7 @@ export function createControls({home,ops,requests,tasks,team,skills,notification
     if(path==='/app-version')return appVersion??{};
     if(path==='/stream-snapshot'){
       if(!events)throw Error('events_not_enabled');
-      const {state,cursor}=events.snapshot(()=>({result:research?.refresh(ops.request(body.id))??ops.request(body.id),stream:replyStream?.snapshot(body.id)??null}));
+      const {state,cursor}=events.snapshot(()=>({result:publicRequest(research?.refresh(ops.request(body.id))??ops.request(body.id)),stream:replyStream?.snapshot(body.id)??null}));
       return {...state,cursor};
     }
     if(path==='/snapshot'){
@@ -339,7 +340,7 @@ export function createControls({home,ops,requests,tasks,team,skills,notification
         ...(body.includeDeliveries===true&&typeof body.projectId==='string'?{deliveries:listProjectDeliveries({ops,tasks,projects},{projectId:body.projectId})}:{}),
         messages:conversation.messages.map(r=>{
           if(r.kind!=='request')return r;
-          const row=research?.refresh(r)??r;
+          const row=publicRequest(research?.refresh(r)??r);
           return retryId&&row.id===retryId?{...row,computerRetryAvailable:true}:row;
         }),hasMore:conversation.hasMore,
         approvals:approvals.map(r=>
@@ -398,7 +399,14 @@ export function createControls({home,ops,requests,tasks,team,skills,notification
     if(path==='/ask'){
       if(typeof body.id!=='string'||!body.id)throw Error('invalid_request');
       let prior;try{prior=ops.request(body.id);}catch(error){if(error.message!=='unknown_id')throw error;}
-      const {expectedProject,filmShot,projectScoped,continuationOf,deliveryRef}=body;
+      const {expectedProject,filmShot,projectScoped,continuationOf,deliveryRef,shortVideoRef}=body;
+      if(body.shortVideoContext!==undefined)throw Error('invalid_request');
+      if(shortVideoRef!==undefined){
+        if(interactiveWeb!==true||body.source!=='web'||projectScoped!==true||!shortVideo?.feedback||
+          continuationOf!==undefined||filmShot!==undefined||deliveryRef!==undefined||body.assetIds!==undefined)
+          throw Error('short_video_feedback_invalid');
+        if(prior&&!isDeepStrictEqual(prior.shortVideoRef,shortVideoRef))throw Error('request_conflict');
+      }else if(prior?.shortVideoRef&&!prior.continuationOf)throw Error('request_conflict');
       if(projectScoped!==undefined&&projectScoped!==true)throw Error('invalid_request');
       if(projectScoped&&(!projects||!expectedProject))throw Error('project_state_changed');
       if(prior&&prior.continuationOf!==continuationOf)throw Error('request_conflict');
@@ -420,16 +428,22 @@ export function createControls({home,ops,requests,tasks,team,skills,notification
       const assets=body.assetIds===undefined?undefined:requestProjectAssets(projects,expectedProject,body.assetIds,prior);
       const input=(images||assets)&&typeof body.text==='string'&&!body.text.trim()
         ?(assets?'请查看这些附件。':'请分析这些参考图片。'):body.text;
+      // Preserve the original review snapshot on an identical retry, even if a
+      // newer cut exists. New feedback always binds to the host's verified state.
+      const video=shortVideoRef===undefined?null:prior?
+        {ref:prior.shortVideoRef,context:prior.shortVideoContext}:
+        shortVideo.feedback({projectId:expectedProject.projectId,ref:shortVideoRef,images:images??[]});
       const feedback=deliveryRef===undefined?null:prepareDeliveryFeedback({ops,tasks,projects},{expectedProject,deliveryRef,prior,input});
       const text=filmShot===undefined?(feedback?.text??input):filmShotFeedback({tasks,projects,prior,expectedProject,filmShot,text:input});
-      const record=requests.submit(body.id,text,body.source||'text',{expectedProject,...projectScoped?{projectScoped}:{},...continuationOf?{continuationOf}:{},...filmShot?{filmShot}:{},...feedback?{deliveryRef:feedback.ref,deliveryTitle:feedback.title,deliveryContext:feedback.context}:{},...images?{images}:{},...assets?{assets}:{}},interactiveWeb===true);
+      const record=requests.submit(body.id,text,body.source||'text',{expectedProject,...projectScoped?{projectScoped}:{},...continuationOf?{continuationOf}:{},...filmShot?{filmShot}:{},...feedback?{deliveryRef:feedback.ref,deliveryTitle:feedback.title,deliveryContext:feedback.context}:{},
+        ...video?{shortVideoRef:video.ref,shortVideoContext:video.context}:{},...images?{images}:{},...assets?{assets}:{}},interactiveWeb===true);
       if(images){
         const retain=ops.db.prepare('UPDATE project_chat_image SET staged_at=NULL WHERE id=? AND project_id=?');
         for(const image of images)retain.run(image.id,image.projectId);
       }
-      return record;
+      return publicRequest(record);
     }
-    if(path==='/result'){const record=ops.request(body.id);return research?.refresh(record)??record;}
+    if(path==='/result'){const record=ops.request(body.id);return publicRequest(research?.refresh(record)??record);}
     if(path==='/cancel'){
       const state=voice?.snapshot();
       let deliveryError;
@@ -437,7 +451,7 @@ export function createControls({home,ops,requests,tasks,team,skills,notification
       catch(error){deliveryError=error;}
       const result=await requests.cancel(body.id);
       if(deliveryError)throw deliveryError;
-      return result;
+      return publicRequest(result);
     }
     if(path==='/approvals')return ops.list('approval');
     if(path==='/operations')return operationRecords(ops,projects?.state());

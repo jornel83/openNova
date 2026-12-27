@@ -107,11 +107,8 @@ test('project menu, top navigation and ordinary chat never submit work on their 
   await step('剧本与分镜');
   assert.ok(heading('剧本与分镜'));
   await poll(ready({stage:'chat',revision:11}));
-  assert.ok(heading('项目对话'));
+  assert.equal(view.container.firstChild,null);
   assert.equal(view.queryByRole('navigation',{name:'短视频制作阶段'}),null);
-  await click('查看定妆');
-  await step('项目对话');
-  await click('普通对话');
   assert.deepEqual(chats,[true]);
   assert.deepEqual(selections,[]);
   assert.deepEqual(requests,[]);
@@ -306,16 +303,17 @@ test('replacing art binds the upload and action to the same project without send
   assert.equal(requests[0].allowGeneration,undefined);
 });
 
-test('pending review proposals block step navigation and a failed read permits refresh without action',async t=>{
+test('pending proposals return to the project conversation without submitting, failed reads permit refresh',async t=>{
   const w=ready({stage:'chat',proposal:{changed:[],captions:true,music:false,shots:[shot]}});
-  const {view,button,click,poll,requests,reloads}=await mount(t,w);
-  for(const label of ['全部步骤','查看定妆','查看分镜'])assert.ok(button(label).disabled);
-  await poll(w,'读取失败，请刷新');
+  const {view,click,poll,requests,reloads,chats}=await mount(t,w);
+  assert.deepEqual(chats,[true]);
+  assert.equal(view.container.firstChild,null);
+  await poll(ready(),'读取失败，请刷新');
   assert.match(view.getByRole('alert').textContent,/读取失败/);
   await click('刷新状态');
   assert.equal(reloads.length,1);
   assert.equal(requests.length,0);
-  await poll(w);
+  await poll(ready());
   assert.equal(view.queryByRole('alert'),null);
 });
 

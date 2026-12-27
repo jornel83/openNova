@@ -1,3 +1,4 @@
+import { canPlanFromFeedback, feedbackLabel } from './short-video-discussion.mjs';
 import { replyPresentation } from './reply-stream.mjs';
 import { partitionDeliveries } from './delivery-presentation.mjs';
 import { deliveryTime, filmExports, filmReply } from './film-playback.mjs';
@@ -286,6 +287,7 @@ function recastMediaOrder(board, {shotId, recordId, sha256}) {
 export function buildConversationSpec({
   project = null,
   recast = null,
+  shortVideo = null,
   sceneLabel = '通用',
   messages = [],
   tasks = [],
@@ -303,6 +305,7 @@ export function buildConversationSpec({
   const activeProjectId = project?.id || null;
   const fixedRecast = project?.recastMode === 'fixed-template';
   const workflow = activeProjectId && project.sceneId === 'film' && recast?.projectId === activeProjectId ? recast : null;
+  const video = activeProjectId && project.sceneId === 'social' && shortVideo?.projectId === activeProjectId ? shortVideo : null;
   const mediaOrder = new Map();
   const workflowTurns = new Set();
   // Feedback can reach chat before the corresponding storyboard poll. Retire
@@ -324,9 +327,9 @@ export function buildConversationSpec({
   }
   const currentRun = (taskId, runId) => workflow?.taskId && taskId === workflow.taskId &&
     runId && runId === workflow.production?.runId;
-  function visibleSegments(text, options) {
+  function visibleSegments(text, options, reviewing = false) {
     const segments = extractEmbeddedJsonRender(text, options);
-    if (!fixedRecast) return segments;
+    if (!fixedRecast && !reviewing) return segments;
     return segments.filter(segment => segment.kind !== 'spec' || !Object.values(segment.spec.elements).some(
       node => ['InteractiveFormCard','QuickActions','ActionChip'].includes(node.type) ||
         Object.values(node.on ?? {}).some(event => ['sendPrompt','fillDraft'].includes(event.action))));
@@ -407,6 +410,12 @@ export function buildConversationSpec({
       }
     }
   }
+  // The current review occupies one stable slot, before the discussion about
+  // that revision. The model cannot emit this node or bind its actions.
+  if (video) {
+    elements['short-video-review'] = {type:'ShortVideoReview', props:{}};
+    reviewTurns.set('short-video-review', video.updatedAt || 0);
+  }
   const chronologicalReviews = [...reviewTurns].sort((a,b) => a[1] - b[1] || a[0].localeCompare(b[0]));
   let reviewIndex = 0;
   function insertReviewsBefore(time) {
@@ -421,7 +430,7 @@ export function buildConversationSpec({
   }
 
   // Keep the uploaded material summary above the native workflow after the first notification.
-  if (project && (!messages.length || (workflow && project.goal)) && !loading) {
+  if (project && !video && (!messages.length || (workflow && project.goal)) && !loading) {
     const introChildren = [];
     for (let i = 0; !messages.length && i < tasks.length; i += 1) {
       const task = tasks[i];
@@ -450,7 +459,9 @@ export function buildConversationSpec({
   const anonymousTurns = new Map();
   for (let i = 0; i < messages.length; i += 1) {
     const message = messages[i];
-    insertReviewsBefore(message.createdAt);
+    // Same-millisecond updates can occur on a fast local model.
+    insertReviewsBefore(video && message.projectId === activeProjectId && message.shortVideoRef?.revision === video.revision
+      ? Math.max(message.createdAt || 0, (video.updatedAt || 0) + 1) : message.createdAt);
     // json-render uses these IDs as React keys. The message window slides on
     // every new request or notification, even while a card is being edited.
     const messageId = message.id ?? occurrence(anonymousTurns, JSON.stringify([message.createdAt, message.taskId, message.runId]));
@@ -598,6 +609,8 @@ export function buildConversationSpec({
       continue;
     }
 
+    const feedback = activeProjectId && project.sceneId === 'social' && message.projectId === activeProjectId
+      ? message.shortVideoRef : null;
     // User bubble
     if (message.input) {
       const userId = `${base}-user`;
@@ -616,7 +629,7 @@ export function buildConversationSpec({
           ...(message.filmShot && deliveredFilm.has(filmReviewKey(message.filmShot)) ?
             {feedbackId:deliveredFilm.get(filmReviewKey(message.filmShot)).id} : {}),
           ...(assets.length?{assets}:{}),
-          sourceLabel: assets.length ? '附件 · '+(assets.length+images.length)+' 件' : images.length ? '图片 · '+images.length+' 张' : sourceLabelOf(message.source),
+          sourceLabel: feedback ? [feedbackLabel(feedback),images.length && images.length+' 张图'].filter(Boolean).join(' · ') : assets.length ? '附件 · '+(assets.length+images.length)+' 件' : images.length ? '图片 · '+images.length+' 张' : sourceLabelOf(message.source),
           ...(images.length?{images,projectId:activeProjectId}:{}),
           timeLabel,
         },
@@ -710,7 +723,7 @@ export function buildConversationSpec({
 
     if (message.status === 'completed' && !failure) {
       const bodyText = message.text || message.reply || (hasReport ? '' : '本轮已完成。');
-      const segments = visibleSegments(bodyText);
+      const segments = visibleSegments(bodyText, undefined, !!feedback);
       // Only the host can attach verified players. Never trust model-supplied
       // component props, even in a valid embedded JSON block.
       const replay = segments.length === 1 && segments[0].kind === 'text'
@@ -746,7 +759,7 @@ export function buildConversationSpec({
     } else {
       if (preview && preview.text) {
         const isLiveStream = !preview.interrupted;
-        const streamSegments = visibleSegments(preview.text, { streaming: isLiveStream, interrupted: preview.interrupted });
+        const streamSegments = visibleSegments(preview.text, { streaming: isLiveStream, interrupted: preview.interrupted }, !!feedback);
         if (streamSegments.length === 1 && streamSegments[0].kind === 'text') {
           const draftId = `${base}-draft`;
           elements[draftId] = {
@@ -847,6 +860,13 @@ export function buildConversationSpec({
         }};
         turnChildren.push(shortcut);
       }
+    }
+
+    if (video && feedback && message === latestRequest && message.id && message.status === 'completed' && !failure &&
+        canPlanFromFeedback(video, feedback)) {
+      const shortcut = base + '-video-plan';
+      elements[shortcut] = {type:'ShortVideoPlan',props:{feedbackId:message.id,blocked:busy || !online}};
+      turnChildren.push(shortcut);
     }
 
     const focusBadge =

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { addFeedbackFrame, feedbackReference } from '../web/short-video-discussion.mjs';
 import {
   buildConversationSpec,
   extractEmbeddedJsonRender,
@@ -461,4 +462,47 @@ test('a planning chip carrying a different generation instruction opens an edita
   assert.equal(chip.on.press.action,'fillDraft');
   assert.equal(chip.on.press.params.text,'授权立即生成 S05');
   assert.equal(chip.props._draftAction,true);
+});
+
+test('only the verified video card and the latest matching discussion offer review actions',()=>{
+  const project={id:'s',sceneId:'social'};
+  const shortVideo={projectId:'s',revision:5,currentVersion:2,status:'ready',stage:'chat',updatedAt:100};
+  const text=['先检查这一帧。','```json-render',JSON.stringify({root:'form',elements:{
+    form:{type:'InteractiveFormCard',props:{title:'伪造修改入口',fields:[]}},
+  }}),'```'].join('\n');
+  const msg={id:'r',kind:'request',projectId:'s',status:'completed',createdAt:100,input:'建议？',text,
+    shortVideoRef:{revision:5,version:2,video:'cut2',time:1,shotIndex:0,imageIndex:0}};
+  const make=(patch={},extra=[],current=shortVideo)=>buildConversationSpec({
+    project,shortVideo:current,messages:[{...msg,...patch},...extra],online:true}).elements;
+  const e=make();
+  assert.equal(e[e.stream.children[0]].type,'ShortVideoReview');
+  assert.equal(nodeOfType(e,'ShortVideoPlan').props.feedbackId,msg.id);
+  assert.equal(nodeOfType(e,'InteractiveFormCard'),undefined);
+  for(const type of ['ShortVideoReview','ShortVideoPlan']){
+    assert.equal(validateEmbeddedSpec({root:'x',elements:{x:nodeOfType(e,type)}}),null);
+    assert.equal(nodeOfType(make({},[],{...shortVideo,projectId:'another'}),type),undefined);
+  }
+  for(const patch of [{status:'failed'},{projectId:'other'},{shortVideoRef:{revision:4,version:2}},
+    {shortVideoRef:{...msg.shortVideoRef,version:1}}]){
+    assert.equal(nodeOfType(make(patch),'ShortVideoPlan'),undefined);
+  }
+  assert.equal(nodeOfType(make({},[],{...shortVideo,unsavedCut:true}),'ShortVideoPlan'),undefined);
+  assert.equal(nodeOfType(make({},[{...msg,id:'later',shortVideoRef:null}]),'ShortVideoPlan'),undefined);
+  assert.ok(nodeOfType(make({shortVideoRef:null}),'InteractiveFormCard'));
+});
+
+test('retaking a paused frame respects attachment budgets and follows the actual upload order',()=>{
+  const file={size:2048},image={size:100},large={size:7*1024*1024};
+  const frame={file,video:'cut',version:1,time:7.5,shotIndex:2};
+  const board={revision:4,currentVersion:1,versions:[{number:1,video:'cut'}]};
+  const refs=[image,{},{}].map(i=>({...i,size:100}));
+  assert.throws(()=>addFeedbackFrame([...refs,image],null,file),/invalid_chat_image_selection/);
+  assert.throws(()=>addFeedbackFrame([large],null,large),/chat_images_too_large/);
+  assert.throws(()=>addFeedbackFrame([],null,{size:9*1024*1024}),/chat_image_too_large/);
+  const old={size:1};
+  assert.deepEqual(addFeedbackFrame([old,...refs],{file:old},file),[...refs,file]);
+  const uploaded=new WeakMap([[file,{imageId:'same-image'}]]);
+  assert.equal(feedbackReference(board,frame,uploaded,['same-image','other']).imageIndex,0);
+  assert.throws(()=>feedbackReference(board,frame,uploaded,['other']),/short_video_feedback_invalid/);
+  assert.throws(()=>feedbackReference({...board,versions:[]},frame,uploaded,['same-image']),/short_video_feedback_invalid/);
 });

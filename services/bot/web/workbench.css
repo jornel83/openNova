@@ -2810,3 +2810,25 @@ video.rc-dz-media { object-fit: contain; background: #090e17; }
 .jr-export-history { padding-block: 4px; }
 .jr-export-history [aria-pressed="true"] { color: var(--accent); border-color: currentColor; }
 .jr-export-comparison strong { font-size: 13px; overflow-wrap: anywhere; }
+
+.wb-video-target, .wb-video-plan-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px 12px;
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+.wb-video-target button {
+  color: var(--ink-secondary);
+  border-radius: 7px;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+.wb-video-target button:first-child { background: var(--accent-soft); }
+.wb-video-target button:hover { color: var(--accent-ink); background: var(--surface-hover); }
+.wb-video-target strong { color: var(--accent-ink); font-weight: 600; }
+.wb-video-target span { flex: 1 1 auto; }
+.wb-video-plan-action { margin-top: 8px; }
+.wb-video-plan-action small { font-size: 12px; }

@@ -25,6 +25,20 @@ import {RecastStoryboardContext, RecastStoryboardSession, matchesRecastEdition} 
 const CardVisibility = createContext(null);
 const CardSubmissionContext = createContext(null);
 const ReportContext = createContext(null);
+const ShortVideoContext = createContext(null);
+
+function ShortVideoReview() {
+  return useContext(ShortVideoContext)?.card ?? null;
+}
+function ShortVideoPlan({props}) {
+  const video = useContext(ShortVideoContext);
+  if (!video) return null;
+  return <div className="wb-video-plan-action">
+    <button type="button" className="wb-btn-secondary" disabled={props.blocked || video.waiting}
+      onClick={()=>video.plan(props.feedbackId)}>{video.workflow.proposal?'更新修改方案':'生成修改方案'}</button>
+    <small>先查看方案，确认后再改片。</small>
+  </div>;
+}
 
 // The embedded card allowlist excludes this host node. Keep the model's summary
 // out of the JSON renderer so its text cannot bind state or define new actions.
@@ -331,6 +345,8 @@ export const conversationCatalog = defineCatalog(schema, {
       props: z.object({}),
       description: 'Root container for the project conversation stream',
     },
+    ShortVideoReview: {props:z.object({}),description:'Native review of the current project video'},
+    ShortVideoPlan: {props:z.object({feedbackId:z.string(),blocked:z.boolean()}),description:'Draft a plan from a completed project discussion'},
     RecastWorkflow: {props:z.object({}), description:'Native storyboard and its production controls'},
     RecastFeedbackAction: {
       props:z.object({shotId:z.string(),sha256:z.string(),feedbackId:z.string(),blocked:z.boolean()}),
@@ -1038,6 +1054,7 @@ const { registry } = defineRegistry(conversationCatalog, {
   components: {
     ConversationStream: ({ children }) => <div className="jr-stream">{children}</div>,
     RecastWorkflow: () => useContext(RecastStoryboardContext)?.workflow ?? null,
+    ShortVideoReview, ShortVideoPlan,
     RecastFeedbackAction,
     ProjectIntroCard: ({ props, children }) => (
       <div className="wb-gen-card">
@@ -1279,13 +1296,15 @@ const { registry } = defineRegistry(conversationCatalog, {
 function ConversationRenderer({project, sceneLabel, messages, tasks, approvals, deliveries,
   replyStream, busy, messageLocked, stopping, online, loading}) {
   const session = useContext(RecastStoryboardContext);
+  const shortVideo = useContext(ShortVideoContext)?.workflow;
   const hasWorkflow = Boolean(session?.workflow);
   const started = session?.started;
   const spec = useMemo(() => buildConversationSpec({
     project, sceneLabel, messages, tasks, approvals, deliveries, replyStream, busy, messageLocked, stopping, online, loading,
+    shortVideo,
     recast: hasWorkflow ? started ?? {projectId:project.id} : null,
   }), [project, sceneLabel, messages, tasks, approvals, deliveries, replyStream, busy, messageLocked,
-    stopping, online, loading, hasWorkflow, started]);
+    stopping, online, loading, hasWorkflow, started, shortVideo]);
   return spec && <Renderer spec={spec} registry={registry} />;
 }
 
@@ -1301,6 +1320,7 @@ export function ProjectConversationStream({
   online,
   loading,
   filmReview,
+  shortVideoReview,
   deliveries = [],
   onDeliveryFeedback,
   onFocusDelivery,
@@ -1366,6 +1386,7 @@ export function ProjectConversationStream({
         Preview={WorkspaceMediaPreview}>
       <FilmReviewContext.Provider value={{...filmReview,busy,online}}>
         <DeliveryContext.Provider value={{byId,records,proposalIds,feedback:onDeliveryFeedback,focus:onFocusDelivery,onOpenTask,feedbackVersions}}>
+        <ShortVideoContext.Provider value={shortVideoReview}>
         <ReportContext.Provider value={{messages,tasks,onOpenTask,onRefresh}}>
         <CardSubmissionContext.Provider value={{onSendPrompt,drafts:cardDrafts,messages,onRefresh}}>
         <JSONUIProvider handlers={handlers}>
@@ -1375,6 +1396,7 @@ export function ProjectConversationStream({
         </JSONUIProvider>
         </CardSubmissionContext.Provider>
         </ReportContext.Provider>
+        </ShortVideoContext.Provider>
         </DeliveryContext.Provider>
       </FilmReviewContext.Provider>
       </RecastStoryboardSession>

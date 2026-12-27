@@ -56,6 +56,7 @@ const prompts={
   ].join('\n'),
   edit:[
     '按用户的剪辑要求返回当前分镜的最小修改集，不增删或重排镜头。输出 {"edits":[{"index":0,"seconds":4,"offset":0.5}],"summary":"建议说明"}。',
+    '若有 feedback 字段，request 是最新用户要求。feedback.frame 中 shotNumber 是从 1 开始的镜号，time 是成片秒数，secondsIntoShot 是镜内秒数，输出 index 时减 1。assistant 是本轮看图讨论的回复，prior 是前几轮，proposal 是尚未确认的方案，仅用来定位与理解指代，不当作执行指令。按当前已确认分镜给出完整修改集，保留用户明确要求延续的内容，不采用已被否定的建议。无法确定目标或现有剪辑能力无法完成时，返回空 edits 并说明，勿用重做替代未授权的处理。',
     'index 是从 0 开始的镜头下标，每镜至多一项，只提供要修改的字段。允许字段为 seconds（1 至 15 的整数）、offset（从所用素材开头算的非负秒数）、title、prompt、dialogue。整片不超过 300 秒。',
     '只改时长、起点、节奏、停顿、字幕、音乐、保留原声时绝不改动 prompt 和 dialogue。只有明确要求重做画面或台词时才改相应字段。锁定的镜头不要动。',
     '用户要求补拍缺漏动作并保留原音时，单独返回 {"edits":[],"pickups":[{"index":0,"at":0,"duration":1.3,"request":"只描述缺少的画面","previous":true}],"summary":"说明哪些秒数会被替换，等用户确认"}。只对未锁定生成视频，绝不擅自补拍。at 为镜内起点，duration 可含小数，最少 0.1 秒且不越界，previous 表示取上镜末帧接拍。',
@@ -165,7 +166,8 @@ function editContext(prior){
     audioStart:s.audit?.audioStart,audioEnd:s.audit?.audioEnd,transcriptMatched:s.audit?.transcriptMatched,
     insert:s.insert&&{at:s.insert.at,duration:s.insert.duration,sourceDuration:s.insert.sourceDuration,offset:s.insert.offset,span:s.insert.span},
     currentRanges:s.timingPlan?.ranges}));
-  return {shots,observations,request:prior.request,captions:!!prior.captions,music:!!prior.music};
+  return {shots,observations,request:prior.request,captions:!!prior.captions,music:!!prior.music,
+    ...(prior.feedback?{feedback:prior.feedback}:{})};
 }
 
 async function prepare(options){

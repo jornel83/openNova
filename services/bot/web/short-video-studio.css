@@ -223,3 +223,27 @@ html[data-theme="dark"] .sv{--ink-muted:var(--ink-secondary)}
   .sv-frame-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .sv-plan-notes .sv-row{align-items:flex-start}
 }
+
+/* Let the conversation own scrolling. The project composer stays outside the cards. */
+.sv.sv-inline{flex:none;width:100%;overflow:visible;margin:12px 0}
+.sv-inline .sv-progress{margin:0 auto}
+.sv-inline .sv-review{gap:10px}
+.sv-inline .sv-review>.sv-card{padding:14px 16px;gap:11px}
+.sv-inline .sv-review>details.sv-card{padding-block:10px;box-shadow:none}
+.sv-inline .sv-review>details summary{font-size:13px;color:var(--ink-secondary)}
+.sv-inline .sv-review>.sv-more>.sv-stack,.sv-review .sv-tip>.sv-stack{gap:10px;margin-top:10px}
+.sv-review .sv-options summary small{font-weight:400;margin-left:6px}
+.sv-feedback small{flex:1 1 200px}
+.sv-inline .sv-review .sv-tools{padding-inline:4px;font-size:13px}
+.sv-inline .sv-review article>.sv-player video{max-height:clamp(190px,34vh,400px)}
+.sv-inline .sv-review>.sv-replay article{margin-top:10px;padding:0;border:none;box-shadow:none}
+.sv-inline .sv-review article summary{color:var(--ink-secondary);font-size:13px}
+.sv-inline .sv-review .sv-options:first-child{padding-top:0;border:0}
+.sv-inline .sv-review .sv-saved[open] summary{margin-bottom:10px}
+.sv-inline .sv-review .sv-compare{margin-top:10px}
+@container shortvideo (max-width:460px){
+  .sv-inline .sv-review>.sv-card{padding:12px}
+  .sv-review .sv-row>small.sv-grow{flex-basis:100%}
+  .sv-review .sv-compare{grid-template-columns:1fr}
+  .sv-review .sv-options .sv-row>b{flex-basis:100%}
+}
