@@ -385,19 +385,28 @@ export function verifySocialImageUpload(projects, project, id) {
   }
 }
 
-export function verifyShortVideoUpload(projects, project, id) {
+// The short-video remount check streams all file contents separately. Keep
+// the authoritative reference and upload receipt checks common to both paths.
+export function shortVideoUploadIdentity(projects, project, id) {
   const ref=projects.store.reference(id), source=ref.source;
   const receipt=validIdent(source?.actionId)&&uploadReceipt(projects,source.actionId);
   const spec=shortSpec(extname(ref.path??'').toLowerCase());
-  if(project.sceneId!=='social'||!spec||ref.projectId!==project.id||!receipt||
+  if(project.sceneId!=='social'||!spec||ref.id!==id||ref.projectId!==project.id||!receipt||
     receipt.id!==ref.id||receipt.projectId!==project.id||receipt.path!==ref.path||
     source.kind!=='short_video_upload'||receipt.source?.kind!==source.kind||
-    source.slot!=='short-video'||receipt.source.actionId!==source.actionId||receipt.source.sha256!==source.sha256||
+    source.slot!=='short-video'||receipt.source.slot!==source.slot||receipt.source.actionId!==source.actionId||receipt.source.sha256!==source.sha256||
     ref.kind!=='file'||ref.status!=='active'||ref.availability!=='available'||
-    !receipt.version?.fingerprint||receipt.version.fingerprint!==ref.version?.fingerprint||
+    !receipt.version?.fingerprint||!ref.observedVersion||
+    ['fingerprint','path','ino','size','mtimeMs','ctimeMs'].some(key=>
+      receipt.version[key]!==ref.observedVersion[key]||ref.version?.[key]!==ref.observedVersion[key])||
     dirname(ref.path)!==join(realpathSync(project.workspace),'inputs')||ref.version.size>spec.maxBytes)throw Error('project_asset_changed');
-  checkUploadBytes(ref.path,receipt.version,receipt.version.size,source.sha256);
-  return {id,path:ref.path,type:spec.contentType,name:receipt.title,sha256:source.sha256};
+  return {id,path:ref.path,type:spec.contentType,name:receipt.title,sha256:source.sha256,version:receipt.version};
+}
+
+export function verifyShortVideoUpload(projects, project, id) {
+  const {version,...file}=shortVideoUploadIdentity(projects,project,id);
+  checkUploadBytes(file.path,version,version.size,file.sha256);
+  return file;
 }
 
 function verifyChatUpload(projects, project, ref) {

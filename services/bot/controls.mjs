@@ -71,7 +71,7 @@ function requestConversation(ops,limit,{projectId,unclassified,includeProjectEnt
 
 export function createControls({home,ops,requests,tasks,team,skills,notifications,memory,projects,health,memoryView,shutdown,desktopOpen,pickDirectory,context,documents,documentGenerator,imageEdit,aiEdit,music,socialImage,shortVideo,events,voice,voiceDevices,research,replyStream,modelSettings,activeModelProvider,validateChatImage,browserState=()=>({connected:false}),voiceState=()=>({connected:false}),trash=new ProjectTrash({projects,tasks})}) {
   let deliveryInbox, teamBoard;
-  return async(path,body,interactiveWeb=false)=>{
+  return async function handle(path,body,interactiveWeb=false){
     if(path==='/spark-quick'){
       if(interactiveWeb!==true)throw Error('spark_api_forbidden');
       return sparkQuickControl(body,home);
@@ -433,6 +433,12 @@ export function createControls({home,ops,requests,tasks,team,skills,notification
       const video=shortVideoRef===undefined?null:prior?
         {ref:prior.shortVideoRef,context:prior.shortVideoContext}:
         shortVideo.feedback({projectId:expectedProject.projectId,ref:shortVideoRef,images:images??[]});
+      // A request with the same id may have arrived during a remount scan.
+      // Repeat admission from scratch, including project, images and prior.
+      if(video?.pendingVerification){
+        await video.pendingVerification;
+        return handle(path,body,interactiveWeb);
+      }
       const feedback=deliveryRef===undefined?null:prepareDeliveryFeedback({ops,tasks,projects},{expectedProject,deliveryRef,prior,input});
       const text=filmShot===undefined?(feedback?.text??input):filmShotFeedback({tasks,projects,prior,expectedProject,filmShot,text:input});
       const record=requests.submit(body.id,text,body.source||'text',{expectedProject,...projectScoped?{projectScoped}:{},...continuationOf?{continuationOf}:{},...filmShot?{filmShot}:{},...feedback?{deliveryRef:feedback.ref,deliveryTitle:feedback.title,deliveryContext:feedback.context}:{},
