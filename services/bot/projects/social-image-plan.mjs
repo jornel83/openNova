@@ -62,6 +62,8 @@ const negative="(?:不要|(?<![特分识区个级])别|不用|无需|不必|禁�
 const noChange=new RegExp('(?:'+negative+'|不).{0,48}?(?:'+erase+'|改变|改|修改|动(?!画|态|效|物|感)|新增|增加|添加|加|(?<!手)写|印上|叠加|补上|标出|change|add|write)','i');
 const removeBefore=pair(erase,lettering),removeAfter=pair(lettering,erase);
 const keepBefore=pair(keep,lettering),keepAfter=pair(lettering,keep);
+const inscription=/(?:[写印刻绣](?:着|有)|铭文|标识|[上中内]的?(?:文字|字样|字|「」))/u;
+const discard=new RegExp('(?:'+negative+'|不)\\s*再?(?:保留|保持|keep|preserve)','i');
 const noText=pair('(?:无|不带|没有|不含|不出现|不显示|不留|不保留|no |without |'+negative+')',lettering);
 const hideAfter=pair(lettering,'(?:都)?(?:'+negative+'|不(?:再)?显示)(?:出现|保留|显示|了|$)');
 const addBefore=pair('(?:加上|加|写|配(?!色|饰|置|合|件|图)|印上|显示|题上|换成|改成|添加|补上|加入|放上|标出|add|write)',lettering);
@@ -77,21 +79,29 @@ function treatment(text,refCount,plan){
   // “不要显示文字” suppresses existing copy, and neither authorizes writing.
   const clauses=text.replace(quoted,'「」').replace(afterErase,'$1，')
     .split(/[，,。；;！？\n]+|但(?:是)?|然后|并且|同时|也(?=不要|别|勿)|并(?=在|去|删|加|写|保留|不要)/u);
-  let remove=false,add=false,preserve=false,replace=false;
+  let remove=false,add=false,preserve=false,replace=false,retained=false;
   for(const part of clauses){
     const action=part.trim().replace(/\s+/gu,' ').replace(/(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])/gu,'');
     const write=/(?:写上|写着|印上)\s*[^，,。；;！？\s]|(?:加上|添加)\s*「」(?!风格|色调|画风|质感)/.test(action);
     const change=/(?:^|文字|标题|字样|字幕)\s*再?(?:改为|换为|换成|改成|替换为|替换成)\s*「」(?!风格|色调)/.test(action);
     const literal=/主题是\s*「|题字\s*[^，,。；;！？\s]/.test(action);
-    const physical=propText.test(action);
+    const prop=propText.test(action),physical=prop||inscription.test(action);
     if(!hasLetters.test(action)&&!write&&!change&&!literal&&!physical&&!/纯图/.test(action))continue;
+    if(discard.test(action)){
+      remove=true;
+      continue;
+    }
+    retained||=prop;
     if(noChange.test(action)){
       preserve=true;
     }else if(removeBefore.test(action)||removeAfter.test(action)||noText.test(action)||hideAfter.test(action)||/纯图/.test(action)){
       remove=true;
       if(change)replace=true;
     }else if(keepBefore.test(action)||keepAfter.test(action)||physical&&/保留|保持|不变|原样/.test(action)){
+      // Unlike “不要新增文字”, an explicit request to keep existing lettering
+      // constrains a new image too, regardless of which object bears the text.
       preserve=true;
+      retained=true;
     }else if(write||literal||addBefore.test(action)||addAfter.test(action)){
       add=true;
     }else if(change){
@@ -102,10 +112,10 @@ function treatment(text,refCount,plan){
     }
   }
   if(remove&&(add||replace))return {mode:'add',replace:true};
-  if(remove)return {mode:refCount?'remove':'none',scoped:preserve};
-  if(add)return {mode:'add',scoped:preserve};
-  if(preserve)return {mode:refCount?'preserve':'none'};
-  return {};
+  if(remove)return {mode:refCount?'remove':'none',scoped:preserve,retained};
+  if(add)return {mode:'add',scoped:preserve,retained};
+  if(preserve)return {mode:refCount?'preserve':'none',retained};
+  return {retained};
 }
 
 function usable(plan,text,textMode,refCount,intent){
@@ -145,22 +155,21 @@ function removalPrompt(text,refCount){
 
 export function socialImagePrompts(options){
   const {text,refCount,hint,direction=0,count=1,scene}=options;
-  const plan=parse(options.plan),{mode:explicit,replace,scoped}=treatment(text,refCount,plan);
+  const plan=parse(options.plan),{mode:explicit,replace,scoped,retained}=treatment(text,refCount,plan);
   const local=hint==='edit'||edits.test(text)||replace||(refCount===1&&['add','preserve','remove'].includes(explicit));
   const intent=!refCount?'create':local||plan?.intent==='edit'?'edit':'reference';
   const textMode=intent==='reference'&&explicit==='remove'?'none':explicit??(intent==='edit'?'preserve':'none');
   if(textMode==='remove')return {intent,textMode,prompts:Array(count).fill(removalPrompt(text.trim(),refCount))};
-  const physical=propText.test(text.replace(quoted,'「」'));
-  const visual=!physical&&!replace&&!scoped&&usable(plan,text,textMode,refCount,intent)?plan.visual:text.trim();
+  const visual=!retained&&!replace&&!scoped&&usable(plan,text,textMode,refCount,intent)?plan.visual:text.trim();
   const styles=looks(options);
   // Edits have independent seeds already. A random art direction would alter protected details.
   const prompts=Array.from({length:count},(_,i)=>{
     if(intent==='edit'){
       return [visual,explicit==='preserve'&&'已有字样不变。','其余区域保持原样。'].filter(Boolean).join(' ');
     }
-    const composition=compositionFor({text,visual,index:i,count,scene,camera:options.camera});
+    const composition=compositionFor({text,visual,index:i,count,refCount,scene,camera:options.camera});
     return [composition,scene>=0&&socialScenes[scene],...styles,directions[(direction+i)%directions.length],
-      textMode==='none'&&(physical?'无额外叠字。':'纯净画面，无文字、字幕或水印。')
+      textMode==='none'&&(retained?'无额外叠字。':'纯净画面，无文字、字幕或水印。')
     ].filter(Boolean).join(' ');
   });
   return {intent,textMode,prompts};

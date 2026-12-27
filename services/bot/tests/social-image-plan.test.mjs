@@ -298,3 +298,34 @@ test('a physical label, explicit lettering and a scoped deletion each survive a 
     }
   }
 });
+
+test('preserving lettering on an unnamed type of object limits the ban to additional overlays',()=>{
+  for(const plan of [null,clean,{intent:'create',textMode:'add',visual:'写上广告语'}]){
+    for(const text of ['国风海报，保留产品上的文字','保留杯身上的文字','陶壶上的字保持原样',
+      '保留铜铃上刻着的「平安」','保留古董商店橱窗里面青铜色珐琅彩杯子上的文字',
+      '国风人像，保留折扇上的文字，不要添加额外文字']){
+      const result=socialImagePrompts({text,refCount:0,count:2,plan});
+      assert.equal(result.intent,'create');
+      assert.notEqual(result.textMode,'add');
+      for(const prompt of result.prompts){
+        assert.ok(prompt.includes(text),text);
+        assert.match(prompt,/无额外叠字/);
+        assert.doesNotMatch(prompt,/无文字|广告语/);
+      }
+    }
+    for(const text of ['不要保留杯身上的文字','不要保留铜铃上刻着的「平安」','不要保留瓶身上的文字','不要给杯身加文字','国风海报，保留杯身上的纹理']){
+      const result=socialImagePrompts({text,refCount:0,plan});
+      assert.equal(result.textMode,'none');
+      assert.match(result.prompts[0],/无文字/);
+    }
+    const title='保留产品上的文字，右上角题字「春日」';
+    const poster=socialImagePrompts({text:title,refCount:0,plan});
+    assert.equal(poster.textMode,'add');
+    assert.ok(poster.prompts[0].includes(title));
+    assert.doesNotMatch(poster.prompts[0],/无文字|无额外叠字/);
+    const text='去掉上方文字，保留杯身上写着“春日”的标签';
+    const edited=socialImagePrompts({text,refCount:1,plan});
+    assert.equal(edited.textMode,'remove');
+    assert.ok(edited.prompts[0].includes(text));
+  }
+});

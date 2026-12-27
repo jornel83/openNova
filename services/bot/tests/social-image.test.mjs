@@ -631,6 +631,55 @@ test('fallback preserves the original and sends consistent negative and affirmat
   }
 });
 
+async function independentPair(f,prompt){
+  const start=f.calls.length;
+  const result=await f.submit('generate',nextIdea(prompt,{count:2}));
+  assert.ok(!result.needsReference,prompt);
+  const round=await f.wait(),calls=f.calls.slice(start);
+  assert.equal(round.prompt,prompt);
+  assert.equal(round.intent,'create');
+  assert.deepEqual(round.refs,[]);
+  assert.deepEqual(round.candidates.map(c=>[c.index,c.status]),[[0,'ready'],[1,'ready']]);
+  assert.equal(calls.length,2);
+  return calls.map(({args})=>{
+    assert.equal(args.mode,'create');
+    assert.deepEqual(args.references,[]);
+    return args.prompt;
+  });
+}
+
+test('new portrait pairs keep each pose with its own view even with a selected previous image',async t=>{
+  for(const [prompt,shared,first,second] of [
+    ['古风女子，第一张正脸近景，第二张侧脸半身。',['古风女子'],['正脸','近景'],['侧脸','半身']],
+    ['生成两张国风人像，第一张正面近景，第二张背影全身。',['国风人像'],['正面','近景'],['背影','全身']],
+    ['国风女子，第一张是回眸，第二张是正面。',['国风女子'],['回眸'],['正面']],
+    ['不要把两张图拼成一张，国风女子，近景、半身切换',['国风女子'],['近景'],['半身']],
+    ['国风人像，不要把它们拼成一张，正脸近景，侧脸半身',['国风人像'],['正脸','近景'],['侧脸','半身']],
+    ['古风女子，竹林背景，第一张正脸近景，第二张侧脸半身。晨光柔和。',['古风女子','竹林','晨光'],['正脸','近景'],['侧脸','半身']],
+  ])await t.test(prompt,async t=>{
+    const f=await fixture(t,async()=>null);
+    await f.submit('generate',portrait);
+    const prior=await f.wait();
+    await f.submit('select',{roundId:prior.id,index:0});
+    const pair=await independentPair(f,prompt);
+    for(const [i,visual] of pair.entries()){
+      for(const term of [...shared,...(i===0?first:second)])assert.ok(visual.includes(term),visual);
+      for(const term of i===0?second:first)assert.ok(!visual.includes(term),visual);
+      assert.doesNotMatch(visual,/第一张|第二张|两张|拼成|拼图|宫格|切换|月白色衣衫/);
+    }
+  });
+});
+
+test('unbound product lettering never gets a conflicting no-text directive in either request',async t=>{
+  const f=await fixture(t,async()=>null);
+  for(const prompt of ['国风海报，保留产品上的文字','保留杯身上的文字']){
+    for(const visual of await independentPair(f,prompt)){
+      assert.ok(visual.includes(prompt.split('，').at(-1)),visual);
+      assert.doesNotMatch(visual,/无文字|不要文字|去除叠加文字|禁止文字/);
+    }
+  }
+});
+
 test('explicit panels, reference order, physical lettering and requested titles reach the generator intact',async t=>{
   const f=await fixture(t,async()=>portraitPlan);
   await f.submit('generate',portrait);

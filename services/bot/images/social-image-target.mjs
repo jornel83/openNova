@@ -1,4 +1,6 @@
 /** Resolve project history coordinates locally. The model cannot supply file IDs. */
+import {withoutNegativeLayout} from './social-image-layout.mjs';
+
 function instructions(prompt){
   return String(prompt??'').normalize('NFKC').replace(/「[^」]*」|『[^』]*』|《[^》]*》|“[^”]*”|"[^"]*"/gu,' ');
 }
@@ -10,10 +12,11 @@ function number(value){
   const [tens,ones]=value.split('十');
   return (tens?digit(tens):1)*10+(ones?digit(ones):0);
 }
+const slot=/(?:第([\d一二两三四五六七八九十]+)(?:张|幅)|图([\d一二两三四五六七八九十]+))/gu;
 function position(text){
   const groups=new Set(),indices=new Set();
   for(const m of text.matchAll(/第([\d一二两三四五六七八九十]+)(?:组|轮|批)/gu))groups.add(number(m[1]));
-  for(const m of text.matchAll(/(?:第([\d一二两三四五六七八九十]+)(?:张|幅)|图([\d一二两三四五六七八九十]+))/gu))indices.add(number(m[1]||m[2]));
+  for(const m of text.matchAll(slot))indices.add(number(m[1]||m[2]));
   return {groups:[...groups],indices:[...indices]};
 }
 
@@ -24,23 +27,39 @@ const correction=/(?:去(?:掉|除|文字|字|水印|字幕|标题)|删字|移�
 const directed=/(?:把|将).{0,24}(?:换|改|删|去|变|加|调|挪|放大|缩小)|(?:文字|字|水印|标题|字幕)(?:都|全部)?(?:不要了|删了)|(?:头发|发型|背景|衣服|颜色|人物|脸|肤色|光线|画面|表情).{0,6}(?:一点|一些|些吧|再.{1,4}点)|(?:再|稍微)(?:亮|暗|清晰|自然|柔和|鲜艳|大|小|高|低)[一几]?[点些]/u;
 const startOver=/(?:不要|不用|不再|无需)(?:参考|沿用|关联|使用)(?:之前|上|原|这|前)|全新创作|从零开始/u;
 const create=/(?:另画|另做|(?:画|绘制|生成|做|创作|设计|制作|拍)(?:一|两|三|几|\d+)(?:幅|组|张|套|个)|换个主题)/u;
-const subject=/(?:海报|封面|插画|头像|人像|写真|风景画|宣传图|宣传单|预告图|壁纸|贺卡|明信片|邀请函|配图)(?=$|加上|加个|加点|标题|把标题)/u;
+const subject=/(?:海报|封面|插画|头像|人像|写真|肖像|(?:古风|国风|古装|汉服)(?:女子|少女|男子|少年)|风景画|宣传图|宣传单|预告图|壁纸|贺卡|明信片|邀请函|配图)(?=$|加上|加个|加点|标题|把标题)/u;
 // A request for several *outputs* (“画两张…”) does not identify several sources.
 const namedSet=/(?:上面|前面|之前|刚才|上一[组轮批]|这|那|前|上)的?(?:[两二三四五六七八九十几多2-9]|\d{2,})(?:张|幅)|(?:这些|那些)的?(?:图|照片)|(?:图|第)[一二两三四五六七八九十\d]+[和与及、][一二两三四五六七八九十\d]+/u;
-const countSet=/(?:所有|全部|每一?)的?(?:张|幅|图片?|照片|图像)|(?:[两二三四五六七八九十几多2-9]|\d{2,})(?:张|幅)(?:图片?|照片)?(?:都|全|一起|分别|同时|均|各)/u;
+const countSet=/(?:所有|全部|每一?)的?(?:张|幅|图片?|照片|图像)|(?<!第)(?:[两二三四五六七八九十几多2-9]|\d{2,})(?:张|幅)(?:图片?|照片)?(?:都|全|一起|分别|同时|均|各)/u;
+
+// An independent brief can describe the outputs in order. Do not reinterpret
+// 图N, a lone ordinal, a possessive (“第一张的背景”), or an edit as a new view.
+function describesOutputs(text){
+  const slots=[...text.matchAll(slot)];
+  const numbers=slots.map(m=>number(m[1]));
+  if(numbers.length<2||new Set(numbers).size!==slots.length)return false;
+  return slots.every((m,i)=>{
+    if(!numbers[i]||numbers[i]>slots.length||!/[，,。;；:：、]/u.test(text[m.index-1]))return false;
+    const description=text.slice(m.index+m[0].length).replace(/^(?:图片?|照片)?[:：]?/u,'');
+    return description&&!/^(?:[，,。;；:：、]|的|和|与|及|都|参考|保留|沿用|继续|照旧|不变|调|改|换|加|删|去|.{0,6}(?:一点|一些))/u.test(description);
+  });
+}
 
 function classify(prompt){
-  const request=instructions(prompt),t=request.replace(/\s+/gu,'');
+  const request=withoutNegativeLayout(instructions(prompt));
+  const t=request.replace(/\s+/gu,'').replace(/^[，,。;；:：、!！?？]+/u,'');
   if(startOver.test(t))return {fresh:true};
   const {groups,indices}=position(t);
   const creating=create.test(t);
-  const multiple=groups.length>1||indices.length>1||namedSet.test(t)||(!creating&&countSet.test(t));
-  const source=multiple||groups.length>0||indices.length>0||prior.test(t);
+  const plural=namedSet.test(t)||(!creating&&countSet.test(t));
+  const multiple=groups.length>1||indices.length>1||plural;
+  const specified=plural||groups.length>0||prior.test(t);
+  const source=specified||indices.length>0;
   const strong=correction.test(t)||/\b(?:remove|erase|delete|replace|retouch|edit|change)\b/i.test(request);
-  if(!source&&!strong){
-    const lead=t.split(/[，,。；;！!？?]/u,1)[0];
+  if(!specified&&!strong){
+    const lead=t.split(/[，,。；;！!？?：:]/u,1)[0];
     const standalone=subject.test(lead)&&!/^(?:把|将|给|为|在|改|换|原来的|原先的)/u.test(lead);
-    if(creating||standalone)return {fresh:true};
+    if((creating||standalone)&&(!indices.length||(!directed.test(t)&&describesOutputs(t))))return {fresh:true};
   }
   const edit=strong||directed.test(t)||/(?:加上|加个|加点|(?:不要|不留)(?:上面|上方|下面|图片上|其他|这些)的?字|在(?:原图|上面|这张|图\d).{0,12}(?:加|画|写))/u.test(t);
   return {source,edit,groups,indices,multiple};

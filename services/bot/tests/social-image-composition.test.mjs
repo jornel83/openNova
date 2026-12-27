@@ -87,3 +87,49 @@ test('per-image labels and reverse-ordered framing lists leave no instructions f
     assert.deepEqual(each({text,visual}),each({text}));
   }
 });
+
+test('numbered poses stay bound to their own framing and shared scenery despite an incompatible rewrite',()=>{
+  const variants=[
+    ['古风女子，竹林背景，第一张正脸近景，第二张侧脸半身。晨光柔和。','正脸近景','侧脸半身'],
+    ['古风女子，竹林背景，第一张是回眸，第二张是正面。晨光柔和。','回眸','正面'],
+    ['古风女子，竹林背景，第１张：正面近景，第２张：背影全身。晨光柔和。','正面近景','背影全身'],
+    ['古风女子，竹林背景：第１张正面近景；第２张全身背影。晨光柔和。','正面近景','全身背影'],
+    ['古风女子，竹林背景，第一张正脸，微笑，近景，第二张背影，全身。晨光柔和。','正脸，微笑，近景','背影，全身'],
+    ['古风女子，竹林背景，第二张背影全身，第一张正面近景。晨光柔和。','正面近景','背影全身'],
+    ['古风女子，竹林背景，不要把它们拼成一张，正脸近景，侧脸半身。晨光柔和。','正脸近景','侧脸半身'],
+  ];
+  for(const [text,first,second] of variants){
+    const correct=each({text});
+    for(const [i,item] of correct.entries()){
+      assert.match(item,/古风女子.*竹林背景.*晨光柔和.*单幅完整画面/);
+      assert.ok(item.includes(i?second:first)&&!item.includes(i?first:second),item);
+      assert.doesNotMatch(item,/第一张|第二张|第[１２]张|拼成一张/);
+    }
+    for(const visual of ['第一张背影全身，第二张正脸近景。','改为现代建筑。','四宫格，包含所有姿势。']){
+      assert.deepEqual(each({text,visual}),correct);
+    }
+  }
+  const visual='古风女子，第一张正脸近景，第二张侧脸半身。';
+  assert.deepEqual(each({text:'古风女子',visual}),['正脸近景','侧脸半身'].map(p=>'古风女子，'+p+'。单幅完整画面。'));
+});
+
+test('a prohibition with an object or pronoun must not grant permission for a collage',()=>{
+  for(const noLayout of ['不要把两张图拼成一张','不要把它们拼成一张','不要将这两张照片拼接成一张图片','禁止四宫格']){
+    const text=noLayout+'，国风女子，近景、半身切换';
+    for(const visual of [null,'分屏，正面与背影同框','山间风光']){
+      assert.deepEqual(each({text,visual}),['近景','半身'].map(p=>'国风女子，'+p+'。单幅完整画面。'));
+    }
+  }
+  const explicit='不要拼贴，国风人像，做成四宫格，第一张正脸近景，第二张侧脸半身。';
+  assert.deepEqual(each({text:explicit}),[explicit,explicit]);
+});
+
+test('literal captions, linked references and actions within a single view are not candidate labels',()=>{
+  for(const [text,refCount] of [
+    ['古风女子，侧身，低头，微笑，夕阳西下。',0],
+    ['国风女子，保留画框题字「第一张正脸，第二张侧脸」和「不要把两张图拼成一张」。',0],
+    ['第一张是人物参考，第二张是书房背景，沿用图1的发饰。',2]
+  ]){
+    for(const result of each({text,refCount}))assert.ok(result.includes(text),result);
+  }
+});
