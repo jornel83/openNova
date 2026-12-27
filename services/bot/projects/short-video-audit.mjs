@@ -17,12 +17,13 @@ const changed=()=>{throw Error('project_asset_changed');};
 
 // Never reopen a user-writable project path in a decoder. Verify the same copy
 // that yields the PCM and sheet, and check the binding again before dispatch.
-async function snapshot(path,dest,sha256,signal){
+export async function snapshotAuditMedia(path,dest,sha256,signal,expectedSignature){
   if(typeof path!=='string'||!isAbsolute(path))changed();
   const input=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK).catch(changed);
   try{
     const initial=await input.stat();
-    if(!initial.isFile()||!initial.size||initial.size>256*1024*1024)changed();
+    if(!initial.isFile()||(expectedSignature!==undefined&&signature(initial)!==expectedSignature))changed();
+    if(!initial.size||initial.size>256*1024*1024)throw Error('unsupported');
     const hash=createHash('sha256'),out=await open(dest,'wx',0o600);
     try{
       const stream=input.createReadStream({autoClose:false,end:initial.size-1,signal});
@@ -71,12 +72,12 @@ export async function auditShortVideoShot({path,sha256,shot,signal=new AbortCont
   const work=await mkdtemp(join(tmpdir(),'opennova-shot-check-'));
   try{
     const file=join(work,'shot.mp4');
-    const check=await snapshot(path,file,sha256,signal);
+    const check=await snapshotAuditMedia(path,file,sha256,signal);
     return await inspect({file,shot,signal,check,readNative,providerRef,asr,transcribe});
   }catch(error){
     signal.throwIfAborted();
     if(error.message==='project_asset_changed')throw error;
     return {offset:shot.offset||0,cues:[],warnings:['素材未能完成自动检查，请回看原片。'],missing:[],burnIn:false,
-      repairs:[],captionCandidates:[],visualChecked:false,transcriptMatched:null,audioSource:'none',timingSource:'none'};
+      repairs:[],captionCandidates:[],embeddedText:'unknown',visualChecked:false,transcriptMatched:null,audioSource:'none',timingSource:'none'};
   }finally{await rm(work,{recursive:true,force:true});}
 }

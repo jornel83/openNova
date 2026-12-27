@@ -609,3 +609,73 @@ test('a local-only project requires a public subject and never substitutes a pri
   await click('重新调研');
   assert.deepEqual(calls,[['refreshResearch',{summary:research.summary,seconds:research.seconds,subject:'水循环'}]]);
 });
+
+test('the storyboard separates camera, speech and sound from timed post text, keeps raw legacy wording and leaves generation unapproved',async t=>{
+  const legacy={...shots[0],prompt:'窗上雨滴。运镜：缓慢推近。教学字幕“带伞出门”。标题“听雨”。'};
+  const {view,click,change,calls,dialog}=await openPage(t,Board,{board:{looks,shots:[legacy]}});
+  assert.equal(view.getByLabelText('画面与动作').value,'窗上雨滴');
+  assert.equal(view.getByLabelText('运镜').value,'缓慢推近');
+  assert.ok(view.getByText(legacy.prompt));
+  change('运镜','向右平移');
+  change('声音','屋檐滴水');
+  change('旁白','窗外飘着小雨。');
+  change('台词与声音','你听见了吗？');
+  await click('编辑本镜字幕与标题');
+  const box=dialog();
+  await click('教学字幕',box);
+  const line='教学字幕 · 镜头 1 · 第 1 条';
+  assert.equal(box.getByLabelText(line).value,'带伞出门');
+  await click(line+' 开关',box);
+  change(line+' 开始','1.5',box);
+  change(line+' 结束','4',box);
+  change(line+' 位置','top',box);
+  await click('应用到分镜',box);
+  await click('保存分镜');
+  assert.equal(calls.length,1);
+  const [[name,body]]=calls,row=body.shots[0];
+  assert.equal(name,'saveBoard');
+  assert.equal(body.allowGeneration,undefined);
+  assert.equal(row.prompt,legacy.prompt);
+  assert.equal(row.camera,'向右平移');
+  assert.equal(row.sound,'屋檐滴水');
+  assert.equal(row.narration,'窗外飘着小雨。');
+  assert.equal(row.dialogue,'你听见了吗？');
+  assert.deepEqual(row.overlays.find(r=>r.kind==='teaching'),
+    {kind:'teaching',text:'带伞出门',enabled:true,start:1.5,end:4,position:'top'});
+  assert.equal(row.overlays.find(r=>r.kind==='title').enabled,false);
+});
+
+test('board: invalid shot duration blocks the subtitle editor even for an empty overlay array',async t=>{
+  const {click,button,view,change,calls}=await openPage(t,Board,{board:{looks,shots:[{...shots[0],overlays:[]}]}});
+  const edit='编辑本镜字幕与标题';
+  for(const value of ['','1.5','0','16']){
+    change('时长（秒）',value);
+    assert.ok(button(edit).disabled);
+    assert.ok(button('保存分镜').disabled);
+    assert.match(view.getByRole('alert').textContent,/镜头 1.*1–15.*整数/);
+    await click(edit);
+    assert.equal(view.queryByRole('dialog'),null);
+  }
+  change('时长（秒）','1');
+  assert.equal(view.queryByRole('alert'),null);
+  await click(edit);
+  assert.ok(view.getByRole('dialog',{name:'镜头 1 · 后期文字'}));
+  assert.deepEqual(calls,[]);
+});
+
+test('board: a valid shortened shot still opens the editor to correct overlong captions',async t=>{
+  const cue={kind:'teaching',text:'少量补入第三份',start:1,end:5,enabled:true,position:'top'};
+  const {click,button,dialog,change,calls}=await openPage(t,Board,{board:{looks,shots:[{...shots[0],overlays:[cue]}]}});
+  change('时长（秒）','2');
+  assert.ok(button('保存分镜').disabled);
+  await click('编辑本镜字幕与标题');
+  const modal=dialog();
+  assert.ok(button('应用到分镜',modal).disabled);
+  await click('教学字幕',modal);
+  const field='教学字幕 · 镜头 1 · 第 1 条 结束';
+  assert.equal(modal.getByLabelText(field).value,'5');
+  change(field,'2',modal);
+  await click('应用到分镜',modal);
+  await click('保存分镜');
+  assert.deepEqual(calls,[['saveBoard',{shots:[{...shots[0],seconds:2,overlays:[{...cue,end:2}]}]}]]);
+});

@@ -405,3 +405,15 @@ test('failed refresh retries the existing job without starting a new search acti
   check(0,'resume');
   assert.equal(requests.length,1);
 });
+
+test('a legacy receipt blocked by preflight still permits polling, a rejected new frame only permits editing',async t=>{
+  const paused=busy('paused',{kind:'shots',hasReceipt:true,canDismiss:false},{error:'short_video_frame_text'});
+  const {view,click,check,requests,poll}=await mount(t,paused);
+  assert.equal(view.queryByRole('button',{name:'返回修改'}),null);
+  await click('续取原任务');
+  check(0,'resume',paused.revision);
+  assert.equal(requests[0].allowGeneration,true);
+  await poll(busy('failed',{kind:'shots',hasReceipt:false,canDismiss:true},{revision:paused.revision+2,error:'short_video_frame_unknown'}));
+  assert.ok(view.getByRole('button',{name:'返回修改'}));
+  assert.equal(view.queryByRole('button',{name:/续取|重试|继续|尝试/}),null);
+});

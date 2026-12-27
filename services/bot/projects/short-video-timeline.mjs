@@ -2,6 +2,8 @@
  * The shot clock is always in output frames. An insert can replace the picture,
  * never the voice. Paths must already have been resolved by the material library.
  */
+import {normalizeOverlays} from './short-video-overlays.mjs';
+
 const fail=reason=>{throw Error('short_video_cut_'+reason);};
 const present=value=>value!=null;
 const validTime=value=>Number.isFinite(value)&&value>=0&&value<=86400;
@@ -33,6 +35,9 @@ export function validateTimeline(shot,fps,pathOK){
       total+=s.frames;
     }
     if(total!==fps*seconds)fail('duration');
+  }
+  if(present(shot.overlays)){
+    try{normalizeOverlays(shot.overlays,seconds);}catch{fail('dialogue');}
   }
   if(present(cues)){
     if(!Array.isArray(cues)||cues.length>seconds*fps)fail('dialogue');

@@ -1,7 +1,8 @@
 /** Durable, project-owned short video production. No work is submitted by reads. */
 import {digest as digestMusic} from './music-spark.mjs';
 import {randomUUID} from 'node:crypto';
-import {writeFileSync} from 'node:fs';
+import {unlinkSync,writeFileSync} from 'node:fs';
+import {checkedMediaFile} from '../images/generator.mjs';
 import {canObserveVideo} from './short-video-browser.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createVideoRemountCheck} from './short-video-remount.mjs';
@@ -15,13 +16,18 @@ import {generateShortVideoMedia} from './short-video-media.mjs';
 import {selectedShot,changeFrame,preparePickups,normalizeInsert,durationOf,anchorFor,pickupSpec,timelineShot,timingRecord} from './short-video-assembly.mjs';
 import {clearClip,frameSpec,isGeneratedShot,retakeMethod,supportsKeyframe} from './short-video-model.mjs';
 import {auditShortVideoShot} from './short-video-audit.mjs';
-import {composeShortVideo} from './short-video-cut.mjs';
+import {composeShortVideo,subtitleDocument} from './short-video-cut.mjs';
+import {hasOverlays} from './short-video-overlays.mjs';
+import {inspectVideoText,compareVideoFrames} from './short-video-proof.mjs';
+import {checkOverlaySources,compositionCheck,confirmRepair,duplicateVersions,overlayChanges,repairProposal,textIssue,
+  validateActions,verifyComposition} from './short-video-repair.mjs';
 
 const rowId=projectId=>'short-video-'+digest(projectId);
 const matchesRow=(w,id)=>w.id===id&&w.kind==='short_video';
 const lookup=(ops,id)=>JSON.parse(ops.db.prepare('SELECT body FROM records WHERE id=?').get(id)?.body??'null');
 const errorName=e=>/^(short_video|project|spark|music)_[a-z0-9_]{1,72}$/.test(e.message)?e.message:'short_video_error';
 const branchData=w=>structuredClone({board:w.board,stage:w.stage,direction:w.direction,group:w.group,choice:w.choice});
+const canReuseScore=(w,shots=w.board?.shots)=>!!(w.score&&shots&&w.score.branch===w.branch&&w.score.seconds>=lengthOf(shots));
 const mediaWork=new Set(['looks','candidate','shots','compose','frames','pickups']);
 
 const linkedVideo=brief=>canObserveVideo(brief?.url)&&!brief.files.some(f=>f.observation||f.type?.startsWith('video/'));
@@ -68,10 +74,11 @@ function publicState(w){
   // The browser can choose a registered asset, never a path, receipt or model endpoint.
   const assets=Object.fromEntries(Object.values(w.assets).map(({id,name,type,upload})=>[id,{id,name,type,upload}]));
   return {projectId,revision,stage,status,brief,canObserveVideo:linkedVideo(brief),research,originalResearch,groups,group,choice,direction,board,candidate,proposal,
-    captions,music,error,updatedAt,history,final,currentVersion,unsavedCut,assets,timings:w.timings||[],fps,coverAt:w.coverAt,
-    versions:versions.map(({number,video,clean,subtitles,width,height,seconds,request,saved,createdAt,fps,cover,coverAt,board})=>
+    captions,music,error,updatedAt,history,final,currentVersion,unsavedCut,assets,canReuseScore:canReuseScore(w,proposal?.shots),
+    duplicates:duplicateVersions(w),lastCheck:w.lastCheck,pendingRepair:w.pendingRepair,timings:w.timings||[],fps,coverAt:w.coverAt,
+    versions:versions.map(({number,video,clean,subtitles,width,height,seconds,request,saved,createdAt,fps,cover,coverAt,board,verification,attachments})=>
       ({number,video,clean,subtitles,width,height,seconds,request,saved,createdAt,fps:fps??30,cover,coverAt,
-        shotSeconds:shotSeconds({board,seconds})})),
+        shotSeconds:shotSeconds({board,seconds}),verification,attachments})),
     job:job&&{kind:job.kind,refreshResearch:!!job.refreshResearch,canSkipVideo:job.canSkipVideo===true,reason:job.reason,label:job.label,startedAt:job.startedAt,position:job.position,total:job.queue?.length,
       ...(job.kind==='research'&&job.researchPlan?{researchPlan:displayResearchPlan(job.researchPlan)}:{}),
       cloud:pendingModel(w,'happywan'),seedance:pendingModel(w,'seedance'),
@@ -80,7 +87,7 @@ function publicState(w){
 }
 
 export function createShortVideoService({home,ops,projects,events,music,arkCredential,modelContext={},
-  plan=planShortVideo,generate=generateShortVideoMedia,compose=composeShortVideo,audit=auditShortVideoShot,anchor=anchorFor}){
+  plan=planShortVideo,generate=generateShortVideoMedia,compose=composeShortVideo,audit=auditShortVideoShot,anchor=anchorFor,inspectText=inspectVideoText,compareFrames=compareVideoFrames}){
   const controller=new AbortController(),{signal}=controller;
   const workers=new Map(),browsers=new Map();
   const remount=createVideoRemountCheck({projects,workers,signal});
@@ -139,7 +146,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
   }
   function queue(w,kind,fields={}){
     w.status='running';delete w.error;
-    w.job={kind,position:0,startedAt:Date.now(),...fields};
+    w.job={kind,cleanPrompts:true,position:0,startedAt:Date.now(),...fields};
   }
   function shotsToRender(w){
     return w.board.shots.flatMap((s,i)=>s.media?[]:[i]);
@@ -150,6 +157,10 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     if(action==='resume'){
       ensure(['paused','failed','unconfirmed'].includes(w.status)&&w.job);
       ensure(w.status!=='unconfirmed'||w.job.receipt,'short_video_media_unconfirmed');
+      // A previous build could pause a reserved item on a later frame.
+      // Resume only the journalled reservation, never retry a rejected frame.
+      ensure(w.error!=='short_video_repair_receipt'&&
+        (!['short_video_frame_unknown','short_video_frame_text'].includes(w.error)||w.job.receipt&&w.job.outputId),w.error);
       if(mediaWork.has(w.job.kind))ensure(b.allowGeneration===true,'short_video_confirmation');
       if(pendingModel(w,'happywan'))ensure(b.allowCloud===true,'short_video_cloud_confirmation');
       if(pendingModel(w,'seedance'))ensure(b.allowSeedance===true,'short_video_seedance_confirmation');
@@ -159,11 +170,23 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     }
     if(action==='dismiss'){
       ensure(w.status==='failed'||(w.status==='paused'&&!w.job?.outputId&&!w.job?.musicAction));
+      if(w.error==='short_video_repair_receipt'&&w.job?.check?.focused){
+        const saved=w.versions.find(v=>v.number===w.job.check.base);
+        ensure(saved&&saved.number===w.currentVersion,'short_video_changed');
+        for(const {index} of w.job.check.tasks)w.board.shots[index]=structuredClone(saved.board.shots[index]);
+        w.stage='chat';
+      }
       delete w.job;delete w.error;w.status='ready';return;
     }
     ensure(w.status==='ready','short_video_busy');
     if(w.candidate)ensure(['discard','accept','regenerate'].includes(action));
-    if(w.proposal)ensure(['discard','compose','edit','confirmPickups'].includes(action));
+    if(w.lastCheck?.status==='inspect'&&['compose','edit','planRepair','confirmPickups'].includes(action))
+      ensure(!w.lastCheck.indices.some(i=>{
+        const s=w.board.shots[i];
+        return s&&s.useEmbedded===undefined&&!s.fixText;
+      }),'short_video_inspection_required');
+    if(w.pendingRepair)ensure(['compose','restore','cancelRepair'].includes(action),'short_video_repair_scope');
+    if(w.proposal)ensure(['discard','compose','edit','confirmPickups','planRepair'].includes(action));
     if(['replace','regenerate','confirm'].includes(action)&&b.looks){
       for(const [key,v] of Object.entries(b.looks)){
         const look=requireLook(w,key);look.name=text(v.name,64);look.description=text(v.description,2600);
@@ -270,12 +293,15 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
         }
         queue(w,'frames',{queue:b.indices,request});break;
       }
-      case 'frameLock':case 'frameUpload':case 'frameRestore':{
+      case 'frameLock':case 'frameUpload':case 'frameRestore':case 'frameDrop':{
         ensure(w.stage==='shots');
         const s=selectedShot(w,b.index);
         ensure(supportsKeyframe(s)&&!s.media);
         if(action==='frameLock'){ensure(s.keyframe);s.keyframe.locked=!s.keyframe.locked;}
-        else if(action==='frameUpload')changeFrame(s,library.register(b.asset,true).id,'upload');
+        else if(action==='frameDrop'){
+          ensure(s.keyframe&&!s.keyframe.locked);
+          (s.priorFrames??=[]).push(s.keyframe);delete s.keyframe;
+        }else if(action==='frameUpload')changeFrame(s,library.register(b.asset,true).id,'upload');
         else{
           ensure(Number.isInteger(b.item));
           const entry=s.keyframe?.history[b.item];ensure(entry);library.get(entry.image);
@@ -295,12 +321,19 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       }
       case 'textMode':{
         const s=selectedShot(w,b.index);
-        ensure(w.stage==='chat'&&!s.locked&&(s.audit?.burnIn||s.audit?.captionCandidates?.length)&&['embedded','overlay','repair'].includes(b.mode));
+        const held=w.lastCheck?.status==='inspect'&&w.lastCheck.indices.includes(b.index);
+        ensure(w.stage==='chat'&&!s.locked&&(held||s.audit?.burnIn||s.audit?.captionCandidates?.length||s.audit?.embeddedText==='unknown')&&['embedded','overlay','repair'].includes(b.mode));
         if(b.mode==='repair')ensure((s.audit.repairs?.length||s.audit.captionCandidates?.length)&&!s.insert&&!s.timingPlan&&!s.manualOffset);
-        s.fixText=b.mode==='repair';s.useEmbedded=b.mode==='embedded';break;
+        s.fixText=b.mode==='repair';s.useEmbedded=b.mode==='embedded';
+        if(w.lastCheck?.status==='inspect'){
+          w.lastCheck.indices=w.lastCheck.indices.filter(i=>i!==b.index);
+          if(!w.lastCheck.indices.length)delete w.lastCheck;
+        }
+        break;
       }
       case 'pickups':case 'confirmPickups':{
         authorize();
+        confirmRepair(w,b,action);
         let rows=action==='confirmPickups'?w.proposal?.pickups:b.items;
         if(action==='confirmPickups'&&b.indices!==undefined){
           ensure(Array.isArray(b.indices)&&rows?.length);
@@ -308,7 +341,15 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
           ensure(rows.length===b.indices.length);
         }
         const items=preparePickups(w,rows);
-        queue(w,'pickups',{queue:items.map(p=>p.index),items});
+        const repair=w.proposal?.repair;
+        if(repair){
+          ensure(items.length===repair.tasks.length,'short_video_repair_scope');
+          for(const item of items){
+            const anchor=w.proposal.pickups.find(p=>p.index===item.index)?.anchor;
+            if(anchor)item.anchor=anchor;
+          }
+        }
+        queue(w,'pickups',{queue:items.map(p=>p.index),items,repair,request:w.proposal?.request});
         delete w.proposal;break;
       }
       case 'insertFile':{
@@ -319,6 +360,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       }
       case 'adjustInsert':case 'removeInsert':{
         const s=selectedShot(w,b.index);ensure(w.stage==='chat'&&!s.locked&&s.insert);
+        delete s.textRepair;
         if(action==='removeInsert'){delete s.insert;delete s.timingPlan;break;}
         const item=normalizeInsert(s,b);
         ensure(item.offset<s.insert.sourceDuration&&Number.isFinite(b.span)&&b.span>0&&b.span+item.offset<=s.insert.sourceDuration+.00001);
@@ -350,6 +392,21 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
         authorizeCloud([s]);
         queue(w,'shots',{queue:[b.index]});w.stage='shots';break;
       }
+      case 'cancelRepair':{
+        ensure(w.pendingRepair&&w.currentVersion===w.pendingRepair.base);
+        const old=w.versions.find(v=>v.number===w.currentVersion);
+        for(const {index} of w.pendingRepair.tasks)w.board.shots[index]=structuredClone(old.board.shots[index]);
+        delete w.pendingRepair;break;
+      }
+      case 'planRepair':{
+        ensure(w.stage==='chat'&&w.board?.shots.every(s=>s.media)&&!w.pendingRepair);
+        const request=w.proposal?.request??text(b.request,3000);
+        const selection=b.index===undefined?undefined:{index:b.index,from:b.from,to:b.to};
+        const strategy=b.strategy??'auto';
+        ensure(['auto','post','local','pickup','redo'].includes(strategy));
+        queue(w,'edit',{request,selection,strategy,repairOnly:true,feedback:w.proposal?.repair?.feedback});
+        break;
+      }
       case 'edit':{
         ensure(w.board?.shots.every(s=>s.media));
         ensure(b.quality===undefined||[720,1080].includes(b.quality));
@@ -359,24 +416,34 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
           editFeedback(ops,projects,w,identifier(b.feedbackId));
         if(message.feedback?.frame)library.get(w.versions.find(v=>v.number===w.currentVersion).video);
         queue(w,'edit',{...message,captions:b.captions===true,music:b.music===true,
-          quality:b.quality,subtitles:b.subtitles?.map(s=>text(s,500,true))});break;
+          quality:b.quality,overlays:overlayChanges(b.overlays,w.board.shots),subtitles:b.subtitles?.map(s=>text(s,500,true))});break;
       }
       case 'compose':{
         ensure(w.stage==='chat'&&w.board?.shots.every(s=>s.media));
         const change=w.proposal;ensure(!change?.pickups?.length);
+        confirmRepair(w,b,action);
+        const repair=change?.repair??w.pendingRepair;
+        if(repair){
+          ensure(b.overlays===undefined&&b.subtitles===undefined&&b.quality===undefined&&b.fps===undefined&&
+            b.coverAt===undefined&&(b.music??w.music)===w.music&&(b.captions??w.captions)===w.captions,'short_video_repair_scope');
+          ensure(!w.music||canReuseScore(w),'short_video_repair_scope');
+        }
+        ensure(!w.pendingRepair||!change,'short_video_repair_scope');
         const fps=b.fps??w.fps??(w.currentVersion?30:24);
         ensure([24,30].includes(fps));
         w.fps=fps;
         const coverAt=b.coverAt===undefined?w.coverAt:b.coverAt;
         ensure(coverAt==null||Number.isFinite(coverAt)&&coverAt>=0);
         w.coverAt=coverAt<lengthOf(change?.shots||w.board.shots)?coverAt??undefined:undefined;
-        if(change?.changed.length||b.music)authorize();
         if(change)w.board.shots=change.shots;
+        if(shotsToRender(w).length)authorize();
         authorizeCloud();
         if(b.quality!==undefined){
           ensure([720,1080].includes(b.quality));
           w.brief={...w.brief,quality:b.quality};
         }
+        const overlays=overlayChanges(b.overlays??change?.overlays,w.board.shots);
+        if(overlays)overlays.forEach((rows,i)=>{if(rows)w.board.shots[i].overlays=rows;});
         if(b.subtitles!==undefined){
           ensure(Array.isArray(b.subtitles)&&b.subtitles.length===w.board.shots.length);
           w.board.shots.forEach((s,i)=>{
@@ -386,13 +453,18 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
         }
         // Failed renders must return to a usable board rather than a chat with incomplete media.
         if(shotsToRender(w).length)w.stage='shots';
-        w.captions=b.captions===true;w.music=b.music===true;
-        queue(w,'compose',{queue:shotsToRender(w),request:change?.request||'',expectedProject:b.expectedProject});
+        w.captions=b.captions??change?.captions??w.captions;w.music=b.music??change?.music??w.music;
+        ensure(typeof w.captions==='boolean'&&typeof w.music==='boolean');
+        const check=compositionCheck(w,repair);
+        if(!check?.filesOnly&&w.music&&!canReuseScore(w))authorize();
+        queue(w,'compose',{queue:shotsToRender(w),request:change?.request||w.pendingRepair?.request||'',expectedProject:b.expectedProject,check});
+        delete w.pendingRepair;delete w.lastCheck;
         delete w.proposal;break;
       }
       case 'restore':{
         const v=w.versions.find(x=>x.number===b.number);ensure(v);
         if(w.board)w.savedBoards[w.branch]=branchData(w);
+        delete w.pendingRepair;delete w.lastCheck;
         w.board=structuredClone(v.board);w.direction=v.direction;w.branch=v.branch;w.group=v.group;w.choice=v.choice;
         w.brief=v.brief;w.currentVersion=v.number;w.research=v.research;w.score=v.score;w.music=v.music;w.captions=v.captions;w.fps=v.fps??30;w.coverAt=v.coverAt;w.stage='chat';break;
       }
@@ -483,6 +555,14 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
   }
   async function planning(w,lib){
     const j=w.job,stage=j.kind,group=w.groups[j.group];
+    if(stage==='edit'&&(j.repairOnly||textIssue(j.request))){
+      const proposal=await repairProposal(w,lib,j,inspectText,signal);
+      lib.check();
+      if(j.feedback?.frame)proposal.repair.feedback={frame:j.feedback.frame};
+      w.proposal=proposal;
+      w.history.push({request:j.request,summary:proposal.summary});
+      return;
+    }
     const files=w.brief.files.map(f=>{
       if(stage!=='research'||j.refreshResearch)return f;
       const {path,sha256}=lib.get(f.id);
@@ -518,17 +598,35 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
         proposal.pickups=preparePickups(w,result.pickups);
       }
       w.proposal=proposal;
-      w.proposal.quality=j.quality;w.proposal.subtitles=j.subtitles;
+      w.proposal.quality=j.quality;w.proposal.subtitles=j.subtitles;w.proposal.overlays=overlayChanges(j.overlays,proposal.shots);
       w.history.push({request:j.request,summary:w.proposal.summary});
     }
   }
 
   // A single journal entry owns the active reservation. Reconnection uses its
   // exact output, inputs, and receipts. Already published shots are skipped.
+  function requireClean(status){
+    ensure(status==='clear',status==='unknown'?'short_video_frame_unknown':'short_video_frame_text');
+  }
+  async function examine(lib,id){
+    const asset=lib.get(id);
+    const {status}=await inspectText({asset,signal});
+    lib.get(id);
+    return status;
+  }
+  async function checkFrame(path){
+    // Frozen private image from the generator. No client path is accepted.
+    const {sha256}=checkedMediaFile(path,32*1024*1024);
+    const {status}=await inspectText({asset:{path,sha256,type:'image/png'},signal});
+    requireClean(status);
+  }
   async function renderItem(w,lib,spec,kind){
     const job=w.job;
+    if(!job.receipt)job.cleanPrompts=true;
     job.itemStartedAt??=Date.now();
     // A resumed job uses the adapter's verified, frozen inputs. The original paths are part of its signature only.
+    if(!job.receipt&&kind==='video'&&spec.references.length===1)
+      requireClean(await examine(lib,spec.references[0]));
     const references=spec.references.map(id=>(job.receipt?w.assets[id]:lib.get(id)).path);
     job.outputId??=randomUUID();
     const output=lib.newFile(job.outputId,kind==='image'?'.png':'.mp4');
@@ -536,6 +634,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     persist(w);
     const result=await generate({home,workspace:w.workspace,projectId:w.projectId,requestId:job.outputId,kind,
       ratio:w.brief.ratio,output,rawOutput,...spec,references,signal,receipt:job.receipt,
+      cleanPrompts:!!job.cleanPrompts,checkFrame,
       ...(kind==='video'&&spec.method==='seedance'?{arkCredential}:{}),
       onReceipt(receipt){job.receipt=structuredClone(receipt);persist(w);}});
     lib.check();ensure(result.path===output,'short_video_media_changed');
@@ -554,28 +653,48 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     if(job.kind==='insertFile'){
       const s=selectedShot(w,job.index),sourceDuration=await durationOf(lib.get(job.media),signal);
       ensure(job.item.offset<sourceDuration,'short_video_cut_offset');
-      s.insert={...job.item,media:job.media,sourceDuration};delete s.timingPlan;if(s.fixText){delete s.fixText;delete s.useEmbedded;}
+      s.insert={...job.item,media:job.media,sourceDuration};delete s.timingPlan;delete s.textRepair;if(s.fixText){delete s.fixText;delete s.useEmbedded;}
       w.stage='chat';return;
     }
+    // An outstanding image or video belongs to the current item. Settle that
+    // reservation first. No later frame may retire it or block its recovery.
+    async function preflightRemaining(){
+      for(const i of job.queue.slice(job.position)){
+        const s=selectedShot(w,i);
+        if(!s.keyframe?.image||s.media)continue;
+        job.label='检查首帧 · 镜头 '+(i+1);
+        if(['suspect','present'].includes(s.keyframe.textStatus))requireClean(s.keyframe.textStatus);
+        s.keyframe.textStatus=await examine(lib,s.keyframe.image);
+        requireClean(s.keyframe.textStatus);
+      }
+    }
+    let needsPreflight=['shots','compose'].includes(job.kind);
     while(job.position<job.queue.length){
       signal.throwIfAborted();lib.check();
       if(job.stop){w.status='paused';return;}
+      if(needsPreflight&&!job.receipt){
+        await preflightRemaining();
+        needsPreflight=false;
+        signal.throwIfAborted();lib.check();
+        if(job.stop){w.status='paused';return;}
+      }
       const i=job.queue[job.position];
       if(job.kind==='frames'){
         const shot=selectedShot(w,i);
         job.label='首帧 '+(i+1)+' · '+shot.title;
         const id=await renderItem(w,lib,frameSpec(w,i,job.request),'image');
         changeFrame(shot,id,'generated',job.request);
+        shot.keyframe.textStatus=await examine(lib,id);
       }else if(job.kind==='pickups'){
         const shot=selectedShot(w,i),item=job.items[job.position];
         job.label='补拍 '+(i+1)+' · '+shot.title;
         if(!item.anchor){item.anchor=await anchor(w,lib,item,signal);persist(w);}
         if(!item.media){
-          item.media=await renderItem(w,lib,pickupSpec(item),'video');persist(w);
+          item.media=await renderItem(w,lib,pickupSpec(item,!!job.receipt&&!job.cleanPrompts),'video');persist(w);
         }
         const raw=w.assets[item.media].raw,sourceDuration=await durationOf(lib.get(raw||item.media),signal);
         shot.insert={...item,raw,sourceDuration,span:Math.min(sourceDuration,item.duration*2.4)};
-        delete shot.timingPlan;if(shot.fixText){delete shot.fixText;delete shot.useEmbedded;}
+        delete shot.timingPlan;delete shot.textRepair;if(shot.fixText){delete shot.fixText;delete shot.useEmbedded;}
       }else if(job.kind==='inspect'){
         const shot=selectedShot(w,i);
         job.label='复核镜头 '+(i+1)+' · '+shot.title;persist(w);
@@ -608,6 +727,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       }
       job.position++;persist(w);
     }
+    if(job.kind==='pickups'&&job.repair)w.pendingRepair={...job.repair,request:job.request};
     if(job.kind==='compose')await review(w,lib);
     else w.stage=job.kind==='frames'?'shots':['shots','pickups','inspect'].includes(job.kind)?'chat':'looks';
   }
@@ -627,10 +747,14 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
           prev.warnings=[...new Set([...prev.warnings,...report.warnings])];
           return;
         }
-        if(!report.visualChecked&&prev.visualChecked)for(const k of ['visualChecked','burnIn','missing','repairs'])report[k]=prev[k]??report[k];
         if(prev.audioSource==='asr'&&report.audioSource!=='asr')
           for(const k of ['audioSource','timingSource','transcriptMatched','cues','offset','audioStart','audioEnd'])report[k]=prev[k];
+        if(!report.visualChecked&&prev.visualChecked&&
+            prev.offset===report.offset&&prev.audioStart===report.audioStart&&prev.audioEnd===report.audioEnd)
+          for(const k of ['visualChecked','burnIn','missing','repairs','embeddedText','embeddedKinds','physicalText','captionCandidates'])
+            report[k]=prev[k]??report[k];
         const regions=r=>[r.offset,r.audioStart,r.audioEnd,r.repairs?.length?r.repairs:r.captionCandidates];
+        if(s.textRepair&&digest(regions(report))!==digest(regions(prev)))delete s.textRepair;
         if(s.fixText&&digest(regions(report))!==digest(regions(prev))){
           delete s.fixText;delete s.useEmbedded;
           report.warnings.push('本次检测的修复区域或时码有变化，请重新确认片内文字。');
@@ -687,18 +811,90 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     }
     return music.media(w.score&&{projectId,id:w.score.id,sha256:w.score.sha256}).path;
   }
+  // Files belong to this attempt's UUID. Reuse earlier video assets, but
+  // save genuine SRT / cover changes independently of the video digest.
+  function finishFiles(w,lib,previous,output,result,started){
+    const j=w.job,stem=output.slice(0,-4);
+    const change=j.check&&!j.check.focused?j.check:{};
+    const prior=lib.get(previous.video);
+    if(previous.clean)lib.get(previous.clean);
+    function retain(path,suffix,type,existing,requested){
+      const old=existing&&lib.get(existing);
+      if(!path)return existing;
+      ensure(path===stem+suffix,'short_video_media_changed');
+      const next=lib.record(path,type);
+      if(requested&&lib.get(next).sha256!==old?.sha256)return next;
+      unlinkSync(lib.get(next).path);delete w.assets[next];
+      return existing;
+    }
+    const subtitles=retain(result.subtitlePath,'.srt','application/x-subrip',previous.subtitles,change.subtitles);
+    const cover=retain(result.coverPath,'.jpg','image/jpeg',previous.cover,change.cover);
+    retain(result.cleanPath,'.clean.mp4','video/mp4');
+    retain(result.path,'.mp4','video/mp4');
+    const attachments={base:previous.number,subtitles:subtitles!==previous.subtitles,cover:cover!==previous.cover};
+    w.stage='chat';
+    if(!attachments.subtitles&&!attachments.cover){
+      const same=w.versions.find(v=>w.assets[v.video]?.sha256===prior.sha256);
+      w.lastCheck={status:'duplicate',base:w.currentVersion,sameAs:same.number};
+      return;
+    }
+    // Never inherit finalization or a successful picture check from the old edition.
+    const {width,height,seconds,video,clean,decisions}=previous;
+    w.versions.push({number:w.versions.length+1,attachments,video,clean,subtitles,cover,width,height,seconds,
+      fps:previous.fps??30,coverAt:w.coverAt,decisions:structuredClone(decisions),
+      timings:structuredClone(w.timings||[]),composeMs:Date.now()-started,request:j.request,createdAt:Date.now(),
+      captions:w.captions,music:w.music,score:w.score,brief:w.brief,research:w.research,
+      ...branchData(w),branch:w.branch});
+    w.currentVersion=w.versions.length;
+  }
+  async function reviewFiles(w,lib){
+    const {check}=w.job,previous=w.versions.find(v=>v.number===check.base);
+    ensure(previous&&previous.number===w.currentVersion&&!check.focused,'short_video_changed');
+    lib.get(previous.video);
+    const started=Date.now(),fps=previous.fps??30;
+    const shots=w.board.shots.map(s=>timelineShot(s,lib,fps));
+    const output=lib.newFile(randomUUID(),'.mp4');
+    const result=check.cover?await compose({home,output,shots,ratio:w.brief.ratio,quality:w.brief.quality,
+      captions:false,signal,fps,coverAt:w.coverAt,coverOnly:true}):{};
+    lib.check();
+    if(check.subtitles){
+      const path=output.slice(0,-4)+'.srt';
+      if(!result.subtitlePath)writeFileSync(path,subtitleDocument(shots,w.brief.ratio,fps),{flag:'wx',mode:0o600});
+      result.subtitlePath??=path;
+    }
+    finishFiles(w,lib,previous,output,result,started);
+  }
   async function review(w,lib){
-    const j=w.job,musicPath=w.music?await soundtrack(w):undefined;
+    const j=w.job;
+    validateActions(w,j.check);
+    if(j.check?.filesOnly)return reviewFiles(w,lib);
+    j.label='核对原片与后期字幕';
+    const indices=await checkOverlaySources(w,lib,inspectText,signal);
+    if(indices.length){
+      w.lastCheck={status:'inspect',indices};w.stage='chat';return;
+    }
+    const musicPath=w.music?await soundtrack(w):undefined;
     j.label='合成审阅版';persist(w);
     const fps=w.fps??24;
     const shots=w.board.shots.map(s=>timelineShot(s,lib,fps));
     const started=Date.now();
     const output=lib.newFile(randomUUID(),'.mp4');
-    const result=await compose({home,output,shots,ratio:w.brief.ratio,quality:w.brief.quality,captions:w.captions,musicPath,signal,normalizeAudio:true,recordDecisions:true,fps,dual:w.captions,coverAt:w.coverAt});
+    const result=await compose({home,output,shots,ratio:w.brief.ratio,quality:w.brief.quality,captions:w.captions,musicPath,signal,normalizeAudio:true,recordDecisions:true,fps,dual:w.captions||hasOverlays(shots,w.captions),coverAt:w.coverAt});
     lib.check();
-    const video=lib.record(output,'video/mp4'),subtitles=lib.record(result.subtitlePath,'application/x-subrip');
+    const video=lib.record(output,'video/mp4');
+    const after=lib.get(video);
+    const matches=v=>w.assets[v.video]?.sha256===after.sha256;
+    const same=w.versions.find(v=>v.number===w.currentVersion&&matches(v))??w.versions.find(matches);
+    if(same){
+      lib.get(same.video);
+      unlinkSync(lib.get(video).path);delete w.assets[video];
+      return finishFiles(w,lib,same,output,{...result,path:undefined},started);
+    }
+    j.label='核对修改时段与镜头边界';persist(w);
+    const verification=await verifyComposition(w,lib,after,j.check,compareFrames,signal,result.decisions);
+    const subtitles=lib.record(result.subtitlePath,'application/x-subrip');
     const cover=lib.record(result.coverPath,'image/jpeg'),clean=result.cleanPath?lib.record(result.cleanPath,'video/mp4'):undefined;
-    w.versions.push({number:w.versions.length+1,video,clean,subtitles,cover,fps,coverAt:w.coverAt,decisions:result.decisions,timings:structuredClone(w.timings||[]),composeMs:Date.now()-started,width:result.width,height:result.height,seconds:result.seconds,
+    w.versions.push({number:w.versions.length+1,verification,video,clean,subtitles,cover,fps,coverAt:w.coverAt,decisions:result.decisions,timings:structuredClone(w.timings||[]),composeMs:Date.now()-started,width:result.width,height:result.height,seconds:result.seconds,
       request:j.request,createdAt:Date.now(),captions:w.captions,music:w.music,score:w.score,brief:w.brief,research:w.research,
       ...branchData(w),branch:w.branch});
     w.currentVersion=w.versions.length;w.stage='chat';
@@ -719,7 +915,13 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       if(['bailian_credentials_unavailable','happywan_credentials','spark_veda_oom','spark_image_output_empty',
         'video_credentials_unavailable','seedance_credentials','seedance_submit_unconfirmed','seedance_first_frame',
         'seedance_reference_rejected'].includes(e.reason))w.job.reason=e.reason;
-      if(code==='short_video_media_unconfirmed'||w.job.receipt&&['short_video_media_changed','short_video_media_invalid'].includes(code))w.status='unconfirmed';
+      if(['short_video_frame_unknown','short_video_frame_text'].includes(code)&&!w.job.receipt?.video){
+        // A generated still may already have its own receipt. It must never
+        // turn into a video submission, including when the app restarts.
+        if(w.job.receipt&&w.job.outputId)w.receipts[w.job.outputId]=w.job.receipt;
+        delete w.job.receipt;delete w.job.outputId;delete w.job.itemStartedAt;
+        w.status='failed';
+      }else if(code==='short_video_media_unconfirmed'||w.job.receipt&&['short_video_media_changed','short_video_media_invalid'].includes(code))w.status='unconfirmed';
       else if(code==='short_video_media_pending'||code==='short_video_music_paused')w.status='paused';
       else if(w.job.outputId&&!w.job.receipt&&!['short_video_media_invalid','short_video_media_failed'].includes(code)){
         w.status='unconfirmed';w.error='short_video_media_unconfirmed';

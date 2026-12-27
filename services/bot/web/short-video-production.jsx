@@ -65,9 +65,11 @@ export function FirstFrames({w,act,dirty,shots=w.board.shots}){
       onClick={()=>{write('');show(i);}}>
       <span style={{aspectRatio:w.brief.ratio==='9:16'?'9/14':'16/9'}}>{s.keyframe?<Media w={w} id={s.keyframe.image} alt={s.title}/>:<small>＋ 设定首帧</small>}</span>
       <strong>{i+1} · {s.title}</strong>
+      {s.keyframe?.textStatus&&s.keyframe.textStatus!=='clear'&&<small className="sv-warning">{s.keyframe.textStatus==='unknown'?'文字待核对':'疑似有字，请更换'}</small>}
       <small>{s.keyframe?.locked?'已锁定':s.keyframe?.source==='upload'?'用户上传':s.keyframe?'AI 生成':s.seconds+' 秒'}</small></button>)}</div>
     {s&&<Dialog title={'镜头 '+(index+1)+' · '+s.title} close={()=>show(null)} footer={<>
       {frame&&<Btn onClick={()=>act('frameLock',{index})}>{frame.locked?'解锁首帧':'锁定首帧'}</Btn>}
+      {frame&&!frame.locked&&<Btn onClick={()=>act('frameDrop',{index})}>移除首帧</Btn>}
       <FileButton disabled={frame?.locked} accept={images} choose={([file])=>act('frameUpload',{index},file)}>上传首帧</FileButton>
       <Btn primary icon="spark" disabled={frame?.locked} onClick={()=>act('frames',{indices:[index],request,redo:!!frame,allowGeneration:true})}>Spark 生成 1 张</Btn></>}>
       <div className="sv-stack">{frame&&<div className="sv-full"><Media w={w} id={frame.image} alt={s.title}/></div>}
@@ -174,7 +176,7 @@ export function Inspection({w,act,disabled}){
           {!!a?.cues?.length&&!s.manualOffset&&s.subtitle==null&&<div className="sv-cues">{a.cues.map((c,j)=><small key={j}>{c.start.toFixed(2)}–{c.end.toFixed(2)}　{c.speaker&&c.speaker+(c.offscreen?'（画外）':'')+' · '}{c.text}</small>)}</div>}
           <div className="sv-row">
             <Btn disabled={block} onClick={()=>open({type:'pickup',index:i})}>{s.insert?'调整补充画面':'保留原声补画面'}</Btn>
-            {(a?.burnIn||a?.captionCandidates?.length>0)&&<Btn disabled={block} onClick={()=>open({type:'text',index:i})}>
+            {(a?.burnIn||a?.captionCandidates?.length>0||a?.embeddedText==='unknown')&&<Btn disabled={block} onClick={()=>open({type:'text',index:i})}>
               {s.fixText?'已选字幕修复':'复核片内文字'}</Btn>}
             <Btn disabled={block} onClick={()=>{change(s.pitchRatio??1);open({type:'voice',index:i});}}>微调音高</Btn>
           </div>

@@ -1,5 +1,6 @@
 /** Isolated, tool-free planning for social projects. Stage results contain no host paths or credentials. */
 import {canObserveVideo} from './short-video-browser.mjs';
+import {normalizeOverlays} from './short-video-overlays.mjs';
 import {timingPlan} from './short-video-assembly.mjs';
 import {createTextCompletion} from '../../agent/text-completion.mjs';
 import {shortVideoEvidence,stripShortVideoLinkSecrets} from './short-video-plan-sources.mjs';
@@ -46,13 +47,14 @@ const prompts={
   ].join('\n'),
   storyboard:[
     '严格落实用户已选方向和用户改动，用开场钩子串起原创剧本并编排分镜。画幅、节奏、构图适合简报目标，使用自动节奏。',
-    '输出 {"roles":[{"name":"角色名","description":"定妆图描述","ref":1}],"scene":{"description":"场景图描述","ref":null},"shots":[{"title":"镜头名","seconds":5,"prompt":"画面与动作","cast":["角色名"],"actions":["必须拍到的动作"],"dialogue":"台词","lines":[{"text":"台词","speaker":"角色名","offscreen":false}],"generationSeconds":6}]}。',
+    '输出 {"roles":[{"name":"角色名","description":"定妆图描述","ref":1}],"scene":{"description":"场景图描述","ref":null},"shots":[{"title":"镜头名","seconds":5,"prompt":"分镜原文","visual":"场景与主体","camera":"运镜","narration":"画外旁白","sound":"环境声与音效","overlays":[{"kind":"teaching","text":"教学提示","start":1,"end":3,"position":"middle","enabled":true}],"cast":["角色名"],"actions":["必须拍到的动作"],"dialogue":"台词","lines":[{"text":"台词","speaker":"角色名","offscreen":false}],"generationSeconds":6}]}。',
     '按用户指定的图号匹配实际角色与场景。ref 只能是 referenceNumbers 中明确对应的整数，未指定时用 null，不可把同一编号分给不同主体。',
     'hasCharacters 为 false 时角色数组为空，全片不引入人物。否则设计 1 到 6 个有独立名字的角色，名字最多 30 字。角色和场景描述分别不超过 400 字，场景不重复绘制角色。',
-    '按故事转折、动作和台词决定镜头数，不强求等长。对话、特写可用 2 到 4 秒，长叙述可参考 suggestedSeconds。每镜 seconds 是 1 至 15 的整数，总和严格等于 targetSeconds，最多 60 镜。标题最多 50 字。prompt 最多 600 字，明确主体、运镜、动作、语气、人物名字和空间关系，保持一致性。',
+    '按故事转折、动作和台词决定镜头数，不强求等长。对话、特写可用 2 到 4 秒，长叙述可参考 suggestedSeconds。每镜 seconds 是 1 至 15 的整数，总和严格等于 targetSeconds，最多 60 镜。标题最多 50 字。prompt 保留原分镜文案，最多 600 字。visual 仅描述可见画面和空间关系，camera 只写运镜，sound 只写原声环境和音效，无内容用空字符串。保留招牌、包装等合理实物字。',
     'cast 只列实际出镜的角色名，无人或道具特写填 []。actions 按时间列出 1 至 5 个可核对的画面动作，注明连续性、物件前后状态。generationSeconds 为建议拍摄秒数，至少 4 秒，至多 15 秒，尽量比入片多留半拍。',
-    'lines 逐句标明谁在说话和是否画外，旁白用角色名或「旁白」，dialogue 按同样顺序逐句换行，文本逐字一致。若给定角色原话不可擅改。只借鉴参考片的表现手法，勿复制画面与对白。',
-    'dialogue 仅包含实际要说的台词或旁白，中文按每秒 3 至 4 字估算，不读的人名提示、情绪和音效放进 prompt，无人声用空字符串。',
+    'lines 逐句标明谁在说话和是否画外，画外对白仍用角色名，独立旁白不重复写进 lines。dialogue 按同样顺序逐句换行，文本逐字一致。若给定角色原话不可擅改。只借鉴参考片的表现手法，勿复制画面与对白。',
+    'dialogue 仅含实际台词，narration 是另录的画外旁白，两项不重复。中文按每秒 3 至 4 字估算，无人声用空字符串。',
+    '字幕和标题标注均由后期完成。visual、camera、actions、定妆和场景描述中禁止加字指令。overlays 是镜内时间轴，没有时填 []。对白字幕 dialogue、教学字幕 teaching、标题标注 title 分开，保留原文及标点。每条填 start 和 end 秒（允许小数，0≤start<end≤本镜秒数），position 取 top/middle/bottom，enabled 表示是否启用。',
   ].join('\n'),
   edit:[
     '按用户的剪辑要求返回当前分镜的最小修改集，不增删或重排镜头。输出 {"edits":[{"index":0,"seconds":4,"offset":0.5}],"summary":"建议说明"}。',
@@ -97,7 +99,13 @@ function storyboard(value,context){
   const cast=roles.map(r=>({name:string(r?.name,36),description:string(r.description,600),ref:reference(r.ref)}));
   if(new Set(cast.map(r=>r.name)).size!==cast.length)fail('response');
   const rows=shots.map(row=>{
-    const s=shotOf(row);
+    const s=shotOf({...row,prompt:row?.prompt??row?.visual});
+    for(const [key,max] of Object.entries({visual:1200,camera:500,sound:500,narration:500})){
+      if(row[key]!==undefined)s[key]=string(row[key],max,key!=='visual');
+    }
+    if(row.overlays!==undefined){
+      try{s.overlays=normalizeOverlays(row.overlays,row.seconds);}catch{fail('response');}
+    }
     if(row.cast!==undefined){
       if(!Array.isArray(row.cast))fail('response');
       const ids=row.cast.map(name=>cast.findIndex(c=>c.name===name));
@@ -161,6 +169,7 @@ function editContext(prior){
   if(!Array.isArray(prior?.shots)||!valid(prior.shots.length,1,60)||typeof prior.request!=='string'||!prior.request.trim())fail('invalid');
   const shots=prior.shots.map((s,index)=>({index,...shotOf(s,true),offset:s.offset??0,locked:s.locked===true}));
   const observations=prior.shots.map((s,i)=>({index:i,actions:s.actions,cast:s.cast,lines:s.lines,
+    visual:s.visual,camera:s.camera,narration:s.narration,sound:s.sound,overlays:s.overlays,
     missing:s.audit?.missing,warnings:s.audit?.warnings,recommendedOffset:s.audit?.offset,sourceDuration:s.audit?.sourceDuration,
     method:s.method,hasInsert:!!s.insert,spoken:s.audit?.cues,embeddedText:s.audit?.burnIn,
     audioStart:s.audit?.audioStart,audioEnd:s.audit?.audioEnd,transcriptMatched:s.audit?.transcriptMatched,

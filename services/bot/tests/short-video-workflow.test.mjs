@@ -26,7 +26,7 @@ const clip=Buffer.from('000000146674797069736f6d0000020069736f6d','hex');
 const shots=()=>[1,2,3].map(i=>({title:'镜头 '+i,prompt:'第 '+i+' 个画面',dialogue:'对白 '+i,seconds:4}));
 const brief={topic:'图1是阿简，图3是厨房。阿简和小蓝讨论煎蛋粘锅。',ratio:'9:16',quality:720,seconds:null};
 
-async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,arkCredential,documents}={}){
+async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,arkCredential,documents,inspectText=async()=>({status:'clear',regions:[]}),compareFrames}={}){
   const home=realpathSync(mkdtempSync(join(tmpdir(),'nova-short-video-'))),workspace=join(home,'default');
   const ops=new Operations({home,workspace}),store=new ProjectStore({ops,home,workspace});
   const projects=new ProjectService({store,ops,sessions:{activate:async()=>({sessionId:'test'}),capture:()=>({sessionId:'old'})},
@@ -56,18 +56,24 @@ async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,a
   async function generate(input){
     renders.push(input);
     if(hooks.generate)await hooks.generate(input);
-    if(!input.receipt)input.onReceipt({id:input.requestId,phase:'done'});
-    writeFileSync(input.output,input.kind==='image'?picture:(hooks.clip??clip),{flag:'wx'});
+    const bytes=input.kind==='image'?picture:hooks.clip??Buffer.concat([clip,Buffer.from(input.requestId)]);
+    if(!input.receipt){
+      const proof={id:input.requestId,requestId:input.requestId,phase:'done',
+        ...(input.kind==='video'?{video:{taskId:'task-'+input.requestId},artifact:{sha256:digest(bytes)}}:{})};
+      input.onReceipt(hooks.prove?hooks.prove(proof):proof);
+    }
+    writeFileSync(input.output,bytes,{flag:'wx'});
     return {path:input.output};
   }
   async function compose(input){
     cuts.push(input);
     if(hooks.cutError)throw Error(hooks.cutError);
     const path=input.output,subtitlePath=path.slice(0,-4)+'.srt';
-    writeFileSync(path,clip,{flag:'wx'});
-    writeFileSync(subtitlePath,'1\n00:00:00,000 --> 00:00:04,000\n对白 1\n',{flag:'wx'});
+    // Distinct mocked cuts have distinct bytes. Explicit duplicates are exercised below.
+    writeFileSync(path,hooks.cutBytes??(cuts.length===1?clip:Buffer.concat([clip,Buffer.from(String(cuts.length))])),{flag:'wx'});
+    writeFileSync(subtitlePath,hooks.srtBytes??'1\n00:00:00,000 --> 00:00:04,000\n对白 1\n',{flag:'wx'});
     const coverPath=path.slice(0,-4)+'.jpg';
-    writeFileSync(coverPath,Buffer.from('ffd8ffd9','hex'),{flag:'wx'});
+    writeFileSync(coverPath,hooks.coverBytes??Buffer.from('ffd8ffd9','hex'),{flag:'wx'});
     return {path,subtitlePath,coverPath,seconds:input.shots.reduce((n,s)=>n+s.seconds,0),width:720,height:1280};
   }
   const scores=[],tracks=[],scoreFile=join(root,'music.wav');
@@ -94,7 +100,7 @@ async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,a
   let service,handle;
   async function restart(){
     await service?.close();
-    service=createShortVideoService({home,ops,projects,music,modelContext,audit,arkCredential,plan:planner??(modelContext?undefined:plan),generate,compose:realCut?undefined:compose});
+    service=createShortVideoService({home,ops,projects,music,modelContext,audit,arkCredential,inspectText,compareFrames,plan:planner??(modelContext?undefined:plan),generate,compose:realCut?undefined:compose});
     handle=createControls({home,ops,projects,shortVideo:service,documents,requests:{exclusive:fn=>fn(),
       submit:(id,text,source,entry)=>ops.submit(id,text,source,undefined,projects.admit(entry))}});
     service.recover();
@@ -432,7 +438,7 @@ test('short video: reuse a paused soundtrack receipt on restart and retry local 
   w=await act('render',{shots:w.board.shots,allowGeneration:true});
   await assert.rejects(act('compose',{music:true}),/short_video_confirmation/);
   hooks.music='paused';
-  w=await act('compose',{music:true,allowGeneration:true},'paused');
+  w=await act('compose',{captions:false,music:true,allowGeneration:true},'paused');
   assert.equal(w.error,'short_video_music_paused');
   assert.equal(scores[0].expectedProject.projectId,projectId);
   assert.equal(scores[0].seconds,12);
@@ -462,7 +468,7 @@ test('short video: resume paused music from the review without a second generati
   w=await act('confirm',{looks:w.board.looks});
   await act('render',{shots:w.board.shots,allowGeneration:true});
   hooks.music='paused';
-  w=await act('compose',{music:true,allowGeneration:true},'paused');
+  w=await act('compose',{captions:false,music:true,allowGeneration:true},'paused');
   assert.equal(w.job.canDismiss,false);
   w=await act('resume',{allowGeneration:true});
   assert.deepEqual(scores.map(s=>s.action),['generate','resume']);
@@ -768,6 +774,9 @@ test('short video: first-frame lock and history, cast isolation, repeat audit an
   assert.ok(w.board.shots[0].fixText);
   assert.deepEqual(audits,[[0,false],[0,false],[0,false],[0,true],[0,true],[0,true]]);
   w=await act('compose',{captions:true,fps:24,coverAt:1.5});
+  assert.equal(w.lastCheck,undefined);
+  assert.equal(cuts[0].shots[1].audit.captionCandidates[0].start,1);
+  assert.equal(cuts[0].shots[1].audit.captionCandidates[0].end,2);
   assert.equal(cuts[0].shots[0].audioEnd,4.45);
   assert.equal(cuts[0].shots[0].repairs.length,1);
   await restart();assert.equal(state().board.shots[0].keyframe.image,first);
@@ -1364,7 +1373,7 @@ test('short video remount: read an exported cut and its paused frame without wri
   const looks=await act('confirm');
   await act('render',{shots:looks.board.shots,allowGeneration:true});
   for(const number of [1,2]){
-    await act('compose',{captions:false,music:false});
+    await act('compose',{captions:false,music:false,fps:number===1?30:24});
     await act('export',{number});
   }
   const original=ops.list('short_video')[0];
@@ -1423,7 +1432,8 @@ test('short video remount: read an exported cut and its paused frame without wri
   assert.equal(updated.dev,original.dev);
   for(const key of ['assets','versions','receipts','final','currentVersion'])assert.deepEqual(updated[key],original[key]);
   await restart();
-  const next=await act('compose',{captions:false,music:false});
+  await assert.rejects(act('compose',{captions:false,music:false}),/short_video_no_change/);
+  const next=await act('compose',{captions:true,music:false});
   assert.equal(next.currentVersion,3);
   assert.equal(next.final,2);
   assert.deepEqual(next.versions.slice(0,2),workflow.versions);
@@ -1618,4 +1628,470 @@ test('short video remount: shutdown cancels a pending scan before any action com
   assert.deepEqual(ops.list('short_video')[0],stale);
   await media(id);
   assert.deepEqual(ops.list('short_video')[0],stale);
+});
+
+// Build 26.1227.94, reconstructed from the reported timings and labels only.
+// No installed database, task ID, prompt dump, account or actual recording.
+async function mapo94(t,{real=false,inspectText,compareFrames}={}){
+  const {inspectVideoText}=await import('../projects/short-video-proof.mjs');
+  const {hasOverlayRequest}=await import('../projects/short-video-script.mjs');
+  const {existsSync}=await import('node:fs');
+  const f=await fixture(t,{realCut:real,inspectText:inspectText??(real?inspectVideoText:undefined),compareFrames});
+  const {ops,projects,hooks,upload,act}=f;
+  const ffmpeg=(...args)=>execFileSync(process.env.OPENNOVA_BIN_DIR?join(process.env.OPENNOVA_BIN_DIR,'ffmpeg'):'ffmpeg',
+    ['-nostdin','-v','error',...args]);
+  const conflicted=[1,3,4,5,6,7,8,12];
+  const time=[3,2,3,3,3,2,3,3,2,2,2,2];
+  const label=n=>n===8?'少量补入第三份':n===4?'加入调料':'演示步骤';
+  hooks.shots=time.map((seconds,i)=>({seconds,title:'分镜 '+(i+1),dialogue:label(i+1),
+    prompt:'拍摄锅中豆腐，推近。'+(conflicted.includes(i+1)?'屏幕下方叠加教学字幕「'+label(i+1)+'」。禁止生成字幕。':'')}));
+  const refs=[];
+  for(const number of [1,2])refs.push({number,id:(await upload('参考'+number+'.png',picture)).reference.id});
+  await f.board({...brief,topic:'麻婆豆腐',seconds:30,refs});
+  const w=ops.list('short_video')[0],lib=materialLibrary(projects,w);
+  const font='/System/Library/Fonts/STHeiti Light.ttc';
+  const draw=(n,y)=>{
+    const characters=existsSync(font)?"fontfile='"+font+"':text='"+label(n)+"'":"text='Seasoning "+n+"'";
+    return 'drawtext='+characters+":x=(w-text_w)/2:y="+y+":fontsize=22:fontcolor=white:borderw=2:bordercolor=black"+
+      (n===8?":enable='gte(t,2)*lt(t,2.667)'":'');
+  };
+  const source=(n,still=false)=>{
+    const id=randomUUID(),path=lib.newFile(id,still?'.png':'.mp4');
+    if(!real)writeFileSync(path,still?picture:Buffer.concat([clip,Buffer.from([n])]));
+    else{
+      const filter=still?(n===8?draw(4,365):'null'):[4,8].includes(n)?[draw(n,315),draw(n,374)].join(','):'null';
+      ffmpeg('-f','lavfi','-i','color=0x916e34:s=288x512:r=24:d=3',
+        ...(still?[]:['-f','lavfi','-i','sine=frequency=460:duration=3']),
+        '-vf',filter,'-threads','1',...(still?['-frames:v','1']:['-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac']),path);
+    }
+    return lib.record(path,still?'image/png':'video/mp4',id);
+  };
+  const plain=source(0),clean=source(0,true),marked=source(8,true);
+  w.board.shots=hooks.shots.map((row,i)=>{
+    const media=[3,7].includes(i)?source(i+1):plain;
+    w.receipts[media]={requestId:media,video:{taskId:'archived-'+media},artifact:{sha256:w.assets[media].sha256}};
+    return {...row,offset:0,method:'h3',media,locked:false,keyframe:{image:i===7?marked:clean,locked:false,history:[],source:'generated'}};
+  });
+  w.board.looks.scene.image=clean;
+  w.board.looks.role1.image=refs[1].id;
+  w.stage='chat';w.fps=24;w.captions=false;
+  ops.put(w);
+  assert.deepEqual(w.board.shots.flatMap((s,i)=>hasOverlayRequest(s.prompt)?[i+1]:[]),conflicted);
+  const one=await act('compose',{captions:false});
+  assert.equal(one.versions[0].seconds,30);
+  const row=ops.list('short_video')[0],library=materialLibrary(projects,row);
+  // Reproduce independent version IDs with the same encoded bytes.
+  const v=row.versions[0],copy=readFileSync(library.get(v.video).path);
+  for(const number of [2,3,4]){
+    const path=library.newFile(randomUUID(),'.mp4');
+    writeFileSync(path,copy);
+    row.versions.push({...structuredClone(v),number,video:library.record(path,'video/mp4'),request:'调整重复字幕'});
+  }
+  // The first historical mix was different.
+  const first=library.newFile(randomUUID(),'.mp4');
+  if(real)ffmpeg('-i',library.get(v.video).path,'-c','copy','-metadata','title=version1',first);
+  else writeFileSync(first,Buffer.concat([copy,Buffer.from('v1')]));
+  v.video=library.record(first,'video/mp4');
+  row.currentVersion=4;
+  ops.put(row);
+  await act('export',{number:2});
+  await f.restart();
+  return {...f,previous:ops.list('short_video')[0],marked,clean};
+}
+
+test('26.1227.94: local-only repair of a 30s legacy cut protects source audio, references, locked scope and four historic versions',async t=>{
+  const {act,state,projects,ops,previous,projectId,call,plans,renders,media,restart}=await mapo94(t,{real:true});
+  assert.deepEqual(state().duplicates,[{number:3,sameAs:2},{number:4,sameAs:2}]);
+  assert.equal(state().currentVersion,4);assert.equal(state().final,2);
+  await assert.rejects(act('compose',{captions:false,music:false}),/short_video_no_change/);
+  const four=await act('edit',{request:'第4镜的调料字幕重复了'});
+  const [a]=four.proposal.repair.tasks;
+  assert.deepEqual([a.index,a.from,a.to,a.frame,a.source,a.method],[3,8,11,'clear','suspect','local']);
+  assert.ok(a.regions.length>=2);
+  await act('discard');
+  const id=randomUUID(),expectedProject=projects.state(),ref={version:4,revision:state().revision};
+  await call('ask',{id,projectScoped:true,source:'web',expectedProject,shortVideoRef:ref,text:'第22秒 “少量补入第三份” 字幕重复了，帮我修复'});
+  ops.finish(id,{status:'completed',projectId,binding:{projectId,focus:'work'},text:'建议重新生成整条视频。'});
+  assert.equal(state().proposal,undefined);assert.equal(renders.length,0);
+  const count=plans.length;
+  const w=await act('edit',{feedbackId:id,captions:false});
+  const task=w.proposal.repair.tasks[0],repairId=w.proposal.repair.id;
+  assert.deepEqual([task.index,task.start,task.end,task.from,task.to,task.method],[7,19,22,21,22,'local']);
+  assert.equal(task.frame,'suspect');assert.equal(task.source,'suspect');
+  assert.ok(task.regions.length>=2);
+  assert.ok(task.regions.every(r=>r.start>=2&&r.end<=2.81));
+  assert.deepEqual(task.post,[]);
+  assert.deepEqual(task.boundaries.map(n=>[n.index,n.from,n.source]),[[8,22,'clear']]);
+  assert.equal(w.proposal.repair.reused.length,11);
+  assert.equal(plans.length,count);assert.equal(renders.length,0);
+  assert.deepEqual(ops.list('short_video')[0].board,previous.board);
+  await assert.rejects(act('compose',{allowGeneration:true}),/short_video_confirmation/);
+  await assert.rejects(act('compose',{repairId,captions:true}),/short_video_repair_scope/);
+  const approved=await act('compose',{repairId,captions:false,music:false});
+  assert.equal(approved.currentVersion,5);assert.equal(approved.final,2);
+  assert.equal(approved.versions[4].seconds,30);
+  const check=approved.versions[4].verification;
+  assert.equal(check.base,4);assert.equal(check.tasks.length,1);
+  const [result]=check.tasks;
+  assert.equal(result.index,7);
+  assert.equal(result.applied,true);
+  assert.ok(result.frames.some(f=>f.time===22&&f.edge&&f.changed===false),JSON.stringify(result.frames));
+  assert.ok(result.frames.some(f=>f.time>=21&&f.time<21.67&&f.changed===true&&f.beforeText>0));
+  const after=ops.list('short_video')[0];
+  assert.ok(['spatial','temporal'].includes(after.versions[4].decisions[7].repair));
+  assert.deepEqual(after.versions[4].decisions.map(d=>d.voice),previous.versions[3].decisions.map(d=>d.voice));
+  t.diagnostic(JSON.stringify({base:check.base,version:approved.currentVersion,final:approved.final,
+    status:check.status,shot:result.index+1,action:after.versions[4].decisions[7].repair,
+    frames:result.frames.map(f=>[f.time,f.changed,f.beforeText,f.afterText])}));
+  assert.deepEqual(after.versions.slice(0,4),previous.versions);
+  assert.deepEqual(after.receipts,previous.receipts);
+  for(const [key,value] of Object.entries(previous.assets))assert.deepEqual(after.assets[key],value);
+  for(const [i,old] of previous.board.shots.entries()){
+    const s=after.board.shots[i];
+    if(i!==7)assert.deepEqual(s,old);
+    else assert.deepEqual({...s,textRepair:undefined},{...old,textRepair:undefined});
+  }
+  const audio=async v=>execFileSync(join(process.env.OPENNOVA_BIN_DIR??'','ffmpeg'),['-v','error','-i',(await media(v.video)).path,
+    '-map','0:a:0','-c','copy','-f','hash','-']);
+  assert.deepEqual(await audio(after.versions[4]),await audio(previous.versions[3]));
+  await restart();assert.equal(state().currentVersion,5);assert.equal(state().final,2);
+  assert.equal(renders.length,0);
+  const restored=await act('restore',{number:4});
+  assert.equal(restored.currentVersion,4);assert.equal(restored.final,2);
+  assert.ok((await media(restored.versions[1].saved.mp4)).size);
+  // Retain one of the duplicate physical lines instead of removing both.
+  const single=await act('edit',{request:'第22秒字幕重复，去掉其中一行'});
+  const proposal=single.proposal.repair;
+  const partial=await act('compose',{repairId:proposal.id,repairRegions:[{index:7,keep:[0]}]});
+  assert.equal(partial.currentVersion,6);assert.equal(partial.final,2);
+  const oneLine=partial.versions.at(-1).verification;
+  t.diagnostic(JSON.stringify({version:6,status:oneLine.status,
+    frames:oneLine.tasks[0].frames.map(f=>[f.time,f.changed,f.beforeText,f.afterText])}));
+  assert.equal(oneLine.status,'review');
+  assert.ok(oneLine.tasks[0].frames.some(f=>f.time>=21&&f.time<21.67&&f.beforeText===2&&f.afterText===1));
+  assert.ok(oneLine.tasks[0].frames.some(f=>f.time===22&&!f.changed));
+  assert.deepEqual(await audio(ops.list('short_video')[0].versions[5]),await audio(previous.versions[3]));
+  assert.equal(renders.length,0);
+});
+
+const repeatedRegion={x:.15,y:.7,w:.7,h:.08};
+const mockCheck=changed=>async({samples})=>({results:samples.map(()=>({
+  changed,beforeRegions:[repeatedRegion],afterRegions:changed?[]:[repeatedRegion],
+}))});
+const target8={index:7,from:21,to:21.67,request:'少量补入第三份字幕重复，去掉多余字'};
+const cues8=rows=>Array.from({length:12},(_,i)=>i===7?rows:null);
+const stepCue={kind:'teaching',text:'少量补入第三份',start:2,end:2.67,position:'middle',enabled:true};
+
+test('26.1227.94: ambiguous requests and disabled tracks never silently generate or make another identical cut',async t=>{
+  const {act,cuts,hooks,renders,ops,previous,state}=await mapo94(t);
+  const bad=await act('edit',{request:'去掉上面那行字幕'});
+  assert.ok(bad.proposal.repair.blocked);
+  await assert.rejects(act('compose',{repairId:bad.proposal.repair.id,allowGeneration:true}),/short_video_no_change/);
+  const p=await act('planRepair',{...target8,strategy:'post'});
+  assert.match(p.proposal.repair.tasks[0].reason,/没有对应/);
+  await assert.rejects(act('compose',{repairId:p.proposal.repair.id}),/short_video_no_change/);
+  await act('discard');
+  const boundary=await act('edit',{request:'22.000 秒的字幕重复了'});
+  const [at]=boundary.proposal.repair.tasks;
+  assert.equal(at.index,8);assert.equal(at.from,22);assert.ok(at.reason);
+  assert.deepEqual(at.boundaries.map(b=>b.index),[7]);
+  await act('discard');
+  await assert.rejects(act('compose',{overlays:cues8([{...stepCue,enabled:false}])}),/short_video_no_change/);
+  await assert.rejects(act('compose',{overlays:cues8([{...stepCue,end:3.5}])}),/short_video_invalid/);
+  assert.equal(cuts.length,1);
+  hooks.cutBytes=clip;
+  const result=await act('compose',{quality:1080});
+  assert.deepEqual(result.lastCheck,{status:'duplicate',base:4,sameAs:2});
+  assert.equal(result.currentVersion,4);assert.equal(state().final,2);
+  assert.deepEqual(ops.list('short_video')[0].versions,previous.versions);
+  assert.deepEqual(ops.list('short_video')[0].assets,previous.assets);
+  assert.throws(()=>readFileSync(cuts.at(-1).output),/ENOENT/);
+  assert.equal(renders.length,0);
+});
+
+for(const changed of [false,null])test('26.1227.94: local post edit avoids generation, unverifiable frames do not pass ('+changed+')',async t=>{
+  const {act,renders,ops,previous}=await mapo94(t,{compareFrames:mockCheck(changed)});
+  const title={...stepCue,kind:'title',text:'麻婆豆腐',position:'top',start:0,end:3};
+  const base=await act('compose',{overlays:cues8([stepCue,title])});
+  assert.equal(base.currentVersion,5);
+  const preview=await act('edit',{request:'去掉第8镜的教学字幕，保留标题'});
+  const repair=preview.proposal.repair;
+  assert.equal(repair.tasks[0].method,'post');assert.equal(repair.blocked,false);
+  const result=await act('compose',{repairId:repair.id});
+  const shot=result.board.shots[7];
+  assert.equal(shot.media,previous.board.shots[7].media);
+  assert.deepEqual(shot.overlays.find(r=>r.kind==='title'),title);
+  assert.equal(shot.overlays.find(r=>r.kind==='teaching').enabled,false);
+  const proof=result.versions.at(-1).verification;
+  assert.equal(proof.status,changed===false?'unresolved':'review');
+  assert.equal(proof.tasks[0].status,changed===false?'unchanged':'review');
+  assert.deepEqual(ops.list('short_video')[0].receipts,previous.receipts);
+  assert.equal(renders.length,0);
+});
+
+for(const status of ['unknown','suspect'])test('26.1227.94: stop before unsafe frame reuse and double burn on legacy footage ('+status+')',async t=>{
+  const inspectText=async()=>({status,regions:status==='unknown'?[]:[repeatedRegion]});
+  const {act,scores,renders,cuts,state}=await mapo94(t,{inspectText});
+  const held=await act('compose',{overlays:cues8([stepCue]),allowGeneration:true,music:true});
+  assert.deepEqual(held.lastCheck,{status:'inspect',indices:[7]});
+  assert.equal(cuts.length,1);assert.equal(scores.length,0);
+  await assert.rejects(act('compose',{allowGeneration:true}),/short_video_inspection_required/);
+  assert.equal(scores.length,0);
+  await act('textMode',{index:7,mode:'embedded'});
+  assert.equal(state().lastCheck,undefined);
+  await act('restore',{number:4});
+  const blocked=await act('redo',{index:7,request:'不要画字幕',allowGeneration:true},'failed');
+  assert.equal(blocked.error,status==='unknown'?'short_video_frame_unknown':'short_video_frame_text');
+  await assert.rejects(act('resume',{allowGeneration:true}),/short_video_frame_/);
+  assert.equal(renders.length,0);
+  await act('dismiss');
+  await act('frameDrop',{index:7});
+  assert.equal(state().board.shots[7].keyframe,undefined);
+  assert.equal(state().versions.length,4);
+});
+
+test('26.1227.94: plan a single redone shot, replace the marked frame, require approval and check returned proof',async t=>{
+  let bad;
+  const inspectText=async({asset})=>({status:asset.id===bad?'suspect':'clear',regions:[]});
+  const {act,renders,hooks,ops,previous,marked,media}=await mapo94(t,{inspectText,compareFrames:mockCheck(false)});
+  bad=marked;
+  const preview=await act('planRepair',{...target8,strategy:'redo'});
+  const plan=preview.proposal.repair;
+  assert.equal(plan.tasks[0].replaceFrame,true);
+  assert.deepEqual(preview.proposal.changed,[7]);
+  assert.equal(plan.reused.length,11);
+  await assert.rejects(act('compose',{repairId:plan.id}),/short_video_confirmation/);
+  await assert.rejects(act('compose',{allowGeneration:true,repairId:'stale'}),/short_video_confirmation/);
+  assert.equal(renders.length,0);
+  const ok=await act('compose',{allowGeneration:true,repairId:plan.id});
+  assert.equal(ok.currentVersion,5);
+  assert.equal(renders.length,1);
+  assert.ok(!renders[0].references.includes((await media(marked)).path));
+  assert.doesNotMatch(renders[0].prompt,/叠加教学字幕/);
+  assert.equal(ok.versions.at(-1).verification.status,'unresolved');
+  assert.deepEqual(ok.board.shots.map(s=>s.media).filter((id,i)=>id!==previous.board.shots[i].media),[renders[0].requestId]);
+  assert.ok(ops.list('short_video')[0].receipts[renders[0].requestId].artifact.sha256);
+  await act('restore',{number:4});
+  hooks.prove=r=>({...r,video:{taskId:'task-'+renders[0].requestId}});
+  const retry=await act('planRepair',{...target8,strategy:'redo'});
+  const rejected=await act('compose',{allowGeneration:true,repairId:retry.proposal.repair.id},'failed');
+  assert.equal(rejected.error,'short_video_repair_receipt');
+  await assert.rejects(act('resume',{allowGeneration:true}),/short_video_repair_receipt/);
+  const back=await act('dismiss');
+  assert.equal(back.board.shots[7].media,previous.board.shots[7].media);
+  assert.equal(back.currentVersion,4);assert.equal(back.versions.length,5);
+  assert.equal(renders.length,2);
+});
+
+test('26.1227.94: confirmed pickup preserves the main shot, requires fresh media and survives a restart',async t=>{
+  const {act,renders,hooks,restart,state,previous}=await mapo94(t,{compareFrames:mockCheck(null)});
+  const ffmpeg=join(process.env.OPENNOVA_BIN_DIR??'','ffmpeg');
+  hooks.clip=execFileSync(ffmpeg,['-v','error','-f','lavfi','-i','color=red:s=160x256:r=24:d=4','-c:v','libx264',
+    '-movflags','frag_keyframe+empty_moov','-f','mp4','pipe:1']);
+  const p=await act('planRepair',{...target8,strategy:'pickup'});
+  const repairId=p.proposal.repair.id;
+  await assert.rejects(act('confirmPickups',{indices:[7],repairId}),/short_video_confirmation/);
+  await assert.rejects(act('confirmPickups',{indices:[8],repairId,allowGeneration:true}),/short_video_invalid/);
+  assert.equal(renders.length,0);
+  const shot=await act('confirmPickups',{indices:[7],repairId,allowGeneration:true});
+  assert.equal(shot.pendingRepair.id,repairId);
+  assert.equal(shot.board.shots[7].insert.at,2);assert.equal(shot.board.shots[7].insert.duration,.67);
+  assert.equal(shot.board.shots[7].media,previous.board.shots[7].media);
+  assert.doesNotMatch(renders[0].prompt,/叠加教学字幕/);
+  await restart();
+  assert.equal(state().pendingRepair.id,repairId);
+  await assert.rejects(act('compose',{fps:30}),/short_video_repair_scope/);
+  const v=await act('compose',{captions:false,music:false});
+  assert.equal(v.currentVersion,5);assert.equal(v.versions[4].verification.status,'review');
+  assert.equal(v.versions[4].verification.tasks[0].method,'pickup');
+  assert.equal(renders.length,1);
+});
+
+test('26.1227.94: local review accepts only a subset of proposed bands, never client coordinates or adjacent shots',async t=>{
+  const regions=[repeatedRegion,{...repeatedRegion,y:.82}];
+  const inspectText=async()=>({status:'suspect',regions});
+  const {act,renders,cuts}=await mapo94(t,{inspectText,compareFrames:mockCheck(true)});
+  const w=await act('planRepair',{...target8,strategy:'local'});
+  const repairId=w.proposal.repair.id;
+  for(const row of [{index:8,keep:[1]},{index:7,keep:[]},{index:7,keep:[2]},{index:7,keep:[regions[1]]}]){
+    await assert.rejects(act('compose',{repairId,repairRegions:[row]}),/short_video_invalid/);
+  }
+  const result=await act('compose',{repairId,repairRegions:[{index:7,keep:[1]}]});
+  const expected=[{...regions[1],start:2,end:2.67}];
+  assert.deepEqual(result.board.shots[7].textRepair.regions,expected);
+  assert.deepEqual(cuts[1].shots[7].repairs,expected);
+  assert.equal(cuts[1].shots[8].repairs,undefined);
+  // Visual deltas without an encoder decision never amount to verified repair.
+  assert.equal(result.versions.at(-1).verification.status,'review');
+  assert.equal(renders.length,0);
+});
+
+test('26.1227.94: a previous physical-only classification cannot be turned into a repair band by local texture',async t=>{
+  const inspectText=async()=>({status:'suspect',regions:[repeatedRegion]});
+  const {act,ops,restart,renders}=await mapo94(t,{inspectText});
+  const w=ops.list('short_video')[0];
+  w.board.shots[7].audit={physicalText:true,embeddedText:'clear',visualChecked:true,offset:0,cues:[],warnings:[]};
+  ops.put(w);
+  await restart();
+  const pending=await act('planRepair',{...target8,strategy:'local'});
+  const plan=pending.proposal.repair;
+  assert.equal(plan.blocked,true);
+  assert.equal(plan.tasks[0].physical,true);
+  assert.deepEqual(plan.tasks[0].regions,[]);
+  await assert.rejects(act('compose',{repairId:plan.id}),/short_video_no_change/);
+  assert.equal(renders.length,0);
+});
+
+for(const phase of ['image','video'])for(const risk of ['suspect','unknown'])
+test('legacy queue resumes the frozen '+phase+' receipt before scanning a later '+risk+' frame',async t=>{
+  let secondFrame,block=false;
+  const order=[];
+  const inspectText=async({asset})=>{
+    if(block&&asset.id===secondFrame){order.push('second');return {status:risk};}
+    return {status:'clear'};
+  };
+  const {act,board,renders,hooks,ops,restart,state}=await fixture(t,{plain:true,inspectText});
+  let w=await board();
+  await act('looks',{shots:w.board.shots,allowGeneration:true});
+  await act('confirm');
+  w=await act('frames',{indices:[1],allowGeneration:true});
+  secondFrame=w.board.shots[1].keyframe.image;
+  const ticket={phase,[phase]:{taskId:'test-only'}};
+  hooks.generate=async input=>{
+    if(!input.receipt){
+      input.onReceipt(ticket);
+      throw Error('short_video_media_pending');
+    }
+    order.push('poll');
+  };
+  await act('render',{shots:w.board.shots,allowGeneration:true},'paused');
+  const before=renders.at(-1);
+  const row=ops.list('short_video')[0];
+  delete row.job.cleanPrompts;
+  delete row.board.shots[1].keyframe.textStatus;
+  // Also simulate the state saved by the previous build after a failed preflight.
+  if(risk==='unknown')row.error='short_video_frame_unknown';
+  ops.put(row);
+  block=true;
+  await restart();
+  assert.equal(state().job.hasReceipt,true);
+  await assert.rejects(act('dismiss'),/short_video_invalid/);
+  await assert.rejects(act('resume'),/short_video_confirmation/);
+  const failed=await act('resume',{allowGeneration:true},'failed');
+  assert.deepEqual(order,['poll','second']);
+  assert.equal(failed.error,risk==='unknown'?'short_video_frame_unknown':'short_video_frame_text');
+  assert.equal(failed.job.position,1);
+  assert.equal(failed.job.hasReceipt,false);
+  assert.equal(failed.job.canDismiss,true);
+  assert.equal(failed.board.shots[0].media,before.requestId);
+  assert.equal(failed.board.shots[1].media,undefined);
+  assert.equal(renders.at(-1).cleanPrompts,false);
+  assert.equal(renders.at(-1).requestId,before.requestId);
+  assert.deepEqual(renders.at(-1).receipt,ticket);
+  assert.deepEqual(ops.list('short_video')[0].receipts[before.requestId],ticket);
+  await assert.rejects(act('resume',{allowGeneration:true}),/short_video_frame_/);
+  await act('dismiss');
+  await act('frameDrop',{index:1});
+  await restart();
+  assert.equal(state().board.shots[0].media,before.requestId);
+  block=false;hooks.generate=null;
+  const done=await act('render',{shots:state().board.shots,allowGeneration:true});
+  assert.equal(done.stage,'chat');
+  assert.equal(renders.filter(r=>r.requestId===before.requestId).length,2);
+  assert.equal(renders.at(-1).cleanPrompts,true);
+});
+
+test('a partial inpaint never authorizes a new burn over the remaining line',async t=>{
+  let probes=0;
+  const inspectText=async({asset})=>{
+    if(asset.type.startsWith('image/'))return {status:'clear',regions:[]};
+    probes++;
+    return {status:'suspect',regions:[repeatedRegion,{...repeatedRegion,y:.82}]};
+  };
+  const {activeOverlays}=await import('../projects/short-video-overlays.mjs');
+  const {act,restart,state,cuts,renders}=await mapo94(t,{inspectText,compareFrames:mockCheck(true)});
+  const w=await act('planRepair',{...target8,strategy:'local'});
+  await act('compose',{repairId:w.proposal.repair.id,repairRegions:[{index:7,keep:[1]}]});
+  await restart();
+  const before=probes;
+  const result=await act('compose',{overlays:cues8([stepCue])});
+  assert.ok(probes>before);
+  assert.equal(result.currentVersion,5);
+  assert.deepEqual(result.lastCheck,{status:'inspect',indices:[7]});
+  assert.deepEqual(activeOverlays(result.board.shots[7],false),[]);
+  assert.equal(cuts.length,2);
+  await assert.rejects(act('compose',{}),/short_video_inspection_required/);
+  await act('textMode',{index:7,mode:'embedded'});
+  assert.equal(state().board.shots[7].textRepair.regions.length,1);
+  assert.equal(renders.length,0);
+});
+
+test('26.1227.94: SRT-only edits and new covers reuse video assets across export, restart and restore',async t=>{
+  const {act,state,previous,restart,media,ops,renders,scores}=await mapo94(t,{real:true});
+  const file=async id=>readFileSync((await media(id)).path);
+  const v4=previous.versions[3],saved=previous.versions[1].saved,original=await file(saved.srt);
+  const subtitles=previous.board.shots.map(s=>s.dialogue);
+  subtitles[7]='少量淀粉分三次加入';
+  const v5=await act('compose',{captions:false,subtitles});
+  assert.equal(v5.currentVersion,5);assert.equal(v5.final,2);
+  assert.deepEqual(v5.versions.at(-1).attachments,{base:4,subtitles:true,cover:false});
+  assert.equal(v5.versions.at(-1).video,v4.video);
+  assert.equal(v5.versions.at(-1).cover,v4.cover);
+  assert.equal(v5.versions.at(-1).verification,undefined);
+  assert.deepEqual(v5.duplicates,[{number:3,sameAs:2},{number:4,sameAs:2}]);
+  assert.match((await file(v5.versions.at(-1).subtitles)).toString(),/少量淀粉分三次加入/);
+  await restart();
+  await assert.rejects(act('compose',{captions:false,subtitles}),/short_video_no_change/);
+  const v6=await act('compose',{coverAt:21.2});
+  assert.equal(v6.currentVersion,6);
+  assert.deepEqual(v6.versions.at(-1).attachments,{base:5,subtitles:false,cover:true});
+  assert.equal(v6.versions.at(-1).video,v4.video);
+  assert.equal(v6.versions.at(-1).subtitles,v5.versions.at(-1).subtitles);
+  assert.notDeepEqual(await file(v6.versions.at(-1).cover),await file(v4.cover));
+  assert.equal(v6.versions.at(-1).saved,undefined);
+  const row=ops.list('short_video')[0];
+  assert.equal(Object.keys(row.assets).length,Object.keys(previous.assets).length+2);
+  assert.deepEqual(row.versions.slice(0,4),previous.versions);
+  assert.deepEqual(row.receipts,previous.receipts);
+  assert.equal(renders.length+scores.length,0);
+  const exported=(await act('export',{number:6})).versions[5].saved;
+  assert.notEqual(saved.folder,exported.folder);
+  assert.deepEqual(await file(exported.mp4),await file(saved.mp4));
+  assert.deepEqual(await file(exported.cover),await file(v6.versions[5].cover));
+  assert.deepEqual(await file(exported.srt),await file(v5.versions[4].subtitles));
+  assert.deepEqual(await file(saved.srt),original);
+  await restart();
+  assert.equal(state().final,6);
+  assert.equal((await act('restore',{number:4})).board.shots[7].subtitle,undefined);
+  assert.equal((await act('restore',{number:6})).board.shots[7].subtitle,subtitles[7]);
+  assert.equal(state().coverAt,21.2);
+});
+
+test('a full render with duplicate MP4 bytes preserves new requested sidecars without claiming a picture repair',async t=>{
+  const {act,previous,media,ops,cuts,hooks}=await mapo94(t);
+  const v=previous.versions[3];
+  const subtitles=v.board.shots.map(s=>s.dialogue);
+  subtitles[7]='分次加入';
+  hooks.cutBytes=clip;
+  hooks.coverBytes=Buffer.from('ffd8aabbffd9','hex');
+  hooks.srtBytes='1\n00:00:19,000 --> 00:00:22,000\n分次加入\n';
+  const next=await act('compose',{captions:true,subtitles,coverAt:21.1});
+  const edition=next.versions[4];
+  assert.deepEqual(edition.attachments,{base:4,subtitles:true,cover:true});
+  assert.equal(edition.verification,undefined);
+  assert.equal(edition.video,v.video);
+  assert.equal(next.currentVersion,5);assert.equal(next.final,2);
+  assert.throws(()=>readFileSync(cuts.at(-1).output),/ENOENT/);
+  assert.equal(readFileSync((await media(edition.subtitles)).path,'utf8'),hooks.srtBytes);
+  assert.deepEqual(readFileSync((await media(edition.cover)).path),hooks.coverBytes);
+  const row=ops.list('short_video')[0];
+  assert.deepEqual(row.versions.slice(0,4),previous.versions);
+  assert.equal(Object.keys(row.assets).length,Object.keys(previous.assets).length+2);
+  await act('restore',{number:4});
+  // An unchanged requested picture repair cannot sneak through on an incidental SRT or JPEG difference.
+  const proof=await act('planRepair',{...target8,strategy:'redo'});
+  const noChange=await act('compose',{repairId:proof.proposal.repair.id,allowGeneration:true});
+  assert.equal(noChange.versions.length,5);
+  assert.equal(noChange.currentVersion,4);
+  assert.equal(noChange.lastCheck.status,'duplicate');
 });

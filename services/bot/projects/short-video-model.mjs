@@ -1,5 +1,7 @@
 /** Short-video data shared by the planning, rendering and review steps. */
 import {createHash} from 'node:crypto';
+import {scriptFields,scriptSpeech,cleanVisual,productionPrompt} from './short-video-script.mjs';
+import {independentNarration,normalizeOverlays} from './short-video-overlays.mjs';
 export const digest=value=>createHash('sha256').update(JSON.stringify(value)??'undefined').digest('hex');
 export function ensure(ok,code='short_video_invalid'){if(!ok)throw Error(code);}
 export function identifier(id){ensure(typeof id==='string'&&/^[\w-]{1,128}$/.test(id));return id;}
@@ -40,7 +42,7 @@ export function direction(input){
 export function shotPatch(input){
   const offset=input.offset??0;
   ensure(Number.isFinite(offset)&&offset>=0&&offset<=86400);
-  return {title:text(input.title,80),prompt:text(input.prompt,1200),dialogue:text(input.dialogue??'',500,true),
+  return {title:text(input.title,80),prompt:text(input.prompt??input.visual,1200),dialogue:text(input.dialogue??'',500,true),
     seconds:seconds(input.seconds,15),offset};
 }
 export const lengthOf=shots=>seconds(shots.reduce((total,s)=>total+s.seconds,0));
@@ -56,11 +58,15 @@ export function method(value,brief){
   return value;
 }
 export function clearClip(s,{frame=false}={}){
-  for(const key of ['media','raw','audit','insert','manualOffset','fixText','timing','useEmbedded','timingPlan'])delete s[key];
+  for(const key of ['media','raw','audit','insert','manualOffset','fixText','textRepair','timing','useEmbedded','timingPlan'])delete s[key];
   if(frame&&!s.keyframe?.locked)delete s.keyframe;
 }
 function details(source,count){
   const data={};
+  for(const [key,max] of Object.entries({visual:1200,camera:500,sound:500,narration:500})){
+    if(source[key]!==undefined)data[key]=text(source[key],max,key!=='visual');
+  }
+  if(source.overlays!==undefined)data.overlays=normalizeOverlays(source.overlays,source.seconds);
   if(source.cast!==undefined){
     ensure(Array.isArray(source.cast)&&source.cast.every(i=>Number.isInteger(i)&&i>=0&&i<count));
     data.cast=[...new Set(source.cast)];
@@ -94,7 +100,7 @@ export function createBoard(output,brief){
   }else{
     for(const i of new Set([0,Math.floor(shots.length/2),shots.length-1])){
       const shot=shots[i],name=i===0?'开场':i===shots.length-1?'收尾':'主体';
-      add('frame'+i,{description:shot.prompt,ref:i===0?output.scene?.ref:null},name,i);
+      add('frame'+i,{description:shot.visual??shot.prompt,ref:i===0?output.scene?.ref:null},name,i);
     }
   }
   return {shots,looks};
@@ -112,15 +118,17 @@ export function reviseBoard(w,input){
     // Existing footage can always be retrimmed without implicitly authorizing a new shoot.
     if(row.media&&old.generationSeconds!==undefined&&old.generationSeconds===value.generationSeconds)
       row.generationSeconds=old.generationSeconds;
-    const visual=row.prompt!==old.prompt||digest(row.cast)!==digest(old.cast);
+    // Overlay-only changes never invalidate locked images, audio or generated material.
+    if(old.prompt!==row.prompt&&row.visual===old.visual)delete row.visual;
+    const visual=old.prompt!==row.prompt||row.visual!==old.visual||digest(row.cast)!==digest(old.cast);
     const sourceTiming=row.method==='source'&&(row.seconds!==old.seconds||row.offset!==old.offset);
-    if(row.method!==old.method||row.dialogue!==old.dialogue||visual||sourceTiming||
+    if(row.method!==old.method||row.dialogue!==old.dialogue||row.sound!==old.sound||row.narration!==old.narration||row.camera!==old.camera||visual||sourceTiming||
       row.generationSeconds!==old.generationSeconds||digest(row.lines)!==digest(old.lines)||digest(row.actions)!==digest(old.actions)){
       clearClip(row,{frame:visual});
       if(row.dialogue!==old.dialogue)delete row.subtitle;
-      if(w.board.looks['frame'+i]&&old.prompt!==row.prompt){
+      if(w.board.looks['frame'+i]&&(old.prompt!==row.prompt||old.visual!==row.visual)){
         const frame=w.board.looks['frame'+i];
-        frame.description=row.prompt;
+        frame.description=row.visual??row.prompt;
         if(frame.image&&!w.assets[frame.image]?.upload){
           frame.history.push({image:frame.image,request:frame.request});
           delete frame.image;delete frame.request;
@@ -129,7 +137,7 @@ export function reviseBoard(w,input){
     }
     if(row.media&&(row.seconds!==old.seconds||row.offset!==old.offset)){
       if(row.offset!==old.offset)row.manualOffset=true;
-      delete row.audit;delete row.fixText;delete row.useEmbedded;delete row.timingPlan;
+      delete row.audit;delete row.fixText;delete row.textRepair;delete row.useEmbedded;delete row.timingPlan;
       if(row.insert)ensure(row.insert.at+row.insert.duration<=row.seconds+.00001);
     }
     row.locked=value.locked===true;
@@ -155,7 +163,14 @@ export function applyImage(w,key,entry){
 export function frameFor(board,i){
   return Object.values(board.looks).filter(v=>v.index!=null&&v.index<=i).at(-1);
 }
+// Pre-upgrade receipts must use their original signature when polling. All
+// new invocations are cleaned, including a new stage after an old reservation.
+const frozen=w=>!!w.job?.receipt&&!w.job.cleanPrompts;
 export function imagePrompt(w,key,request){
+  const prompt=lookPrompt(w,key,request);
+  return frozen(w)?prompt:productionPrompt(prompt,'image');
+}
+function lookPrompt(w,key,request){
   const look=requireLook(w,key);
   const purpose=key==='scene'?'画面环境设计，展示场景布局、陈设和光线':key.startsWith('role')?
     '角色定妆照，单独展示人物的五官、发型和服装':'无人出镜的分镜关键帧';
@@ -175,15 +190,42 @@ export function frameSpec(w,i,request=''){
   const refs=s.keyframe?.image?[s.keyframe.image]:looks.map(l=>l.image);
   const context=s.keyframe?.image?'以当前首帧为基础，除修改要求外保持不变。':
     looks.map((l,n)=>'图'+(n+1)+'是'+l.name+'。'+l.description).join('\n');
-  const prompt=['为短片设计单一连续画面的起始帧，严格沿用参考图身份、服装和环境。不加字幕、水印、标题或分格。',
-    s.cast?.length===0||!w.board.looks.scene?'无人出镜，只画场景和物件。':'',context,s.prompt,request].filter(Boolean).join('\n');
-  return {prompt,references:refs};
+  const legacy=frozen(w);
+  const prompt=['为短片设计单一连续画面的起始帧，严格沿用参考图身份、服装和环境。'+(legacy?'不加字幕、水印、标题或分格。':''),
+    s.cast?.length===0||!w.board.looks.scene?'无人出镜，只画场景和物件。':'',context,
+    legacy?s.prompt:visualFor(s),request].filter(Boolean).join('\n');
+  return {prompt:legacy?prompt:productionPrompt(prompt,'image'),references:refs};
+}
+function visualFor(shot){
+  const fields=scriptFields(shot);
+  // Redo appends the latest request to the authored prompt on structured boards.
+  const note=shot.visual&&shot.prompt?.split('\n本镜头修改要求：').slice(1).join('\n');
+  return [cleanVisual(fields.visual),note&&cleanVisual(note)].filter(Boolean).join('\n');
+}
+
+function capturePrompt(shot,refs,frame,scene,ark){
+  const fields=scriptFields(shot);
+  const context=shot.keyframe?.image?'从确认的首帧开始，保持构图和人物身份。':
+    refs.map((l,k)=>'图'+(k+1)+'为'+l.name+'，'+l.description+(l.request?'，最新修改优先：'+l.request:'')).join('\n');
+  const dialogue=scriptSpeech(shot);
+  const speech=shot.lines?.length?shot.lines.map(l=>(l.speaker||'旁白')+(l.offscreen?'（画外音）':'')+
+    (ark?'：“'+l.text+'”':'：<d>[Chinese] '+l.text+'</d>')):[dialogue];
+  const narration=independentNarration({...shot,dialogue,narration:fields.narration});
+  const actions=shot.actions?.map(cleanVisual).filter(Boolean);
+  return productionPrompt([context,refs.some(r=>r!==frame&&r!==scene)?'保持出镜人物外貌、发型、服饰一致。':'无人出镜，画外音不入画。',
+    visualFor(shot),fields.camera&&'运镜：'+fields.camera,actions?.length?'按顺序完成：'+actions.join('，'):'',
+    fields.sound&&'声音：'+fields.sound,
+    dialogue||narration?'自然普通话，依次只说原文，不朗读角色名，只有说话的出镜角色动嘴，句尾留半拍。':'仅保留环境声，无对白。',
+    ...speech.filter(Boolean).flatMap(s=>s.split(/\r?\n/u).map(v=>'对白原文：'+v)),
+    narration&&'旁白原文：'+narration.replace(/\r?\n/gu,' '),
+    '不加配乐。'].filter(Boolean).join('\n'));
 }
 export function shotSpec(w,i){
   const {looks,shots}=w.board,shot=shots[i];
   const frame=frameFor(w.board,i);
   const refs=shotLooks(w.board,i);
   const ark=shot.method==='seedance';
+  const capture=frozen(w)?null:capturePrompt(shot,refs,frame,looks.scene,ark);
   if(ark||shot.keyframe?.image||shot.cast||shot.lines||shot.actions||shot.generationSeconds){
     const people=refs.filter(l=>l!==looks.scene&&l!==frame);
     const voice=shot.lines?.length?shot.lines.map(l=>(l.speaker||'旁白')+(l.offscreen?'（画外音）':'')+
@@ -196,14 +238,14 @@ export function shotSpec(w,i){
     const refsUsed=shot.keyframe?.image?[shot.keyframe.image]:refs.map(l=>l.image);
     const seconds=ark?Math.max(4,shot.generationSeconds??0,shot.seconds):
       shot.method==='h3'?Math.max(shot.generationSeconds??0,shot.seconds):shot.seconds;
-    return {prompt,references:refsUsed,seconds,method:shot.method,quality:w.brief.quality,
+    return {prompt:capture??prompt,references:refsUsed,seconds,method:shot.method,quality:w.brief.quality,
       ...(ark&&shot.keyframe?.image?{firstFrame:true}:{}),
       ...(!shot.keyframe?.image&&looks.scene&&refs.length===1&&shot.method==='h3'?{composeFrame:true}:{})};
   }
   const prompt=[frame?'无人出镜。':'按顺序使用参考图。'+refs.map((l,n)=>`图${n+1}是${l.name}`).join('，')+'。保持角色外貌、发型、服饰与参考图一致。'+refs.map(l=>l.name+'：'+l.description+(l.request?'，最新修改优先：'+l.request:'')).join('。'),
     shot.prompt,shot.dialogue?`原声对白或旁白，普通话自然发音，口型和动作与以下内容同步：${shot.dialogue}`:'保留环境声，无对白。',
     '不要在画面中加入文字或字幕。'].join('\n');
-  return {prompt,references:refs.map(v=>v.image),seconds:shot.seconds,method:shot.method,quality:w.brief.quality};
+  return {prompt:capture??prompt,references:refs.map(v=>v.image),seconds:shot.seconds,method:shot.method,quality:w.brief.quality};
 }
 export function editProposal(w,result,request){
   const original=w.board.shots;
@@ -213,17 +255,18 @@ export function editProposal(w,result,request){
     if(source.locked)return source;
     const shot={...source,...shotPatch(result.shots[i])};
     if(source.prompt!==shot.prompt||source.dialogue!==shot.dialogue||result.changed?.includes(i)){
+      if(source.prompt!==shot.prompt)delete shot.visual;
       shot.method=retakeMethod(source);clearClip(shot,{frame:source.prompt!==shot.prompt});
       if(source.dialogue!==shot.dialogue){delete shot.lines;delete shot.subtitle;}
       shot.offset=0;changed.push(i);
     }
     if(result.shots[i].timingPlan){
-      shot.timingPlan=result.shots[i].timingPlan;
+      shot.timingPlan=result.shots[i].timingPlan;delete shot.textRepair;
       if(shot.fixText){delete shot.fixText;delete shot.useEmbedded;}
     }
     if(!changed.includes(i)&&(shot.seconds!==source.seconds||shot.offset!==source.offset)){
       if(shot.offset!==source.offset)shot.manualOffset=true;
-      delete shot.audit;delete shot.fixText;delete shot.timingPlan;
+      delete shot.audit;delete shot.fixText;delete shot.textRepair;delete shot.timingPlan;
     }
     if(shot.insert)ensure(shot.insert.at+shot.insert.duration<=shot.seconds+.00001);
     return shot;

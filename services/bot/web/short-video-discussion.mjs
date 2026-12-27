@@ -31,6 +31,6 @@ export function feedbackReference(w, frame, uploaded, imageIds) {
 }
 
 export function canPlanFromFeedback(w, ref) {
-  return w?.stage === 'chat' && w.status === 'ready' && !!ref && ref.revision === w.revision &&
+  return w?.stage === 'chat' && w.status === 'ready' && !w.pendingRepair && !!ref && ref.revision === w.revision &&
     ref.version === (w.currentVersion ?? null) && (!ref.video || !w.unsavedCut);
 }

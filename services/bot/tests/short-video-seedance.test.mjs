@@ -220,3 +220,40 @@ test('Seedance rejects invalid duration, quality, task id and output geometry wi
     assert.throws(()=>readFileSync(f.output),{code:'ENOENT'});
   }
 });
+
+test('Seedance checks the normalized actual first frame before dispatch and never submits a doubtful frame',async t=>{
+  for(const status of ['clear','short_video_frame_text','short_video_frame_unknown']){
+    const f=fixture(t),references=[f.still('方向.webp')];
+    const seen=[];
+    const pending=f.invoke({prompt:'保留碗上原有文字“福”字，标题写上“川菜秘籍”。',references,firstFrame:true,
+      checkFrame:path=>{
+        seen.push(path);
+        assert.notEqual(path,references[0]);
+        assert.match(path,/frame\.png$/);
+        if(status!=='clear')throw Error(status);
+      }});
+    if(status!=='clear'){
+      await assert.rejects(pending,{message:status});
+      assert.equal(f.calls.length+f.receipts.length,0);
+    }else{
+      await pending;
+      const cfg=f.calls[0].args.config;
+      assert.equal(cfg.first_frame_path,seen[0]);
+      assert.match(cfg.prompt,/福/);
+      assert.doesNotMatch(cfg.prompt,/标题写上|川菜秘籍/);
+      assert.equal(f.calls.length,1);
+    }
+    assert.equal(seen.length,1);
+  }
+});
+
+test('Seedance sends the physical lettering without a second layer or unquoted lower-third directions',async t=>{
+  for(const phrase of ['下方加一行字：','底部叠加提示：','下方显示：']){
+    const f=fixture(t);
+    await f.invoke({prompt:'保留瓶身上的“豆豉”并叠加字幕“步骤一”。芡汁入锅，'+phrase+'少量补入第三份'});
+    const prompt=f.calls[0].args.config.prompt;
+    assert.match(prompt,/保留瓶身上的“豆豉”/);
+    assert.match(prompt,/芡汁入锅/);
+    assert.doesNotMatch(prompt,/步骤一|下方加一行字|底部叠加提示|下方显示|少量补入第三份/);
+  }
+});

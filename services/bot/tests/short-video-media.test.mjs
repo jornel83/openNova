@@ -453,3 +453,121 @@ test('same H3 receipt fetches verified uncut master and inference time without r
     assert.deepEqual(calls,['video_generate','video_download']);
   }
 });
+
+test('H3 strips authored overlay cues before both implicit image and video dispatch, leaving speech for video',async t=>{
+  const f=fixture(t,'video',2);
+  const prompt='碗中加入嫩豆腐，调料瓶上原有文字“豆瓣酱”。\n画面上加教学字幕“少量补入第三份”。\n对白原文：小蓝说这次不辣！\n旁白原文：先倒入清水。';
+  const frames=[];
+  await f.invoke({prompt,checkFrame:async path=>frames.push(path)});
+  assert.deepEqual(frames,[f.videos[0].config.first_frame_path]);
+  const image=f.images[0].env.arguments.prompt,video=f.videos[0].config.prompt;
+  for(const output of [image,video]){
+    assert.match(output,/嫩豆腐/);
+    assert.match(output,/豆瓣酱/);
+    assert.doesNotMatch(output,/加教学字幕|少量补入第三份/);
+    assert.match(output,/不叠加字幕/);
+  }
+  assert.doesNotMatch(image,/小蓝说这次不辣|先倒入清水/);
+  assert.match(video,/小蓝说这次不辣/);
+  assert.match(video,/先倒入清水/);
+});
+
+test('blocked implicit H3 image keeps the sole receipt, never dispatches video on an unsafe frame or a resumed check',async t=>{
+  const f=fixture(t,'video',2);
+  const reject=async()=>{throw Error('short_video_frame_text');};
+  await assert.rejects(f.invoke({checkFrame:reject}),/short_video_frame_text/);
+  assert.equal(f.images.length,1);
+  assert.equal(f.videos.length,0);
+  assert.equal(f.receipts.at(-1).phase,'frame_ready');
+  assert.equal(f.receipts.at(-1).image.taskId,imageId);
+  assert.equal(f.receipts.at(-1).video,undefined);
+  await assert.rejects(f.resume({checkFrame:reject}),/short_video_frame_text/);
+  assert.equal(f.images.length,1);
+  assert.equal(f.videos.length,0);
+});
+
+test('H3 and HappyWan first-frame uncertainty and substitution block video before a reservation',async t=>{
+  for(const route of [{},cloud]){
+    const f=fixture(t,'video',1);
+    await assert.rejects(f.invoke({...route,checkFrame:path=>{
+      assert.notEqual(path,f.references[0]);
+      throw Error('short_video_frame_unknown');
+    }}),/short_video_frame_unknown/);
+    assert.equal(f.receipts.length+f.videos.length,0);
+    const g=fixture(t,'video',1);
+    await assert.rejects(g.invoke({...route,checkFrame:path=>writeFileSync(path,'changed after inspection')}),
+      {code:'short_video_media_changed'});
+    assert.equal(g.receipts.length+g.videos.length,0);
+  }
+});
+
+test('HappyWan removes burning instructions while preserving the quoted source props',async t=>{
+  const f=fixture(t,'video',1);
+  let inspected;
+  const prompt='保留招牌上的“陈麻婆”文字；在右上角添加步骤标注“第三次勾芡”';
+  await f.invoke({...cloud,prompt,checkFrame:path=>{inspected=path;},runVideo:({args})=>{
+    assert.equal(args.config.first_frame_path,inspected);
+    assert.match(args.config.prompt,/陈麻婆/);
+    assert.doesNotMatch(args.config.prompt,/添加步骤|第三次勾芡/);
+    return cloudDone(args);
+  }});
+  const replay=await f.resume({...cloud,prompt,checkFrame:()=>assert.fail('published tasks do not inspect or submit again')});
+  assert.equal(replay.receipt.video.taskId,cloudJob);
+});
+
+test('legacy H3 image-only receipts reuse the frame but inspect it and clean a new video submission',async t=>{
+  const f=fixture(t,'video',2);
+  const prompt='小蓝勾芡，教学字幕“分三次”';
+  await assert.rejects(f.invoke({prompt,checkFrame:()=>{throw Error('short_video_frame_unknown');}}),
+    /short_video_frame_unknown/);
+  const receipt=structuredClone(f.receipts.at(-1));
+  delete receipt.cleanPrompts;
+  const frames=[];
+  await f.resume({prompt,receipt,checkFrame:path=>frames.push(path)});
+  assert.deepEqual(frames,[f.videos[0].config.first_frame_path]);
+  assert.equal(f.images.length,1);
+  assert.equal(f.videos.filter(v=>v.config).length,1);
+  assert.equal(f.videos[1].task_id,videoId);
+  assert.match(f.videos[0].config.prompt,/小蓝勾芡/);
+  assert.doesNotMatch(f.videos[0].config.prompt,/分三次/);
+});
+
+test('a legacy interrupted H3 transfer may poll the pinned task, never resume uploading an uninspected frame',async t=>{
+  const f=fixture(t,'video',1);
+  const prompt='豆腐出锅，字幕“装盘”';
+  const error_code='spark_upload_interrupted';
+  await assert.rejects(f.invoke({prompt,runVideo:({args})=>{
+    write(join(args.output_dir,'task.json'),JSON.stringify({provider,id:videoId,
+      status:'submission_not_confirmed',not_accepted:false,error_code}));
+    write(join(args.output_dir,'config.json'),JSON.stringify({...args.config,prompt}));
+    return {task_id:videoId,status:'running',error_code};
+  }}),{code:'short_video_media_pending',reason:error_code});
+  const receipt=structuredClone(f.receipts.at(-1));
+  delete receipt.cleanPrompts;
+  delete receipt.video.cleanPrompts;
+  const calls=[];
+  await f.resume({prompt,receipt,runVideo:({args,uploadResume})=>{
+    calls.push([args.task_id,args.config,uploadResume]);
+    return doneVideo(args);
+  }});
+  assert.deepEqual(calls,[[videoId,undefined,undefined]]);
+});
+
+test('H3 implicit first frame, H3 video and HappyWan dispatch the visible action and prop, never the bare captions',async t=>{
+  for(const phrase of ['下方加一行字：','底部叠加提示：','下方显示：']){
+    const prompt='保留瓶身上的‘豆豉’并叠加字幕‘步骤一’。芡汁入锅，'+phrase+'少量补入第三份';
+    const h3=fixture(t,'video',2),happy=fixture(t,'video',1);
+    await h3.invoke({prompt});
+    const outputs=[h3.images[0].env.arguments.prompt,h3.videos[0].config.prompt];
+    await happy.invoke({...cloud,prompt,runVideo:({args})=>{
+      outputs.push(args.config.prompt);
+      return cloudDone(args);
+    }});
+    assert.equal(outputs.length,3);
+    for(const output of outputs){
+      assert.match(output,/保留瓶身上的‘豆豉’/);
+      assert.match(output,/芡汁入锅/);
+      assert.doesNotMatch(output,/步骤一|下方加一行字|底部叠加提示|下方显示|少量补入第三份/);
+    }
+  }
+});
