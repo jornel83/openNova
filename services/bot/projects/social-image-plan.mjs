@@ -3,6 +3,7 @@ import {createTextCompletion} from '../../agent/text-completion.mjs';
 import {socialLooks,socialScenes} from '../images/social-image-spec.mjs';
 import {compositionFor} from './social-image-composition.mjs';
 import {eraseOverlays} from './social-image-removal.mjs';
+import {creationGuide,h3Task,readH3Plan,validH3Rewrite} from './social-image-h3.mjs';
 
 const system=[
   '你是图像创作指导。仅输出一个 JSON 对象，字段为 intent、textMode、visual，不加其他字段和解释。',
@@ -30,19 +31,25 @@ function parse(value){
   return {intent:value.intent,textMode:value.textMode,visual};
 }
 
+function imageBrief(options){
+  const {text,scene,frame,refCount,hint}=options;
+  return {text,scene:socialScenes[scene],looks:looks(options),frame,refCount,hint};
+}
+
 export async function planSocialImage(options){
-  const {home,models,clientFactory,signal,text,scene,frame,refCount,history=[],hint}=options;
+  const {home,models,clientFactory,signal,refCount,history=[],hint}=options;
   signal?.throwIfAborted();
   try{
     const ref=models?.activeRef();
     if(!ref)return null;
     const complete=createTextCompletion({getProvider:()=>models.resolveRef(ref),modelProviderHome:home,clientFactory});
     // Deliberately project only the user-facing fields. Do not pass file objects or executor receipts.
-    const input={text,scene:socialScenes[scene],looks:looks(options),frame,refCount,hint,
+    const input={...imageBrief(options),
       history:hint==='create'?[]:history.slice(-6).map(({group,prompt,indices,selected})=>
         ({group,prompt:prompt.slice(0,360).toWellFormed(),indices,selected}))};
     const timeout=AbortSignal.timeout(25000);
-    const raw=await complete({system,text:JSON.stringify(input),signal:signal?AbortSignal.any([signal,timeout]):timeout});
+    const guide=refCount?'仅根据文字说明各图的用途和编辑范围，不猜测未提供的颜色、位置或内容。':creationGuide;
+    const raw=await complete({system:system+'\n'+guide,text:JSON.stringify(input),signal:signal?AbortSignal.any([signal,timeout]):timeout});
     signal?.throwIfAborted();
     if(raw.length>6000)return null;
     return parse(JSON.parse(raw.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1')));
@@ -75,7 +82,7 @@ const hasLetters=new RegExp(lettering,'i');
 // The noun in “原来的字不要改” belongs to the negation that follows it.
 const afterErase=new RegExp('('+removeBefore.source+')(?=不要|别|勿|再写|再加)','gi');
 
-function treatment(text,refCount,plan){
+function treatment(text,refCount){
   // Resolve each clause once. “不要在图上加字” forbids adding new copy,
   // “不要显示文字” suppresses existing copy, and neither authorizes writing.
   const clauses=text.replace(quoted,'「」').replace(afterErase,'$1，')
@@ -107,9 +114,6 @@ function treatment(text,refCount,plan){
       add=true;
     }else if(change){
       replace=true;
-    }else if(hasLetters.test(action)){
-      if(plan?.textMode==='add'&&action.includes('「」'))add=true;
-      if(refCount&&plan?.textMode==='remove')remove=true;
     }
   }
   if(remove&&(add||replace))return {mode:'add',replace:true};
@@ -131,10 +135,7 @@ function usable(plan,text,textMode,refCount,intent){
   const rewritten=treatment(visual,textMode==='none'?0:refCount);
   if(rewritten.mode&&rewritten.mode!==textMode)return false;
   if(textMode==='none'&&(keepBefore.test(visual)||keepAfter.test(visual)))return false;
-  if(refCount>1){
-    for(const [label] of text.matchAll(/图\s*\d+/g))if(!visual.includes(label.replace(/\s/g,'')))return false;
-  }
-  return true;
+  return refCount<=1;
 }
 
 // A single bound input no longer has a historical group or slot number. Only
@@ -144,29 +145,65 @@ const priorSlot=/(?:上面|刚才|之前|上一[轮组]的?)?(?:第[\d一二两�
 const inputName=/(?:这张|这幅|上一张|上面那张)?(?:参考图|原图|图片|照片|画面|图像|图(?=上|里|中|的))|上面(?=的?文字|的?字(?!幕))|这张|上一张/u;
 const boundSource=new RegExp('^('+erase+')?\\s*(?:'+priorSlot.source+'|'+inputName.source+')\\s*(?:(?:里面?|上面?|中)(?=的|文字|所有|全部|原有|叠加|字|标题|字幕))?的?\\s*','u');
 const entireText=new RegExp('^(?:'+erase+'|不要(?:显示|出现|保留)?|不显示)?(?:所有|全部|任何|原有|原来|现有|叠加|覆盖)*的?(?:文字|字)(?:都|全部)?(?:'+erase+'|不要显示)?$','u');
-function removalPrompt(text,refCount,source){
+function removalRequest(text,refCount){
   const request=refCount===1?text.replace(/^(?:请(?!勿)|麻烦)?(?:帮我|给我)?(?:把|将)?\s*/u,'').replace(boundSource,'$1'):text;
   const simple=request.replace(/\s+/gu,'').replace(/[。！!]+$/u,'')
     .replace(/[，,。](?:其余|其他|其它)(?:内容|部分|区域)?(?:都)?(?:保持)?(?:不变|原样)$/u,'');
-  if(refCount===1&&(entireText.test(simple)||/^(?:remove|erase) (?:all |the )?text[.!]?$/iu.test(request))){
-    return eraseOverlays(source);
-  }
+  const whole=refCount===1&&(entireText.test(simple)||/^(?:remove|erase) (?:all |the )?text[.!]?$/iu.test(request));
+  return {request,whole};
+}
+
+export function socialImageTask({text,refCount}){
+  const {mode}=treatment(text,refCount);
+  const whole=mode==='remove'&&removalRequest(text.trim(),refCount).whole;
+  // Do not send a preview for literal copy, an explicitly scoped deletion
+  // or a protected inscription. The original instruction wins verbatim.
+  if(refCount===1&&!whole&&(mode||hasLetters.test(text)))return 'literal';
+  return h3Task({text,refCount},whole);
+}
+
+// A visual turn replaces the text call. Only the current prompt and ordered
+// previews cross this boundary, never prior prompts, filenames or receipts.
+export async function planFromPreviews({brief,images,readNative,providerRef,signal}){
+  const task=socialImageTask(brief);
+  if(task==='literal'||!images.length||images.length!==brief.refCount)return;
+  const input=imageBrief(brief);
+  if(task==='remove')input.text='去除图中所有叠加文字';
+  const result=await readH3Plan({images,readNative,providerRef,signal,task,brief:input});
+  if(result?.removal)return {removal:result.removal};
+  if(result?.sources)return {sources:result.sources};
+  const plan=parse(result?.plan);
+  if(!plan||plan.intent==='create'||!validH3Rewrite(plan,brief.text,task))return;
+  if(brief.hint==='edit'&&plan.intent!=='edit')return;
+  if(!usable(plan,brief.text,plan.intent==='edit'?'preserve':'none',brief.refCount,plan.intent))return;
+  return {plan};
+}
+
+function removalPrompt(text,refCount,source,removal){
+  const {request,whole}=removalRequest(text,refCount);
+  if(whole)return removal||eraseOverlays(source);
   return request.replace(/[。！!]+$/u,'')+'。按周围纹理和光影修复指定文字覆盖处，其余区域保持原样。';
 }
 
 export function socialImagePrompts(options){
   const {text,refCount,hint,direction=0,count=1,scene}=options;
-  const plan=parse(options.plan),{mode:explicit,replace,scoped,retained}=treatment(text,refCount,plan);
+  const plan=parse(options.plan),{mode:explicit,replace,scoped,retained}=treatment(text,refCount);
   const local=hint==='edit'||edits.test(text)||replace||(refCount===1&&['add','preserve','remove'].includes(explicit));
   const intent=!refCount?'create':local||plan?.intent==='edit'?'edit':'reference';
   const textMode=intent==='reference'&&explicit==='remove'?'none':explicit??(intent==='edit'?'preserve':'none');
-  if(textMode==='remove')return {intent,textMode,prompts:Array(count).fill(removalPrompt(text.trim(),refCount,options.source))};
-  const visual=!retained&&!replace&&!scoped&&usable(plan,text,textMode,refCount,intent)?plan.visual:text.trim();
+  if(textMode==='remove')return {intent,textMode,prompts:Array(count).fill(removalPrompt(text.trim(),refCount,options.source,options.removal))};
+  const rewritten=!retained&&!replace&&!scoped&&(!refCount||textMode!=='add')&&usable(plan,text,textMode,refCount,intent);
+  const visual=rewritten?plan.visual:text.trim();
+  const english=rewritten&&options.vision&&/<Picture \d+>/.test(visual)&&/[a-z]{3,}/i.test(visual);
   const styles=looks(options);
   // Edits have independent seeds already. A random art direction would alter protected details.
   const prompts=Array.from({length:count},(_,i)=>{
     if(intent==='edit'){
+      if(english)return visual+' Keep all other details unchanged.';
       return [visual,explicit==='preserve'&&'已有字样不变。','其余区域保持原样。'].filter(Boolean).join(' ');
+    }
+    if(english&&count===1&&scene<0&&!styles.length&&textMode==='none'){
+      return visual+' One complete image with no added lettering.';
     }
     const composition=compositionFor({text,visual,index:i,count,refCount,scene,camera:options.camera});
     return [composition,scene>=0&&socialScenes[scene],...styles,directions[(direction+i)%directions.length],

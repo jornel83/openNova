@@ -16,6 +16,7 @@ export const lookTitles={camera:'相机',tone:'配色',style:'风格'};
 export const ratioLabel=value=>value==='auto'?'智能比例':value;
 export const promptHint='上传参考图、输入文字或 @ 主体，描述你想生成的图片。';
 export const referencePrompt='保留参考图主体与主要构图，优化画面细节和光影。';
+export const imageAnalysisNote='需要看图时，会将所选图片的预览发给当前模型分析。';
 export const lookKeys=Object.keys(looks);
 export const selectedLooks=draft=>lookKeys.filter(key=>draft[key] && looks[key][draft[key]]);
 export const running=({status})=>status==='pending'||status==='running';
@@ -149,7 +150,7 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
       ids.push(upload.id);
     }
     payload={action:'generate',scene,prompt:prompt.trim()?prompt:referencePrompt,refs:ids,ratio,quality,count,camera,tone,style,
-      ...draft.detached&&!ids.length&&{detached:true}};
+      ...ids.length&&{allowVision:true},...draft.detached&&!ids.length&&{detached:true}};
   }
   // When polling advanced after a lost receipt, never convert a repeated click
   // into a fresh paid request. Leave the draft intact for manual confirmation.
@@ -158,7 +159,7 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
     session.pending.delete(key);
     throw Error('social_image_recheck');
   }
-  progress(draft?'正在理解创作要求，优化图片提示词…':'正在同步项目…');
+  progress(payload.allowVision?'正在核对参考图和修改要求…':draft?'正在理解创作要求，优化图片提示词…':'正在同步项目…');
   const {state}=await api.call('projects',{});
   if(!active())return;
   const expectedProject=await selectProject(id,state);

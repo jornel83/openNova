@@ -185,6 +185,7 @@ test('new creation switches scenes, builds a prompt with uploads and three look 
   await click(view,/图2 · two.png/);
   assert.match(prompt.value,/@图2/);
   const refs=view.container.querySelectorAll('.si-ref');
+  assert.match(view.container.querySelector('.si-analysis-note').textContent,/所选图片的预览发给当前模型/);
   fireEvent.keyDown(refs[1],{key:'ArrowLeft'});
   assert.match(prompt.value,/@图1/);
   const dataTransfer={setData:()=>{},types:[]};
@@ -209,6 +210,7 @@ test('new creation switches scenes, builds a prompt with uploads and three look 
   assert.equal(requests.length,1);
   const [request]=requests;
   assert.deepEqual(request.refs,['upload-1','upload-2']);
+  assert.equal(request.allowVision,true);
   assert.deepEqual(request.expectedProject,binding);
   assert.equal(request.revision,0);
   assert.equal(request.prompt,'文字为「春天」 @图2 ');
@@ -418,11 +420,13 @@ test('a lone portrait is attached while editing, but typing a fresh idea or clea
   assert.match(view.container.querySelector('.si-meta').textContent,/第 1 组 · 全新创作.*无文字/);
   await typePrompt(view,'将上面文字去掉');
   assert.match(view.getByRole('status').textContent,/修改原图.*自动关联第 1 组 · 图 1/);
+  assert.match(view.container.querySelector('.si-analysis-note').textContent,/当前模型分析/);
   assert.equal(view.container.querySelector('.si-ref img').alt,'photo-0.png');
   assert.equal(view.container.querySelector('.si-count-tool').textContent,'1 张');
   assert.match(view.container.querySelector('.si-ratio-tool').textContent,/9:16.*2K/);
   await typePrompt(view,'');
   assert.equal(view.container.querySelector('.si-ref'),null);
+  assert.equal(view.container.querySelector('.si-analysis-note'),null);
   await typePrompt(view,'将上面文字去掉');
   await typePrompt(view,'再帮我画一组雪山风景');
   assert.equal(view.container.querySelector('.si-ref'),null);
@@ -474,6 +478,7 @@ test('an explicit old group and index override the latest selection and preserve
   assert.match(view.getByRole('status').textContent,/自动关联第 1 组 · 图 1/);
   await click(view,'生成图片');
   assert.deepEqual(requests[0].refs,['photo-0']);
+  assert.equal(requests[0].allowVision,true);
   assert.deepEqual([requests[0].ratio,requests[0].quality,requests[0].count],['1:1','2K',2]);
 });
 
@@ -499,6 +504,7 @@ test('manual detachment survives typing and project switches until explicit reli
   assert.equal(requests.length,1);
   assert.equal(requests[0].detached,true);
   assert.deepEqual(requests[0].refs,[]);
+  assert.equal(requests[0].allowVision,undefined);
 });
 
 test('cold start requests an original before an edit and does not create an empty project',async t=>{

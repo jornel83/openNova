@@ -96,6 +96,8 @@ html[data-theme="dark"] .si-studio {
   border:1px solid var(--line-soft); border-radius:6px; color:var(--si-hint); background:var(--surface-hover);
 }
 .si-controls { margin-top:16px; gap:5px; flex-wrap:wrap; }
+.si-analysis-note { margin-top:6px; font-size:12px; line-height:1.5; color:var(--si-sub); }
+.si-analysis-note + .si-controls { margin-top:8px; }
 .si-tool { padding:8px 10px; gap:7px; font-size:13px; white-space:nowrap; font-weight:490; border-radius:9px; }
 .si-tool small { font-size:inherit; }
 .si-go { margin-left:auto; border-radius:50%; width:36px; height:36px; display:grid; place-items:center; flex:none; color:white; background:var(--primary-btn); }

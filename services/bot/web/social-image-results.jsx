@@ -2,7 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import {api} from './workbench-data.mjs';
 import {labels} from './api.mjs';
 import {Icon} from './icons.jsx';
-import {looks,ratioLabel,scenes,selectedLooks,running} from './social-image-draft.mjs';
+import {imageAnalysisNote,looks,ratioLabel,scenes,selectedLooks,running} from './social-image-draft.mjs';
 
 const statusText={pending:'等待生成',running:'正在生成',failed:'生成失败',unknown:'等待核对原任务',cancelled:'已取消'};
 const ready=item=>item.status==='ready' && !!item.file?.id;
@@ -184,7 +184,8 @@ export function ImageRound({round,group,context}){
   const aspects=round.width && round.height ? round.width/round.height : 0.75;
   const styles=selectedLooks(round).map(key=>looks[key][round[key]]);
   const textLabel=round.textMode==='remove'&&items.some(ready)?'去字效果请核对':textModes[round.textMode];
-  const meta=['第 '+group+' 组',intentNames[round.intent],scenes[scene]?.title,textLabel,
+  const analysis=round.analysis==='vision'?'已分析参考图':round.analysis==='fallback'?'按文字要求规划':'';
+  const meta=['第 '+group+' 组',intentNames[round.intent],scenes[scene]?.title,textLabel,analysis,
     ratioLabel(ratio),quality,count+' 张',...styles].filter(Boolean).join(' · ');
   return <article className="si-round" data-round-id={id}>
     <p>{prompt}</p>
@@ -210,7 +211,7 @@ export function ImageRound({round,group,context}){
     </div>
     <div className="si-round-actions">
       <button className="si-small" disabled={busy} onClick={()=>edit(round)}><Icon name="compose"/>重新编辑</button>
-      <button className="si-small" disabled={busy||!!live||uncertain} onClick={()=>run(null,round)}>
+      <button className="si-small" disabled={busy||!!live||uncertain} title={refs.length?imageAnalysisNote:undefined} onClick={()=>run(null,round)}>
         <Icon name="refresh"/>再来一组
       </button>
       {items.some(running)&&<button className="si-small" disabled={busy}
