@@ -6,14 +6,21 @@ import {identifier,ensure} from './short-video-model.mjs';
 import {displayShortVideoUrl,stripShortVideoLinkSecrets} from './short-video-plan-sources.mjs';
 import {fileHash,signature} from '../tasks/artifact-hash.mjs';
 
-export function projectBinding(projects,id,prior){
+export function currentVideoDirectory(projects,id,prior){
   const project=projects.store.active(identifier(id));
   ensure(project.sceneId==='social','invalid_project_scene');
   const {workspace}=project;
   const stat=lstatSync(workspace,{throwIfNoEntry:false});
   ensure(stat?.isDirectory()&&realpathSync(workspace)===workspace&&(!prior||
-    (workspace===prior.workspace&&stat.ino===prior.ino&&stat.dev===prior.dev&&stat.birthtimeMs===prior.birthtimeMs)),'project_directory_unavailable');
+    (workspace===prior.workspace&&stat.ino===prior.ino&&stat.birthtimeMs===prior.birthtimeMs)),'project_directory_unavailable');
   return {workspace,ino:stat.ino,dev:stat.dev,birthtimeMs:stat.birthtimeMs};
+}
+
+// In-flight work must keep the original device, including across awaits.
+export function projectBinding(projects,id,prior){
+  const binding=currentVideoDirectory(projects,id,prior);
+  ensure(!prior||binding.dev===prior.dev,'project_directory_unavailable');
+  return binding;
 }
 
 function directory(parent,name){
@@ -62,9 +69,11 @@ export function materialLibrary(projects,w){
     return join(directory(directory(w.workspace,'short-video'),'media'),identifier(id)+ext);
   }
   function media(id){
-    const {size,type:contentType,path}=get(id);
+    const {size,type:contentType,path,signature:expected}=get(id);
     ensure(/^(image|video)\//.test(contentType)||['application/x-subrip','application/json','text/csv'].includes(contentType));
-    const {dev,ino,mtimeMs,ctimeMs}=lstatSync(path);
+    const stat=lstatSync(path,{throwIfNoEntry:false});
+    ensure(stat?.isFile()&&signature(stat)===expected&&realpathSync(path)===path,'project_asset_changed');
+    const {dev,ino,mtimeMs,ctimeMs}=stat;
     return {path,size,contentType,version:{dev,ino,size,mtimeMs,ctimeMs}};
   }
   function publish(version){

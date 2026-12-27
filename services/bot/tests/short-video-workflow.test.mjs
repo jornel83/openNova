@@ -1,7 +1,8 @@
 /** H2.6 host integration. Real temporary projects and SQLite, deterministic offline adapters. */
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdtempSync,readFileSync,readdirSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,readFileSync,readdirSync,realpathSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {open} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Readable} from 'node:stream';
@@ -15,6 +16,7 @@ import {ProjectService} from '../projects/service.mjs';
 import {ProjectStore} from '../projects/store.mjs';
 import {digest} from '../projects/music-spark.mjs';
 import {createShortVideoService} from '../projects/short-video.mjs';
+import {materialLibrary} from '../projects/short-video-files.mjs';
 import {loadResearchConfig,publicResearchConfig} from '../research/config.mjs';
 import {createContentFetcher} from '../../agent/web-fetch-content.mjs';
 import {loadSettings} from '../../agent/settings.mjs';
@@ -661,8 +663,7 @@ test('short video: lock other clips, change only subtitle and resolution, and re
 });
 
 
-test('short video: authenticated HTTP upload, motion edit, real local export and range playback',async t=>{
-  const f=await fixture(t,{realCut:true});
+async function videoWeb(t,f){
   const server=createBridge({token:'private-api',web:{assets:f.workspace},handle:(path,body,user)=>f.call(path.slice(1),body,user===true)});
   await new Promise(r=>server.listen(0,'127.0.0.1',r));
   t.after(()=>{server.closeAllConnections();server.close();});
@@ -674,6 +675,22 @@ test('short video: authenticated HTTP upload, motion edit, real local export and
   const projectId=f.projectId;
   assert.equal((await post('api/short-video-state',{projectId})).status,403);
   headers['X-OpenNova-CSRF']=(await session.json()).csrf;
+  const readMedia=async(id,range)=>{
+    const response=await post('api/short-video-media',{id,projectId});
+    const data=await response.json();
+    assert.equal(response.status,200,data.error);
+    const {url}=data;
+    assert.match(url,/^\/web\/media\/[a-f0-9]{64}$/);
+    assert.equal((await fetch(origin+url)).status,401);
+    return fetch(origin+url,{headers:{Cookie:headers.Cookie,...range?{Range:range}:{}}});
+  };
+  return {post,origin,headers,readMedia};
+}
+
+test('short video: authenticated HTTP upload, motion edit, real local export and range playback',async t=>{
+  const f=await fixture(t,{realCut:true});
+  const {projectId}=f;
+  const {post,origin,headers,readMedia}=await videoWeb(t,f);
   const bin=name=>process.env.OPENNOVA_BIN_DIR?join(process.env.OPENNOVA_BIN_DIR,name):name;
   const image=execFileSync(bin('ffmpeg'),['-v','error','-f','lavfi','-i','testsrc2=s=360x640','-frames:v','1','-f','image2pipe','-c:v','png','pipe:1']);
   const imported=await fetch(origin+'/web/upload/project-asset',{method:'POST',headers:{...headers,'Content-Type':'image/png',
@@ -694,12 +711,7 @@ test('short video: authenticated HTTP upload, motion edit, real local export and
   w=await action('compose',{captions:true,subtitles:['开场','主体','结尾']});
   w=await action('export',{number:1});
   const saved=w.versions[0].saved;
-  const read=async(key,range)=>{
-    const {url}=await (await post('api/short-video-media',{id:saved[key],projectId})).json();
-    assert.match(url,/^\/web\/media\/[a-f0-9]{64}$/);
-    assert.equal((await fetch(origin+url)).status,401);
-    return fetch(origin+url,{headers:{Cookie:headers.Cookie,...range?{Range:range}:{}}});
-  };
+  const read=(key,range)=>readMedia(saved[key],range);
   const part=await read('mp4','bytes=4-7');
   assert.equal(part.status,206);assert.equal(await part.text(),'ftyp');
   const jpg=await read('cover');
@@ -1317,4 +1329,293 @@ test('ordinary chat reopens a 12-shot short video, reviews a paused frame and re
   assert.equal(old.shortVideoContext.currentVersion,2);assert.equal(old.shortVideoContext.editable,false);
   await assert.rejects(act('edit',{feedbackId:old.id}),/short_video_feedback_restore/);
   assert.equal(renders.length,count);
+});
+
+// Re-number only the old device in the durable row. The temporary files,
+// project references and their original upload proofs stay untouched.
+function remountedVideo(ops){
+  const w=ops.list('short_video')[0];
+  const before=w.dev;
+  w.dev++;
+  for(const asset of Object.values(w.assets)){
+    const [dev,...rest]=asset.signature.split(':');
+    assert.equal(Number(dev),before);
+    asset.signature=[w.dev,...rest].join(':');
+  }
+  ops.put(w);
+  return w;
+}
+
+test('short video remount: read an exported cut and its paused frame without writing, then persist on the next edit',async t=>{
+  const opened=[];
+  const documents={async open(command,options){opened.push({command,options});return {status:'dispatched'};}};
+  const audit=async()=>({warnings:[],missing:[],cues:[],offset:0,sourceDuration:4});
+  const f=await fixture(t,{realCut:true,audit,documents});
+  const {projectId,projects,ops,call,body,act,restart,upload,hooks,renders,plans,scores}=f;
+  const ffmpeg=(...args)=>execFileSync(process.env.OPENNOVA_BIN_DIR?join(process.env.OPENNOVA_BIN_DIR,'ffmpeg'):'ffmpeg',
+    ['-nostdin','-v','error',...args]);
+  hooks.clip=ffmpeg('-f','lavfi','-i','color=red:s=160x256:r=24:d=4','-c:v','libx264',
+    '-movflags','empty_moov+frag_keyframe','-f','mp4','pipe:1');
+  hooks.shots=Array.from({length:12},(_,i)=>({title:'镜头'+i,dialogue:'对白'+i,seconds:i%2?2:3,prompt:'动作'+i}));
+  const refs=[];
+  for(const number of [1,3])refs.push({number,id:(await upload('参考'+number+'.png',picture)).reference.id});
+  const initial=await f.board({...brief,refs});
+  await act('looks',{shots:initial.board.shots,allowGeneration:true});
+  const looks=await act('confirm');
+  await act('render',{shots:looks.board.shots,allowGeneration:true});
+  for(const number of [1,2]){
+    await act('compose',{captions:false,music:false});
+    await act('export',{number});
+  }
+  const original=ops.list('short_video')[0];
+  assert.equal(original.final,2);
+  assert.equal(Object.keys(original.receipts).length,renders.length);
+  assert.ok(renders.length>=12);
+  const counts=[renders.length,plans.length,scores.length];
+  const stale=remountedVideo(ops);
+  await restart();
+  const {workflow}=await call('short-video-state',{projectId});
+  assert.equal(workflow.board.shots.length,12);
+  const cut=workflow.versions[1];
+  assert.equal(cut.seconds,30);
+  const {readMedia}=await videoWeb(t,f);
+  const [preview,mp4,csv]=await Promise.all([readMedia(cut.video,'bytes=4-7'),readMedia(cut.saved.mp4,'bytes=4-7'),readMedia(cut.saved.csv)]);
+  for(const part of [preview,mp4]){
+    assert.equal(part.status,206);
+    assert.equal(await part.text(),'ftyp');
+  }
+  assert.equal(csv.status,200);
+  assert.match(await csv.text(),/本地合成/);
+  const file=await f.media(cut.video);
+  assert.equal(file.version.dev,original.dev);
+  const bytes=ffmpeg('-ss','12.36','-i',file.path,'-frames:v','1','-f','image2pipe','-c:v','png','pipe:1');
+  const frame=await call('project-chat-image-upload',{projectId,filename:'暂停帧.png',stream:Readable.from([bytes])});
+  const ref={revision:workflow.revision,version:2};
+  for(const paused of [false,true]){
+    const id=randomUUID();
+    const shortVideoRef=paused?{...ref,video:cut.video,imageIndex:0,time:12.36,shotIndex:4}:ref;
+    const reply=await call('ask',{id,projectScoped:true,source:'web',expectedProject:projects.state(),shortVideoRef,
+      text:'是否保留原声？',...(paused?{imageIds:[frame.id]}:{})});
+    assert.deepEqual(reply.shortVideoRef,shortVideoRef);
+    const {shortVideoContext:context}=ops.finish(id,{status:'completed',projectId,binding:{focus:'work',projectId},text:'建议保留'});
+    assert.equal(context.editable,true);
+    assert.deepEqual(context.frame,paused?{imageNumber:1,shotNumber:5,time:12.36,secondsIntoShot:2.36}:undefined);
+  }
+  await call('short-video-action',body('revealExport',{number:2}));
+  assert.equal(opened.length,1);
+  assert.equal(opened[0].command.path,join(cut.saved.folder,'成片.mp4'));
+  assert.equal(opened[0].options.reveal,true);
+  assert.deepEqual(ops.list('short_video')[0],stale);
+  // A failed write must roll back both the new action and any repaired binding.
+  const edit=body('lock',{index:0});
+  const put=ops.put.bind(ops);
+  const fault=t.mock.method(ops,'put',record=>{
+    if(record.kind==='short_video_action')throw Error('simulated_action_failure');
+    return put(record);
+  });
+  await assert.rejects(call('short-video-action',edit),/simulated_action_failure/);
+  fault.mock.restore();
+  assert.deepEqual(ops.list('short_video')[0],stale);
+  await call('short-video-action',edit);
+  const updated=ops.list('short_video')[0];
+  assert.equal(updated.board.shots[0].locked,true);
+  assert.equal(updated.revision,original.revision+1);
+  assert.equal(updated.dev,original.dev);
+  for(const key of ['assets','versions','receipts','final','currentVersion'])assert.deepEqual(updated[key],original[key]);
+  await restart();
+  const next=await act('compose',{captions:false,music:false});
+  assert.equal(next.currentVersion,3);
+  assert.equal(next.final,2);
+  assert.deepEqual(next.versions.slice(0,2),workflow.versions);
+  assert.deepEqual(ops.list('short_video')[0].receipts,original.receipts);
+  assert.deepEqual([renders.length,plans.length,scores.length],counts);
+});
+
+for(const saved of [true,false])test(`short video remount: refuse live and interrupted reservations ${saved?'with':'before'} a receipt`,async t=>{
+  const {board,upload,ops,hooks,renders,body,call,state,media,restart}=await fixture(t);
+  const id=(await upload('角色.png',picture)).reference.id;
+  const w=await board({...brief,refs:[{number:1,id}]});
+  const started=Promise.withResolvers();
+  hooks.generate=async input=>{
+    if(saved)input.onReceipt({id:'reserved',phase:'pending'});
+    started.resolve();
+    await new Promise((_,reject)=>input.signal.addEventListener('abort',()=>reject(input.signal.reason),{once:true}));
+  };
+  await call('short-video-action',body('looks',{shots:w.board.shots,allowGeneration:true}));
+  await started.promise;
+  assert.equal(state().status,'running');
+  const stale=remountedVideo(ops);
+  assert.ok(stale.job.outputId);
+  const refused=/project_directory_unavailable|short_video_busy/;
+  await assert.rejects(media(id),refused);
+  await assert.rejects(call('short-video-action',body('pause')),refused);
+  assert.deepEqual(ops.list('short_video')[0],stale);
+  await restart();
+  const pending=ops.list('short_video')[0];
+  assert.equal(pending.status,saved?'paused':'unconfirmed');
+  assert.equal(pending.dev,stale.dev);
+  assert.deepEqual(pending.job,stale.job);
+  assert.deepEqual(pending.assets,stale.assets);
+  await assert.rejects(media(id),refused);
+  await assert.rejects(call('short-video-action',body('resume',{allowGeneration:true})),refused);
+  assert.deepEqual(ops.list('short_video')[0],pending);
+  assert.equal(renders.length,1);
+});
+
+async function savedMedia(t,count=1){
+  const f=await fixture(t);
+  const refs=[];
+  for(const number of [1,3])refs.push({number,id:(await f.upload('图片'+number+'.png',picture)).reference.id});
+  await f.board({...brief,refs});
+  const w=f.ops.list('short_video')[0],lib=materialLibrary(f.projects,w);
+  for(let i=0;i<count;i++){
+    const id='clip-'+i,path=lib.newFile(id,'.mp4');
+    writeFileSync(path,clip,{flag:'wx'});
+    lib.record(path,'video/mp4',id);
+  }
+  w.stage='chat';
+  f.ops.put(w);
+  const stale=remountedVideo(f.ops),id=refs[0].id;
+  const ask={id:randomUUID(),source:'web',expectedProject:f.projects.state(),projectScoped:true,
+    text:'这个镜头如何修改？',shortVideoRef:{revision:w.revision,version:null}};
+  return {...f,stale,id,ask,path:w.assets['clip-0'].path};
+}
+
+test('short video remount: 54 files share one async scan, including uploads, without caching upload authority',async t=>{
+  const {ops,media,call,ask,id,path,stale,projects,restart}=await savedMedia(t,52);
+  const handle=await open(path,'r'),proto=Object.getPrototypeOf(handle);
+  await handle.close();
+  const reads=t.mock.method(proto,'read');
+  const [reply]=await Promise.all([call('ask',ask),media(id),media('clip-51'),media('clip-0')]);
+  assert.deepEqual(reply.shortVideoRef,ask.shortVideoRef);
+  assert.equal(reads.mock.callCount(),54);
+  for(let i=0;i<10;i++)await media('clip-'+i);
+  assert.equal(reads.mock.callCount(),54);
+  const actionId=projects.store.reference(id).source.actionId;
+  const update=ops.db.prepare('UPDATE opennova_project_command SET body=? WHERE id=?');
+  const saved=ops.db.prepare('SELECT body FROM opennova_project_command WHERE id=?').get(actionId).body;
+  for(const mutate of [r=>r.source.slot='chat',r=>r.source.sha256='0'.repeat(64),r=>r.projectId='other',r=>r.version.ino++]){
+    const receipt=JSON.parse(saved);
+    mutate(receipt);
+    update.run(JSON.stringify(receipt),actionId);
+    await assert.rejects(media('clip-0'),/project_asset_changed/);
+  }
+  update.run(saved,actionId);
+  await media('clip-0');
+  assert.equal(reads.mock.callCount(),54);
+  await restart();
+  await media('clip-0');
+  assert.equal(reads.mock.callCount(),108);
+  ops.db.prepare('DELETE FROM opennova_project_reference WHERE id=?').run(id);
+  await assert.rejects(media('clip-0'),/project_asset_changed/);
+  assert.deepEqual(ops.list('short_video')[0],stale);
+});
+
+test('short video remount: a stale directory or even one bad unrelated file blocks the entire recovery',async t=>{
+  const {ops,stale,media,id,call,body,ask,path}=await savedMedia(t);
+  await media(id);
+  for(const mutate of [w=>w.ino++,w=>w.birthtimeMs++,w=>w.workspace+='/.',w=>delete w.dev,w=>w.assets={}]){
+    const row=structuredClone(stale);
+    mutate(row);
+    ops.put(row);
+    await assert.rejects(media(id),/project_directory_unavailable/);
+    assert.deepEqual(ops.list('short_video')[0],row);
+  }
+  for(const mutate of [a=>a.sha256='f'.repeat(64),a=>delete a.sha256,a=>a.size++,a=>a.signature+='0',
+    a=>a.signature=a.signature.replace(/^\d+:/,'0:'),a=>a.path=path.replace('/media/','/media/../media/'),
+    a=>a.path=stale.assets[id].path,a=>a.id='other',a=>a.upload=true]){
+    const row=structuredClone(stale);
+    mutate(row.assets['clip-0']);
+    ops.put(row);
+    await assert.rejects(media(id),/project_asset_changed/);
+    assert.deepEqual(ops.list('short_video')[0],row);
+  }
+  ops.put(stale);
+  await media(id);
+  renameSync(path,path+'.bak');
+  await assert.rejects(media(id),/project_asset_changed/);
+  symlinkSync(path+'.bak',path);
+  await assert.rejects(media(id),/project_asset_changed/);
+  rmSync(path);
+  writeFileSync(path,clip,{flag:'wx'});
+  await assert.rejects(media(id),/project_asset_changed/);
+  await assert.rejects(call('ask',ask),/project_asset_changed/);
+  await assert.rejects(call('short-video-action',body('lock',{index:0})),/project_asset_changed/);
+  assert.deepEqual(ops.list('short_video')[0],stale);
+});
+
+test('short video remount: check the whole set again if a file changes while another file is being hashed',async t=>{
+  const {ops,stale,media,id,path}=await savedMedia(t,2);
+  const handle=await open(path,'r'),proto=Object.getPrototypeOf(handle),read=proto.read;
+  await handle.close();
+  let count=0;
+  t.mock.method(proto,'read',function(...args){
+    if(++count===4)writeFileSync(path,Buffer.alloc(clip.length));
+    return read.apply(this,args);
+  });
+  await assert.rejects(media(id),/project_asset_changed/);
+  assert.equal(count,4);
+  await assert.rejects(media(id),/project_asset_changed/);
+  assert.deepEqual(ops.list('short_video')[0],stale);
+});
+
+test('short video remount: repeat admission if an ordinary request claims the same id during the first scan',async t=>{
+  const {ops,stale,call,ask}=await savedMedia(t);
+  const review=call('ask',ask);
+  const plain=await call('ask',{...ask,shortVideoRef:undefined});
+  assert.equal(plain.shortVideoRef,undefined);
+  await assert.rejects(review,/request_conflict/);
+  assert.equal(ops.request(ask.id).shortVideoRef,undefined);
+  assert.deepEqual(ops.list('short_video')[0],stale);
+});
+
+test('short video remount: do not dispatch on the old project if selection changes during the scan',async t=>{
+  const {ops,stale,call,body,ask,create,renders}=await savedMedia(t);
+  const edit=call('short-video-action',body('lock',{index:0}));
+  const review=call('ask',ask);
+  await create();
+  await assert.rejects(edit,/project_state_changed/);
+  await assert.rejects(review,/project_state_changed/);
+  assert.throws(()=>ops.request(ask.id),/unknown_id/);
+  assert.deepEqual(ops.list('short_video')[0],stale);
+  assert.equal(renders.length,0);
+});
+
+test('short video remount: a concurrent edit with the same id commits once, a different stale edit cannot overwrite it',async t=>{
+  const {ops,stale,call,body}=await savedMedia(t);
+  const edit=body('lock',{index:0});
+  const outcomes=await Promise.allSettled([edit,edit,body('lock',{index:1})].map(b=>call('short-video-action',b)));
+  assert.deepEqual(outcomes.map(r=>r.status),['fulfilled','fulfilled','rejected']);
+  assert.equal(outcomes[2].reason.message,'short_video_changed');
+  const current=ops.list('short_video')[0];
+  assert.equal(current.revision,stale.revision+1);
+  assert.equal(current.board.shots[0].locked,true);
+  assert.ok(!current.board.shots[1].locked);
+});
+
+test('short video remount: a malformed row cannot write its recovered state or interrupted job to a different record',async t=>{
+  const {ops,stale,id,call,body,media,restart}=await savedMedia(t);
+  const edit=body('lock',{index:0}),target={kind:'short_video_action',id:randomUUID(),fingerprint:'existing'};
+  ops.put(target);
+  const corrupt=patch=>ops.db.prepare('UPDATE records SET body=? WHERE id=?').run(JSON.stringify({...stale,...patch}),stale.id);
+  for(const patch of [{id:target.id},{kind:target.kind},{projectId:'wrong-project'}]){
+    corrupt(patch);
+    await assert.rejects(media(id),/short_video_changed/);
+    await assert.rejects(call('short-video-action',edit),/short_video_changed/);
+  }
+  corrupt({id:target.id,status:'running',job:{kind:'shots',outputId:'reserved'}});
+  await restart();
+  const saved=ops.db.prepare('SELECT body FROM records WHERE id=?').get(target.id);
+  assert.deepEqual(JSON.parse(saved.body),target);
+});
+
+test('short video remount: shutdown cancels a pending scan before any action commits',async t=>{
+  const {ops,stale,call,body,media,id,restart}=await savedMedia(t);
+  const edit=body('lock',{index:0});
+  const aborted=assert.rejects(call('short-video-action',edit),{name:'AbortError'});
+  await restart();
+  await aborted;
+  assert.deepEqual(ops.list('short_video')[0],stale);
+  await media(id);
+  assert.deepEqual(ops.list('short_video')[0],stale);
 });

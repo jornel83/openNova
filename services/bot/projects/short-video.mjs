@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {writeFileSync} from 'node:fs';
 import {canObserveVideo} from './short-video-browser.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
+import {createVideoRemountCheck} from './short-video-remount.mjs';
 import {materialLibrary,projectBinding} from './short-video-files.mjs';
 import {applyImage,createBoard,creation,digest,direction,editProposal,ensure,frameFor,identifier,
   imagePrompt,lengthOf,requireLook,reviseBoard,seconds,selectedResearch,shotSpec,text} from './short-video-model.mjs';
@@ -17,6 +18,7 @@ import {auditShortVideoShot} from './short-video-audit.mjs';
 import {composeShortVideo} from './short-video-cut.mjs';
 
 const rowId=projectId=>'short-video-'+digest(projectId);
+const matchesRow=(w,id)=>w.id===id&&w.kind==='short_video';
 const lookup=(ops,id)=>JSON.parse(ops.db.prepare('SELECT body FROM records WHERE id=?').get(id)?.body??'null');
 const errorName=e=>/^(short_video|project|spark|music)_[a-z0-9_]{1,72}$/.test(e.message)?e.message:'short_video_error';
 const branchData=w=>structuredClone({board:w.board,stage:w.stage,direction:w.direction,group:w.group,choice:w.choice});
@@ -81,7 +83,12 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
   plan=planShortVideo,generate=generateShortVideoMedia,compose=composeShortVideo,audit=auditShortVideoShot,anchor=anchorFor}){
   const controller=new AbortController(),{signal}=controller;
   const workers=new Map(),browsers=new Map();
-  const read=id=>lookup(ops,rowId(identifier(id)));
+  const remount=createVideoRemountCheck({projects,workers,signal});
+  function read(id){
+    const key=rowId(identifier(id)),w=lookup(ops,key);
+    ensure(!w||matchesRow(w,key)&&w.projectId===id,'short_video_changed');
+    return w;
+  }
   const state=({projectId,researchOnly,pairVideo})=>{
     if(pairVideo===true&&projectId===undefined){
       const bridge=modelContext.videoBridge?.();
@@ -101,14 +108,17 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
   };
   function feedback({projectId,ref,images}){
     const w=read(projectId);
-    ensure(w&&w.projectId===projectId,'short_video_feedback_invalid');
-    projectBinding(projects,projectId,w);
+    ensure(w,'short_video_feedback_invalid');
+    const pendingVerification=remount.restore(w);
+    if(pendingVerification)return {pendingVerification};
     const message=chatFeedback(w,ref,images);
     if(message.context.frame)materialLibrary(projects,w).get(ref.video);
     return message;
   }
   function media({projectId,id}){
     const w=read(projectId);ensure(w);
+    const pending=remount.restore(w);
+    if(pending)return pending.then(()=>media({projectId,id}));
     return materialLibrary(projects,w).media(id);
   }
   function persist(w){
@@ -116,10 +126,10 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     w.revision++;w.updatedAt=Date.now();ops.put(w);
   }
   function recover(){
-    const rows=ops.db.prepare("SELECT body FROM records WHERE kind='short_video' AND json_extract(body,'$.status')='running'").all();
+    const rows=ops.db.prepare("SELECT id,body FROM records WHERE kind='short_video' AND json_extract(body,'$.status')='running'").all();
     for(const row of rows){
       const w=JSON.parse(row.body);
-      if(workers.has(w.projectId))continue;
+      if(!matchesRow(w,row.id)||rowId(w.projectId)!==row.id||workers.has(w.projectId))continue;
       // A reserved output with no durable first receipt may already have been dispatched.
       if(w.job.kind==='research')w.job.canSkipVideo=false;
       w.status=w.job.outputId&&!w.job.receipt?'unconfirmed':'paused';
@@ -745,6 +755,9 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     // from the same active browser session, never a prior/retried job.
     const skip=b.action==='skipVideo'&&current?.job?.canSkipVideo&&b.revision>=current.job.browserRevision&&b.revision<=current.revision;
     ensure((current?.revision??0)===b.revision||skip,'short_video_changed');
+    // Re-check project selection, revision and action receipts after async I/O.
+    const pending=current&&remount.restore(current);
+    if(pending)return pending.then(()=>action(b,documents));
     const binding=projectBinding(projects,projectId,current);
     const data=current??{...binding,projectId,id:rowId(projectId),kind:'short_video',revision:0,status:'ready',createdAt:Date.now(),
       stage:'brief',groups:[],savedBoards:{},history:[],assets:{},versions:[],receipts:{},captions:true,music:false};
@@ -786,6 +799,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
   }
   async function close(){
     controller.abort();
+    await remount.close();
     await Promise.allSettled([...workers.values()].map(v=>v.promise));
   }
   return {action,state,media,feedback,recover,close};
