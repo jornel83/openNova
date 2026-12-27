@@ -53,34 +53,54 @@ export async function planSocialImage(options){
 const quoted=/[「“『"]([^」”』"\n]+)[」”』"]/gu;
 const lettering='(?:文字|字幕|文案|标题|题字|正文|标语|标注|水印|(?<![数十八米金])字(?!节|母|典|符|形)|logo|text|caption|lettering)';
 const pair=(left,right)=>new RegExp(left+'[^，,。；;！？\\n]{0,16}'+right,'i');
-const erase='(?:去掉|去除|删除|删掉|移除|擦除|擦掉|抹去|消除|清除|清理|去(?=字|水印)|删|抹掉|remove|erase)';
+const erase='(?:去掉|去除|删除|删掉|移除|擦除|擦掉|抹去|消除|清除|清理|去(?=文字|字|水印|字幕)|删|抹掉|remove|erase)';
 const keep='(?:保留|保持|不变|原样|原封不动|keep|preserve)';
-const negative="(?:不要|别|不用|无需|不必|禁止|不允许|不需要|不得|不想|不|do not |don't )";
-const noChange=new RegExp(negative+'再?(?:'+erase+'|改变|改|修改|动|新增|增加|添加|加|change|add)','gi');
+const negative="(?:不要|(?<![特分识区个级])别|不用|无需|不必|禁止|不允许|不需要|不许|不得|不想|不希望|不愿|不能|不可以|请勿|勿|do not |don't )";
+const noChange=new RegExp('(?:'+negative+'|不).{0,48}?(?:'+erase+'|改变|改|修改|动(?!画|态|效|物|感)|新增|增加|添加|加|(?<!手)写|印上|叠加|补上|标出|change|add|write)','i');
 const removeBefore=pair(erase,lettering),removeAfter=pair(lettering,erase);
 const keepBefore=pair(keep,lettering),keepAfter=pair(lettering,keep);
-const noText=pair('(?:无|不带|没有|不含|不出现|不显示|no |without |不要|去掉|不需要|无需)',lettering);
+const noText=pair('(?:无|不带|没有|不含|不出现|不显示|不留|不保留|no |without |'+negative+')',lettering);
+const hideAfter=pair(lettering,'(?:都)?(?:'+negative+'|不(?:再)?显示)(?:出现|保留|显示|了|$)');
 const addBefore=pair('(?:加上|加|写|配(?!色|饰|置|合|件|图)|印上|显示|题上|换成|改成|添加|补上|加入|放上|标出|add|write)',lettering);
-const addAfter=pair(lettering,'(?:换成|改成|改为|为|写|叫|是|[:：]|「|“|")');
+const addAfter=pair(lettering,'(?:换成|换为|改成|改为|为|写|叫|是|[:：]|「|“|")');
 const edits=/只改|只把|仅改|换成|改成|换为|改为|改下|修改|调整|修复|不变|换个|换一下|替换|调亮|调暗|优化画面|增加光影|去掉|删掉|移除|擦除|\b(?:change|replace|remove|edit)\b/i;
+const hasLetters=new RegExp(lettering,'i');
+// Only split an unpunctuated follow-up after a complete deletion request.
+// The noun in “原来的字不要改” belongs to the negation that follows it.
+const afterErase=new RegExp('('+removeBefore.source+')(?=不要|别|勿|再写|再加)','gi');
 
 function treatment(text,refCount,plan){
-  const action=text.replace(quoted,'「」').replace(noChange,'保持');
-  const remove=removeBefore.test(action)||removeAfter.test(action)||noText.test(action)||/纯图|无字版/.test(action);
-  const write=addBefore.test(action)||/(?:写上|写着|印上)\s*[^，,。；;！？\s]|(?:加上|添加)\s*「」(?!风格|色调|画风|质感)/.test(action);
-  const replace=/(?:^|[，,。；;]|文字|标题|字样|字幕)\s*(?:再|然后)?(?:改为|换成|改成|替换为)\s*「」(?!风格|色调)/.test(action);
-  const add=write||addAfter.test(action)||/(?:主题是|题字)\s*「/.test(action);
-  const preserve=keepBefore.test(action)||keepAfter.test(action);
-  // “删掉标题「旧字」” only identifies the unwanted title. Require an
-  // affirmative writing instruction before interpreting it as a replacement.
-  if(remove&&(write||replace))return {mode:'add',replace:true};
-  if(remove)return {mode:refCount?'remove':'none',scoped:preserve};
-  if(add)return {mode:'add'};
-  if(preserve)return {mode:refCount?'preserve':'none'};
-  if(new RegExp(lettering,'i').test(action)){
-    if(plan?.textMode==='add'&&text.match(quoted))return {mode:'add'};
-    if(refCount&&plan?.textMode==='remove')return {mode:'remove'};
+  // Resolve each clause once. “不要在图上加字” forbids adding new copy,
+  // “不要显示文字” suppresses existing copy, and neither authorizes writing.
+  const clauses=text.replace(quoted,'「」').replace(afterErase,'$1，')
+    .split(/[，,。；;！？\n]+|但(?:是)?|然后|并且|同时|也(?=不要|别|勿)|并(?=在|去|删|加|写|保留|不要)/u);
+  let remove=false,add=false,preserve=false,replace=false;
+  for(const part of clauses){
+    const action=part.trim().replace(/\s+/gu,' ').replace(/(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])/gu,'');
+    const write=/(?:写上|写着|印上)\s*[^，,。；;！？\s]|(?:加上|添加)\s*「」(?!风格|色调|画风|质感)/.test(action);
+    const change=/(?:^|文字|标题|字样|字幕)\s*再?(?:改为|换为|换成|改成|替换为|替换成)\s*「」(?!风格|色调)/.test(action);
+    const literal=/(?:主题是|题字)\s*「/.test(action);
+    if(!hasLetters.test(action)&&!write&&!change&&!literal&&!/纯图/.test(action))continue;
+    if(noChange.test(action)){
+      preserve=true;
+    }else if(removeBefore.test(action)||removeAfter.test(action)||noText.test(action)||hideAfter.test(action)||/纯图/.test(action)){
+      remove=true;
+      if(change)replace=true;
+    }else if(keepBefore.test(action)||keepAfter.test(action)){
+      preserve=true;
+    }else if(write||literal||addBefore.test(action)||addAfter.test(action)){
+      add=true;
+    }else if(change){
+      replace=true;
+    }else if(hasLetters.test(action)){
+      if(plan?.textMode==='add'&&action.includes('「」'))add=true;
+      if(refCount&&plan?.textMode==='remove')remove=true;
+    }
   }
+  if(remove&&(add||replace))return {mode:'add',replace:true};
+  if(remove)return {mode:refCount?'remove':'none',scoped:preserve};
+  if(add)return {mode:'add',scoped:preserve};
+  if(preserve)return {mode:refCount?'preserve':'none'};
   return {};
 }
 
@@ -91,11 +111,13 @@ function usable(plan,text,textMode,refCount,intent){
   for(const [,copy] of visual.matchAll(quoted))if(!text.includes(copy))return false;
   for(const [,copy] of text.matchAll(quoted))if(!visual.includes(copy))return false;
   if(textMode==='add'&&!text.match(quoted))return false;
-  if((textMode==='none'||textMode==='remove')&&(addBefore.test(visual)||keepBefore.test(visual)))return false;
+  // Treat the visual description as untrusted even when its mode label is correct.
+  const rewritten=treatment(visual,textMode==='none'?0:refCount);
+  if(rewritten.mode&&rewritten.mode!==textMode)return false;
+  if(textMode==='none'&&(keepBefore.test(visual)||keepAfter.test(visual)))return false;
   // Preserve exact scope when the user distinguishes several text regions.
   if(textMode==='remove'&&(/保留|只删|仅删|只去|仅去|主标题|副标题|左上|右上|左下|右下/.test(text)||
-      !(removeBefore.test(visual)||removeAfter.test(visual))))return false;
-  if(textMode==='preserve'&&(removeBefore.test(visual)||removeAfter.test(visual)))return false;
+      rewritten.scoped||rewritten.mode!=='remove'))return false;
   if(refCount>1){
     for(const [label] of text.matchAll(/图\s*\d+/g))if(!visual.includes(label.replace(/\s/g,'')))return false;
   }
@@ -108,13 +130,19 @@ export function socialImagePrompts(options){
   const local=hint==='edit'||edits.test(text)||replace||(refCount===1&&['add','preserve','remove'].includes(explicit));
   const intent=!refCount?'create':local||plan?.intent==='edit'?'edit':'reference';
   const textMode=intent==='reference'&&explicit==='remove'?'none':explicit??(intent==='edit'?'preserve':'none');
-  const visual=!replace&&!scoped&&usable(plan,text,textMode,refCount,intent)?plan.visual:text.trim();
+  let visual=!replace&&!scoped&&usable(plan,text,textMode,refCount,intent)?plan.visual:text.trim();
+  // The selected historical candidate is now the sole input, regardless of
+  // its original group/slot. Keep explicit indices in multi-image operations.
+  if(refCount===1&&textMode==='remove'){
+    visual=visual.replace(/^(?:请|帮我)?(?:把|将)?\s*(?:第[\d一二两三四五六七八九十]+[组轮](?:的)?)?(?:第[\d一二两三四五六七八九十]+[张幅]|图[\d一二两三四五六七八九十]+)\s*(?=去|删|擦除|移除|清除|抹掉)/u,'');
+  }
   const styles=looks(options);
   // Edits have independent seeds already. A random art direction would alter protected details.
   const prompts=Array.from({length:count},(_,i)=>{
     if(intent==='edit'){
+      const eraseTarget=removeBefore.test(visual)||removeAfter.test(visual)?'':'擦除指定的文字，';
       const repair=replace?'先自然补全旧字下的纹理和光影，再按要求写入新文案。':
-        textMode==='remove'?'自然补全被遮挡的纹理和光影，不添加新字样。':'';
+        textMode==='remove'?eraseTarget+'自然补全被遮挡的纹理和光影，不添加新字样。':'';
       const protect=explicit==='preserve'?'已有字样不变。':textMode==='add'?'只写指定的文案。':'';
       return ['以图1为原图，只修改指定内容。',visual,repair,protect,
         '其余区域保持原样，沿用原图构图和画幅。'].filter(Boolean).join(' ');

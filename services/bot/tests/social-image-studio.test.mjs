@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { build } from 'esbuild';
 import {newDraft,invalidDraft,useExample,moveReference,removeReference,effectiveReferences,
-  restoredDraft,imageSession,submitImageAction,referencePrompt} from '../web/social-image-draft.mjs';
+  restoredDraft,imageSession,submitImageAction,referencePrompt,insertImageMention,withHistoryImage} from '../web/social-image-draft.mjs';
 
 const root = resolve(import.meta.dirname, '../../..');
 const require = createRequire(join(root, 'engine/harness/packages/client/ui-primitives/package.json'));
@@ -601,4 +601,129 @@ for(const method of ['upload','paste','drop','mention'])test('an inferred origin
   assert.deepEqual(request.refs,['photo-0','upload-2']);
   assert.deepEqual(effectiveReferences(request),request.refs);
   assert.deepEqual([request.count,request.ratio,request.quality],[1,'9:16','2K']);
+});
+
+const replaceSky='把这张的背景换成蓝天';
+test('mentioning the original itself never adds a second token, ordinary references remain selective',()=>{
+  const prompt='参考 @的天空',at=prompt.indexOf('@');
+  const chosen=withHistoryImage({...newDraft(),prompt},file(3));
+  assert.deepEqual(insertImageMention(chosen,at,1),{prompt:'参考 @图1 的天空',caret:'参考 @图1 '.length});
+  const manual={...newDraft(),prompt,refs:[file(4),file(5)]};
+  const mention=insertImageMention(manual,at,2);
+  assert.equal(mention.prompt,'参考 @图2 的天空');
+  assert.deepEqual(effectiveReferences({...manual,...mention}),[file(5)]);
+});
+
+async function originalAndUpload(t,via='choice'){
+  const saved=workflow();
+  const {requests}=mockProject(t,body=>({...saved,revision:body.revision+1}));
+  globalThis.Image=class{naturalWidth=1600;naturalHeight=900;async decode(){}};
+  t.after(()=>{delete globalThis.Image;});
+  t.mock.method(api,'uploadProjectAsset',async({file})=>({reference:{id:'upload-'+file.name}}));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(saved)});
+  if(via==='choice'){
+    await typePrompt(view,replaceSky);
+    await click(view,'修改第 1 组 · 图 2');
+  }else if(via==='preview'){
+    await click(view,'放大第 2 张');
+    await click(within(view.getByRole('dialog')),'用作参考');
+    await typePrompt(view,replaceSky);
+  }
+  const addFile=async(name,mention=false)=>{
+    if(mention)await click(within(view.container.querySelector('.si-menu-mention')),'上传参考图');
+    const files=[new File(['img'],name,{type:'image/jpeg'})];
+    await act(async()=>fireEvent.change(view.container.querySelector('input[type=file]'),{target:{files}}));
+  };
+  return {view,requests,addFile};
+}
+
+for(const via of ['choice','preview'])test('a historical image picked via '+via+' stays first when @ uploads a sky',async t=>{
+  const {view,requests,addFile}=await originalAndUpload(t,via);
+  await typePrompt(view,replaceSky+'，天空参考 @');
+  await addFile('sky.jpg',true);
+  const expected='@图1 '+replaceSky+'，天空参考 @图2 ';
+  assert.equal(view.getByRole('textbox').value,expected);
+  assert.deepEqual([...view.container.querySelectorAll('.si-ref img')].map(img=>img.alt),['photo-1.png','sky.jpg']);
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  const [request]=requests;
+  assert.equal(request.prompt,expected);
+  assert.equal(request.originalId,undefined);
+  assert.deepEqual(request.refs,['photo-1','upload-sky.jpg']);
+  assert.deepEqual(effectiveReferences(request),request.refs);
+});
+
+test('the original follows its file across a drag and adding a mention from the menu',async t=>{
+  const {view,requests,addFile}=await originalAndUpload(t);
+  await addFile('sky.jpg');
+  const [base,sky]=view.container.querySelectorAll('.si-ref');
+  const dataTransfer={setData(){},types:[]};
+  fireEvent.dragStart(base,{dataTransfer});
+  fireEvent.drop(sky,{dataTransfer});
+  await typePrompt(view,replaceSky+'，天空参考 @');
+  await click(within(view.container.querySelector('.si-menu-mention')),/图1 · sky.jpg/);
+  assert.equal(view.getByRole('textbox').value,'@图2 '+replaceSky+'，天空参考 @图1 ');
+  await click(view,'生成图片');
+  assert.deepEqual(requests[0].refs,['upload-sky.jpg','photo-1']);
+  assert.deepEqual(effectiveReferences(requests[0]),['photo-1','upload-sky.jpg']);
+});
+
+test('removal before another upload clears original identity and never promotes an ordinary upload',async t=>{
+  const {view,requests,addFile}=await originalAndUpload(t);
+  await addFile('one.jpg');
+  await click(view,'移除参考图 1');
+  await typePrompt(view,'只看 @');
+  await addFile('two.jpg',true);
+  await click(view,'生成图片');
+  assert.equal(requests[0].prompt,'只看 @图2 ');
+  assert.deepEqual(requests[0].refs,['upload-one.jpg','upload-two.jpg']);
+  assert.deepEqual(effectiveReferences(requests[0]),['upload-two.jpg']);
+});
+
+for(const order of ['@图2 @图1','@图2'])test('an existing explicit list '+order+' wins over the inherited original on the next upload',async t=>{
+  const {view,requests,addFile}=await originalAndUpload(t);
+  await addFile('one.jpg');
+  await typePrompt(view,order+' 还有 @');
+  await addFile('two.jpg',true);
+  await click(view,'生成图片');
+  assert.equal(requests[0].prompt,order+' 还有 @图3 ');
+  const original=order.includes('图1')?['photo-1']:[];
+  assert.deepEqual(effectiveReferences(requests[0]),['upload-one.jpg',...original,'upload-two.jpg']);
+});
+
+for(const scenario of ['only','selected','empty','new'])test('fresh portrait and poster ideas submit without an old image in '+scenario+' history',async t=>{
+  const saved=workflow(scenario==='only'?['ready']:undefined);
+  if(scenario==='empty')saved.rounds=[];
+  if(scenario==='selected')saved.rounds[0].selected=1;
+  const {requests}=mockProject(t,body=>({...saved,revision:body.revision+1}));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(saved)});
+  const ideas=['画一张国风人像，背景柔和一点','生成一张全新的人像写真，衣服颜色浅一些','国风海报，加上标题「春日」',
+    '画一张海报，把标题加上「春日」','生成一张海报，不要在图片里写字'];
+  for(const prompt of ideas){
+    if(scenario==='new')await click(view,'新建图片');
+    await typePrompt(view,prompt);
+    assert.ok(!view.container.querySelector('.si-ref,.si-targets'),prompt);
+    assert.ok(!view.getByRole('button',{name:'生成图片'}).disabled,prompt);
+    await click(view,'生成图片');
+    assert.equal(requests.at(-1).prompt,prompt);
+    assert.deepEqual(requests.at(-1).refs,[]);
+    if(scenario==='new')assert.equal(requests.at(-1).detached,true);
+  }
+  assert.equal(requests.length,ideas.length);
+});
+
+test('a plural edit does not silently reuse a selected candidate',async t=>{
+  const saved=workflow();
+  saved.rounds[0].selected=0;
+  const {requests}=mockProject(t,body=>({...saved,revision:body.revision+1}));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(saved)});
+  await typePrompt(view,'上面两张都去字');
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  await click(view,'生成图片');
+  assert.equal(requests.length,0);
+  await click(view,'修改第 1 组 · 图 2');
+  assert.equal(requests.length,0);
+  await click(view,'生成图片');
+  assert.deepEqual(requests[0].refs,['photo-1']);
+  assert.deepEqual(effectiveReferences(requests[0]),['photo-1']);
 });

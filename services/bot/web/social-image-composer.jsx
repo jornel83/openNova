@@ -2,7 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import {Icon} from './icons.jsx';
 import {socialFrame,socialConfig} from '../images/social-image-spec.mjs';
 import {socialEditRequest} from '../images/social-image-target.mjs';
-import {effectiveReferences,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
+import {effectiveReferences,insertImageMention,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
   ratios,moveReference,removeReference,scenes,selectedLooks} from './social-image-draft.mjs';
 import {Photo} from './social-image-results.jsx';
 
@@ -139,11 +139,10 @@ export function Composer({projectId,draft,resolved,suggestion,rounds,pick,reconn
     files.current.click();
   }
   function insert(number){
-    const start=at.current,skip=draft.prompt[start]==='@'?1:0;
-    const prefix=draft.prompt.slice(0,start)+'@图'+number+' ';
-    finish({...resolved,prompt:prefix+draft.prompt.slice(start+skip)});
+    const {prompt,caret}=insertImageMention(resolved,at.current,number);
+    finish({...resolved,prompt});
     idea.current.focus();
-    requestAnimationFrame(()=>idea.current?.setSelectionRange(prefix.length,prefix.length));
+    requestAnimationFrame(()=>idea.current?.setSelectionRange(caret,caret));
   }
   function typed(e){
     const prompt=e.target.value,pos=e.target.selectionStart;

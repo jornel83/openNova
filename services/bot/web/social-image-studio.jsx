@@ -4,7 +4,7 @@ import {Icon} from './icons.jsx';
 import {formStore} from './ai-edit-studio.jsx';
 import {validSparkSource} from '../images/ai-edit-spec.mjs';
 import {localAsset} from './ai-edit-draft.mjs';
-import {historySuggestion,imageSession,invalidDraft,maxRefs,newDraft,referencePrompt,restoredDraft,running,
+import {historySuggestion,imageSession,insertImageMention,invalidDraft,maxRefs,newDraft,referencePrompt,restoredDraft,running,
   submitImageAction,useExample,withHistoryImage} from './social-image-draft.mjs';
 import {Composer,Inspiration} from './social-image-composer.jsx';
 import {ImagePreview,ImageRound,message} from './social-image-results.jsx';
@@ -85,14 +85,8 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
         additions.push(image);
       }
       const refs=[...resolved.refs,...additions];
-      let prompt=resolved.prompt;
-      if(at!==null){
-        const skip=prompt[at]==='@'?1:0;
-        prompt=prompt.slice(0,at)+'@图'+(resolved.refs.length+1)+' '+prompt.slice(at+skip);
-        // An explicit @ list replaces implicit references in the transport.
-        // Name the visible original first so the new image stays supplementary.
-        if(target)prompt='@图1 '+prompt;
-      }else if(!prompt.trim())prompt=referencePrompt;
+      const prompt=at!==null?insertImageMention(resolved,at,resolved.refs.length+1).prompt:
+        resolved.prompt.trim()?resolved.prompt:referencePrompt;
       change({...resolved,prompt,refs});
       if(active())focus();
     }catch(e){update({error:e.message});}

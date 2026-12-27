@@ -54,10 +54,20 @@ export function historySuggestion(draft,rounds,choices){
 
 export function withHistoryImage(draft,file,round){
   const {chosen={}}=draft;
-  return {...draft,refs:[file],detached:false,
+  return {...draft,refs:[file],originalId:file.id,detached:false,
     ratio:chosen.ratio?draft.ratio:round?.frame||round?.ratio||'auto',
     quality:chosen.quality?draft.quality:round?.quality||draft.quality,
     count:chosen.count?draft.count:1};
+}
+
+// The first @ switches the provider from implicit references to a list.
+// Include a previously chosen original once, following its slot after a drag.
+// Ordinary uploads and an explicit list keep the user's exact ordering.
+export function insertImageMention({prompt,refs,originalId},at,number){
+  const slot=originalId?refs.findIndex(ref=>ref.id===originalId)+1:0;
+  const base=slot&&slot!==number&&!/@图\d/.test(prompt)?'@图'+slot+' ':'';
+  const prefix=base+prompt.slice(0,at)+'@图'+number+' ';
+  return {prompt:prefix+prompt.slice(at+(prompt[at]==='@'?1:0)),caret:prefix.length};
 }
 
 export function moveReference(draft,from,to){
@@ -75,7 +85,8 @@ export function removeReference(draft,index){
   const refs=draft.refs.filter((_,i)=>i!==index);
   const prompt=draft.prompt.replace(/@图(\d+)/g,(token,n)=>
     Number(n)===index+1?'':Number(n)>index+1 && n<=draft.refs.length?'@图'+(n-1):token);
-  return {...draft,refs,detached:!refs.length,prompt:!refs.length && prompt===referencePrompt?'':prompt};
+  const originalId=draft.refs[index]?.id===draft.originalId?undefined:draft.originalId;
+  return {...draft,refs,originalId,detached:!refs.length,prompt:!refs.length && prompt===referencePrompt?'':prompt};
 }
 
 // Preserve the original numbers for editing. The service resolves the same

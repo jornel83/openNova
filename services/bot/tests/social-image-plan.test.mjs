@@ -135,7 +135,7 @@ test('cancelling a model call cannot silently start generation with a fallback',
 });
 
 test('remove and replace repairs the old text and permits only the requested new copy',()=>{
-  for(const text of ['删掉原有文字，换成「江南」','去掉字幕，添加标题「春日」','删掉旧标题，再改为“秋日来信”']){
+  for(const text of ['删掉原有文字，换成「江南」','去掉字幕，添加标题「春日」','删掉旧标题，再改为“秋日来信”','去掉文字再写上「夏天」']){
     for(const plan of [null,remove,{intent:'edit',textMode:'add',visual:'整幅重画，写「另一行字」'}]){
       const {intent,textMode,prompts}=socialImagePrompts({text,refCount:1,plan});
       assert.equal(intent,'edit');
@@ -178,4 +178,68 @@ test('unquoted lettering is preserved and a clean multi-reference composition is
   assert.equal(mixed.intent,'reference');
   assert.equal(mixed.textMode,'none');
   assert.doesNotMatch(mixed.prompts[0],/以图1为原图|只修改指定内容/);
+});
+
+test('negating new lettering preserves an existing picture, negating visibility erases text, and both create a clean new picture',async()=>{
+  const offline=await planSocialImage({...portrait,...fake(()=>{throw Error('offline');})});
+  assert.equal(offline,null);
+  const noWrite=['国风人像，不要在图上添加文字','生成一张海报，不要在图片里写字','请勿在右下角增加任何小字',
+    '别在画面上加文字','不要再加文字','不要再写上「夏天」','不要再给这张照片加上字幕','不要在图中删除现有文字','请不要把原来的字去掉'];
+  const noDisplay=['不要显示任何文字','请勿显示标题','不要在画面里出现文字','文字都不要显示','不显示任何手写文字','不要出现任何字幕','不希望画面中显示文字','请勿展示任何动画字幕','不要显示任何文字也不要新加文字'];
+  for(const text of [...noWrite,...noDisplay])for(const refCount of [0,1]){
+    const intent=refCount?'edit':'create',textMode=!refCount?'none':noWrite.includes(text)?'preserve':'remove';
+    for(const plan of [offline,{intent,textMode:'add',visual:'增加一个大标题'},{intent,textMode,visual:'写上错误文案'},
+      {intent,textMode,visual:'显示广告文字'}]){
+      const result=socialImagePrompts({text,refCount,plan});
+      assert.equal(result.intent,intent,text);
+      assert.equal(result.textMode,textMode,text);
+      const [prompt]=result.prompts;
+      assert.doesNotMatch(prompt,/按要求写入新文案|仅显示指定文案|只写指定的文案|广告文字|错误文案|增加一个大标题/);
+      if(!refCount)assert.match(prompt,/无文字/);
+      else if(textMode==='preserve'){
+        assert.match(prompt,/已有字样不变/);
+        assert.doesNotMatch(prompt,/自然补全/);
+      }else{
+        assert.match(prompt,/自然补全.*不添加新字样/);
+        assert.doesNotMatch(prompt,/已有字样不变/);
+      }
+    }
+  }
+});
+
+test('mixed clauses honor real additions and replacements without turning a prohibition into permission',()=>{
+  for(const plan of [null,{intent:'edit',textMode:'add',visual:'随意加字'},{intent:'edit',textMode:'remove',visual:'删除所有文字'}]){
+    for(const text of ['删掉标题，不要在图片里加上其他文字','删掉标题不要在图片里加上其他文字','不要在右侧添加文字，但去掉原来的字幕','不要删掉标题，同时不要显示其他文字']){
+      const result=socialImagePrompts({text,refCount:1,plan});
+      assert.equal(result.textMode,'remove');
+      assert.ok(result.prompts[0].includes(text));
+      assert.doesNotMatch(result.prompts[0],/写入新文案|只写指定的文案|随意加字|删除所有文字/);
+    }
+    for(const text of ['画一张海报，把标题加上「春日」','不要添加水印，但在上方加标题「春日」','海报顶部写上 春日','请在图片上特别添加标题「春日」']){
+      const poster=socialImagePrompts({text,refCount:0,plan});
+      assert.equal(poster.intent,'create');
+      assert.equal(poster.textMode,'add');
+      assert.match(poster.prompts[0],/春日/);
+      assert.doesNotMatch(poster.prompts[0],/无文字|不添加新字样/);
+    }
+    const updated=socialImagePrompts({text:'删除旧标题，然后换成「春日」，不要在下方添加文字',refCount:1,plan});
+    assert.equal(updated.textMode,'add');
+    assert.match(updated.prompts[0],/春日.*自然补全.*写入新文案/);
+  }
+});
+
+test('single-image shorthand uses the bound input, while multi-reference instructions keep transport indices and history is immutable',()=>{
+  for(const text of ['第2张去文字','第一组的第二张去文字','请将图2去字']){
+    for(const plan of [null,{intent:'edit',textMode:'add',visual:'在原图加字'}]){
+      const request=Object.freeze({text,refCount:1,plan});
+      const result=socialImagePrompts(request);
+      assert.equal(result.intent,'edit');
+      assert.equal(result.textMode,'remove');
+      assert.equal(request.text,text);
+      assert.match(result.prompts[0],/图1.*去[文]?字.*补全/);
+      assert.doesNotMatch(result.prompts[0],/第2张|第二张|图2|加字|写入新文案/);
+    }
+  }
+  const mixed=socialImagePrompts({text:'图1去文字，图2作为背景',refCount:2,hint:'edit'});
+  assert.match(mixed.prompts[0],/图1去文字，图2作为背景/);
 });
