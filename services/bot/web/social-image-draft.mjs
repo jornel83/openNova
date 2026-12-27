@@ -1,4 +1,5 @@
 import {socialConfig, socialMentions, socialScenes, socialFrame} from '../images/social-image-spec.mjs';
+import {socialEditRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
 export const {maxRefs,maxPrompt,ratios,looks}=socialConfig;
 
 // The scene and look indices are part of the persisted request format.
@@ -35,7 +36,28 @@ export function useExample(draft,scene){
 
 export function restoredDraft(round){
   const {scene,prompt,refs,ratio,quality,count,camera,tone,style}=round;
-  return {scene,prompt,refs:[...refs],ratio,quality,count:count===1?1:2,camera,tone,style};
+  return {scene,prompt,refs:[...refs],ratio,quality,count:count===1?1:2,camera,tone,style,detached:!refs.length};
+}
+
+// Keep inferred references out of the user's draft while typing. A different
+// subject can start a new creation without retaining a previous portrait.
+export function historySuggestion(draft,rounds,choices){
+  // @图N refers to a slot added in this composer, never to a previous round.
+  if(draft.refs.length||!draft.prompt.trim()||/@图\d/.test(draft.prompt))return null;
+  if(choices)return {choices};
+  if(!draft.detached&&rounds.length){
+    const match=suggestSocialTarget(draft.prompt,rounds);
+    if(match)return match;
+  }
+  return socialEditRequest(draft.prompt)?{choices:[]}:null;
+}
+
+export function withHistoryImage(draft,file,round){
+  const {chosen={}}=draft;
+  return {...draft,refs:[file],detached:false,
+    ratio:chosen.ratio?draft.ratio:round?.frame||round?.ratio||'auto',
+    quality:chosen.quality?draft.quality:round?.quality||draft.quality,
+    count:chosen.count?draft.count:1};
 }
 
 export function moveReference(draft,from,to){
@@ -53,7 +75,7 @@ export function removeReference(draft,index){
   const refs=draft.refs.filter((_,i)=>i!==index);
   const prompt=draft.prompt.replace(/@图(\d+)/g,(token,n)=>
     Number(n)===index+1?'':Number(n)>index+1 && n<=draft.refs.length?'@图'+(n-1):token);
-  return {...draft,refs,prompt:!refs.length && prompt===referencePrompt?'':prompt};
+  return {...draft,refs,detached:!refs.length,prompt:!refs.length && prompt===referencePrompt?'':prompt};
 }
 
 // Preserve the original numbers for editing. The service resolves the same
@@ -115,7 +137,8 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
       }
       ids.push(upload.id);
     }
-    payload={action:'generate',scene,prompt:prompt.trim()?prompt:referencePrompt,refs:ids,ratio,quality,count,camera,tone,style};
+    payload={action:'generate',scene,prompt:prompt.trim()?prompt:referencePrompt,refs:ids,ratio,quality,count,camera,tone,style,
+      ...draft.detached&&!ids.length&&{detached:true}};
   }
   // When polling advanced after a lost receipt, never convert a repeated click
   // into a fresh paid request. Leave the draft intact for manual confirmation.
@@ -124,7 +147,7 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
     session.pending.delete(key);
     throw Error('social_image_recheck');
   }
-  progress(draft?'正在提交生成请求…':'正在同步项目…');
+  progress(draft?'正在理解创作要求，优化图片提示词…':'正在同步项目…');
   const {state}=await api.call('projects',{});
   if(!active())return;
   const expectedProject=await selectProject(id,state);
@@ -134,6 +157,12 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
   session.pending.set(key,{actionId,revision});
   session.submitted=true;
   const response=await api.call('social-image-action',{...payload,actionId,expectedProject,revision});
+  if(draft&&response?.needsReference===true){
+    if(response.workflow&&response.workflow.projectId!==id)throw Error('social_image_changed');
+    // The planner requested clarification and has not started a generation.
+    session.pending.delete(key);
+    return {needsReference:true,choices:response.choices??[]};
+  }
   if(response?.workflow?.projectId!==id)throw Error('social_image_changed');
   session.pending.delete(key);
   return response.workflow;

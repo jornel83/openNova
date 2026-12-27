@@ -1,6 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {Icon} from './icons.jsx';
 import {socialFrame,socialConfig} from '../images/social-image-spec.mjs';
+import {socialEditRequest} from '../images/social-image-target.mjs';
 import {effectiveReferences,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
   ratios,moveReference,removeReference,scenes,selectedLooks} from './social-image-draft.mjs';
 import {Photo} from './social-image-results.jsx';
@@ -73,14 +74,50 @@ function RatioMenu({draft,change,size}){
   </>;
 }
 
-export function Composer({projectId,draft,change,choose,addFiles,samples,idea,busy,submit,stop,stopLabel,blocked}){
+const origin=({group,index})=>'第 '+group+' 组 · 图 '+index;
+function HistoryLink({projectId,suggestion,pick,draft,rounds,reconnect}){
+  if(suggestion&&!suggestion.target){
+    const {choices}=suggestion;
+    if(choices.length)return <div className="si-targets" role="group" aria-label="选择要修改的图片">
+      <strong>要修改哪张图？</strong>
+      <div className="si-choices">
+        {choices.map(item=><button key={item.file.id} onClick={()=>pick(item)} aria-label={'修改'+origin(item)}>
+          <Photo projectId={projectId} item={item.file} allowRetry={false} lazy/>{origin(item)}
+        </button>)}
+      </div>
+    </div>;
+    return <div className="si-targets" role="status">
+      <span>{rounds.length?'请选择一张历史图片用作参考，或上传要修改的原图。':'请先上传要修改的原图。'}</span>
+      {draft.detached&&!!rounds.length&&<button className="si-small" onClick={reconnect}>恢复自动关联</button>}
+    </div>;
+  }
+  const {target}=suggestion||{};
+  let ref=target;
+  if(!target&&draft.refs.length===1&&draft.refs[0].id){
+    for(const [n,round] of rounds.entries()){
+      const item=round.candidates.find(c=>c.file?.id===draft.refs[0].id);
+      if(item){ref={group:n+1,index:item.index+1};break;}
+    }
+  }
+  if(!ref&&!draft.refs.length)return null;
+  const mode=socialEditRequest(draft.prompt)?'修改原图':'参考创作';
+  return <div className="si-context" role="status">
+    <strong>{mode}</strong>
+    {ref&&<span>{target?'自动关联':'已关联'}{origin(ref)}</span>}
+    {target&&suggestion.choices.length>1&&suggestion.choices.map(item=>item.file.id!==ref.file.id&&
+      <button key={item.file.id} onClick={()=>pick(item)}>换成图 {item.index}</button>)}
+  </div>;
+}
+
+export function Composer({projectId,draft,resolved,suggestion,rounds,pick,reconnect,change,choose,addFiles,samples,idea,busy,submit,stop,stopLabel,blocked}){
   const [menu,setMenu]=useState(''),[tab,setTab]=useState('style'),[offset,setOffset]=useState(0);
   const wrap=useRef(null),files=useRef(null),at=useRef(0),addAt=useRef(null);
   const dragging=useRef(null);
-  const selected=selectedLooks(draft),issue=invalidDraft(draft);
-  const size=!issue||!draft.prompt.trim()?socialFrame(draft,effectiveReferences(draft)[0]):null;
+  const selected=selectedLooks(draft),issue=invalidDraft(resolved);
+  const size=!issue||!draft.prompt.trim()?socialFrame(resolved,effectiveReferences(resolved)[0]):null;
   const close=()=>setMenu('');
   const finish=patch=>{change({...draft,...patch});close();};
+  const setting=patch=>finish({...patch,chosen:{...draft.chosen,...patch}});
   const setLook=(key,value)=>change({...draft,[key]:value});
   const showLooks=key=>{setTab(key);setMenu('style');};
   const mention=position=>{at.current=position;setMenu('mention');setOffset(12);};
@@ -104,7 +141,7 @@ export function Composer({projectId,draft,change,choose,addFiles,samples,idea,bu
   function insert(number){
     const start=at.current,skip=draft.prompt[start]==='@'?1:0;
     const prefix=draft.prompt.slice(0,start)+'@图'+number+' ';
-    finish({prompt:prefix+draft.prompt.slice(start+skip)});
+    finish({...resolved,prompt:prefix+draft.prompt.slice(start+skip)});
     idea.current.focus();
     requestAnimationFrame(()=>idea.current?.setSelectionRange(prefix.length,prefix.length));
   }
@@ -129,9 +166,10 @@ export function Composer({projectId,draft,change,choose,addFiles,samples,idea,bu
     <input type="file" ref={files} accept="image/jpeg,image/png,image/webp" multiple hidden
       onChange={e=>{void addFiles([...e.target.files],addAt.current);addAt.current=null;}}/>
     <fieldset className="si-composer" ref={wrap} disabled={busy}>
+      <HistoryLink {...{projectId,suggestion,pick,draft,rounds,reconnect}}/>
       <div className="si-draft">
         <div className="si-refs">
-          {draft.refs.map((ref,i)=><span className="si-ref" key={ref.id||i}
+          {resolved.refs.map((ref,i)=><span className="si-ref" key={ref.id||i}
             title={'图'+(i+1)+' · '+ref.name+(draft.refs.length>1?' · 拖动或按左右键调序':'')}
             tabIndex={draft.refs.length>1&&!busy?0:-1} draggable={draft.refs.length>1&&!busy}
             onDragStart={e=>{
@@ -158,11 +196,13 @@ export function Composer({projectId,draft,change,choose,addFiles,samples,idea,bu
             }}>
             <span className="si-index">图{i+1}</span>
             <Photo projectId={projectId} item={ref} alt={ref.name}/>
-            <button className="si-drop" aria-label={'移除参考图 '+(i+1)} onClick={()=>{close();change(removeReference(draft,i));}}>
+            <button className="si-drop" aria-label={'移除参考图 '+(i+1)} onClick={()=>{
+              close();change(removeReference(suggestion?.target?{...draft,refs:resolved.refs}:draft,i));
+            }}>
               <Icon name="close" width="13"/>
             </button>
           </span>)}
-          {draft.refs.length<maxRefs&&<button className="si-add" title="上传参考图 · 单张上限 8 MiB" aria-label="上传参考图"
+          {resolved.refs.length<maxRefs&&<button className="si-add" title="上传参考图 · 单张上限 8 MiB" aria-label="上传参考图"
             onClick={()=>attach()}><Icon name="plus" width="22" height="22"/></button>}
         </div>
         <div className="si-prompt-line">
@@ -194,8 +234,8 @@ export function Composer({projectId,draft,change,choose,addFiles,samples,idea,bu
       </div>
       <div className="si-controls">
         {tool('scene','创作场景','image',scenes[draft.scene]?.title||'图片生成')}
-        {tool('ratio','比例与清晰度','layout',<>{ratioLabel(draft.ratio)}<small> · {draft.quality}</small></>)}
-        {tool('count','生成张数','files',draft.count+' 张')}
+        {tool('ratio','比例与清晰度','layout',<>{ratioLabel(resolved.ratio)}<small> · {resolved.quality}</small></>)}
+        {tool('count','生成张数','files',resolved.count+' 张')}
         {tool('style','画面风格','tune','画面风格')}
         <button className="si-go" type="button" disabled={!stop&&(!!issue||blocked)} title={stop?stopLabel:'生成图片'}
           aria-label={stop?stopLabel:'生成图片'} onClick={stop||submit}><Icon name={stop?'stop':'send'} width="20" height="20"/></button>
@@ -211,28 +251,28 @@ export function Composer({projectId,draft,change,choose,addFiles,samples,idea,bu
                 }}>{name}</button>)}
             </div>
           </>}
-          {menu==='ratio'&&<RatioMenu draft={draft} change={finish} size={size}/>}
+          {menu==='ratio'&&<RatioMenu draft={resolved} change={setting} size={size}/>}
           {menu==='count'&&<>
             <h3>生成张数</h3>
             <div className="si-options">
-              {[1,2].map(count=><button key={count} aria-pressed={draft.count===count}
-                onClick={()=>finish({count})}>{count} 张</button>)}
+              {[1,2].map(count=><button key={count} aria-pressed={resolved.count===count}
+                onClick={()=>setting({count})}>{count} 张</button>)}
             </div>
           </>}
           {menu==='mention'&&<>
             <h3>选择参考图主体</h3>
-            {draft.refs.map((ref,i)=><button className="si-subject" key={i} onClick={()=>insert(i+1)}>
+            {resolved.refs.map((ref,i)=><button className="si-subject" key={i} onClick={()=>insert(i+1)}>
               <Photo projectId={projectId} item={ref} allowRetry={false}/>图{i+1} · {ref.name}
             </button>)}
-            {draft.refs.length<maxRefs&&<button className="si-subject" onClick={()=>attach(at.current)}>
+            {resolved.refs.length<maxRefs&&<button className="si-subject" onClick={()=>attach(at.current)}>
               <Icon name="plus"/>上传参考图</button>}
           </>}
         </div>}
     </fieldset>
     <div className="si-request-note">
-      {issue&&draft.prompt.trim()?<span role="alert">{issue}</span>:<>
+      {suggestion&&!suggestion.target?<span>选好原图后再提交修改</span>:issue&&draft.prompt.trim()?<span role="alert">{issue}</span>:<>
         {size&&<span>{size.width} × {size.height} px</span>}
-        <span>{draft.count===2?'Spark 分两次生成，结果逐张返回':'由 Spark 生成 1 张图片'}</span>
+        <span>{resolved.count===2?'Spark 分两次生成，结果逐张返回':'由 Spark 生成 1 张图片'}</span>
       </>}
     </div>
   </div>;

@@ -57,6 +57,21 @@ html[data-theme="dark"] .si-studio {
   background:var(--composer-bg); border:1px solid var(--composer-border); border-radius:24px; box-shadow:var(--composer-shadow);
 }
 .si-composer:focus-within,.si-drag .si-composer { box-shadow:var(--composer-focus-shadow); border-color:var(--accent-cyan); }
+.si-targets,.si-context,.si-choices,.si-choices button { display:flex; align-items:center; gap:9px; }
+.si-targets,.si-context { flex-wrap:wrap; margin:0 4px 12px; color:var(--si-sub); font-size:12px; }
+.si-targets { padding:8px 10px; border-radius:11px; background:var(--surface-muted); color:var(--si-hint); }
+.si-targets strong,.si-context strong { font-weight:530; color:var(--ink-strong); }
+.si-context strong { color:var(--accent-ink); }
+.si-targets .si-small,.si-context button { padding:3px 6px; border-radius:6px; color:var(--accent-ink); }
+.si-context button:hover { background:var(--surface-picked); }
+.si-choices { overflow:auto; padding:2px; gap:6px; scrollbar-width:thin; }
+.si-choices button {
+  flex:none; gap:6px; padding:4px 9px 4px 4px; border-radius:9px; background:var(--surface-elevated);
+  box-shadow:0 0 0 1px var(--line-soft); color:var(--ink-strong);
+}
+.si-choices button:hover,.si-choices button:focus-visible { box-shadow:0 0 0 1px var(--accent); color:var(--accent-ink); }
+.si-choices .si-photo { width:34px; height:38px; overflow:hidden; border-radius:6px; }
+.si-choices img { object-fit:cover; }
 .si-draft { display:flex; align-items:flex-start; gap:18px; padding-left:6px; }
 .si-refs { display:flex; gap:8px; flex:none; }
 .si-add,.si-ref { display:grid; place-items:center; height:66px; width:51px; position:relative; border-radius:7px; }
@@ -239,6 +254,10 @@ html[data-theme="dark"] .si-look-grid button[aria-pressed=true] span { outline-c
   .si-actions button { width:28px; height:28px; }
 }
 @container si (max-width:540px) {
+  .si-targets,.si-context { margin:0 0 8px; gap:5px; }
+  .si-choices { width:100%; }
+  .si-choices button { padding-right:5px; gap:4px; }
+  .si-choices .si-photo { width:28px; height:31px; }
   .si-look-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .si-look-tabs button { padding-inline:9px; }
   .si-scene-tool span,.si-scene-tool svg:last-child { display:none; }

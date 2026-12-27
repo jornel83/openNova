@@ -382,3 +382,223 @@ test('macOS saves through the native picker, handles cancellation, and never nav
   assert.equal(new Set(saves.map(request=>request.actionId)).size,3);
 });
 
+
+const removeText='帮我将图片里的文字删掉';
+const typePrompt=(view,value)=>act(async()=>fireEvent.change(view.getByRole('textbox'),{target:{value}}));
+
+test('a lone portrait is attached while editing, but typing a fresh idea or clearing the prompt drops it',async t=>{
+  const saved=workflow(['ready']);
+  Object.assign(saved.rounds[0],{frame:'9:16',ratio:'auto',quality:'2K',intent:'create',textMode:'none'});
+  const {requests}=mockProject(t,()=>({...saved,revision:4}));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(saved)});
+  assert.match(view.container.querySelector('.si-meta').textContent,/第 1 组 · 全新创作.*无文字/);
+  await typePrompt(view,'将上面文字去掉');
+  assert.match(view.getByRole('status').textContent,/修改原图.*自动关联第 1 组 · 图 1/);
+  assert.equal(view.container.querySelector('.si-ref img').alt,'photo-0.png');
+  assert.equal(view.container.querySelector('.si-count-tool').textContent,'1 张');
+  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/9:16.*2K/);
+  await typePrompt(view,'');
+  assert.equal(view.container.querySelector('.si-ref'),null);
+  await typePrompt(view,'将上面文字去掉');
+  await typePrompt(view,'再帮我画一组雪山风景');
+  assert.equal(view.container.querySelector('.si-ref'),null);
+  assert.equal(view.container.querySelector('.si-count-tool').textContent,'2 张');
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  assert.deepEqual(requests[0].refs,[]);
+  assert.equal(requests[0].count,2);
+});
+
+test('ambiguous edit displays choices and blocks both submit paths until a specific image is chosen',async t=>{
+  const {requests}=mockProject(t,()=>workflow(undefined,4));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(workflow())});
+  await typePrompt(view,removeText);
+  const submit=view.getByRole('button',{name:'生成图片'});
+  assert.ok(submit.disabled);
+  const choices=within(view.getByRole('group',{name:'选择要修改的图片'}));
+  assert.equal(choices.getAllByRole('button').length,2);
+  fireEvent.click(submit);
+  fireEvent.keyDown(view.getByRole('textbox'),{key:'Enter',metaKey:true});
+  assert.equal(requests.length,0);
+  await click(choices,'修改第 1 组 · 图 2');
+  assert.equal(view.getByRole('textbox').value,removeText);
+  assert.ok(!submit.disabled);
+  assert.match(view.getByRole('status').textContent,/已关联第 1 组 · 图 2/);
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  assert.deepEqual(requests[0].refs,['photo-1']);
+  assert.equal(requests[0].prompt,removeText);
+  assert.equal(requests[0].count,1);
+  assert.equal(view.getByRole('textbox').value,'');
+});
+
+test('an explicit old group and index override the latest selection and preserve user-chosen settings',async t=>{
+  const prior=workflow();
+  prior.rounds.push({...prior.rounds[0],id:'b',selected:1,
+    candidates:prior.rounds[0].candidates.map(c=>({...c,file:file(c.index+8)}))});
+  const {requests}=mockProject(t,()=>({...prior,revision:4}));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(prior)});
+  await typePrompt(view,'把上面的文字去掉');
+  assert.match(view.getByRole('status').textContent,/自动关联第 2 组 · 图 2/);
+  await click(view,'生成张数');
+  await click(view,'2 张');
+  await click(view,'比例与清晰度');
+  await click(view,'1:1');
+  await click(view,'比例与清晰度');
+  await click(view,'2K');
+  await typePrompt(view,'把第一组图1的文字去掉');
+  assert.match(view.getByRole('status').textContent,/自动关联第 1 组 · 图 1/);
+  await click(view,'生成图片');
+  assert.deepEqual(requests[0].refs,['photo-0']);
+  assert.deepEqual([requests[0].ratio,requests[0].quality,requests[0].count],['1:1','2K',2]);
+});
+
+test('manual detachment survives typing and project switches until explicit relink, new creations stay independent',async t=>{
+  const saved=workflow(['ready']),drafts=new Map();
+  const {requests}=mockProject(t,()=>({...saved,revision:4}));
+  const props={projectId,selectProject,drafts,read:read(saved)};
+  const view=await mount(SocialImageProject,props);
+  await typePrompt(view,removeText);
+  await click(view,'移除参考图 1');
+  assert.equal(view.getByRole('textbox').value,removeText);
+  assert.equal(view.container.querySelector('.si-ref'),null);
+  await updateProject(view,{projectId:'other',drafts,read:read(null)});
+  await updateProject(view,props);
+  await typePrompt(view,'请把文字去掉');
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  assert.equal(view.container.querySelector('.si-ref'),null);
+  await click(view,'恢复自动关联');
+  assert.match(view.getByRole('status').textContent,/自动关联第 1 组/);
+  await click(view,'移除参考图 1');
+  await typePrompt(view,'一棵松树');
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].detached,true);
+  assert.deepEqual(requests[0].refs,[]);
+});
+
+test('cold start requests an original before an edit and does not create an empty project',async t=>{
+  const calls=[];
+  t.mock.method(api,'call',async name=>calls.push(name));
+  const view=await mount(SocialImageStudio,{mode:'write',selectProject});
+  await typePrompt(view,removeText);
+  assert.match(view.getByRole('status').textContent,/上传要修改的原图/);
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  await click(view,'生成图片');
+  assert.deepEqual(calls,[]);
+  await typePrompt(view,'国风人像写真，月白色衣衫，无文字');
+  assert.ok(!view.getByRole('button',{name:'生成图片'}).disabled);
+  await typePrompt(view,'');
+});
+
+for(const count of [1,2])test('planner requests confirmation of '+count+' visible choices before sending an inferred original',async t=>{
+  const requests=[],saved=workflow(Array(count).fill('ready'));
+  t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-media')return media(body.id);
+    if(method==='projects')return {state:binding};
+    assert.equal(method,'social-image-action');
+    requests.push(body);
+    if(requests.length===1)return {workflow:saved,needsReference:true,
+      choices:saved.rounds[0].candidates.map(c=>({group:1,index:c.index+1,file:c.file}))};
+    return {workflow:workflow(undefined,4)};
+  });
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(saved)});
+  const prompt='想让裙摆看起来轻盈一些';
+  await typePrompt(view,prompt);
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  assert.deepEqual(requests[0].refs,[]);
+  assert.equal(within(view.getByRole('group',{name:'选择要修改的图片'})).getAllByRole('button').length,count);
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  assert.equal(view.getByRole('textbox').value,prompt);
+  await click(view,'修改第 1 组 · 图 1');
+  assert.equal(requests.length,1);
+  assert.equal(view.container.querySelector('.si-ref img').alt,'photo-0.png');
+  await click(view,'生成图片');
+  assert.equal(requests.length,2);
+  assert.deepEqual(requests[1].refs,['photo-0']);
+  assert.equal(requests[1].count,1);
+  assert.equal(requests[1].prompt,prompt);
+  assert.notEqual(requests[0].actionId,requests[1].actionId);
+});
+
+test('a lost edit reply and new polling result never silently replace the source in a retry',async t=>{
+  const saved=workflow(['ready']);
+  const {requests}=mockProject(t,()=>{throw Error('timeout');});
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(saved)});
+  await typePrompt(view,removeText);
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  const newer=workflow(['ready'],5);
+  newer.rounds.push({...newer.rounds[0],id:'b',prompt:removeText,candidates:[{status:'ready',index:0,file:file(4)}]});
+  await updateProject(view,{read:read(newer)});
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  assert.ok(view.getByRole('alert').textContent.includes('未重复提交'));
+  assert.equal(view.getByRole('textbox').value,removeText);
+  assert.equal(view.container.querySelector('.si-ref img').alt,'photo-0.png');
+});
+
+test('re-edit and repeat restore a text-only creation without linking its result',async t=>{
+  const saved=workflow(['ready']);
+  saved.rounds[0].prompt='画一张国风人像';
+  const {requests}=mockProject(t,body=>({...saved,revision:body.revision+1}));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(saved)});
+  await click(view,'重新编辑');
+  await click(view,'再来一组');
+  await click(view,'生成图片');
+  assert.deepEqual(requests.map(r=>[r.detached,r.refs]),[[true,[]],[true,[]]]);
+});
+
+test('an unresolved @图 reference cannot silently pick a historical image, an explicit attachment takes priority',async t=>{
+  const saved=workflow(['ready','ready']);
+  saved.rounds[0].selected=0;
+  const {requests}=mockProject(t,()=>({...saved,revision:4}));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(saved)});
+  await typePrompt(view,'删除 @图1 的文字');
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  assert.match(view.getByRole('alert').textContent,/找不到引用的参考图/);
+  await typePrompt(view,removeText);
+  await click(view,'放大第 2 张');
+  await click(within(view.getByRole('dialog')),'用作参考');
+  assert.equal(view.getByRole('textbox').value,removeText);
+  await click(view,'生成图片');
+  assert.deepEqual(requests[0].refs,['photo-1']);
+});
+
+for(const method of ['upload','paste','drop','mention'])test('an inferred original survives a new reference via '+method,async t=>{
+  const saved=workflow(['ready']);
+  Object.assign(saved.rounds[0],{frame:'9:16',ratio:'auto',quality:'2K'});
+  const {requests}=mockProject(t,()=>({...saved,revision:4}));
+  globalThis.Image=class{naturalWidth=1600;naturalHeight=900;async decode(){}};
+  t.after(()=>{delete globalThis.Image;});
+  t.mock.method(api,'uploadProjectAsset',async()=>({reference:{id:'upload-2'}}));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(saved)});
+  const field=view.getByRole('textbox'),input=view.container.querySelector('input[type=file]');
+  const files=[new File(['img'],'reference.jpg',{type:'image/jpeg'})];
+  await typePrompt(view,'把上面的背景换成蓝天');
+  assert.equal(view.container.querySelectorAll('.si-ref').length,1);
+  if(method==='upload'){
+    await click(view,'上传参考图');
+    await act(async()=>fireEvent.change(input,{target:{files:Array(4).fill(files[0])}}));
+    assert.match(view.getByRole('alert').textContent,/4 张/);
+    assert.equal(view.container.querySelectorAll('.si-ref').length,1);
+  }
+  if(method==='mention'){
+    await typePrompt(view,field.value+' 参考 @');
+    await click(within(view.container.querySelector('.si-menu-mention')),'上传参考图');
+  }
+  await act(async()=>{
+    if(method==='paste')fireEvent.paste(field,{clipboardData:{files}});
+    else if(method==='drop')fireEvent.drop(field,{dataTransfer:{types:['Files'],files}});
+    else fireEvent.change(input,{target:{files}});
+  });
+  assert.deepEqual([...view.container.querySelectorAll('.si-ref img')].map(img=>img.alt),['photo-0.png','reference.jpg']);
+  if(method==='mention')assert.match(field.value,/^@图1 .*@图2/);
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  const [request]=requests;
+  assert.deepEqual(request.refs,['photo-0','upload-2']);
+  assert.deepEqual(effectiveReferences(request),request.refs);
+  assert.deepEqual([request.count,request.ratio,request.quality],[1,'9:16','2K']);
+});

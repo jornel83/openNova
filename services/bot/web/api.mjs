@@ -10,6 +10,7 @@ export const labels={
   social_image_project_unavailable:'项目目录已更改或不可用，请恢复原目录后再试。',
   social_image_invalid:'请检查描述、参考图和画面设置，每轮可以生成 1～2 张图片。',
   social_image_changed:'创作记录已更新，请刷新后核对结果。',
+  social_image_planning:'正在理解图片要求，请稍候再试。',
   social_image_busy:'正在生成图片，请等待本轮完成或停止等待。',
   social_image_missing_ref:'提示词引用的图片不存在，请重新选择 @ 主体。',
   social_image_input_size:'参考图短边需至少 15 像素，最长边不超过 16384 像素，总像素不超过 3600 万，长宽比不超过 16 倍。',
@@ -353,6 +354,7 @@ export class WebApi {
     let response;
     if(name==='computer-use'&&body.action==='status'&&globalThis.document?.hidden)return null;
     const timeout=name==='computer-use'&&['status','stop'].includes(body.action)?3000:['recast-storyboard-prepare','recast-storyboard-confirm','background-task-feature-upgrade'].includes(name)?330000:
+      name==='social-image-action'&&body.action==='generate'?60000:
       name==='project-action'&&body.action==='delete'?60000:
       name==='project-directory-pick'||name==='social-image-save'||(name==='music-action'&&body.action==='save')?125000:['recast-storyboard-regenerate','recast-edition-discard','recast-edition-options'].includes(name)?120000:name==='computer-summary'?60000:30000;
     try{response=await fetch(this.base+'/web/api/'+name,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-OpenNova-Web':'1','X-OpenNova-CSRF':this.csrf},body:JSON.stringify(body),signal:AbortSignal.timeout(timeout)});}

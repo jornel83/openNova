@@ -4,12 +4,12 @@ import {Icon} from './icons.jsx';
 import {formStore} from './ai-edit-studio.jsx';
 import {validSparkSource} from '../images/ai-edit-spec.mjs';
 import {localAsset} from './ai-edit-draft.mjs';
-import {imageSession,invalidDraft,maxRefs,newDraft,referencePrompt,restoredDraft,running,
-  submitImageAction,useExample} from './social-image-draft.mjs';
+import {historySuggestion,imageSession,invalidDraft,maxRefs,newDraft,referencePrompt,restoredDraft,running,
+  submitImageAction,useExample,withHistoryImage} from './social-image-draft.mjs';
 import {Composer,Inspiration} from './social-image-composer.jsx';
 import {ImagePreview,ImageRound,message} from './social-image-results.jsx';
 
-const initial=(mode,projectId)=>({form:newDraft(mode),session:imageSession(projectId),status:'',error:'',notice:'',screen:null});
+const initial=(mode,projectId)=>({form:newDraft(mode),session:imageSession(projectId),status:'',error:'',notice:'',screen:null,choices:null});
 const homes={write:formStore(initial('write')),cover:formStore(initial('cover'))};
 
 export function SocialImageStudio({mode='write',selectProject,onCreated}){
@@ -31,13 +31,17 @@ export function SocialImageProject({projectId,drafts,read,selectProject,onChange
 
 function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBack}){
   const {update,get}=store;
-  const {form:draft,session,status,error,notice,screen}=useSyncExternalStore(store.subscribe,get);
+  const {form:draft,session,status,error,notice,screen,choices}=useSyncExternalStore(store.subscribe,get);
   const [receipt,setReceipt]=useState(null),[preview,setPreview]=useState(null),[drag,setDrag]=useState(false);
   const [samples,setSamples]=useState(null),[sampleFailure,setSampleFailure]=useState(false),[retrySamples,reloadSamples]=useState(0);
   const mounted=useRef(false),idea=useRef(null),flow=useRef(null);
   const polled=read?.value?.workflow;
   const workflow=receipt&&(!polled||receipt.revision>polled.revision)?receipt:polled;
   const rounds=workflow?.rounds||[],revision=workflow?.revision||0;
+  const suggestion=historySuggestion(draft,rounds,choices);
+  const target=suggestion?.target;
+  const resolved=target?withHistoryImage(draft,target.file,rounds[target.group-1]):draft;
+  const needsReference=!!suggestion&&!target;
   const live=rounds.find(r=>r.candidates.some(running));
   const uncertain=rounds.some(r=>r.candidates.some(c=>c.status==='unknown'));
   const busy=!!status;
@@ -45,10 +49,11 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   const enlarged=preview&&rounds.find(r=>r.id===preview.id);
   const active=()=>mounted.current;
   const focus=()=>requestAnimationFrame(()=>idea.current?.focus());
-  const change=form=>update({form,error:'',notice:''});
+  const change=form=>update({form,error:'',notice:'',
+    choices:form.prompt===draft.prompt&&!form.refs.length&&form.detached===draft.detached?choices:null});
   const choose=index=>{change(useExample(draft,index));focus();};
   const history=()=>update({screen:'history'});
-  const fresh=()=>{change(newDraft());update({screen:'intro'});focus();};
+  const fresh=()=>{change({...newDraft(),detached:true});update({screen:'intro'});focus();};
   const open=(id,index)=>setPreview({id,index});
   useEffect(()=>{
     mounted.current=true;
@@ -70,7 +75,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
 
   async function addFiles(files,at=null){
     if(!files.length||get().status)return;
-    if(files.length+draft.refs.length>maxRefs){update({error:'最多可添加 4 张参考图，请减少图片后再试。'});return;}
+    if(files.length+resolved.refs.length>maxRefs){update({error:'最多可添加 4 张参考图，请减少图片后再试。'});return;}
     update({status:'正在读取参考图…',error:'',notice:''});
     try{
       const additions=[];
@@ -79,13 +84,16 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
         if(!validSparkSource(image))throw Error(message('social_image_input_size'));
         additions.push(image);
       }
-      const refs=[...draft.refs,...additions];
-      let prompt=draft.prompt;
+      const refs=[...resolved.refs,...additions];
+      let prompt=resolved.prompt;
       if(at!==null){
         const skip=prompt[at]==='@'?1:0;
-        prompt=prompt.slice(0,at)+'@图'+(draft.refs.length+1)+' '+prompt.slice(at+skip);
+        prompt=prompt.slice(0,at)+'@图'+(resolved.refs.length+1)+' '+prompt.slice(at+skip);
+        // An explicit @ list replaces implicit references in the transport.
+        // Name the visible original first so the new image stays supplementary.
+        if(target)prompt='@图1 '+prompt;
       }else if(!prompt.trim())prompt=referencePrompt;
-      change({...draft,prompt,refs});
+      change({...resolved,prompt,refs});
       if(active())focus();
     }catch(e){update({error:e.message});}
     finally{update({status:''});}
@@ -93,27 +101,37 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
 
   function useReference(round,file){
     setPreview(null);
-    change({...newDraft(),refs:[file],prompt:referencePrompt,count:1,quality:round.quality,ratio:round.ratio});
-    update({notice:'已放入参考图，可直接修改描述。'});
+    const source=suggestion?draft:{...newDraft(),prompt:referencePrompt};
+    change(withHistoryImage(source,file,round));
+    if(!suggestion)update({notice:'已放入参考图，可直接修改描述。'});
     focus();
   }
 
   async function run(fields=null,repeat=null){
     if(get().status||read?.error)return;
-    const generation=fields?null:repeat?restoredDraft(repeat):draft;
+    if(!fields&&!repeat&&needsReference)return;
+    const generation=fields?null:repeat?restoredDraft(repeat):resolved;
     if(generation&&(invalidDraft(generation)||live||uncertain))return;
     if(fields?.action==='retry'&&live)return;
+    // Freeze the exact target before sending. If the reply is lost, a new
+    // result arriving through polling must not change the retry payload.
+    if(!fields&&!repeat&&target)change(generation);
     update({status:'正在核对项目…',error:'',notice:''});
     try{
       const next=await submitImageAction({api,session,revision,draft:generation,fields,active,
         selectProject:(id,state)=>selectProject(id,state,onChange),progress:status=>update({status})});
       if(!next)return;
+      if(next.needsReference){
+        if(repeat)update({notice:'请先用这组图片中的一张作为参考，再提交修改要求。'});
+        else update({choices:next.choices});
+        return;
+      }
       if(!projectId){
         update(initial(mode));
         if(active())onCreated(next.projectId);
         return;
       }
-      if(generation)update({screen:'history',...(get().form===generation?{form:newDraft()}:{})});
+      if(generation)update({screen:'history',...(get().form===generation?{form:newDraft(),choices:null}:{})});
       if(!active())return;
       setReceipt(next);
       if(fields?.action==='stop'){
@@ -154,7 +172,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
             {onBack&&<button className="si-small" onClick={onBack}>项目对话</button>}
             <button className="si-small" disabled={busy} onClick={fresh}><Icon name="plus"/>新建图片</button>
           </div>
-          <div>{rounds.map(round=><ImageRound key={round.id} round={round} context={context}/>)}</div>
+          <div>{rounds.map((round,i)=><ImageRound key={round.id} round={round} group={i+1} context={context}/>)}</div>
         </div>}
     </div>
     {sampleFailure&&<div className="si-info" role="alert">示例图读取失败。
@@ -170,10 +188,12 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
         {!status&&intro&&rounds.length>0&&<button onClick={history}>查看结果</button>}
         {!status&&notice&&<button aria-label="关闭提示" onClick={()=>update({notice:''})}><Icon name="close"/></button>}
       </div>}
-    <Composer {...{projectId,draft,change,choose,addFiles,samples,idea,busy}} submit={()=>run()}
+    <Composer {...{projectId,draft,resolved,suggestion,rounds,change,choose,addFiles,samples,idea,busy}} submit={()=>run()}
+      pick={({group,file})=>useReference(rounds[group-1],file)}
+      reconnect={()=>{update({form:{...draft,detached:false},choices:null});focus();}}
       stop={live&&!read?.error?()=>run({action:'stop',roundId:live.id}):null}
       stopLabel={live?.candidates.some(c=>c.status==='running')?'停止等待':'取消排队'}
-      blocked={uncertain||!!read?.error}/>
+      blocked={uncertain||!!read?.error||needsReference}/>
     {enlarged&&<ImagePreview round={enlarged} index={preview.index} context={context} error={read?.error||error}
       close={()=>setPreview(null)} jump={index=>open(preview.id,index)}/>}
   </section>;
