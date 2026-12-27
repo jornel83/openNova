@@ -6,6 +6,8 @@ const portrait={text:'画一组国风人像。长发女子身穿月白色衣衫�
   scene:0,camera:1,tone:3,style:10,frame:'3:4',refCount:0,count:2,direction:socialDirectionCount-1};
 const clean={intent:'create',textMode:'none',visual:'月白色衣衫的长发女子侧身低头，柔和窗光勾勒安静的古典书房。'};
 const remove={intent:'edit',textMode:'remove',visual:'移除画面中覆盖的文字，恢复衣料纹理和背景明暗。'};
+const eraseAll='去除叠加文字，原图人物五官、神态、姿势、服饰、背景和构图保持原样。';
+const oldRepair=/自然补全|不添加新字样|写入新文案|只修改指定内容|保留其余内容/;
 const legacy=/创作用途为|成品比例为|安全区|重要细节放在|逐字保留指定文案|用户要求的画面文字|3:4|指令|提示词/;
 function fake(reply){
   const calls=[],model={id:'chatgpt',model:'test-social'};
@@ -59,22 +61,23 @@ test('continuation can be recognized before attaching an image and only receives
 });
 
 test('direct and referenced text removal stay on the original image without a new composition or conflicting copy',()=>{
-  for(const text of ['帮我将图片里的文字删掉','将上面文字去掉','去字','不要任何文字','删掉上面的字幕','remove the text']){
+  for(const text of ['帮我将上面图1里的文字删掉','帮我将图片里的文字删掉','将上面文字去掉','去字','不要任何文字','remove the text']){
     for(const plan of [null,clean,remove,{...remove,visual:'保留画面文字，添加新标题'}]){
       const {intent,textMode,prompts}=socialImagePrompts({...portrait,text,refCount:1,plan});
       assert.equal(intent,'edit',text);
       assert.equal(textMode,'remove',text);
       assert.equal(prompts[0],prompts[1]);
-      assert.match(prompts[0],/原图.*自然补全.*其余区域保持原样/);
+      assert.equal(prompts[0],eraseAll,text);
+      assert.doesNotMatch(prompts[0],oldRepair);
       assert.doesNotMatch(prompts[0],legacy);
       assert.doesNotMatch(prompts[0],/新中式|人像特写|突出主体|已有字样不变|画面文字，添加|指定文案/);
-      if(plan===remove)assert.ok(prompts[0].includes(remove.visual));
+      assert.ok(!prompts[0].includes(remove.visual));
     }
   }
 });
 
 test('explicit scope and negation override an overbroad model result',()=>{
-  for(const text of ['只删副标题，保留主标题','保留标题，去除其他正文','删除右下角的小字']){
+  for(const text of ['只删副标题，保留主标题','保留标题，去除其他正文','删除右下角的小字','删掉上面的字幕','去掉文字，背景换成蓝天']){
     const result=socialImagePrompts({text,refCount:1,plan:remove});
     assert.equal(result.textMode,'remove');
     assert.ok(result.prompts[0].includes(text));
@@ -123,7 +126,11 @@ test('malformed, unsafe and failed completions fall back without retrying the te
     assert.equal(await planSocialImage({...portrait,...mock}),null);
     assert.equal(mock.calls.length,1);
   }
-  assert.ok(socialImagePrompts(portrait).prompts[0].includes(portrait.text));
+  for(const prompt of socialImagePrompts(portrait).prompts){
+    assert.match(prompt,/国风人像。长发女子身穿月白色衣衫，侧身低头，窗外的阳光洒进书房，安静自然。/);
+    assert.match(prompt,/单幅完整画面/);
+    assert.doesNotMatch(prompt,/画一组|多视角|交替呈现/);
+  }
 });
 
 test('cancelling a model call cannot silently start generation with a fallback',async()=>{
@@ -141,7 +148,8 @@ test('remove and replace repairs the old text and permits only the requested new
       assert.equal(intent,'edit');
       assert.equal(textMode,'add');
       assert.ok(prompts[0].includes(text));
-      assert.match(prompts[0],/自然补全.*写入新文案/);
+      assert.match(prompts[0],/其余区域保持原样/);
+      assert.doesNotMatch(prompts[0],oldRepair);
       assert.doesNotMatch(prompts[0],/不添加新字样|无文字|已有字样不变|另一行字/);
     }
   }
@@ -200,7 +208,8 @@ test('negating new lettering preserves an existing picture, negating visibility 
         assert.match(prompt,/已有字样不变/);
         assert.doesNotMatch(prompt,/自然补全/);
       }else{
-        assert.match(prompt,/自然补全.*不添加新字样/);
+        assert.ok(prompt===eraseAll||prompt.includes(text)&&prompt.includes('其余区域保持原样'),text);
+        assert.doesNotMatch(prompt,oldRepair);
         assert.doesNotMatch(prompt,/已有字样不变/);
       }
     }
@@ -224,7 +233,8 @@ test('mixed clauses honor real additions and replacements without turning a proh
     }
     const updated=socialImagePrompts({text:'删除旧标题，然后换成「春日」，不要在下方添加文字',refCount:1,plan});
     assert.equal(updated.textMode,'add');
-    assert.match(updated.prompts[0],/春日.*自然补全.*写入新文案/);
+    assert.match(updated.prompts[0],/删除旧标题，然后换成「春日」，不要在下方添加文字.*其余区域保持原样/);
+    assert.doesNotMatch(updated.prompts[0],oldRepair);
   }
 });
 
@@ -236,10 +246,86 @@ test('single-image shorthand uses the bound input, while multi-reference instruc
       assert.equal(result.intent,'edit');
       assert.equal(result.textMode,'remove');
       assert.equal(request.text,text);
-      assert.match(result.prompts[0],/图1.*去[文]?字.*补全/);
+      assert.equal(result.prompts[0],eraseAll,text);
       assert.doesNotMatch(result.prompts[0],/第2张|第二张|图2|加字|写入新文案/);
     }
   }
   const mixed=socialImagePrompts({text:'图1去文字，图2作为背景',refCount:2,hint:'edit'});
   assert.match(mixed.prompts[0],/图1去文字，图2作为背景/);
+});
+
+test('a bound image has one instruction across argument order, planner failure and group coordinates',()=>{
+  const stale={...remove,visual:'以图1为原图，只修改指定内容。自然补全被遮挡的纹理和光影，不添加新字样。'};
+  for(const plan of [stale,null,{intent:'edit',textMode:'add',visual:'写上「自然补全」'}]){
+    for(const text of ['请删除图1里的所有文字','删除这张图里面的字','将图片上面的文字删掉','帮我将上一组的图1中的文字删掉',
+      '去掉第二张图片上的文字','图1去除文字，其他保持不变','把这张图中的文字去掉',
+      '将上面图1里的文字删掉','请把第2组的第2张上的文字删掉','帮我把这张图片上的字全部去掉','把原图上的所有文字都删掉']){
+      const result=socialImagePrompts({...portrait,plan,text,refCount:1});
+      assert.equal(result.textMode,'remove',text);
+      assert.deepEqual(result.prompts,[eraseAll,eraseAll],text);
+    }
+    for(const text of ['帮我将上面图1里的右下角文字删掉','请将图片里的右下角文字删掉']){
+      const result=socialImagePrompts({...portrait,plan,text,refCount:1});
+      assert.equal(result.prompts[0],'右下角文字删掉。其余区域保持原样。');
+    }
+    for(const text of ['删除上方的文字','去掉图案上的文字','删掉标题，保留其他文字','删除中间的文字','保留字幕，去除水印']){
+      const {prompts}=socialImagePrompts({...portrait,plan,text,refCount:1});
+      assert.ok(prompts[0].includes(text),text);
+      assert.doesNotMatch(prompts[0],/去除叠加文字|自然补全|不添加新字样/);
+    }
+  }
+});
+
+test('a physical label, explicit lettering and a scoped deletion each survive a wrong or missing visual plan',()=>{
+  for(const plan of [null,clean,remove,{intent:'edit',textMode:'add',visual:'加标题「自然补全」'}]){
+    for(const text of ['国风人像，保留瓶身上的“豆豉”','国风人像，保留门口招牌「春日」','保留包装上的文字','商铺门面，保留招牌上的字']){
+      const result=socialImagePrompts({text,refCount:0,plan});
+      assert.ok(result.prompts[0].includes(text));
+      assert.doesNotMatch(result.prompts[0],/无文字|去除叠加文字|自然补全/);
+    }
+    for(const text of ['右上角题字 春日','国风人像，标题写着‘删掉文字’','国风海报，标题「不添加新字样」']){
+      const result=socialImagePrompts({text,refCount:0,plan});
+      assert.equal(result.textMode,'add',text);
+      assert.ok(result.prompts[0].includes(text));
+      assert.doesNotMatch(result.prompts[0],/无文字|去除叠加文字/);
+    }
+    for(const text of ['保留瓶身上写着‘豆豉’的标签，去掉字幕','去掉字幕，保留瓶身上写着“豆豉”的标签',
+      '删除下方的标题，保留招牌上的「春日」','去字，保留瓶子上写着“豆豉”的包装','去掉叠加文字，保留瓶身上的文字']){
+      const result=socialImagePrompts({text,refCount:1,plan});
+      assert.equal(result.textMode,'remove',text);
+      assert.ok(result.prompts[0].includes(text));
+      assert.doesNotMatch(result.prompts[0],oldRepair);
+    }
+  }
+});
+
+test('preserving lettering on an unnamed type of object limits the ban to additional overlays',()=>{
+  for(const plan of [null,clean,{intent:'create',textMode:'add',visual:'写上广告语'}]){
+    for(const text of ['国风海报，保留产品上的文字','保留杯身上的文字','陶壶上的字保持原样',
+      '保留铜铃上刻着的「平安」','保留古董商店橱窗里面青铜色珐琅彩杯子上的文字',
+      '国风人像，保留折扇上的文字，不要添加额外文字']){
+      const result=socialImagePrompts({text,refCount:0,count:2,plan});
+      assert.equal(result.intent,'create');
+      assert.notEqual(result.textMode,'add');
+      for(const prompt of result.prompts){
+        assert.ok(prompt.includes(text),text);
+        assert.match(prompt,/无额外叠字/);
+        assert.doesNotMatch(prompt,/无文字|广告语/);
+      }
+    }
+    for(const text of ['不要保留杯身上的文字','不要保留铜铃上刻着的「平安」','不要保留瓶身上的文字','不要给杯身加文字','国风海报，保留杯身上的纹理']){
+      const result=socialImagePrompts({text,refCount:0,plan});
+      assert.equal(result.textMode,'none');
+      assert.match(result.prompts[0],/无文字/);
+    }
+    const title='保留产品上的文字，右上角题字「春日」';
+    const poster=socialImagePrompts({text:title,refCount:0,plan});
+    assert.equal(poster.textMode,'add');
+    assert.ok(poster.prompts[0].includes(title));
+    assert.doesNotMatch(poster.prompts[0],/无文字|无额外叠字/);
+    const text='去掉上方文字，保留杯身上写着“春日”的标签';
+    const edited=socialImagePrompts({text,refCount:1,plan});
+    assert.equal(edited.textMode,'remove');
+    assert.ok(edited.prompts[0].includes(text));
+  }
 });
