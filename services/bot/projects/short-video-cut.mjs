@@ -63,6 +63,18 @@ function shotCues(rows,portrait,fps){
     .map(cue=>({...cue,position:row.position,kind:row.kind}))).sort((a,b)=>a.start-b.start||a.end-b.end);
 }
 
+// The sidecar is also an independent deliverable when all burns are off.
+export function subtitleDocument(shots,ratio,fps){
+  let elapsed=0;
+  const srt=[];
+  for(const shot of shots){
+    for(const c of shotCues(sidecarOverlays(shot),ratio==='9:16',fps))
+      srt.push(`${srt.length+1}\n${stamp(elapsed+c.start)} --> ${stamp(elapsed+c.end)}\n${c.text}\n`);
+    elapsed+=shot.seconds*100;
+  }
+  return srt.join('\n');
+}
+
 function assScript(cues,portrait){
   // Never evaluate a model's ASS tags or filter syntax.
   const escape=s=>s.replaceAll('\\','＼').replaceAll('{','｛').replaceAll('}','｝').replaceAll('\n','\\N');
@@ -314,7 +326,7 @@ async function publish(ctx,files){
 }
 
 export async function composeShortVideo({output,shots,ratio,quality,captions=true,musicPath,signal,
-  fps=30,normalizeAudio=false,dual=false,coverAt,recordDecisions=false}){
+  fps=30,normalizeAudio=false,dual=false,coverAt,recordDecisions=false,coverOnly=false}){
   signal?.throwIfAborted();
   const dimensions=validate({shots,output,ratio,quality,captions,musicPath,fps,normalizeAudio,dual,coverAt});
   const base=output.slice(0,-4),subtitlePath=base+'.srt',coverPath=base+'.jpg',parent=dirname(output);
@@ -326,23 +338,25 @@ export async function composeShortVideo({output,shots,ratio,quality,captions=tru
       if(await lstat(path).catch(error=>{if(error.code!=='ENOENT')throw error;}))fail('exists');
     }
     cwd=await mkdtemp(join(parent,'.short-video-'));
-    const sources=new Map(),parts=[],srt=[],decisions=[];
+    const sources=new Map(),parts=[],decisions=[];
     const ctx={cwd,signal,captions,fps,sources,normalizeAudio,dual:!!cleanPath,...dimensions};
     let elapsed=0,cover;
     stage='media';
     if(musicPath&&!(await probe(musicPath,signal)).audio)fail('media');
     for(const shot of shots){
+      const frame=coverAt==null?null:Math.floor(coverAt*fps)-(elapsed/100)*fps;
+      const include=frame==null||(frame>=0&&frame<shot.seconds*fps);
+      if(coverOnly){
+        if(cover)break;
+        if(!include){elapsed+=shot.seconds*100;continue;}
+      }
       stage='media';
       for(const {path} of [shot,...(shot.segments??[]),...(shot.ambience??[])]){
         if(!sources.has(path))sources.set(path,await probe(path,signal));
       }
-      const cues=shotCues(activeOverlays(shot,captions),ratio==='9:16',fps);
-      const sidecar=shotCues(sidecarOverlays(shot),ratio==='9:16',fps);
-      for(const c of sidecar)srt.push(`${srt.length+1}\n${stamp(elapsed+c.start)} --> ${stamp(elapsed+c.end)}\n${c.text}\n`);
+      const cues=coverOnly?[]:shotCues(activeOverlays(shot,captions),ratio==='9:16',fps);
       const name=`part-${parts.length}.mov`;
       stage='encode';
-      const frame=coverAt==null?null:Math.floor(coverAt*fps)-(elapsed/100)*fps;
-      const include=frame==null||(frame>=0&&frame<shot.seconds*fps);
       const candidate=!cover&&include?'frame-'+parts.length+'.jpg':null;
       const metrics=await renderShot(ctx,shot,name,cues,candidate,frame);
       if(recordDecisions)decisions.push(cutDecision(ctx,shot,elapsed/100*fps,metrics));
@@ -350,14 +364,18 @@ export async function composeShortVideo({output,shots,ratio,quality,captions=tru
       parts.push(name);
       elapsed+=shot.seconds*100;
     }
-    await mux(ctx,parts,musicPath);
+    if(!coverOnly)await mux(ctx,parts,musicPath);
     const image=cover||'frame-0.jpg';
     const {video}=await probe(join(cwd,image),signal);
     if(video?.codec_name!=='mjpeg'||video.width!==ctx.width||video.height!==ctx.height)fail('encode');
     stage='save';
     await chmod(join(cwd,image),0o600);
+    if(coverOnly){
+      await publish(ctx,[[image,coverPath]]);
+      return {coverPath};
+    }
     await chmod(join(cwd,'export.mp4'),0o600);
-    await writeFile(join(cwd,'export.srt'),srt.join('\n'),{flag:'wx',mode:0o600});
+    await writeFile(join(cwd,'export.srt'),subtitleDocument(shots,ratio,fps),{flag:'wx',mode:0o600});
     const files=[['export.srt',subtitlePath],[image,coverPath]];
     if(cleanPath){
       await chmod(join(cwd,'clean.mp4'),0o600);

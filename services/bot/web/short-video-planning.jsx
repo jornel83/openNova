@@ -200,6 +200,7 @@ function ScriptPreview({shot}){
     {overlays.map((r,i)=><p key={i}>{overlayLabels[r.kind]} · {r.start}–{r.end} 秒 · {r.text}{r.enabled?'':'（关闭）'}</p>)}
   </>;
 }
+const invalidDuration=s=>!Number.isInteger(s.seconds)||s.seconds<1||s.seconds>15;
 function invalidOverlays(s){
   if(!s.overlays)return false;
   try{normalizeOverlays(s.overlays,s.seconds);return false;}catch{return true;}
@@ -229,8 +230,9 @@ export function Board({w,act,go,shoot=false}){
   const submission=rows.map((s,i)=>s.method===w.board.shots[i].method?s:{...s,offset:0});
   const dirty=JSON.stringify(w.board.shots)!==JSON.stringify(rows);
   const duration=total(rows);
-  const badTime=submission.findIndex(invalidOverlays);
-  const invalid=badTime!==-1||submission.some(s=>!s.prompt.trim()||s.visual!==undefined&&!s.visual.trim()||!s.title.trim()||!Number.isInteger(s.seconds)||s.seconds<1||s.seconds>15||s.offset<0||s.offset>86400||s.generationSeconds!=null&&(!Number.isInteger(s.generationSeconds)||s.generationSeconds<1||s.generationSeconds>15));
+  const badDuration=submission.findIndex(invalidDuration);
+  const badTime=badDuration===-1?submission.findIndex(invalidOverlays):-1;
+  const invalid=badDuration!==-1||badTime!==-1||submission.some(s=>!s.prompt.trim()||s.visual!==undefined&&!s.visual.trim()||!s.title.trim()||s.offset<0||s.offset>86400||s.generationSeconds!=null&&(!Number.isInteger(s.generationSeconds)||s.generationSeconds<1||s.generationSeconds>15));
   const hasRoles=!!w.board.looks.scene;
   const missing=Object.values(w.board.looks).filter(l=>!l.image||l.index!=null&&!w.assets?.[l.image]?.upload&&!l.number&&
     (w.board.shots[l.index].prompt!==rows[l.index].prompt||w.board.shots[l.index].visual!==rows[l.index].visual)).length;
@@ -276,18 +278,18 @@ export function Board({w,act,go,shoot=false}){
           <label>旁白<textarea maxLength={500} rows={2} value={fields.narration} placeholder="只写不在台词中的画外旁白" onChange={e=>set({narration:e.target.value})}/></label>
           <label>声音<input maxLength={500} value={fields.sound} placeholder="环境声和音效" onChange={e=>set({sound:e.target.value})}/></label>
           <div className="sv-row"><b className="sv-grow">后期文字</b>
-            <Btn onClick={()=>showLayers(true)}>编辑本镜字幕与标题</Btn></div>
+            <Btn disabled={invalidDuration(shot)} onClick={()=>showLayers(true)}>编辑本镜字幕与标题</Btn></div>
           <small>对白字幕由合成时的总开关控制，教学字幕和标题标注可独立启用。镜头中原有的招牌等实物文字可保留。</small>
           {fields.overlays.map((r,i)=><small key={i}>{overlayLabels[r.kind]} · {r.start}–{r.end} 秒 · {r.text}{r.enabled?'':'（关闭）'}</small>)}
           {!shot.overlays&&fields.overlays.length>0&&<small className="sv-warning">已从原文提取文字供核对，默认不叠加。</small>}
-          {editLayers&&<OverlayEditor shots={[shot]} settings={{captions:true}} storyboardIndex={index} close={()=>showLayers(false)}
+          {editLayers&&!invalidDuration(shot)&&<OverlayEditor shots={[shot]} settings={{captions:true}} storyboardIndex={index} close={()=>showLayers(false)}
             apply={patch=>{set({overlays:patch.overlays[0]});showLayers(false);}}/>}
           {!shoot&&<ProductionNotes shot={{...shot,dialogue:speech}} looks={w.board.looks} set={set}/>}
           {legacy&&<small>当前沿用原项目的本地制作方式{shot.method==='source'&&source?'（'+source.name+'）':''}。选择模型后才会切换。</small>}
           <div className="sv-row sv-shot-options"><label className="sv-grow">制作方式<select value={legacy?'':shot.method} onChange={e=>set({method:e.target.value})}>
             {legacy&&<option value="" hidden disabled>改用视频模型…</option>}
             {videoModels.map(([value,name])=><option key={value} value={value}>{name}</option>)}</select></label>
-            <label>时长（秒）<input type="number" min="1" max="15" value={shot.seconds} onChange={e=>set({seconds:Number(e.target.value)})}/></label>
+            <label>时长（秒）<input type="number" min="1" max="15" aria-invalid={invalidDuration(shot)} value={shot.seconds} onChange={e=>set({seconds:e.target.value===''?'':Number(e.target.value)})}/></label>
             {shot.method==='source'&&source?.type.startsWith('video/')&&<label>素材起点（秒）<input type="number" min="0" step="0.1" value={shot.offset} onChange={e=>set({offset:Number(e.target.value)})}/></label>}
           </div>
           {shot.method==='h3'&&<small>MiniMax H3 使用本地 Spark，多张参考图会先合成首帧。短镜头至少生成 4 秒再裁切。</small>}
@@ -298,7 +300,8 @@ export function Board({w,act,go,shoot=false}){
         </fieldset>
       </div>
     </section>
-    {badTime!==-1?<small className="sv-warning">请核对镜头 {badTime+1} 的字幕和标题时间，不能超过镜头时长。</small>:
+    {badDuration!==-1?<small className="sv-warning" role="alert">请将镜头 {badDuration+1} 的时长设为 1–15 秒的整数，再编辑字幕与标题。</small>:
+      badTime!==-1?<small className="sv-warning">请核对镜头 {badTime+1} 的字幕和标题时间，不能超过镜头时长。</small>:
       invalid||duration>300?<small>请补齐标题和画面，每镜 1–15 秒，全片不超过 300 秒。</small>:
       !shoot&&<small>锁定后保留该镜头。已有角色和场景参考图会直接沿用，其余图片由 Spark 生成。</small>}
     <div className="sv-row sv-footer"><Btn onClick={()=>go(shoot?'looks':'directions')}>上一步</Btn><span className="sv-grow"/>

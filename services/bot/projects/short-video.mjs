@@ -16,7 +16,7 @@ import {generateShortVideoMedia} from './short-video-media.mjs';
 import {selectedShot,changeFrame,preparePickups,normalizeInsert,durationOf,anchorFor,pickupSpec,timelineShot,timingRecord} from './short-video-assembly.mjs';
 import {clearClip,frameSpec,isGeneratedShot,retakeMethod,supportsKeyframe} from './short-video-model.mjs';
 import {auditShortVideoShot} from './short-video-audit.mjs';
-import {composeShortVideo} from './short-video-cut.mjs';
+import {composeShortVideo,subtitleDocument} from './short-video-cut.mjs';
 import {hasOverlays} from './short-video-overlays.mjs';
 import {inspectVideoText,compareVideoFrames} from './short-video-proof.mjs';
 import {checkOverlaySources,compositionCheck,confirmRepair,duplicateVersions,overlayChanges,repairProposal,textIssue,
@@ -76,9 +76,9 @@ function publicState(w){
   return {projectId,revision,stage,status,brief,canObserveVideo:linkedVideo(brief),research,originalResearch,groups,group,choice,direction,board,candidate,proposal,
     captions,music,error,updatedAt,history,final,currentVersion,unsavedCut,assets,canReuseScore:canReuseScore(w,proposal?.shots),
     duplicates:duplicateVersions(w),lastCheck:w.lastCheck,pendingRepair:w.pendingRepair,timings:w.timings||[],fps,coverAt:w.coverAt,
-    versions:versions.map(({number,video,clean,subtitles,width,height,seconds,request,saved,createdAt,fps,cover,coverAt,board,verification})=>
+    versions:versions.map(({number,video,clean,subtitles,width,height,seconds,request,saved,createdAt,fps,cover,coverAt,board,verification,attachments})=>
       ({number,video,clean,subtitles,width,height,seconds,request,saved,createdAt,fps:fps??30,cover,coverAt,
-        shotSeconds:shotSeconds({board,seconds}),verification})),
+        shotSeconds:shotSeconds({board,seconds}),verification,attachments})),
     job:job&&{kind:job.kind,refreshResearch:!!job.refreshResearch,canSkipVideo:job.canSkipVideo===true,reason:job.reason,label:job.label,startedAt:job.startedAt,position:job.position,total:job.queue?.length,
       ...(job.kind==='research'&&job.researchPlan?{researchPlan:displayResearchPlan(job.researchPlan)}:{}),
       cloud:pendingModel(w,'happywan'),seedance:pendingModel(w,'seedance'),
@@ -157,7 +157,10 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     if(action==='resume'){
       ensure(['paused','failed','unconfirmed'].includes(w.status)&&w.job);
       ensure(w.status!=='unconfirmed'||w.job.receipt,'short_video_media_unconfirmed');
-      ensure(!['short_video_frame_unknown','short_video_frame_text','short_video_repair_receipt'].includes(w.error),w.error);
+      // A previous build could pause a reserved item on a later frame.
+      // Resume only the journalled reservation, never retry a rejected frame.
+      ensure(w.error!=='short_video_repair_receipt'&&
+        (!['short_video_frame_unknown','short_video_frame_text'].includes(w.error)||w.job.receipt&&w.job.outputId),w.error);
       if(mediaWork.has(w.job.kind))ensure(b.allowGeneration===true,'short_video_confirmation');
       if(pendingModel(w,'happywan'))ensure(b.allowCloud===true,'short_video_cloud_confirmation');
       if(pendingModel(w,'seedance'))ensure(b.allowSeedance===true,'short_video_seedance_confirmation');
@@ -433,7 +436,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
         ensure(coverAt==null||Number.isFinite(coverAt)&&coverAt>=0);
         w.coverAt=coverAt<lengthOf(change?.shots||w.board.shots)?coverAt??undefined:undefined;
         if(change)w.board.shots=change.shots;
-        if(shotsToRender(w).length||(b.music??change?.music??w.music)&&!canReuseScore(w))authorize();
+        if(shotsToRender(w).length)authorize();
         authorizeCloud();
         if(b.quality!==undefined){
           ensure([720,1080].includes(b.quality));
@@ -453,6 +456,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
         w.captions=b.captions??change?.captions??w.captions;w.music=b.music??change?.music??w.music;
         ensure(typeof w.captions==='boolean'&&typeof w.music==='boolean');
         const check=compositionCheck(w,repair);
+        if(!check?.filesOnly&&w.music&&!canReuseScore(w))authorize();
         queue(w,'compose',{queue:shotsToRender(w),request:change?.request||w.pendingRepair?.request||'',expectedProject:b.expectedProject,check});
         delete w.pendingRepair;delete w.lastCheck;
         delete w.proposal;break;
@@ -652,20 +656,28 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       s.insert={...job.item,media:job.media,sourceDuration};delete s.timingPlan;delete s.textRepair;if(s.fixText){delete s.fixText;delete s.useEmbedded;}
       w.stage='chat';return;
     }
-    // Preflight the entire explicit batch before submitting even the first shot.
-    if(['shots','compose'].includes(job.kind)){
+    // An outstanding image or video belongs to the current item. Settle that
+    // reservation first. No later frame may retire it or block its recovery.
+    async function preflightRemaining(){
       for(const i of job.queue.slice(job.position)){
         const s=selectedShot(w,i);
-        if(!s.keyframe?.image||s.media||job.receipt&&i===job.queue[job.position])continue;
+        if(!s.keyframe?.image||s.media)continue;
         job.label='检查首帧 · 镜头 '+(i+1);
         if(['suspect','present'].includes(s.keyframe.textStatus))requireClean(s.keyframe.textStatus);
         s.keyframe.textStatus=await examine(lib,s.keyframe.image);
         requireClean(s.keyframe.textStatus);
       }
     }
+    let needsPreflight=['shots','compose'].includes(job.kind);
     while(job.position<job.queue.length){
       signal.throwIfAborted();lib.check();
       if(job.stop){w.status='paused';return;}
+      if(needsPreflight&&!job.receipt){
+        await preflightRemaining();
+        needsPreflight=false;
+        signal.throwIfAborted();lib.check();
+        if(job.stop){w.status='paused';return;}
+      }
       const i=job.queue[job.position];
       if(job.kind==='frames'){
         const shot=selectedShot(w,i);
@@ -799,9 +811,63 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     }
     return music.media(w.score&&{projectId,id:w.score.id,sha256:w.score.sha256}).path;
   }
+  // Files belong to this attempt's UUID. Reuse earlier video assets, but
+  // save genuine SRT / cover changes independently of the video digest.
+  function finishFiles(w,lib,previous,output,result,started){
+    const j=w.job,stem=output.slice(0,-4);
+    const change=j.check&&!j.check.focused?j.check:{};
+    const prior=lib.get(previous.video);
+    if(previous.clean)lib.get(previous.clean);
+    function retain(path,suffix,type,existing,requested){
+      const old=existing&&lib.get(existing);
+      if(!path)return existing;
+      ensure(path===stem+suffix,'short_video_media_changed');
+      const next=lib.record(path,type);
+      if(requested&&lib.get(next).sha256!==old?.sha256)return next;
+      unlinkSync(lib.get(next).path);delete w.assets[next];
+      return existing;
+    }
+    const subtitles=retain(result.subtitlePath,'.srt','application/x-subrip',previous.subtitles,change.subtitles);
+    const cover=retain(result.coverPath,'.jpg','image/jpeg',previous.cover,change.cover);
+    retain(result.cleanPath,'.clean.mp4','video/mp4');
+    retain(result.path,'.mp4','video/mp4');
+    const attachments={base:previous.number,subtitles:subtitles!==previous.subtitles,cover:cover!==previous.cover};
+    w.stage='chat';
+    if(!attachments.subtitles&&!attachments.cover){
+      const same=w.versions.find(v=>w.assets[v.video]?.sha256===prior.sha256);
+      w.lastCheck={status:'duplicate',base:w.currentVersion,sameAs:same.number};
+      return;
+    }
+    // Never inherit finalization or a successful picture check from the old edition.
+    const {width,height,seconds,video,clean,decisions}=previous;
+    w.versions.push({number:w.versions.length+1,attachments,video,clean,subtitles,cover,width,height,seconds,
+      fps:previous.fps??30,coverAt:w.coverAt,decisions:structuredClone(decisions),
+      timings:structuredClone(w.timings||[]),composeMs:Date.now()-started,request:j.request,createdAt:Date.now(),
+      captions:w.captions,music:w.music,score:w.score,brief:w.brief,research:w.research,
+      ...branchData(w),branch:w.branch});
+    w.currentVersion=w.versions.length;
+  }
+  async function reviewFiles(w,lib){
+    const {check}=w.job,previous=w.versions.find(v=>v.number===check.base);
+    ensure(previous&&previous.number===w.currentVersion&&!check.focused,'short_video_changed');
+    lib.get(previous.video);
+    const started=Date.now(),fps=previous.fps??30;
+    const shots=w.board.shots.map(s=>timelineShot(s,lib,fps));
+    const output=lib.newFile(randomUUID(),'.mp4');
+    const result=check.cover?await compose({home,output,shots,ratio:w.brief.ratio,quality:w.brief.quality,
+      captions:false,signal,fps,coverAt:w.coverAt,coverOnly:true}):{};
+    lib.check();
+    if(check.subtitles){
+      const path=output.slice(0,-4)+'.srt';
+      if(!result.subtitlePath)writeFileSync(path,subtitleDocument(shots,w.brief.ratio,fps),{flag:'wx',mode:0o600});
+      result.subtitlePath??=path;
+    }
+    finishFiles(w,lib,previous,output,result,started);
+  }
   async function review(w,lib){
     const j=w.job;
     validateActions(w,j.check);
+    if(j.check?.filesOnly)return reviewFiles(w,lib);
     j.label='核对原片与后期字幕';
     const indices=await checkOverlaySources(w,lib,inspectText,signal);
     if(indices.length){
@@ -817,21 +883,12 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     lib.check();
     const video=lib.record(output,'video/mp4');
     const after=lib.get(video);
-    const same=w.versions.find(v=>w.assets[v.video]?.sha256===after.sha256);
+    const matches=v=>w.assets[v.video]?.sha256===after.sha256;
+    const same=w.versions.find(v=>v.number===w.currentVersion&&matches(v))??w.versions.find(matches);
     if(same){
       lib.get(same.video);
-      // Discard only this attempt's fresh, UUID-named outputs. Never unlink
-      // an older edition or any path supplied by a project or adapter.
-      const stem=output.slice(0,-4);
-      for(const [path,suffix,type] of [[result.subtitlePath,'.srt','application/x-subrip'],
-        [result.coverPath,'.jpg','image/jpeg'],[result.cleanPath,'.clean.mp4','video/mp4']]){
-        if(!path||path!==stem+suffix)continue;
-        const temp=lib.record(path,type);
-        unlinkSync(lib.get(temp).path);delete w.assets[temp];
-      }
       unlinkSync(lib.get(video).path);delete w.assets[video];
-      w.lastCheck={status:'duplicate',base:w.currentVersion,sameAs:same.number};
-      w.stage='chat';return;
+      return finishFiles(w,lib,same,output,{...result,path:undefined},started);
     }
     j.label='核对修改时段与镜头边界';persist(w);
     const verification=await verifyComposition(w,lib,after,j.check,compareFrames,signal,result.decisions);

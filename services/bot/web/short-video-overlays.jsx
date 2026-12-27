@@ -11,8 +11,13 @@ const line=(shot,kind,text='')=>({kind,text,start:0,end:shot.seconds,position:ov
 const plain=(s,rows)=>rows.length===1&&rows[0].start===0&&rows[0].end===s.seconds&&rows[0].position==='bottom'&&rows[0].enabled;
 
 export function stagedOverlays(shots,{overlays,subtitles}){
-  return shots.map((s,i)=>({...s,overlays:overlays?.[i]??s.overlays,
-    subtitle:subtitles?.[i]??s.subtitle}));
+  return shots.map((s,i)=>{
+    const line=subtitles?.[i]?.trim();
+    // The legacy compose API sends every line, using dialogue equality to
+    // clear overrides. Mirror that here so untouched narration and ASR survive.
+    const subtitle=line===undefined?s.subtitle:line===s.dialogue?undefined:line;
+    return {...s,overlays:overlays?.[i]??s.overlays,subtitle};
+  });
 }
 
 // A caption parsed from an older visual description is a suggestion only.
@@ -23,8 +28,8 @@ function editable(s){
   catch{
     // A shortened shot may have a previously valid end time past the new cut.
     // Keep it editable; the Apply button still checks the new duration.
-    rows=s.overlays.map(r=>({...r}));
-    if(!byKind(rows,'dialogue').length)rows.push(...overlayRows({...s,overlays:[]}));
+    rows=Array.isArray(s.overlays)?s.overlays.map(r=>({...r})):[];
+    if(!byKind(rows,'dialogue').length)rows.push(...overlayRows({...s,overlays:undefined}));
   }
   if(!s.overlays){
     for(const r of scriptFields(s).overlays)if(r.kind!=='dialogue'||!rows.some(v=>v.kind==='dialogue'))rows.push({...r,enabled:false});

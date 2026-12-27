@@ -54,6 +54,7 @@ function Version({w,act,disabled,onFrame}){
     <MediaSource key={v.video} w={w} id={v.video}>
       {({url,fail})=><ReviewPlayer version={v} url={url} fail={fail} onFrame={onFrame}/>}
     </MediaSource>
+    {v.attachments&&<p className="sv-tip">本版仅更新{[v.attachments.subtitles&&'字幕文件（SRT）',v.attachments.cover&&'封面'].filter(Boolean).join('和')}，沿用第 {v.attachments.base} 版的视频和原声。画面没有变化。</p>}
     <RepairResult version={v}/>
     {v.request&&<details><summary>本版修改要求</summary><p>{v.request}</p></details>}
     <div className="sv-row"><small className="sv-grow">恢复版本会同步恢复分镜和定妆。</small>

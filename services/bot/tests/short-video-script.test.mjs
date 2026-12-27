@@ -201,3 +201,83 @@ test('a user can clear legacy speech without changing the retained prompt or inv
   assert.equal(w.board.shots[0].prompt,prompt);
   assert.doesNotMatch(shotSpec(w,0).prompt,/慢点，别烫着/);
 });
+
+test('legacy bare display requests become disabled cues, never a positive instruction on any generation path',()=>{
+  const text='少量补入第三份';
+  const directions=['下方加一行字：','底部叠加提示：','下方显示：','右下角显示: ','底部加一行说明：',
+    '画面下方叠加提示：','屏幕底部提示：','下方加一行白色小字：'];
+  for(const direction of directions){
+    const prompt='芡汁入锅，'+direction+text;
+    const w=project([{...shot,prompt}]);
+    const fields=scriptFields(w.board.shots[0]);
+    assert.equal(fields.visual,'芡汁入锅',prompt);
+    assert.deepEqual(fields.overlays,[{kind:'teaching',text,start:0,end:3,position:'bottom',enabled:false}],prompt);
+    assert.equal(hasOverlayRequest(prompt),true);
+    for(const method of threeModels){
+      const s=w.board.shots[0];
+      s.method=method;
+      const outputs=[
+        frameSpec(w,0).prompt,frameSpec(w,0,prompt).prompt,shotSpec(w,0).prompt,
+        pickupSpec({duration:1,anchor:'clean',request:prompt}).prompt,imagePrompt(w,'scene',prompt)
+      ];
+      const redo=project([{...s,prompt:'原文\n本镜头修改要求：'+prompt,visual:'豆腐入锅'}]);
+      redo.board.shots[0].method=method;
+      outputs.push(shotSpec(redo,0).prompt,frameSpec(redo,0).prompt);
+      for(const output of outputs){
+        assert.match(output,/芡汁入锅/);
+        assert.doesNotMatch(output,/少量补入第三份|一行字|叠加提示|下方显示|下角显示|一行说明|底部提示|白色小字/);
+        clean(output);
+      }
+    }
+    assert.equal(w.board.shots[0].prompt,prompt);
+  }
+});
+
+test('extract the graphic copy only, even with a physical inscription in the same clause',()=>{
+  for(const [a,b] of [['‘','’'],['“','”'],['「','」'],['"','"'],["'","'"]]){
+    const prop='保留瓶身上的'+a+'豆豉'+b;
+    const copy='少量补入第三份';
+    for(const [prefix,request] of [
+      [prop,'并叠加字幕'+a+copy+b],
+      [prop,'同时在底部叠加提示：'+copy],
+      [prop+'字样','并在下方显示：'+copy],
+      ['保留瓶身原有文字'+a+'豆豉'+b,'并加一行字'+a+copy+b],
+      [prop,'并叠加'+a+copy+b+'字样'],
+      [prop,'且在下方显示：'+copy]
+    ]){
+      const reverse='叠加字幕'+a+copy+b+'并'+prefix;
+      const reversed=scriptFields({...shot,prompt:reverse});
+      assert.equal(reversed.visual,prefix,reverse);
+      assert.deepEqual(reversed.overlays.map(row=>row.text),[copy]);
+      const prompt=prefix+request;
+      const fields=scriptFields({...shot,prompt});
+      assert.equal(fields.visual,prefix,prompt);
+      assert.deepEqual(fields.overlays.map(o=>[o.text,o.kind,o.enabled]),[[copy,'teaching',false]],prompt);
+      const w=project([{...shot,prompt}]);
+      for(const method of threeModels){
+        w.board.shots[0].method=method;
+        for(const output of [shotSpec(w,0).prompt,frameSpec(w,0).prompt,imagePrompt(w,'role0',prompt),
+          pickupSpec({duration:1,anchor:'still',request:prompt}).prompt]){
+          assert.ok(output.includes(prefix),output);
+          assert.doesNotMatch(output,/少量补入第三份|叠加提示|下方显示|加一行字/);
+          clean(output);
+        }
+      }
+    }
+  }
+});
+
+test('only the caption instruction sets kind and placement, keeping real signage, speech and exclusions distinct',()=>{
+  const prop='保留包装上方的标题“豆豉”';
+  const fields=scriptFields({...shot,prompt:prop+'并在底部叠加提示：少量补入第三份'});
+  assert.equal(fields.visual,prop);
+  assert.deepEqual(fields.overlays,[{kind:'teaching',text:'少量补入第三份',position:'bottom',enabled:false,start:0,end:3}]);
+  for(const prompt of ['底部不要叠加提示：重复操作','下方不显示：重复操作','下方不要加一行字：重复操作']){
+    assert.deepEqual(scriptFields({...shot,prompt}).overlays,[]);
+    assert.doesNotMatch(productionPrompt(prompt),/重复操作/);
+  }
+  const spoken='旁白：少量补入第三份，底部叠加提示：少量补入第三份';
+  assert.equal(productionPrompt(spoken).match(/少量补入第三份/g)?.length,1);
+  assert.match(productionPrompt(spoken),/旁白原文：少量补入第三份/);
+  assert.doesNotMatch(productionPrompt(spoken,'image'),/少量补入第三份/);
+});

@@ -693,3 +693,50 @@ test('review: a local repair can keep a printed label or one of two lines withou
   await click('确认并合成');
   assert.deepEqual(calls,[['compose',{captions:false,music:false,repairId:plan.id,repairRegions:[{index:7,keep:[1]}]}]]);
 });
+
+test('review: a one-line edit keeps narration, automatic cue timings and existing overrides in other shots',async t=>{
+  const board={looks:{},shots:[
+    {...shots[1],dialogue:'',narration:'加豆腐'},
+    {...shots[1],dialogue:'加调料'},
+    {...shots[1],dialogue:'轻轻推动',audit:{cues:[{text:'轻轻',start:.21,end:1.2},{text:'推动',start:1.43,end:3.5}]}},
+    {...shots[1],dialogue:'文火',subtitle:'转小火'},
+    {...shots[1],dialogue:'再等一会',narration:'收汁'},
+  ]};
+  const {view,click,calls,change}=await openReview(t,{board});
+  fireEvent.click(view.getByText('基础剪辑'));
+  await click('编辑字幕');
+  const first=within(view.getByRole('dialog'));
+  const label=(i,n=1)=>'对白字幕 · 镜头 '+i+' · 第 '+n+' 条';
+  change(first.getByLabelText(label(2)),'加盐');
+  await click('应用到下次合成',first);
+  await click('已修改字幕');
+  const modal=within(view.getByRole('dialog'));
+  assert.deepEqual(modal.getAllByRole('textbox').map(el=>el.value),['加豆腐','加盐','轻轻','推动','转小火','再等一会','收汁']);
+  assert.equal(modal.getByLabelText(label(3)+' 开始').value,'0.21');
+  assert.equal(modal.getByLabelText(label(3,2)+' 结束').value,'3.5');
+  await click('应用到下次合成',modal);
+  await click('合成审阅版');
+  assert.deepEqual(calls,[['compose',{captions:true,music:false,subtitles:['','加盐','轻轻推动','转小火','再等一会']}]]);
+});
+
+test('review: reverting a manual subtitle to dialogue restores speech timing before compose',async t=>{
+  const shot={...shots[1],dialogue:'加调料',subtitle:'加盐',audit:{cues:[{text:'加调料',start:.8,end:2.4}]}};
+  const {view,click,change}=await openReview(t,{board:{looks:{},shots:[shot]}});
+  fireEvent.click(view.getByText('基础剪辑'));
+  await click('编辑字幕');
+  const first=within(view.getByRole('dialog'));
+  const label='对白字幕 · 镜头 1 · 第 1 条';
+  change(first.getByLabelText(label),'加调料');
+  await click('应用到下次合成',first);
+  await click('已修改字幕');
+  const modal=within(view.getByRole('dialog'));
+  assert.equal(modal.getByLabelText(label+' 开始').value,'0.8');
+  assert.equal(modal.getByLabelText(label+' 结束').value,'2.4');
+});
+
+test('review explicitly separates updated downloadable files from a change to the picture',async t=>{
+  const {view}=await openReview(t,{currentVersion:2,versions:[versions[0],
+    {...versions[1],video:versions[0].video,attachments:{base:1,subtitles:true,cover:true}}]});
+  assert.ok(view.getByText(/仅更新字幕文件（SRT）和封面，沿用第 1 版的视频和原声。画面没有变化/));
+  assert.equal(view.queryByText(/修复成功|已修复|抽查处未再检出/),null);
+});

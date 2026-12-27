@@ -2,8 +2,9 @@
 import {randomUUID} from 'node:crypto';
 import {clearClip,digest,ensure,isGeneratedShot,retakeMethod} from './short-video-model.mjs';
 import {selectedShot,timelineShot} from './short-video-assembly.mjs';
-import {activeOverlays,normalizeOverlays,overlayRows} from './short-video-overlays.mjs';
+import {activeOverlays,embeddedWindows,normalizeOverlays,overlayRows} from './short-video-overlays.mjs';
 import {hasOverlayRequest} from './short-video-script.mjs';
+import {subtitleDocument} from './short-video-cut.mjs';
 
 const intersects=(a,b)=>a.start<b.end&&a.end>b.start;
 const current=w=>w.versions.find(v=>v.number===w.currentVersion);
@@ -13,7 +14,7 @@ const bounds=(shots,index)=>{
   return {index,start,end:start+shots[index].seconds};
 };
 const actionNames={post:'调整后期字幕',local:'本地修复原片文字',pickup:'局部补拍画面',redo:'重做整镜'};
-const removal=/重[叠复]|叠[字加]|[双两]重|多[了余]|[两二多][份次遍]|出现了两|重影|去[掉除字]|删|移除|擦除|消除|关闭|不要|清除|遮挡/;
+const removal=/重[叠复]|叠[字加]|[双两]重|多[了余]|[两二多][份次遍]|出现了两|重影|去[掉除字]|删|移除|擦除|消除|关闭|清除|遮挡/;
 export const textIssue=s=>/字幕|标注|叠字|标题|屏显|贴字|双重文字|文字|重复显示|显示.{0,3}[两二]次|[「“”」].{0,16}(?:出现|显示).{0,4}[两二](?:次|遍)|去字|字卡|花字|[字行].{0,6}重复|重复.{0,8}[字行]|[「“”」].{0,32}重复|重复.{0,32}[「“”」]/.test(s);
 const digit=s=>{
   if(/^\d+$/.test(s))return +s;
@@ -21,54 +22,105 @@ const digit=s=>{
   const [t,u]=s.split('十');
   return u===undefined?n(t):(t?n(t):1)*10+(u?n(u):0);
 };
-// Spoken ordinals ("第22秒") describe [21,22). A player timestamp of
-// 22.000 belongs to the following shot. A boundary sample never expands scope.
-export function locateRepair(shots,request,frame,selection){
-  const spans=shots.map((_,i)=>bounds(shots,i)),total=spans.at(-1).end;
-  const make=(span,start=span.start,end=span.end)=>{
-    ensure(Number.isFinite(start)&&Number.isFinite(end)&&start>=span.start&&end<=span.end&&end-start>=.04-1e-6);
-    return {...span,from:round(start),to:round(end)};
-  };
-  if(selection){
-    const {index,from,to}=selection;
-    ensure(Number.isInteger(index)&&spans[index]);
-    return [make(spans[index],from,to)];
-  }
-  const s=request.normalize('NFKC').replace(/\s+/gu,'')
-    .replace(/第([一二两三四五六七八九十\d]+(?:[、,和及与][一二两三四五六七八九十\d]+)+)镜/g,
-      (_,list)=>list.split(/[、,和及与]/).map(n=>'第'+n+'镜').join('、'));
-  const explicit=[...new Set([...s.matchAll(/(?:第([一二两三四五六七八九十\d]+)(?:个)?镜(?:头)?|镜头([一二两三四五六七八九十\d]+))/g)]
+// A mention is not an instruction. Keep constraints out of both the target
+// list and the text used to infer removal. Contradictions require a new scope.
+const preserve=/保留|保持|维持|原样|照旧|不(?:变|动|改|删|修|去|做|调整|处理|要|必|用|需|得|能|可|许|进行|碰|重复)|禁止|无[需须]|勿|别(?:动|改|删|去|修|处理|调整|碰|管|换|重做|再)|避免(?:改|删|去|动)|没(?:有)?(?:问题|重复|叠字)|(?<!不)正常/u;
+const ambiguous=/或|还是(?=第|镜头|\d)|不确定|可能是|除(?:了|去)?第.+(?:以外|之外|外)/u;
+function clauses(request){
+  // Convert an entire clock first: the trailing "22秒" in 00:21–00:22秒
+  // must never become a free-standing request for the following shot.
+  const s=request.normalize('NFKC').replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"/gu,'')
+    .replace(/[\r\n]/gu,',').replace(/\s+/gu,'')
+    .replace(/第([一二两三四五六七八九十\d]+(?:[、,和及与][一二两三四五六七八九十\d]+)+)镜/gu,
+      (_,list)=>list.split(/[、,和及与]/).map(n=>'第'+n+'镜').join('、'))
+    .replace(/第([一二两三四五六七八九十]+)秒/gu,(_,n)=>'第'+digit(n)+'秒')
+    .replace(/第([一二两三四五六七八九十\d]+)(?:镜头?)?(?:-|~|–|—|至|到)第?([一二两三四五六七八九十\d]+)镜/gu,(_,a,b)=>{
+      const start=digit(a),end=digit(b);
+      if(start<1||end<start||end>60)return '无效时码';
+      return Array.from({length:end-start+1},(_,i)=>'第'+(start+i)+'镜').join('、');
+    })
+    .replace(/\d+(?::\d+)+(?:\.\d+)?秒?/gu,clock=>{
+      const parts=clock.replace(/秒$/u,'').split(':');
+      if(parts.length>3||!parts.slice(1).every(v=>/^[0-5]\d(?:\.\d+)?$/u.test(v)))return '无效时码';
+      return parts.reduce((n,v)=>60*n+Number(v),0)+'秒';
+    });
+  return s.split(/[,。;!?]|但是|但(?!凡)/u).filter(Boolean);
+}
+
+// Parse one positive scope or one exclusion at a time. null is an invalid
+// scope, whereas [] means the clause names no location.
+function ranges(s,spans,total,protectedRange=false,frame){
+  if(s.includes('无效时码')||ambiguous.test(s)||/(?:^|[^\d.秒])-\d+(?:\.\d+)?秒/u.test(s))return null;
+  const explicit=[...new Set([...s.matchAll(/(?:第?([一二两三四五六七八九十\d]+)(?:个)?镜(?:头)?|镜头([一二两三四五六七八九十\d]+))/gu)]
     .map(m=>digit(m[1]||m[2])-1))];
-  if(explicit.some(i=>!spans[i])||explicit.length>6)return [];
-  const periods=[...s.matchAll(/(第)?(\d+(?:\.\d+)?)(?:秒?(?:-|~|–|—|到|至)(\d+(?:\.\d+)?))?秒/g)];
-  const clock=s.match(/(?:^|[^\d])(\d{1,2}):([0-5]\d(?:\.\d+)?)/);
-  const precise=s.match(/(?:^|[^\d.:])(\d{1,3}\.\d{3})(?![\d.])/);
+  if(explicit.some(i=>!spans[i]))return null;
   const intervals=[];
-  for(const [,ordinal,n,m] of periods){
-    if(m)intervals.push([+n,+m]);
+  for(const [,ordinal,n,m,direction] of s.matchAll(/(第)?(\d+(?:\.\d+)?)(?:秒?(?:-|~|–|—|到|至)第?(\d+(?:\.\d+)?))?秒(以前|之前|以后|之后|前(?!后)|后)?/gu)){
+    if(direction){
+      if(!protectedRange||m)return null;
+      intervals.push(direction.endsWith('前')?[0,+n]:[+n,total]);
+    }else if(m)intervals.push([+n,+m]);
     else if(ordinal&&!n.includes('.'))intervals.push([+n-1,+n]);
     else intervals.push([+n]);
   }
-  if(!intervals.length&&clock)intervals.push([+clock[1]*60+Number(clock[2])]);
-  if(!intervals.length&&precise)intervals.push([+precise[1]]);
+  if(!intervals.length){
+    for(const m of s.matchAll(/(?<![\d.:])(\d{1,3}\.\d{3})(?![\d.])/gu))intervals.push([+m[1]]);
+  }
   if(!intervals.length&&!explicit.length&&frame)intervals.push([frame.time]);
-  if(!intervals.length)return explicit.map(i=>make(spans[i]));
+  if(!intervals.length)return explicit.map(i=>({...spans[i],from:spans[i].start,to:spans[i].end}));
   const results=[];
   for(const [from,to] of intervals){
-    if(!(from>=0&&from<=total)||to!=null&&!(to>from&&to<=total))return [];
+    if(!(from>=0&&from<=total)||to!=null&&!(to>from&&to<=total))return null;
     for(const span of spans){
       if(to==null){
         if(from<span.start||from>=span.end&&!(from===total&&span.end===total))continue;
-        results.push(make(span,Math.max(span.start,from-.4),Math.min(span.end,from+.6)));
+        results.push({...span,from:round(Math.max(span.start,from-.4)),to:round(Math.min(span.end,from+.6))});
       }else if(from<span.end&&to>span.start){
         const a=Math.max(span.start,from),b=Math.min(span.end,to);
-        if(b-a>=.04-1e-6)results.push(make(span,a,b));
+        if(!protectedRange&&b-a<.04-1e-6)return null;
+        results.push({...span,from:round(a),to:round(b)});
       }
     }
   }
-  if(results.length>6||new Set(results.map(r=>r.index)).size!==results.length||
-    explicit.length&&(explicit.some(i=>!results.some(t=>t.index===i))||results.some(t=>!explicit.includes(t.index))))return [];
+  if(explicit.length&&(explicit.some(i=>!results.some(t=>t.index===i))||results.some(t=>!explicit.includes(t.index))))return null;
   return results;
+}
+
+function repairScope(shots,request,frame,selection){
+  const spans=shots.map((_,i)=>bounds(shots,i)),total=spans.at(-1).end;
+  const positive=[],excluded=[],keepKinds=[];
+  const blocked={targets:[],intent:''};
+  let chosen;
+  if(selection){
+    const {index,from,to}=selection;
+    const span=spans[index];
+    ensure(Number.isInteger(index)&&span&&Number.isFinite(from)&&Number.isFinite(to)&&
+      from>=span.start&&to<=span.end&&to-from>=.04-1e-6);
+    chosen=[{...span,from:round(from),to:round(to)}];
+  }
+  for(const part of clauses(request)){
+    if(!preserve.test(part)){positive.push(part);continue;}
+    const keep=ranges(part,spans,total,true);
+    if(!keep)return blocked;
+    if(keep.length)excluded.push(...keep);
+    else if(cueKind(part))keepKinds.push(cueKind(part));
+    // Untargeted "不要删除" also protects a paused frame. A separate
+    // request to keep the soundtrack doesn't authorize or prohibit deletion.
+    else if(!/其他|其它|其余|剩余|原声|音轨|配乐/u.test(part))return blocked;
+  }
+  const intent=positive.join(',');
+  if(!intent)return blocked;
+  const targets=chosen??ranges(intent,spans,total,false,frame);
+  if(!targets?.length||targets.length>6||new Set(targets.map(t=>t.index)).size!==targets.length)return blocked;
+  if(targets.some(t=>excluded.some(r=>r.from<t.to&&r.to>t.from)))return blocked;
+  if(keepKinds.length&&(!cueKind(intent)||keepKinds.includes(cueKind(intent))))return blocked;
+  return {targets,intent,keepKinds,excluded};
+}
+
+// An ordinal ("第22秒") describes [21,22). A player timestamp of 22.000
+// belongs to the following shot. A boundary sample never expands scope.
+export function locateRepair(shots,request,frame,selection){
+  return repairScope(shots,request,frame,selection).targets;
 }
 
 export function overlayChanges(rows,shots){
@@ -134,12 +186,12 @@ async function evidence(w,lib,t,inspect,signal,includeFrame=true){
 export async function checkOverlaySources(w,lib,inspect,signal){
   const shots=w.board.shots,indices=[];
   for(const [i,s] of shots.entries()){
-    if(s.useEmbedded!==undefined||s.fixText||s.textRepair||physicalOnly(s))continue;
+    if(s.useEmbedded!==undefined&&!s.fixText||physicalOnly(s))continue;
     const active=activeOverlays(s,w.captions);
     if(!active.length)continue;
     // activeOverlays already subtracts the old, time-bounded bands. Legacy
     // audits may have burnIn but no embeddedText field. Keep this timing.
-    if(sameSource(s)&&(s.audit?.burnIn||s.audit?.captionCandidates?.length||
+    if(!s.textRepair&&sameSource(s)&&(s.audit?.burnIn||s.audit?.captionCandidates?.length||
       ['clear','present','suspect'].includes(s.audit?.embeddedText)))continue;
     const span=bounds(shots,i);
     const data=await evidence(w,lib,{...span,from:span.start,to:span.end},inspect,signal,false);
@@ -150,16 +202,16 @@ export async function checkOverlaySources(w,lib,inspect,signal){
     a.embeddedText=data.source;
     a.captionCandidates=data.regions;
     a.burnIn=known(data.source);
-    if(!data.regions.length||active.some(c=>data.regions.some(r=>intersects(r,c))))indices.push(i);
+    const remaining=embeddedWindows(s);
+    if(!data.regions.length||active.some(c=>remaining.some(r=>intersects(r,c))))indices.push(i);
   }
   return indices;
 }
 
 function removePost(s,t,request){
   const slot=windowFor(t);
-  const intent=request.split(/[，,。；;]/u).filter(part=>!/(?:保留|不要改|不动|别动|保持)/.test(part)).join('，');
-  const kind=cueKind(intent);
-  if(!kind&&t.post.length>1&&!/全部|所有/.test(intent))return false;
+  const kind=cueKind(request);
+  if(!kind&&t.post.length>1&&!/全部|所有/.test(request))return false;
   const original=overlayRows(s);
   const removed=[];
   const next=original.flatMap(o=>{
@@ -180,7 +232,7 @@ export async function repairProposal(w,lib,job,inspect,signal){
   const {request,feedback,selection,strategy='auto'}=job;
   ensure(strategy==='auto'||Object.hasOwn(actionNames,strategy));
   const shots=structuredClone(w.board.shots);
-  const targets=locateRepair(shots,request,feedback?.frame,selection);
+  const {targets,intent,keepKinds,excluded}=repairScope(shots,request,feedback?.frame,selection);
   const tasks=[],changed=[],pickups=[];
   const repair={id:randomUUID(),base:w.currentVersion??null,tasks,blocked:!targets.length};
   for(const target of targets){
@@ -198,9 +250,11 @@ export async function repairProposal(w,lib,job,inspect,signal){
     t.method=method;t.label=actionNames[method];tasks.push(t);
     if(s.locked)t.reason='镜头已锁定，需先解锁。';
     else if(!current(w)&&['redo','pickup'].includes(method))t.reason='请先合成首版作为补拍或重做的对照。';
-    else if(strategy==='auto'&&!removal.test(request))t.reason='请在字幕编辑中确认文案和时码，或选择处理方式。';
+    else if(method==='redo'&&excluded.some(r=>r.index===t.index))t.reason='整镜重做会影响明确保留的时段，请选择局部处理。';
+    else if(keepKinds.length&&method!=='post')t.reason='需保留其他文字，请核对区域后在后期单独调整。';
+    else if(strategy==='auto'&&!removal.test(intent))t.reason='请在字幕编辑中确认文案和时码，或选择处理方式。';
     else if(method==='post'){
-      if(!removePost(s,t,request))t.reason=t.post.length>1?'该时段含多类字幕，请明确要移除哪一类。':
+      if(!removePost(s,t,intent))t.reason=t.post.length>1?'该时段含多类字幕，请明确要移除哪一类。':
         '目标时段没有对应的后期叠字，关闭字幕无法清除原片文字。';
     }else if(method==='local'){
       if(!t.regions.length)t.reason='未定位到可修复的文字区域，请核对原片或选择其他方式。';
@@ -208,7 +262,10 @@ export async function repairProposal(w,lib,job,inspect,signal){
         const regions=[...(s.textRepair?.regions??[]),...t.regions];
         const unique=[...new Map(regions.map(r=>[digest(r),r])).values()];
         if(unique.length>24||unique.length===s.textRepair?.regions?.length)t.reason='没有新增可处理的区域，请核对原片。';
-        else s.textRepair={media:s.media,regions:unique};
+        else{
+          s.textRepair={media:s.media,regions:unique};
+          if(!s.fixText&&s.useEmbedded===false)delete s.useEmbedded;
+        }
       }
     }else if(method==='pickup'){
       if(strategy==='auto'&&!known(t.source))t.reason='无法确定原片是否有叠字，请人工核对并选择处理方式。';
@@ -255,16 +312,20 @@ export function cutDelta(w){
     const old=v?.board?.shots?.[i];
     return !old||digest(rendered(old,v.captions))!==digest(rendered(s,w.captions))?[i]:[];
   });
-  return {indices,changed:!v||!!indices.length||shots.length!==v.board.shots.length||
+  const video=!v||!!indices.length||shots.length!==v.board.shots.length||
     w.music!==v.music||w.brief.quality!==v.brief?.quality||w.brief.ratio!==v.brief?.ratio||
-    (w.fps??30)!==(v.fps??30)||w.coverAt!==v.coverAt};
+    (w.fps??30)!==(v.fps??30);
+  const cover=!!v&&w.coverAt!==v.coverAt;
+  const subtitles=!!v&&subtitleDocument(shots,w.brief.ratio,w.fps??30)!==
+    subtitleDocument(v.board.shots,v.brief?.ratio,v.fps??30);
+  return {indices,video,cover,subtitles,changed:video||cover||subtitles};
 }
 
 export function duplicateVersions(w){
   const seen=new Map();
   return w.versions.flatMap(v=>{
     const hash=w.assets[v.video]?.sha256;
-    if(!hash)return [];
+    if(!hash||v.attachments)return [];
     if(seen.has(hash))return [{number:v.number,sameAs:seen.get(hash)}];
     seen.set(hash,v.number);return [];
   });
@@ -316,7 +377,8 @@ export function compositionCheck(w,repair){
     ensure(delta.indices.every(i=>tasks.some(t=>t.index===i)),'short_video_repair_scope');
     ensure(w.music===v.music&&w.brief.quality===v.brief.quality&&(w.fps??30)===(v.fps??30),'short_video_repair_scope');
   }
-  return {base:v.number,tasks,focused:!!repair,partial:delta.indices.length>tasks.length};
+  return {base:v.number,tasks,focused:!!repair,partial:delta.indices.length>tasks.length,
+    filesOnly:!delta.video,subtitles:delta.subtitles,cover:delta.cover};
 }
 
 const taskId=r=>r?.video?.taskId;

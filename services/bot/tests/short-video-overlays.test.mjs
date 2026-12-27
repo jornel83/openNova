@@ -54,3 +54,13 @@ test('narration is present once, measured cues and manual overrides take precede
   assert.deepEqual(rows({...voiced,subtitle:'自定台词'}),[['自定台词',0,3]]);
   assert.deepEqual(rows({...voiced,audit:{cues:[{start:.3,end:2.8,text:'放入豆腐轻轻推动'}]}}),[['放入豆腐轻轻推动',.3,2.8]]);
 });
+
+test('only the covered rectangle and portion of time are cleared for new captions',()=>{
+  const band={x:.2,y:.61,w:.5,h:.07,start:1,end:2.9};
+  const subject={seconds:3,media:'clip',overlays:[{kind:'teaching',text:'加豆腐',start:0,end:3}],
+    audit:{burnIn:true,captionCandidates:[band,{...band,y:.76,start:1.8,end:2.1}]},
+    textRepair:{media:'clip',regions:[{...band,start:1.5,end:2.4}]}};
+  assert.deepEqual(activeOverlays(subject,false).map(r=>[r.start,r.end]),[[0,1],[1.5,1.8],[2.1,2.4],[2.9,3]]);
+  subject.textRepair.media='old';
+  assert.deepEqual(activeOverlays(subject,false).map(r=>[r.start,r.end]),[[0,1],[2.9,3]]);
+});

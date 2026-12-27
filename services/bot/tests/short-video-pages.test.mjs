@@ -644,3 +644,38 @@ test('the storyboard separates camera, speech and sound from timed post text, ke
     {kind:'teaching',text:'带伞出门',enabled:true,start:1.5,end:4,position:'top'});
   assert.equal(row.overlays.find(r=>r.kind==='title').enabled,false);
 });
+
+test('board: invalid shot duration blocks the subtitle editor even for an empty overlay array',async t=>{
+  const {click,button,view,change,calls}=await openPage(t,Board,{board:{looks,shots:[{...shots[0],overlays:[]}]}});
+  const edit='编辑本镜字幕与标题';
+  for(const value of ['','1.5','0','16']){
+    change('时长（秒）',value);
+    assert.ok(button(edit).disabled);
+    assert.ok(button('保存分镜').disabled);
+    assert.match(view.getByRole('alert').textContent,/镜头 1.*1–15.*整数/);
+    await click(edit);
+    assert.equal(view.queryByRole('dialog'),null);
+  }
+  change('时长（秒）','1');
+  assert.equal(view.queryByRole('alert'),null);
+  await click(edit);
+  assert.ok(view.getByRole('dialog',{name:'镜头 1 · 后期文字'}));
+  assert.deepEqual(calls,[]);
+});
+
+test('board: a valid shortened shot still opens the editor to correct overlong captions',async t=>{
+  const cue={kind:'teaching',text:'少量补入第三份',start:1,end:5,enabled:true,position:'top'};
+  const {click,button,dialog,change,calls}=await openPage(t,Board,{board:{looks,shots:[{...shots[0],overlays:[cue]}]}});
+  change('时长（秒）','2');
+  assert.ok(button('保存分镜').disabled);
+  await click('编辑本镜字幕与标题');
+  const modal=dialog();
+  assert.ok(button('应用到分镜',modal).disabled);
+  await click('教学字幕',modal);
+  const field='教学字幕 · 镜头 1 · 第 1 条 结束';
+  assert.equal(modal.getByLabelText(field).value,'5');
+  change(field,'2',modal);
+  await click('应用到分镜',modal);
+  await click('保存分镜');
+  assert.deepEqual(calls,[['saveBoard',{shots:[{...shots[0],seconds:2,overlays:[{...cue,end:2}]}]}]]);
+});

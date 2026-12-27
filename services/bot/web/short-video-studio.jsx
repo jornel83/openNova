@@ -75,7 +75,7 @@ export function Progress({w,act}){
         <small>{refreshing?'原调研结果已保留，可返回查看或重新尝试。':locked?'请核对生成任务和回执，系统已阻止重复提交。':j.hasReceipt?'先续取原任务，不会重新提交已完成的镜头。':
           paid?'继续将执行剩余任务。失败镜头可能需要重新生成首帧。':'输入已保存，可以重试或返回修改。'}</small>
         <div className="sv-row">{!locked&&(status==='failed'||status==='paused'&&j.canDismiss)&&<Btn onClick={()=>act('dismiss')}>{refreshing?'返回原调研结果':'返回修改'}</Btn>}
-          {!locked&&!['short_video_frame_text','short_video_frame_unknown','short_video_repair_receipt'].includes(w.error)&&<Btn primary onClick={()=>act('resume',{allowGeneration:true,...videoApproval(j),...(j.kind==='inspect'?{allowAnalysis:true}:{})})}>
+          {!locked&&w.error!=='short_video_repair_receipt'&&(j.hasReceipt||!['short_video_frame_text','short_video_frame_unknown'].includes(w.error))&&<Btn primary onClick={()=>act('resume',{allowGeneration:true,...videoApproval(j),...(j.kind==='inspect'?{allowAnalysis:true}:{})})}>
             {j.hasReceipt||w.error==='short_video_music_paused'?'续取原任务':paid?'确认继续':'重新尝试'}</Btn>}</div>
       </div>}
   </div>;

@@ -71,9 +71,9 @@ async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,a
     const path=input.output,subtitlePath=path.slice(0,-4)+'.srt';
     // Distinct mocked cuts have distinct bytes. Explicit duplicates are exercised below.
     writeFileSync(path,hooks.cutBytes??(cuts.length===1?clip:Buffer.concat([clip,Buffer.from(String(cuts.length))])),{flag:'wx'});
-    writeFileSync(subtitlePath,'1\n00:00:00,000 --> 00:00:04,000\n对白 1\n',{flag:'wx'});
+    writeFileSync(subtitlePath,hooks.srtBytes??'1\n00:00:00,000 --> 00:00:04,000\n对白 1\n',{flag:'wx'});
     const coverPath=path.slice(0,-4)+'.jpg';
-    writeFileSync(coverPath,Buffer.from('ffd8ffd9','hex'),{flag:'wx'});
+    writeFileSync(coverPath,hooks.coverBytes??Buffer.from('ffd8ffd9','hex'),{flag:'wx'});
     return {path,subtitlePath,coverPath,seconds:input.shots.reduce((n,s)=>n+s.seconds,0),width:720,height:1280};
   }
   const scores=[],tracks=[],scoreFile=join(root,'music.wav');
@@ -1940,4 +1940,158 @@ test('26.1227.94: a previous physical-only classification cannot be turned into 
   assert.deepEqual(plan.tasks[0].regions,[]);
   await assert.rejects(act('compose',{repairId:plan.id}),/short_video_no_change/);
   assert.equal(renders.length,0);
+});
+
+for(const phase of ['image','video'])for(const risk of ['suspect','unknown'])
+test('legacy queue resumes the frozen '+phase+' receipt before scanning a later '+risk+' frame',async t=>{
+  let secondFrame,block=false;
+  const order=[];
+  const inspectText=async({asset})=>{
+    if(block&&asset.id===secondFrame){order.push('second');return {status:risk};}
+    return {status:'clear'};
+  };
+  const {act,board,renders,hooks,ops,restart,state}=await fixture(t,{plain:true,inspectText});
+  let w=await board();
+  await act('looks',{shots:w.board.shots,allowGeneration:true});
+  await act('confirm');
+  w=await act('frames',{indices:[1],allowGeneration:true});
+  secondFrame=w.board.shots[1].keyframe.image;
+  const ticket={phase,[phase]:{taskId:'test-only'}};
+  hooks.generate=async input=>{
+    if(!input.receipt){
+      input.onReceipt(ticket);
+      throw Error('short_video_media_pending');
+    }
+    order.push('poll');
+  };
+  await act('render',{shots:w.board.shots,allowGeneration:true},'paused');
+  const before=renders.at(-1);
+  const row=ops.list('short_video')[0];
+  delete row.job.cleanPrompts;
+  delete row.board.shots[1].keyframe.textStatus;
+  // Also simulate the state saved by the previous build after a failed preflight.
+  if(risk==='unknown')row.error='short_video_frame_unknown';
+  ops.put(row);
+  block=true;
+  await restart();
+  assert.equal(state().job.hasReceipt,true);
+  await assert.rejects(act('dismiss'),/short_video_invalid/);
+  await assert.rejects(act('resume'),/short_video_confirmation/);
+  const failed=await act('resume',{allowGeneration:true},'failed');
+  assert.deepEqual(order,['poll','second']);
+  assert.equal(failed.error,risk==='unknown'?'short_video_frame_unknown':'short_video_frame_text');
+  assert.equal(failed.job.position,1);
+  assert.equal(failed.job.hasReceipt,false);
+  assert.equal(failed.job.canDismiss,true);
+  assert.equal(failed.board.shots[0].media,before.requestId);
+  assert.equal(failed.board.shots[1].media,undefined);
+  assert.equal(renders.at(-1).cleanPrompts,false);
+  assert.equal(renders.at(-1).requestId,before.requestId);
+  assert.deepEqual(renders.at(-1).receipt,ticket);
+  assert.deepEqual(ops.list('short_video')[0].receipts[before.requestId],ticket);
+  await assert.rejects(act('resume',{allowGeneration:true}),/short_video_frame_/);
+  await act('dismiss');
+  await act('frameDrop',{index:1});
+  await restart();
+  assert.equal(state().board.shots[0].media,before.requestId);
+  block=false;hooks.generate=null;
+  const done=await act('render',{shots:state().board.shots,allowGeneration:true});
+  assert.equal(done.stage,'chat');
+  assert.equal(renders.filter(r=>r.requestId===before.requestId).length,2);
+  assert.equal(renders.at(-1).cleanPrompts,true);
+});
+
+test('a partial inpaint never authorizes a new burn over the remaining line',async t=>{
+  let probes=0;
+  const inspectText=async({asset})=>{
+    if(asset.type.startsWith('image/'))return {status:'clear',regions:[]};
+    probes++;
+    return {status:'suspect',regions:[repeatedRegion,{...repeatedRegion,y:.82}]};
+  };
+  const {activeOverlays}=await import('../projects/short-video-overlays.mjs');
+  const {act,restart,state,cuts,renders}=await mapo94(t,{inspectText,compareFrames:mockCheck(true)});
+  const w=await act('planRepair',{...target8,strategy:'local'});
+  await act('compose',{repairId:w.proposal.repair.id,repairRegions:[{index:7,keep:[1]}]});
+  await restart();
+  const before=probes;
+  const result=await act('compose',{overlays:cues8([stepCue])});
+  assert.ok(probes>before);
+  assert.equal(result.currentVersion,5);
+  assert.deepEqual(result.lastCheck,{status:'inspect',indices:[7]});
+  assert.deepEqual(activeOverlays(result.board.shots[7],false),[]);
+  assert.equal(cuts.length,2);
+  await assert.rejects(act('compose',{}),/short_video_inspection_required/);
+  await act('textMode',{index:7,mode:'embedded'});
+  assert.equal(state().board.shots[7].textRepair.regions.length,1);
+  assert.equal(renders.length,0);
+});
+
+test('26.1227.94: SRT-only edits and new covers reuse video assets across export, restart and restore',async t=>{
+  const {act,state,previous,restart,media,ops,renders,scores}=await mapo94(t,{real:true});
+  const file=async id=>readFileSync((await media(id)).path);
+  const v4=previous.versions[3],saved=previous.versions[1].saved,original=await file(saved.srt);
+  const subtitles=previous.board.shots.map(s=>s.dialogue);
+  subtitles[7]='少量淀粉分三次加入';
+  const v5=await act('compose',{captions:false,subtitles});
+  assert.equal(v5.currentVersion,5);assert.equal(v5.final,2);
+  assert.deepEqual(v5.versions.at(-1).attachments,{base:4,subtitles:true,cover:false});
+  assert.equal(v5.versions.at(-1).video,v4.video);
+  assert.equal(v5.versions.at(-1).cover,v4.cover);
+  assert.equal(v5.versions.at(-1).verification,undefined);
+  assert.deepEqual(v5.duplicates,[{number:3,sameAs:2},{number:4,sameAs:2}]);
+  assert.match((await file(v5.versions.at(-1).subtitles)).toString(),/少量淀粉分三次加入/);
+  await restart();
+  await assert.rejects(act('compose',{captions:false,subtitles}),/short_video_no_change/);
+  const v6=await act('compose',{coverAt:21.2});
+  assert.equal(v6.currentVersion,6);
+  assert.deepEqual(v6.versions.at(-1).attachments,{base:5,subtitles:false,cover:true});
+  assert.equal(v6.versions.at(-1).video,v4.video);
+  assert.equal(v6.versions.at(-1).subtitles,v5.versions.at(-1).subtitles);
+  assert.notDeepEqual(await file(v6.versions.at(-1).cover),await file(v4.cover));
+  assert.equal(v6.versions.at(-1).saved,undefined);
+  const row=ops.list('short_video')[0];
+  assert.equal(Object.keys(row.assets).length,Object.keys(previous.assets).length+2);
+  assert.deepEqual(row.versions.slice(0,4),previous.versions);
+  assert.deepEqual(row.receipts,previous.receipts);
+  assert.equal(renders.length+scores.length,0);
+  const exported=(await act('export',{number:6})).versions[5].saved;
+  assert.notEqual(saved.folder,exported.folder);
+  assert.deepEqual(await file(exported.mp4),await file(saved.mp4));
+  assert.deepEqual(await file(exported.cover),await file(v6.versions[5].cover));
+  assert.deepEqual(await file(exported.srt),await file(v5.versions[4].subtitles));
+  assert.deepEqual(await file(saved.srt),original);
+  await restart();
+  assert.equal(state().final,6);
+  assert.equal((await act('restore',{number:4})).board.shots[7].subtitle,undefined);
+  assert.equal((await act('restore',{number:6})).board.shots[7].subtitle,subtitles[7]);
+  assert.equal(state().coverAt,21.2);
+});
+
+test('a full render with duplicate MP4 bytes preserves new requested sidecars without claiming a picture repair',async t=>{
+  const {act,previous,media,ops,cuts,hooks}=await mapo94(t);
+  const v=previous.versions[3];
+  const subtitles=v.board.shots.map(s=>s.dialogue);
+  subtitles[7]='分次加入';
+  hooks.cutBytes=clip;
+  hooks.coverBytes=Buffer.from('ffd8aabbffd9','hex');
+  hooks.srtBytes='1\n00:00:19,000 --> 00:00:22,000\n分次加入\n';
+  const next=await act('compose',{captions:true,subtitles,coverAt:21.1});
+  const edition=next.versions[4];
+  assert.deepEqual(edition.attachments,{base:4,subtitles:true,cover:true});
+  assert.equal(edition.verification,undefined);
+  assert.equal(edition.video,v.video);
+  assert.equal(next.currentVersion,5);assert.equal(next.final,2);
+  assert.throws(()=>readFileSync(cuts.at(-1).output),/ENOENT/);
+  assert.equal(readFileSync((await media(edition.subtitles)).path,'utf8'),hooks.srtBytes);
+  assert.deepEqual(readFileSync((await media(edition.cover)).path),hooks.coverBytes);
+  const row=ops.list('short_video')[0];
+  assert.deepEqual(row.versions.slice(0,4),previous.versions);
+  assert.equal(Object.keys(row.assets).length,Object.keys(previous.assets).length+2);
+  await act('restore',{number:4});
+  // An unchanged requested picture repair cannot sneak through on an incidental SRT or JPEG difference.
+  const proof=await act('planRepair',{...target8,strategy:'redo'});
+  const noChange=await act('compose',{repairId:proof.proposal.repair.id,allowGeneration:true});
+  assert.equal(noChange.versions.length,5);
+  assert.equal(noChange.currentVersion,4);
+  assert.equal(noChange.lastCheck.status,'duplicate');
 });

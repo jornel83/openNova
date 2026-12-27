@@ -552,3 +552,22 @@ test('a legacy interrupted H3 transfer may poll the pinned task, never resume up
   }});
   assert.deepEqual(calls,[[videoId,undefined,undefined]]);
 });
+
+test('H3 implicit first frame, H3 video and HappyWan dispatch the visible action and prop, never the bare captions',async t=>{
+  for(const phrase of ['下方加一行字：','底部叠加提示：','下方显示：']){
+    const prompt='保留瓶身上的‘豆豉’并叠加字幕‘步骤一’。芡汁入锅，'+phrase+'少量补入第三份';
+    const h3=fixture(t,'video',2),happy=fixture(t,'video',1);
+    await h3.invoke({prompt});
+    const outputs=[h3.images[0].env.arguments.prompt,h3.videos[0].config.prompt];
+    await happy.invoke({...cloud,prompt,runVideo:({args})=>{
+      outputs.push(args.config.prompt);
+      return cloudDone(args);
+    }});
+    assert.equal(outputs.length,3);
+    for(const output of outputs){
+      assert.match(output,/保留瓶身上的‘豆豉’/);
+      assert.match(output,/芡汁入锅/);
+      assert.doesNotMatch(output,/步骤一|下方加一行字|底部叠加提示|下方显示|少量补入第三份/);
+    }
+  }
+});

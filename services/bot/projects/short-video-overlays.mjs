@@ -67,8 +67,16 @@ export function embeddedWindows(shot){
   if(shot.manualOffset||shot.timingPlan||bands.some(b=>!valid(b,shot.seconds)))return full;
   const confirmed=shot.textRepair?.media===shot.media?shot.textRepair?.regions??[]:[];
   const repaired=shot.repairs??[...confirmed,...(shot.fixText&&!shot.insert?(a.repairs?.length?a.repairs:bands):[])];
-  return bands.filter(b=>!repaired.some(r=>r.start<=b.start&&r.end>=b.end&&
-    r.x<=b.x&&r.y<=b.y&&r.x+r.w>=b.x+b.w&&r.y+r.h>=b.y+b.h));
+  // A repair clears only its own rectangle and interval. Leave every
+  // other line (including one at the very same time) protected.
+  return bands.flatMap(b=>{
+    let windows=[b];
+    for(const r of repaired){
+      if(r.x<=b.x&&r.y<=b.y&&r.x+r.w>=b.x+b.w&&r.y+r.h>=b.y+b.h)
+        windows=exclude(windows,r);
+    }
+    return windows;
+  });
 }
 
 function visible(shot,captions,windows){

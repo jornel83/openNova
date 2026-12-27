@@ -246,3 +246,14 @@ test('Seedance checks the normalized actual first frame before dispatch and neve
     assert.equal(seen.length,1);
   }
 });
+
+test('Seedance sends the physical lettering without a second layer or unquoted lower-third directions',async t=>{
+  for(const phrase of ['下方加一行字：','底部叠加提示：','下方显示：']){
+    const f=fixture(t);
+    await f.invoke({prompt:'保留瓶身上的“豆豉”并叠加字幕“步骤一”。芡汁入锅，'+phrase+'少量补入第三份'});
+    const prompt=f.calls[0].args.config.prompt;
+    assert.match(prompt,/保留瓶身上的“豆豉”/);
+    assert.match(prompt,/芡汁入锅/);
+    assert.doesNotMatch(prompt,/步骤一|下方加一行字|底部叠加提示|下方显示|少量补入第三份/);
+  }
+});
