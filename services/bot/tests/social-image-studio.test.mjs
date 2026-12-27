@@ -300,6 +300,30 @@ test('existing projects restore settings and references, repeat without erasing 
   assert.equal(requests[1].revision,prior.revision+1);
 });
 
+test('only a viewable text-removal result asks for review, without scheduling another action',async t=>{
+  const {requests}=mockProject(t,()=>{throw Error('unexpected action');});
+  const cases=[
+    ['remove',['running','pending'],'去除文字'],
+    ['remove',['failed','cancelled'],'去除文字'],
+    ['remove',['unknown','failed'],'去除文字'],
+    ['remove',['failed','ready'],'去字效果请核对'],
+    ['remove',['ready','ready'],'去字效果请核对'],
+    ['none',['ready'],'无文字'],
+    ['preserve',['ready'],'保留文字'],
+    ['add',['ready'],'添加文字'],
+  ];
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
+  for(const [i,[textMode,statuses,label]] of cases.entries()){
+    const saved=workflow(statuses,i+1);
+    Object.assign(saved.rounds[0],{intent:'edit',textMode,count:statuses.length});
+    await updateProject(view,{read:read(saved)});
+    const meta=view.container.querySelector('.si-meta').textContent.split(' · ');
+    assert.ok(meta.includes(label),meta.join(' · '));
+    assert.equal(meta.includes('去字效果请核对'),label==='去字效果请核对');
+    assert.equal(requests.length,0);
+  }
+});
+
 test('stop waiting, recover unknown by original task, retry only the cancelled candidate',async t=>{
   const {requests}=mockProject(t,body=>{
     const results={stop:['unknown','cancelled'],recover:['ready','cancelled'],retry:['ready','running']};

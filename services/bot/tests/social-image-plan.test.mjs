@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {removalSource} from '../projects/social-image-removal.mjs';
 import {planSocialImage,socialImagePrompts,socialDirectionCount} from '../projects/social-image-plan.mjs';
 
 const portrait={text:'画一组国风人像。长发女子身穿月白色衣衫，侧身低头，窗外的阳光洒进书房，安静自然。',
   scene:0,camera:1,tone:3,style:10,frame:'3:4',refCount:0,count:2,direction:socialDirectionCount-1};
 const clean={intent:'create',textMode:'none',visual:'月白色衣衫的长发女子侧身低头，柔和窗光勾勒安静的古典书房。'};
 const remove={intent:'edit',textMode:'remove',visual:'移除画面中覆盖的文字，恢复衣料纹理和背景明暗。'};
-const eraseAll='去除叠加文字，原图人物五官、神态、姿势、服饰、背景和构图保持原样。';
+const eraseAll='擦除所有叠加文字的笔画、描边和残影。只在文字遮挡处延续周围的色彩、光影与纹理，重建干净背景。其余画面与构图保持不变。';
 const oldRepair=/自然补全|不添加新字样|写入新文案|只修改指定内容|保留其余内容/;
 const legacy=/创作用途为|成品比例为|安全区|重要细节放在|逐字保留指定文案|用户要求的画面文字|3:4|指令|提示词/;
 function fake(reply){
@@ -266,7 +267,7 @@ test('a bound image has one instruction across argument order, planner failure a
     }
     for(const text of ['帮我将上面图1里的右下角文字删掉','请将图片里的右下角文字删掉']){
       const result=socialImagePrompts({...portrait,plan,text,refCount:1});
-      assert.equal(result.prompts[0],'右下角文字删掉。其余区域保持原样。');
+      assert.equal(result.prompts[0],'右下角文字删掉。按周围纹理和光影修复指定文字覆盖处，其余区域保持原样。');
     }
     for(const text of ['删除上方的文字','去掉图案上的文字','删掉标题，保留其他文字','删除中间的文字','保留字幕，去除水印']){
       const {prompts}=socialImagePrompts({...portrait,plan,text,refCount:1});
@@ -327,5 +328,57 @@ test('preserving lettering on an unnamed type of object limits the ban to additi
     const edited=socialImagePrompts({text,refCount:1,plan});
     assert.equal(edited.textMode,'remove');
     assert.ok(edited.prompts[0].includes(text));
+  }
+});
+
+test('a current region survives removal of the historical image number and overrides the old caption placement',()=>{
+  for(const area of ['中部','中心','中间','中下方','上端','上部','上半部','右侧','右下角']){
+    const result=socialImagePrompts({text:'去掉图1'+area+'的文字',refCount:1,plan:remove,
+      source:{position:'上方天空',cover:true,landscape:true}});
+    assert.equal(result.textMode,'remove');
+    assert.ok(result.prompts[0].startsWith('去掉'+area+'的文字。'),result.prompts[0]);
+    assert.match(result.prompts[0],/纹理.*其余区域保持原样/);
+    assert.doesNotMatch(result.prompts[0],/图1|上方天空|所有叠加文字/);
+  }
+  for(const text of ['去掉图1中的文字','去掉图1上面的字','将图1中所有文字删掉','删掉图1上的文字']){
+    assert.deepEqual(socialImagePrompts({text,refCount:1}).prompts,[eraseAll],text);
+  }
+});
+
+const mockSource={id:'file-a',sha256:'synthetic'};
+function fromCandidate(prompt,round={},file=mockSource){
+  return removalSource([{intent:'create',scene:-1,prompt:'设计封面',...round,
+    candidates:[{status:'ready',file:mockSource,prompt}]}],file);
+}
+
+test('only positive lettering placements can contribute a location and a repair surface',()=>{
+  for(const [prompt,location] of [
+    ['画面左侧以旧砖墙面为背景，竖向写着白色大标题「故乡」。','左侧墙面'],
+    ['风景封面，画面右下角的海面上叠加标题「归帆」。','右下角海面'],
+    ['手写标题「南方」置于画面正中央。','正中央'],
+    ['封面顶部写上标题「旅行」。纯净画面，无文字、字幕或水印。','顶部']
+  ]){
+    const source=fromCandidate(prompt);
+    assert.equal(source.position,location);
+    const [p]=socialImagePrompts({text:'去掉图1的文字',refCount:1,source}).prompts;
+    assert.ok(p.includes(location));
+    assert.doesNotMatch(p,/故乡|旧砖|归帆|南方|旅行|无文字|竖向|五官/);
+    if(prompt.includes('墙面'))assert.match(p,/重建连续的墙面背景/);
+  }
+  const top='天空上方写上标题「暮色」';
+  assert.equal(fromCandidate(top,{prompt:'右下角添加标题「暮色」'}).position,undefined);
+  assert.equal(fromCandidate(top,{intent:'edit',textMode:'preserve'}).position,undefined);
+  assert.equal(fromCandidate(top,{intent:'edit',textMode:'remove'}).position,undefined);
+  assert.equal(fromCandidate(top,{intent:'edit',textMode:'add'}).position,'天空上方');
+  assert.equal(fromCandidate(top,{}, {...mockSource,id:'file-other'}),undefined);
+  assert.equal(fromCandidate(top,{}, {...mockSource,sha256:'mismatch'}),undefined);
+  for(const prompt of ['上方留白，标题写「天空」','画面上方以白云和天空为底。标题「早安」',
+    '右上角不要放置标题','题字「在左下角写上标题」','天空明亮，人物在海边。','画面上方的路牌写着文字',
+    '左下角写着标题，右上角叠加文字','保留右侧包装上的文字','右上角杯身写着文字','上方的文字已删掉',
+    '在下方预留标题安全区','人物站在右上角，横向写着大标题「春色」','第一张右上角写标题，第二张左侧放标题']){
+    const source=fromCandidate(prompt);
+    assert.equal(source.position,undefined,prompt);
+    const result=socialImagePrompts({text:'去掉图1的文字',refCount:1,source});
+    assert.doesNotMatch(result.prompts[0],/左|右|上方|下方|天空|春色|重点清除|安全区/);
   }
 });

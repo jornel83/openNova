@@ -9,6 +9,7 @@ import {createSocialImageRunner} from '../images/social-image-runner.mjs';
 import {socialConfig,socialFrame,socialMentions,socialLooks,socialScenes} from '../images/social-image-spec.mjs';
 import {socialEditRequest,socialFreshRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
 import {planSocialImage,socialImagePrompts,socialDirectionCount} from './social-image-plan.mjs';
+import {removalSource} from './social-image-removal.mjs';
 import {readProjectMediaPreview,verifySocialImageUpload} from './assets.mjs';
 
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -257,7 +258,10 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     r.identity=identity();
     r.skillVersion=getRuntime().version;
     r.direction=((w.rounds.at(-1)?.direction??randomInt(socialDirectionCount))+2)%socialDirectionCount;
-    const {intent,textMode,prompts}=socialImagePrompts({...brief,plan:result,direction:r.direction,count:r.count});
+    // Resolve only the verified transport input. @图2 may be the sole selected
+    // source. Keep candidate hints local and outside the text planner's input.
+    const source=r.order.length===1?removalSource(w.rounds,r.refs[r.order[0]]):undefined;
+    const {intent,textMode,prompts}=socialImagePrompts({...brief,source,plan:result,direction:r.direction,count:r.count});
     Object.assign(r,{intent,textMode});
     const seeds=usedSeeds(w);
     r.candidates=prompts.map((prompt,i)=>allocate(r,i,prompt,seeds));

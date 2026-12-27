@@ -183,7 +183,8 @@ export function ImageRound({round,group,context}){
   const chosen=items.find(item=>item.index===round.selected && ready(item));
   const aspects=round.width && round.height ? round.width/round.height : 0.75;
   const styles=selectedLooks(round).map(key=>looks[key][round[key]]);
-  const meta=['第 '+group+' 组',intentNames[round.intent],scenes[scene]?.title,textModes[round.textMode],
+  const textLabel=round.textMode==='remove'&&items.some(ready)?'去字效果请核对':textModes[round.textMode];
+  const meta=['第 '+group+' 组',intentNames[round.intent],scenes[scene]?.title,textLabel,
     ratioLabel(ratio),quality,count+' 张',...styles].filter(Boolean).join(' · ');
   return <article className="si-round" data-round-id={id}>
     <p>{prompt}</p>
