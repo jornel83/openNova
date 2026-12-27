@@ -220,3 +220,29 @@ test('Seedance rejects invalid duration, quality, task id and output geometry wi
     assert.throws(()=>readFileSync(f.output),{code:'ENOENT'});
   }
 });
+
+test('Seedance checks the normalized actual first frame before dispatch and never submits a doubtful frame',async t=>{
+  for(const status of ['clear','short_video_frame_text','short_video_frame_unknown']){
+    const f=fixture(t),references=[f.still('方向.webp')];
+    const seen=[];
+    const pending=f.invoke({prompt:'保留碗上原有文字“福”字，标题写上“川菜秘籍”。',references,firstFrame:true,
+      checkFrame:path=>{
+        seen.push(path);
+        assert.notEqual(path,references[0]);
+        assert.match(path,/frame\.png$/);
+        if(status!=='clear')throw Error(status);
+      }});
+    if(status!=='clear'){
+      await assert.rejects(pending,{message:status});
+      assert.equal(f.calls.length+f.receipts.length,0);
+    }else{
+      await pending;
+      const cfg=f.calls[0].args.config;
+      assert.equal(cfg.first_frame_path,seen[0]);
+      assert.match(cfg.prompt,/福/);
+      assert.doesNotMatch(cfg.prompt,/标题写上|川菜秘籍/);
+      assert.equal(f.calls.length,1);
+    }
+    assert.equal(seen.length,1);
+  }
+});

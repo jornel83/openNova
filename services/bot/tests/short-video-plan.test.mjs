@@ -361,3 +361,23 @@ test('picture-only retiming preserves the approved pickup slot and validates eac
   ranges[2].end=3.7;ranges[0].source='main';
   await assert.rejects(request(),/short_video_plan_response/);
 });
+
+test('storyboard separates onscreen layers, movement, camera and voice from the retained source description',async()=>{
+  const board={stage:'storyboard',brief,files,research,directions,choice:0};
+  const row={...shots[0],prompt:'橘猫跳上桌，标题“谁偷了橘子？”',visual:'橘猫在窗台上',camera:'跟拍到桌面',
+    actions:['尾巴竖起','跳到桌上'],sound:'玻璃杯轻响',narration:'橘子只剩最后一个。',
+    lines:[{speaker:'橘猫',text:shots[0].dialogue,offscreen:false}],
+    overlays:[{kind:'title',text:'谁偷了橘子？',start:.1,end:2,position:'top',enabled:true},
+      {kind:'dialogue',text:'橘子呢？',start:2,end:3,position:'bottom',enabled:true},
+      {kind:'teaching',text:'看桌脚',start:4,end:6.2,position:'middle',enabled:false}]};
+  const plan=first=>planShortVideo({...board,complete:complete({...storyboard,shots:[first,shots[1]]})});
+  const result=await plan({...row,path:'invalid',overlays:row.overlays.map(x=>({...x,filter:'overlay'}))});
+  assert.deepEqual(result.shots,[row,shots[1]]);
+  const withoutPrompt={...row};
+  delete withoutPrompt.prompt;
+  assert.equal((await plan(withoutPrompt)).shots[0].prompt,row.visual);
+  for(const patch of [{camera:123},{visual:''},{sound:'声'.repeat(501)},{narration:{}},{overlays:'text'}])
+    await assert.rejects(plan({...row,...patch}),/short_video_plan_response/);
+  for(const patch of [{start:-1},{end:10.1},{end:.1},{kind:'other'},{enabled:1},{position:'left'},{text:' '}])
+    await assert.rejects(plan({...row,overlays:[{...row.overlays[0],...patch}]}),/short_video_plan_response/);
+});

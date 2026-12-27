@@ -154,3 +154,60 @@ test('a separate trailing vocal reaction does not steal the second turn',async t
   assert.ok(single.cues[0].end>3.75);
   assert.ok(!single.warnings.some(s=>s.includes('结尾发声')));
 });
+
+test('silent instruction text can be marked, but a printed package or shop sign alone is kept',async t=>{
+  const source=await fixture(t,{captions:true,audio:'none'});
+  source.shot={dialogue:'',seconds:4};
+  const local=await auditShortVideoShot(source);
+  assert.equal(local.embeddedText,'suspect');
+  assert.ok(local.captionCandidates.length>=2);
+  assert.equal(local.cues.length,0);
+  assert.deepEqual(local.repairs,[]);
+  const inspect=(overrides,status='read')=>auditShortVideoShot({...source,readNative:async({question})=>{
+    assert.match(question,/教学字幕/);
+    assert.match(question,/实物/);
+    return {status,content:JSON.stringify({subtitles:'no',texts:['不应持久化的模型输出'],appearance:'no',actions:[],
+      teaching:'no',title:'no',physical:'no',...overrides})};
+  }});
+  for(const kind of ['teaching','title']){
+    const report=await inspect({[kind]:'yes'});
+    assert.equal(report.embeddedText,'present');
+    assert.equal(report.burnIn,true);
+    assert.deepEqual(report.embeddedKinds,[kind]);
+    assert.ok(report.captionCandidates.length);
+    assert.doesNotMatch(JSON.stringify(report),/不应持久化/);
+  }
+  const packageOnly=await inspect({physical:'yes'});
+  assert.equal(packageOnly.burnIn,false);
+  assert.equal(packageOnly.physicalText,true);
+  assert.equal(packageOnly.embeddedText,'clear');
+  assert.deepEqual(packageOnly.captionCandidates,[]);
+  for(const result of [await inspect({physical:'yes'},'partial'),await inspect({title:'unsure'}),await inspect({title:'x'})]){
+    assert.equal(result.embeddedText,'suspect');
+    assert.ok(result.captionCandidates.length);
+    assert.deepEqual(result.repairs,[]);
+  }
+});
+
+test('independent voice-over is timed and checked once with dialogue, even with a display override',async t=>{
+  const source=await fixture(t);
+  const spoken='开火！',narration='少量补入第三份。';
+  const dialogue={seconds:3,dialogue:spoken,lines:[{speaker:'阿简',text:spoken,offscreen:false}],narration};
+  const mixed=await auditShortVideoShot({...source,shot:{...dialogue,subtitle:'仅显示部分台词'},asr:true,
+    transcribe:async()=>spoken+narration});
+  assert.equal(mixed.transcriptMatched,true);
+  assert.equal(mixed.cues.length,2);
+  assert.equal(mixed.cues[0].speaker,'阿简');
+  assert.equal(mixed.cues[1].speaker,'旁白');
+  assert.equal(mixed.cues[1].offscreen,true);
+  assert.ok(mixed.cues[0].end<=mixed.cues[1].start&&mixed.cues[1].end<=3);
+  assert.equal(mixed.cues.map(c=>c.text).join(''),spoken+narration);
+  const silent=await fixture(t,{audio:'none'});
+  for(const shot of [
+    {seconds:3,dialogue:'',narration},{seconds:3,dialogue:narration,narration},
+    {seconds:3,dialogue:'少量补入\n第三份。',narration},{seconds:3,lines:[{speaker:'旁白',offscreen:true,text:narration}],narration},
+  ]){
+    const result=await auditShortVideoShot({...silent,shot});
+    assert.equal(result.cues.map(c=>c.text).join(''),narration);
+  }
+});

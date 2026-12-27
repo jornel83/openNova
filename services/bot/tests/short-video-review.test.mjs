@@ -5,6 +5,7 @@ import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {build} from 'esbuild';
+import {canPlanFromFeedback} from '../web/short-video-discussion.mjs';
 
 const root=resolve(import.meta.dirname,'../../..');
 const require=createRequire(join(root,'engine/harness/packages/client/ui-primitives/package.json'));
@@ -79,7 +80,7 @@ test('review: project chat exposes captions and soundtrack, no manual tempo cont
   assert.deepEqual(navigation,['looks','shots']);
   assert.equal(calls.length,0);
   await click('合成审阅版');
-  assert.deepEqual(calls,[['compose',{captions:true,music:false,allowGeneration:true}]]);
+  assert.deepEqual(calls,[['compose',{captions:true,music:false}]]);
 });
 
 async function openClips(view){
@@ -202,7 +203,7 @@ test('review: retained Seedance clips support inspection and never authorize a n
   assert.ok(view.getByRole('button',{name:'确认检查 1 镜'}));
   await click('取消',within(view.getByRole('dialog')));
   await click('合成审阅版');
-  assert.deepEqual(calls,[['compose',{captions:true,music:false,allowGeneration:true}]]);
+  assert.deepEqual(calls,[['compose',{captions:true,music:false}]]);
 });
 
 test('review: switching the preview alone is read-only, restore and export target the selected version',async t=>{
@@ -434,4 +435,261 @@ test('review: a resumed old cut keeps persisted feedback and delivered files col
   assert.ok(view.getByText('以当前版本为准'));
   assert.equal(calls.length,0);
   assert.deepEqual(reads.map(r=>r.id),['film1']);
+});
+
+test('review: independently edit dialogue, teaching and titles, preserve disabled old suggestions, and authorize only a local compose',async t=>{
+  const settings=[];
+  const storyboard=shots.map((s,i)=>i===1?{...s,prompt:'中景。教学字幕“少量补入第三份”。'}:s);
+  const {view,w,calls,click,change}=await openReview(t,{versions,board:{shots:storyboard,looks:{}},music:true,canReuseScore:true},
+    {onSettingsChange:state=>settings.push(state)});
+  fireEvent.click(view.getByText('基础剪辑'));
+  await click('编辑字幕');
+  const modal=within(view.getByRole('dialog'));
+  const dialogue='对白字幕 · 镜头 2 · 第 1 条';
+  change(modal.getByLabelText(dialogue+' 开始'),'0.25');
+  change(modal.getByLabelText(dialogue+' 结束'),'2');
+  change(modal.getByLabelText(dialogue+' 位置'),'middle');
+  await click('教学字幕',modal);
+  const teaching='教学字幕 · 镜头 2 · 第 1 条';
+  assert.equal(modal.getByLabelText(teaching).value,'少量补入第三份');
+  assert.equal(modal.getByLabelText(teaching+' 开关').getAttribute('aria-pressed'),'false');
+  await click(teaching+' 开关',modal);
+  change(modal.getByLabelText(teaching),'少量加入');
+  change(modal.getByLabelText(teaching+' 开始'),'2');
+  change(modal.getByLabelText(teaching+' 结束'),'2.66');
+  change(modal.getByLabelText(teaching+' 位置'),'bottom');
+  await click('标题标注',modal);
+  await click('添加标题标注',within(modal.getByRole('region',{name:'镜头 2 · 标题标注'})));
+  const title='标题标注 · 镜头 2 · 第 1 条';
+  change(modal.getByLabelText(title),'第三步');
+  change(modal.getByLabelText(title+' 结束'),'7');
+  assert.ok(modal.getByRole('alert'));
+  assert.ok(modal.getByRole('button',{name:'应用到下次合成'}).disabled);
+  change(modal.getByLabelText(title+' 结束'),'1.5');
+  await click('全部关闭',modal);
+  assert.equal(modal.getByLabelText(title+' 开关').getAttribute('aria-pressed'),'false');
+  await click('全部开启',modal);
+  await click('应用到下次合成',modal);
+  assert.equal(calls.length,0);
+  assert.deepEqual(w.board.shots,storyboard);
+  assert.deepEqual(settings.at(-1).overlays,[null,[
+    {kind:'dialogue',text:shots[1].dialogue,start:.25,end:2,position:'middle',enabled:true},
+    {kind:'teaching',text:'少量加入',start:2,end:2.66,position:'bottom',enabled:true},
+    {kind:'title',text:'第三步',start:0,end:1.5,position:'top',enabled:true},
+  ],null]);
+  await click('关闭');
+  await click('合成审阅版');
+  assert.deepEqual(calls,[['compose',{captions:false,music:true,overlays:settings.at(-1).overlays}]]);
+});
+
+test('review: local cancellation does not enable old extended captions or erase the original row',async t=>{
+  const settings=[];
+  const storyboard=shots.map((s,i)=>i===0?{...s,audit:{captionCandidates:[{start:.2,end:.7}]}}:s);
+  const {view,calls,click}=await openReview(t,{versions,board:{shots:storyboard,looks:{}}},{onSettingsChange:state=>settings.push(state)});
+  assert.ok(view.getByText(/冲突时段暂不重复叠字/));
+  fireEvent.click(view.getByText('基础剪辑'));
+  await click('编辑字幕');
+  const modal=within(view.getByRole('dialog'));
+  await click('对白字幕 · 镜头 1 · 第 1 条 开关',modal);
+  await click('取消',modal);
+  assert.deepEqual(settings,[]);
+  await click('编辑字幕');
+  const again=within(view.getByRole('dialog'));
+  assert.equal(again.getByLabelText('对白字幕 · 镜头 1 · 第 1 条 开关').getAttribute('aria-pressed'),'true');
+  await click('应用到下次合成',again);
+  assert.equal(settings[0].overlays,undefined);
+  assert.equal(calls.length,0);
+});
+
+const oldBoard={shots:[3,2,3,3,2,3,3,3,2,2,2,2].map((seconds,i)=>({...shots[1],seconds,title:'镜 '+(i+1)})),looks:{}};
+const old={board:oldBoard,versions,currentVersion:2,final:1,captions:false};
+const task={index:7,start:19,end:22,from:21,to:21.67,label:'局部补拍画面',method:'pickup',frame:'present',
+  source:'suspect',oldConflict:true,post:[],replaceFrame:true};
+const plan={id:'repair-one',base:2,tasks:[task],blocked:false,reused:[0,1,2,3,4,5,6,8,9,10,11]};
+const repairProposal={shots:oldBoard.shots,captions:false,music:false,summary:'本次字幕处理',request:'去掉第22秒重复字幕',
+  changed:[],repair:plan};
+
+test('review: select the old eighth shot by time, reject crossing 22 s and ask for local analysis only',async t=>{
+  const {view,change,calls,click,button}=await openReview(t,{...old,duplicates:[{number:2,sameAs:1}]});
+  assert.ok(view.getByText(/历史成片内容相同，均已保留/));
+  fireEvent.click(view.getByText('定位并检查重复字幕'));
+  change(view.getByLabelText('目标镜头'),'7');
+  const from=view.getByLabelText('成片起点（秒）'),to=view.getByLabelText('成片终点（秒）');
+  assert.equal(from.value,'19');assert.equal(to.value,'22');
+  change(from,'21');change(to,'22.01');
+  assert.ok(button('检查并预览方案').disabled);
+  change(to,'21.67');
+  await click('检查并预览方案');
+  assert.deepEqual(calls,[['planRepair',{index:7,from:21,to:21.67,strategy:'auto',request:'检查并移除重复字幕'}]]);
+  change(view.getByLabelText('目标镜头'),'8');
+  assert.equal(from.value,'22');
+});
+
+test('review: checks before approving a pickup, no unrelated controls, exact repair identifier',async t=>{
+  const pickups=[{index:7,at:2,duration:.67,request:'补拍局部'}];
+  const {view,calls,click,button}=await openReview(t,{...old,proposal:{...repairProposal,pickups}});
+  assert.ok(view.getByText(/原首帧有文字风险/));
+  assert.ok(view.getByText(/沿用镜头 1、2、3、4、5、6、7、9、10、11、12/));
+  assert.ok(view.getByText(/仅替换本段画面，沿用主镜原声/));
+  assert.ok(button('已选').disabled);
+  assert.deepEqual(calls,[]);
+  await click('确认补拍 1 段');
+  assert.deepEqual(calls,[['confirmPickups',{indices:[7],allowGeneration:true,repairId:plan.id}]]);
+});
+
+for(const blocked of [false,true])test('review: local repair scope is bound and no generation is authorized, blocked = '+blocked,async t=>{
+  const repair={...plan,blocked,tasks:[{...task,method:'local',label:'本地修复原片文字',replaceFrame:false,regions:[
+    {x:.25,y:.8,w:.35,h:.06,start:2,end:2.67},
+  ]}]};
+  const {view,calls,click,button}=await openReview(t,{...old,proposal:{...repairProposal,repair}},
+    {initialSettings:{captions:true,music:true,quality:1080}});
+  assert.ok(view.getByText(/21–21.67 秒 · 横向/));
+  assert.equal(view.queryByText('基础剪辑'),null);
+  assert.equal(button('确认并合成').disabled,blocked);
+  await click('确认并合成');
+  assert.deepEqual(calls,blocked?[]:[['compose',{captions:false,music:false,repairId:plan.id}]]);
+});
+
+test('review: a pending pickup allows cancellation or the unchanged local settings, never a fresh generation',async t=>{
+  const {view,calls,click,button}=await openReview(t,{...old,pendingRepair:plan},
+    {initialSettings:{captions:true,music:true,quality:1080}});
+  assert.ok(button('恢复此版').disabled);
+  assert.ok(button('查看分镜').disabled);
+  assert.equal(view.queryByText('基础剪辑'),null);
+  await click('合成审阅版');
+  await click('撤回本次补拍');
+  assert.deepEqual(calls,[['compose',{captions:false,music:false}],['cancelRepair']]);
+});
+
+test('review: result card reports unresolved samples, unchanged pixels and an adjacent change without claiming success',async t=>{
+  const verification={base:1,status:'unresolved',tasks:[{...task,status:'unchanged',
+    frames:[{time:21.1,edge:false,changed:false,afterText:1},{time:22,edge:true,changed:true,afterText:0}]}]};
+  const {view,calls}=await openReview(t,{...old,versions:[versions[0],{...versions[1],verification}]});
+  assert.ok(view.getByText(/对比第 1 版 · 未解决/));
+  assert.ok(view.getByText(/目标时段画面未变化/));
+  assert.ok(view.getByText(/仍有疑似文字/));
+  assert.ok(view.getByText(/相邻画面存在变化/));
+  assert.equal(calls.length,0);
+});
+
+test('review: muting inherited narration survives an empty dialogue on save',async t=>{
+  const narration='轻轻推动';
+  const shot={...shots[1],dialogue:'',narration,audit:{embeddedText:'unknown'}};
+  const {view,calls,click}=await openReview(t,{board:{shots:[shot],looks:{}}});
+  assert.ok(view.getByText(/原片文字尚未判明/));
+  fireEvent.click(view.getByText('基础剪辑'));
+  await click('编辑字幕');
+  const modal=within(view.getByRole('dialog'));
+  await click('删除对白字幕 · 镜头 1 · 第 1 条',modal);
+  await click('应用到下次合成',modal);
+  assert.equal(view.queryByText(/原片文字尚未判明/),null);
+  await click('合成审阅版');
+  assert.deepEqual(calls,[['compose',{captions:true,music:false,overlays:[[
+    {kind:'dialogue',text:narration,start:0,end:shot.seconds,position:'bottom',enabled:false},
+  ]]}]]);
+});
+
+test('review: shortening a shot leaves overrunning title cues editable and blocks composition until fixed',async t=>{
+  const shot={...shots[1],seconds:2,overlays:[{kind:'title',text:'第三步',start:1,end:3,enabled:true,position:'top'}]};
+  const {view,calls,click,change,button}=await openReview(t,{board:{shots:[shot],looks:{}}});
+  assert.ok(button('合成审阅版').disabled);
+  fireEvent.click(view.getByText('基础剪辑'));
+  await click('编辑字幕');
+  const modal=within(view.getByRole('dialog'));
+  assert.ok(button('应用到下次合成',modal).disabled);
+  await click('标题标注',modal);
+  change(modal.getByLabelText('标题标注 · 镜头 1 · 第 1 条 结束'),'2');
+  await click('应用到下次合成',modal);
+  await click('合成审阅版');
+  assert.deepEqual(calls,[['compose',{captions:true,music:false,overlays:[[{...shot.overlays[0],end:2}]]}]]);
+});
+
+for(const method of ['pickup','redo']){
+  test('review: changing a '+method+' repair must invalidate the visible confirmation until replanned',async t=>{
+    const pickup=method==='pickup';
+    const repair={...plan,tasks:[{...task,method,label:pickup?'局部补拍画面':'重做整镜'}]};
+    const proposal={...repairProposal,repair,changed:pickup?[]:[7],
+      ...(pickup?{pickups:[{index:7,at:2,duration:.67,request:'补拍局部'}]}:{})};
+    const {view,calls,click,button,change}=await openReview(t,{...old,proposal});
+    const confirm=pickup?'确认补拍 1 段':'确认并合成';
+    assert.equal(button(confirm).disabled,false);
+    fireEvent.click(view.getByText('调整时段与处理方式'));
+    if(pickup)change(view.getByLabelText('处理方式'),'local');
+    else change(view.getByLabelText('成片终点（秒）'),'21.42');
+    assert.ok(button(confirm).disabled);
+    await click(confirm);
+    assert.deepEqual(calls,[]);
+    await click('检查并预览方案');
+    assert.deepEqual(calls,[['planRepair',{index:7,from:21,to:pickup?21.67:21.42,strategy:pickup?'local':'auto'}]]);
+  });
+}
+
+test('review: a confirmed Seedance redo authorizes only this repair and the named provider',async t=>{
+  const repair={...plan,tasks:[{...task,method:'redo',label:'重做整镜'}]};
+  const shots=oldBoard.shots.map((shot,i)=>i===7?{...shot,method:'seedance',media:undefined}:shot);
+  const {view,click,calls}=await openReview(t,{...old,proposal:{...repairProposal,shots,repair,changed:[7]}});
+  assert.ok(view.getByText(/火山方舟，可能计费/));
+  assert.ok(view.getByText(/整镜画面和原声将重新生成/));
+  assert.deepEqual(calls,[]);
+  await click('确认并合成');
+  assert.deepEqual(calls,[['compose',{captions:false,music:false,repairId:plan.id,allowGeneration:true,allowSeedance:true}]]);
+});
+
+test('review: pending pickup feedback remains discussion-only until composed or cancelled',()=>{
+  const w={...old,stage:'chat',status:'ready',revision:9};
+  const ref={revision:w.revision,version:w.currentVersion};
+  assert.equal(canPlanFromFeedback(w,ref),true);
+  assert.equal(canPlanFromFeedback({...w,pendingRepair:plan},ref),false);
+  assert.equal(canPlanFromFeedback({...w,proposal:repairProposal},ref),true);
+  assert.equal(canPlanFromFeedback({...w,revision:10},ref),false);
+});
+
+test('review: inspection before the first cut needs explicit per-shot decisions, with no generation',async t=>{
+  const board={shots:shots.map((s,i)=>({...s,audit:{embeddedText:i?'unknown':'suspect'}}))};
+  const {view,calls,click,button,reads}=await openReview(t,{board,lastCheck:{status:'inspect',indices:[0,1]}});
+  assert.equal(reads.length,0);
+  assert.ok(button('合成审阅版').disabled);
+  assert.ok(view.getByText(/镜头 1、2 有叠字风险，已暂停合成/));
+  assert.ok(view.getByText(/请先在「镜头预览与单独重做」中解锁/));
+  const shot=n=>within(view.getByRole('group',{name:'镜头 '+n+' · 复核片内文字'}));
+  assert.ok(button('确认可加字幕',shot(1)).disabled);
+  assert.ok(button('不重复叠字',shot(1)).disabled);
+  await click('不重复叠字',shot(1));
+  assert.deepEqual(calls,[]);
+  await click('不重复叠字',shot(2));
+  await click('确认可加字幕',shot(2));
+  assert.deepEqual(calls,[['textMode',{index:1,mode:'embedded'}],['textMode',{index:1,mode:'overlay'}]]);
+});
+
+test('review: a post-only repair distinguishes physical signage from overlays',async t=>{
+  const repair={...plan,tasks:[{...task,method:'post',label:'调整后期字幕',physical:true,post:['teaching'],replaceFrame:false}]};
+  const {view,click,calls}=await openReview(t,{...old,proposal:{...repairProposal,repair}});
+  assert.ok(view.getByText('原片实物标识已保留。'));
+  await click('确认并合成');
+  assert.deepEqual(calls,[['compose',{captions:false,music:false,repairId:plan.id}]]);
+});
+
+test('review: a local post repair cannot grant generation for a missing soundtrack',async t=>{
+  const repair={...plan,tasks:[{...task,method:'post',label:'调整后期字幕',post:['teaching'],replaceFrame:false}]};
+  const {view,click,calls,button}=await openReview(t,{...old,music:true,canReuseScore:false,
+    proposal:{...repairProposal,repair,music:true}});
+  assert.ok(view.getByText(/本次修复不能生成新配乐/));
+  assert.equal(button('确认并合成').disabled,true);
+  await click('确认并合成');
+  assert.deepEqual(calls,[]);
+  await click('放弃方案');
+  assert.deepEqual(calls,[['discard']]);
+});
+
+test('review: a local repair can keep a printed label or one of two lines without accepting arbitrary coordinates',async t=>{
+  const repair={...plan,tasks:[{...task,method:'local',label:'本地修复原片文字',regions:[
+    {x:.1,y:.6,w:.42,h:.06,start:2,end:2.67},{x:.1,y:.8,w:.42,h:.06,start:2,end:2.67},
+  ]}]};
+  const {view,calls,click,button}=await openReview(t,{...old,proposal:{...repairProposal,repair}});
+  const region=n=>fireEvent.click(view.getByLabelText('修复镜头 8 区域 '+n));
+  region(1);region(2);
+  assert.ok(button('确认并合成').disabled);
+  region(2);
+  await click('确认并合成');
+  assert.deepEqual(calls,[['compose',{captions:false,music:false,repairId:plan.id,repairRegions:[{index:7,keep:[1]}]}]]);
 });

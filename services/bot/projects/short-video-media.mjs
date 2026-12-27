@@ -17,6 +17,7 @@ import {createVideoTransport,SEEDANCE_2_5_MODEL as seedanceModel} from '../skill
 import {arkSubmissionRejection} from '../skills/video-submission.mjs';
 import {sparkErrors} from '../spark-messages.mjs';
 import {fileHash} from '../tasks/artifact-hash.mjs';
+import {productionPrompt} from './short-video-script.mjs';
 import {readFilmReceipt} from '../tasks/film-production.mjs';
 
 const MB=1024*1024;
@@ -136,8 +137,10 @@ async function generateFrame(ctx,frame){
   const framing='最终画幅 '+ratio+'，主体及关键细节放在中心取景范围内，画面自然延伸至边缘，不加边框。';
   const guide=kind==='video'?'将以下各张参考图按镜头要求合为一张连续构图的起始画面，保留各角色身份与场景，不做拼贴、字幕或分格。只表现动作开始时的一瞬间。':'';
   const labels=files.map((_,i)=>'图'+(i+1)+' = <Picture '+(i+1)+'>').join('，');
+  // Images, including implicit H3 first frames, must never receive the voice script.
+  const visual=job.cleanPrompts?productionPrompt(prompt,'image'):prompt;
   const args={mode:edit?'edit':'create',model:sparkImageModel,provider:'spark',references:files,
-    prompt:[guide,labels,prompt,framing].filter(Boolean).join('\n'),outputPath:native,
+    prompt:[guide,labels,visual,framing].filter(Boolean).join('\n'),outputPath:native,
     size:edit&&ratio==='9:16'?'864x1536':'2048x2048',...(edit?size:{})};
   const envelope={tool:'image_generate',arguments:args,context};
   for(;;){
@@ -314,9 +317,19 @@ async function generateClip(ctx,frame,path){
     check(!entry(join(dir,'generate.json'))&&!entry(join(dir,'task.json'))&&!entry(join(dir,'dispatch')),'unconfirmed');
     if(cloud)check(!prompt.includes(credential),'invalid');
     const prepared=ark&&ctx.firstFrame?await arkFrame(ctx):{};
+    // No video reservation exists until the exact first frame has passed the
+    // host's local check. The frame receipt can still be recovered or retired.
+    const first=cloud?(ark?ctx.firstFrame:ctx.files.length===1)?
+      (prepared.frameHash?join(dir,'frame.png'):ctx.files[0]):null:frame;
+    if(first&&ctx.checkFrame){
+      const hash=prepared.frameHash??job.image?.artifact?.sha256??fileHash(first);
+      await ctx.checkFrame(first);
+      check(realpathSync(first)===first&&fileHash(first)===hash);
+    }
     signal.throwIfAborted();
     job.video=cloud?{model:ark?seedanceModel:happywan.id,...prepared}:
       {seed:randomInt(1,2147483645),...(frame?{frameHash:fileHash(frame)}:{})};
+    job.video.cleanPrompts=true;
     save('video');
     signal.throwIfAborted();
     // Also reserve on disk. The CLI owns task.json and generate.json. Never
@@ -328,7 +341,12 @@ async function generateClip(ctx,frame,path){
     {model:sparkVeda.id,prompt,duration,ratio,seed:video.seed,...(frame?{first_frame_path:frame}:{})};
   if(!fresh){
     if(cloud)checkCloudTask(ctx,credential,config);
-    else uploadResume=recoverVideo(ctx,frame);
+    else{
+      const pinned=recoverVideo(ctx,frame);
+      // An interrupted legacy transfer has not submitted a video yet. Poll
+      // the old task only: do not upload an uninspected frame or dirty prompt.
+      if(video.cleanPrompts)uploadResume=pinned;
+    }
     if(!validId(video.taskId))throw fault('unconfirmed',unknown);
     save('video');
   }
@@ -455,7 +473,12 @@ async function run(ctx){
       first=needsFrame||extname(files[0])==='.webp'?frame:files[0];
     }
     signal.throwIfAborted();
-    if(kind==='video')job.artifact=await generateClip(ctx,first,target);
+    if(kind==='video'){
+      // A legacy image-only reservation may continue into a *new* video.
+      // Only requests already reserved on the old adapter keep their exact prompt.
+      if(!job.video||job.video.cleanPrompts)ctx.prompt=productionPrompt(ctx.prompt);
+      job.artifact=await generateClip(ctx,first,target);
+    }
     save('publishing');
   }
   signal.throwIfAborted();
@@ -517,7 +540,7 @@ export async function generateShortVideoMedia(input){
       check(!entry(dir),'unconfirmed');
       privateDir(dir,true);
       const {dev,ino}=lstatSync(dirname(output));
-      ctx.job={version:1,id,signature,method:ctx.method,requestId:ctx.requestId??id,parent:{dev,ino},
+      ctx.job={version:1,id,signature,cleanPrompts:true,method:ctx.method,requestId:ctx.requestId??id,parent:{dev,ino},
         hashes:freeze(references,files,ctx.cloud)};
     }
     const deadline=Date.now()+ctx.timeoutMs;
@@ -533,6 +556,7 @@ export async function generateShortVideoMedia(input){
   }catch(error){
     if(signal?.aborted)signal.throwIfAborted();
     if(typeof error?.code==='string'&&error.code.startsWith('short_video_media_'))throw error;
+    if(!ctx.job?.video&&['short_video_frame_unknown','short_video_frame_text'].includes(error?.message))throw error;
     if(!ctx.job)throw fault('invalid',error?.message);
     if(error?.message==='generated_image_changed'||error?.message==='invalid_image_executor_receipt')
       throw fault('changed');

@@ -3,6 +3,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {productionPrompt} from './short-video-script.mjs';
 import {fileHash} from '../tasks/artifact-hash.mjs';
 import {ensure,text,clearClip,isGeneratedShot,supportsKeyframe} from './short-video-model.mjs';
 
@@ -75,11 +76,12 @@ export async function anchorFor(w,lib,item,signal){
   ensure(fileHash(lib.get(id).path)===asset.sha256,'project_asset_changed');
   return lib.record(path,'image/png',image);
 }
-export function pickupSpec(item){
+export function pickupSpec(item,frozen=false){
   const seconds=Math.max(4,Math.min(15,Math.ceil(item.duration+.5)));
-  return {references:[item.anchor],method:'h3',seconds,
-    prompt:'沿用首帧的场景、色调、人物身份与道具。只拍这一段补充画面，动作立即开始，完整呈现变化过程。'+
-      item.request+'。保留自然环境声。无对白，无旁白，不加配乐、字幕、文字或水印。'};
+  const lead='沿用首帧的场景、色调、人物身份与道具。只拍这一段补充画面，动作立即开始，完整呈现变化过程。';
+  const prompt=frozen?lead+item.request+'。保留自然环境声。无对白，无旁白，不加配乐、字幕、文字或水印。':
+    productionPrompt(lead+'\n'+item.request+'\n保留自然环境声。无对白，无旁白，不加配乐。');
+  return {references:[item.anchor],method:'h3',seconds,prompt};
 }
 
 // Time ranges are relative to the shot. No model may supply a filename, filter, or asset ID.
@@ -104,11 +106,21 @@ export function timingPlan(data,shot){
   ensure(Math.abs(total-shot.seconds)<.001);
   return {ranges};
 }
+function withRepairs(base,s){
+  if(s.textRepair?.media===s.media&&s.textRepair?.regions?.length){
+    const regions=[...(base.repairs??[])],keys=['x','y','w','h','start','end'];
+    for(const region of s.textRepair.regions){
+      if(!regions.some(r=>keys.every(k=>r[k]===region[k])))regions.push(region);
+    }
+    base.repairs=regions;
+  }
+  return base;
+}
 export function timelineShot(s,lib,fps){
   const {seconds}=s,asset=lib.get(s.raw||s.media);
   const base={...s,path:asset.path};
   if(s.pitchRatio!==undefined)base.pitchRatio=s.pitchRatio;
-  if(!isGeneratedShot(s))return base;
+  if(!isGeneratedShot(s))return withRepairs(base,s);
   const audit=s.audit;
   if(audit&&!s.manualOffset&&s.subtitle==null&&audit.cues?.length)base.cues=audit.cues;
   if(audit?.burnIn||audit?.captionCandidates?.length){
@@ -155,7 +167,7 @@ export function timelineShot(s,lib,fps){
       return {path:src.path,start:r.start,end:r.end,frames:Math.round(cursor*fps)-begin};
     });
   }
-  return base;
+  return withRepairs(base,s);
 }
 
 export function timingRecord(job,kind,method,request,completed,receipt){

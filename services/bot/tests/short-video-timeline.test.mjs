@@ -193,3 +193,54 @@ test('H3 temporal repair preserves the voice and saves frame decisions without f
   assert.ok(frame(raw,.4,'crop=16:16:270:784').every(v=>v>220));
   assert.ok(!readdirSync(f('')).some(n=>n.includes('repair')||n.startsWith('.short-video-')));
 });
+
+test('post-production: independently render three timed tracks and preserve the same clean picture and AAC',async t=>{
+  const f=fixtures(t);
+  clip(f('raw.mov'),color('black'),tone(440));
+  const source=readFileSync(f('raw.mov'));
+  const shot={path:f('raw.mov'),media:'raw',seconds:3,dialogue:'忽略原对白',overlays:[
+    {kind:'dialogue',text:'Dialogue',start:.25,end:1.75,position:'bottom'},
+    {kind:'title',text:'Title',start:0,end:1,position:'top'},
+    {kind:'teaching',text:'Step 1',start:.5,end:1.5,position:'middle'},
+    {kind:'teaching',text:'DISABLED',start:1,end:3,position:'middle',enabled:false},
+    {kind:'teaching',text:'Step 2',start:2,end:3,position:'top'},
+  ]};
+  const result=await composeShortVideo({...base,output:f('tracks.mp4'),shots:[shot],recordDecisions:true});
+  const mask=(path,offset)=>{
+    const bytes=frame(path,offset,'scale=180:320');
+    return [0,1,2].map(i=>bytes.subarray(i*180*106*3,(i+1)*180*106*3).some(n=>n>118));
+  };
+  assert.deepEqual(mask(result.path,.75),[true,true,true]);
+  assert.deepEqual(mask(result.path,1),[false,true,true]);
+  assert.deepEqual(mask(result.path,1.5),[false,false,true]);
+  assert.deepEqual(mask(result.path,2.5),[true,false,false]);
+  assert.deepEqual(mask(result.cleanPath,.75),[false,false,false]);
+  assert.equal(result.decisions[0].overlays.length,4);
+  assert.ok(!JSON.stringify(result.decisions).includes(f('raw.mov')));
+  const srt=readFileSync(result.subtitlePath,'utf8');
+  assert.doesNotMatch(srt,/忽略原对白|DISABLED/);
+  assert.match(srt,/00:00:00,500 --> 00:00:01,500\nStep 1/);
+  assert.match(srt,/00:00:02,000 --> 00:00:03,000\nStep 2/);
+  const muted=await composeShortVideo({...base,output:f('no-dialogue.mp4'),shots:[shot],captions:false});
+  assert.deepEqual(mask(muted.path,.75),[true,true,false]);
+  assert.deepEqual(mask(muted.cleanPath,.75),[false,false,false]);
+  assert.equal(readFileSync(muted.subtitlePath,'utf8'),srt);
+  const audio=path=>ff('-i',path,'-map','0:a:0','-c:a','copy','-f','adts','-');
+  assert.deepEqual(audio(muted.path),audio(result.cleanPath));
+  assert.deepEqual(audio(muted.cleanPath),audio(muted.path));
+  assert.deepEqual(readFileSync(shot.path),source);
+});
+
+test('post-production: a suspected band mutes only its time window and stops at the shot boundary',async t=>{
+  const f=fixtures(t);
+  const path=f('raw.mov');clip(path,color('black'));
+  const eighth={path,seconds:3,dialogue:'Add a third',audit:{captionCandidates:[{start:2,end:2.67}],embeddedText:'suspect'}};
+  const ninth={path,seconds:1,dialogue:'Next'};
+  const result=await composeShortVideo({...base,output:f('intervals.mp4'),shots:[eighth,ninth],recordDecisions:true});
+  const lit=time=>frame(result.path,time,'crop=640:160:40:990').some(n=>n>180);
+  assert.ok(lit(1.5));assert.ok(!lit(2));assert.ok(!lit(2.5));assert.ok(lit(2.8));assert.ok(lit(3));
+  assert.deepEqual(result.decisions[0].overlays.map(({start,end})=>[start,end]),[[0,2],[2.67,3]]);
+  assert.deepEqual(result.decisions[1].overlays.map(({start,end})=>[start,end]),[[0,1]]);
+  assert.equal(readFileSync(result.subtitlePath,'utf8'),
+    '1\n00:00:00,000 --> 00:00:03,000\nAdd a third\n\n2\n00:00:03,000 --> 00:00:04,000\nNext\n');
+});

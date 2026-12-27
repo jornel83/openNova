@@ -609,3 +609,38 @@ test('a local-only project requires a public subject and never substitutes a pri
   await click('重新调研');
   assert.deepEqual(calls,[['refreshResearch',{summary:research.summary,seconds:research.seconds,subject:'水循环'}]]);
 });
+
+test('the storyboard separates camera, speech and sound from timed post text, keeps raw legacy wording and leaves generation unapproved',async t=>{
+  const legacy={...shots[0],prompt:'窗上雨滴。运镜：缓慢推近。教学字幕“带伞出门”。标题“听雨”。'};
+  const {view,click,change,calls,dialog}=await openPage(t,Board,{board:{looks,shots:[legacy]}});
+  assert.equal(view.getByLabelText('画面与动作').value,'窗上雨滴');
+  assert.equal(view.getByLabelText('运镜').value,'缓慢推近');
+  assert.ok(view.getByText(legacy.prompt));
+  change('运镜','向右平移');
+  change('声音','屋檐滴水');
+  change('旁白','窗外飘着小雨。');
+  change('台词与声音','你听见了吗？');
+  await click('编辑本镜字幕与标题');
+  const box=dialog();
+  await click('教学字幕',box);
+  const line='教学字幕 · 镜头 1 · 第 1 条';
+  assert.equal(box.getByLabelText(line).value,'带伞出门');
+  await click(line+' 开关',box);
+  change(line+' 开始','1.5',box);
+  change(line+' 结束','4',box);
+  change(line+' 位置','top',box);
+  await click('应用到分镜',box);
+  await click('保存分镜');
+  assert.equal(calls.length,1);
+  const [[name,body]]=calls,row=body.shots[0];
+  assert.equal(name,'saveBoard');
+  assert.equal(body.allowGeneration,undefined);
+  assert.equal(row.prompt,legacy.prompt);
+  assert.equal(row.camera,'向右平移');
+  assert.equal(row.sound,'屋檐滴水');
+  assert.equal(row.narration,'窗外飘着小雨。');
+  assert.equal(row.dialogue,'你听见了吗？');
+  assert.deepEqual(row.overlays.find(r=>r.kind==='teaching'),
+    {kind:'teaching',text:'带伞出门',enabled:true,start:1.5,end:4,position:'top'});
+  assert.equal(row.overlays.find(r=>r.kind==='title').enabled,false);
+});

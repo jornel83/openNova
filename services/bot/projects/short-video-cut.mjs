@@ -6,6 +6,8 @@ import {dirname,isAbsolute,join} from 'node:path';
 import {promisify} from 'node:util';
 import {validateTimeline,splicePictures,framing,voiceWindow,finishVoice,mixAmbience,repairFilters} from './short-video-timeline.mjs';
 
+import {activeOverlays,hasOverlays,sidecarOverlays} from './short-video-overlays.mjs';
+
 const run=promisify(execFile);
 const bin=name=>process.env.OPENNOVA_BIN_DIR?join(process.env.OPENNOVA_BIN_DIR,name):name;
 
@@ -56,17 +58,22 @@ function cuesFor(text,seconds,portrait,fps,base=0){
   return Array.from({length:count},(_,i)=>({start:time(i),end:time(i+1),text:lines.slice(i*2,i*2+2).join('\n')}));
 }
 
-function shotCues(shot,portrait,fps){
-  if(Array.isArray(shot.cues)){
-    return shot.cues.flatMap(c=>cuesFor(c.text,c.end-c.start,portrait,fps,c.start));
-  }
-  return cuesFor(shot.subtitle??shot.dialogue,shot.seconds,portrait,fps);
+function shotCues(rows,portrait,fps){
+  return rows.flatMap(row=>cuesFor(row.text,row.end-row.start,portrait,fps,row.start)
+    .map(cue=>({...cue,position:row.position,kind:row.kind}))).sort((a,b)=>a.start-b.start||a.end-b.end);
 }
 
 function assScript(cues,portrait){
   // Never evaluate a model's ASS tags or filter syntax.
   const escape=s=>s.replaceAll('\\','＼').replaceAll('{','｛').replaceAll('}','｝').replaceAll('\n','\\N');
-  const lines=cues.map(c=>`Dialogue: 0,${stamp(c.start,true)},${stamp(c.end,true)},Text,,0,0,0,,${escape(c.text)}`);
+  // Keep layer and anchor names in a closed set, separate from user text.
+  const styles=[],align={bottom:2,middle:5,top:8};
+  const colors={dialogue:'&H00FFFFFF',teaching:'&H00B1EAFF',title:'&H00FFFFFF'};
+  for(const [kind,color] of Object.entries(colors))for(const [position,anchor] of Object.entries(align)){
+    const inset=position==='bottom'&&portrait?190:position==='top'&&portrait?114:68;
+    styles.push(`Style: ${kind}_${position},Hiragino Sans GB,40,${color},&H00FFFFFF,&H00101620,&H70000000,-1,0,0,0,100,100,0,0,1,2,1,${anchor},40,40,${inset},1`);
+  }
+  const lines=cues.map(c=>`Dialogue: 0,${stamp(c.start,true)},${stamp(c.end,true)},${c.kind}_${c.position},,0,0,0,,${escape(c.text)}`);
   return `[Script Info]
 ScriptType: v4.00+
 PlayResX: ${portrait?720:1280}
@@ -75,7 +82,7 @@ ScaledBorderAndShadow: yes
 WrapStyle: 2
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
-Style: Text,Hiragino Sans GB,40,&H00FFFFFF,&H00FFFFFF,&H00101620,&H70000000,-1,0,0,0,100,100,0,0,1,2,1,2,40,40,${portrait?190:68},1
+${styles.join('\n')}
 [Events]
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 ${lines.join('\n')}
@@ -181,12 +188,12 @@ async function repairedTake(ctx,shot,source){
 // One shot at a time bounds decoder memory even for a 300-shot timeline.
 // A shared frame clock with 48 kHz PCM avoids AAC priming gaps at splices.
 async function renderShot(ctx,shot,filename,cues,candidate,coverFrame){
-  const {width,height,captions,cwd,fps,dual}=ctx;
+  const {width,height,cwd,fps,dual}=ctx;
   const {path,seconds}=shot,offset=shot.offset??0;
   const source=ctx.sources.get(path),motion=shot.method==='motion';
   if(!source.video||(motion&&!source.still))fail('media');
   if(offset&&(source.still||offset>=source.duration))fail('offset');
-  const burn=captions&&!shot.suppressBurn&&cues.length>0;
+  const burn=cues.length>0;
   if(burn)await writeFile(join(cwd,'overlay.ass'),assScript(cues,height>width));
   const inputs=[];
   const addInput=(...args)=>inputs.push(input(...args))-1;
@@ -254,7 +261,7 @@ function cutDecision(ctx,shot,outputFrame,{inputLUFS,repair}){
   const voice={asset:sources.get(shot.path).audio?main:null,start:shot.audioStart??shot.offset??0,
     end:shot.audioEnd??(shot.offset??0)+shot.seconds,inputLUFS,pitch:shot.pitchRatio??1};
   const ambience=shot.ambience?.map(({start,end,at,gainDb})=>({asset:extra,start,end,at,gainDb}));
-  return {picture,voice,ambience,repair};
+  return {picture,voice,ambience,repair,overlays:activeOverlays(shot,ctx.captions)};
 }
 
 async function checkOutput(ctx,name){
@@ -311,7 +318,7 @@ export async function composeShortVideo({output,shots,ratio,quality,captions=tru
   signal?.throwIfAborted();
   const dimensions=validate({shots,output,ratio,quality,captions,musicPath,fps,normalizeAudio,dual,coverAt});
   const base=output.slice(0,-4),subtitlePath=base+'.srt',coverPath=base+'.jpg',parent=dirname(output);
-  const cleanPath=dual&&captions?base+'.clean.mp4':undefined;
+  const cleanPath=dual&&(captions||hasOverlays(shots,captions))?base+'.clean.mp4':undefined;
   let cwd,stage='save';
   try{
     await mkdir(parent,{recursive:true,mode:0o700});
@@ -329,8 +336,9 @@ export async function composeShortVideo({output,shots,ratio,quality,captions=tru
       for(const {path} of [shot,...(shot.segments??[]),...(shot.ambience??[])]){
         if(!sources.has(path))sources.set(path,await probe(path,signal));
       }
-      const cues=shotCues(shot,ratio==='9:16',fps);
-      for(const c of cues)srt.push(`${srt.length+1}\n${stamp(elapsed+c.start)} --> ${stamp(elapsed+c.end)}\n${c.text}\n`);
+      const cues=shotCues(activeOverlays(shot,captions),ratio==='9:16',fps);
+      const sidecar=shotCues(sidecarOverlays(shot),ratio==='9:16',fps);
+      for(const c of sidecar)srt.push(`${srt.length+1}\n${stamp(elapsed+c.start)} --> ${stamp(elapsed+c.end)}\n${c.text}\n`);
       const name=`part-${parts.length}.mov`;
       stage='encode';
       const frame=coverAt==null?null:Math.floor(coverAt*fps)-(elapsed/100)*fps;

@@ -1605,7 +1605,8 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
       const p=shortVideo.proposal;
       const settings=reviewSettings ??
         {captions:p?.captions??shortVideo.captions,music:p?.music??shortVideo.music,
-          ...(p?.quality ? {quality:p.quality} : {}),...(p?.subtitles ? {subtitles:p.subtitles} : {})};
+          ...(p?.quality ? {quality:p.quality} : {}),...(p?.subtitles ? {subtitles:p.subtitles} : {}),
+          ...(p?.overlays ? {overlays:p.overlays} : {})};
       stickBottom.current=true;
       void videoSession.act('edit',{feedbackId,...settings});
     },

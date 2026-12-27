@@ -1,6 +1,9 @@
 import React,{useState} from 'react';
 import {Btn,Dialog,Media,total,VideoBrowserHint} from './short-video-shared.jsx';
 import {useWorkbenchRead} from './workbench-data.mjs';
+import {OverlayEditor} from './short-video-overlays.jsx';
+import {normalizeOverlays} from '../projects/short-video-overlays.mjs';
+import {scriptFields,scriptSpeech,hasOverlayRequest} from '../projects/short-video-script.mjs';
 
 const observationLabels={
   observed:'已分析参考视频',blocked:'视频访问受限',skipped:'已跳过视频观察',
@@ -184,15 +187,38 @@ export function Directions({w,act,go}){
 }
 
 import {FirstFrames,ProductionNotes,estimate,generated,videoModels,videoJobs,videoApproval} from './short-video-production.jsx';
+const overlayLabels={dialogue:'对白字幕',teaching:'教学字幕',title:'标题标注'};
+function ScriptPreview({shot}){
+  const {visual,camera,narration,sound,overlays}=scriptFields(shot),speech=scriptSpeech(shot);
+  return <>
+    <p>{visual}</p>
+    {shot.actions?.length>0&&<p>动作 · {shot.actions.join('，')}</p>}
+    {camera&&<p>运镜 · {camera}</p>}
+    {speech&&<div className="sv-quote">{speech}</div>}
+    {narration&&<p>旁白 · {narration}</p>}
+    {sound&&<p>声音 · {sound}</p>}
+    {overlays.map((r,i)=><p key={i}>{overlayLabels[r.kind]} · {r.start}–{r.end} 秒 · {r.text}{r.enabled?'':'（关闭）'}</p>)}
+  </>;
+}
+function invalidOverlays(s){
+  if(!s.overlays)return false;
+  try{normalizeOverlays(s.overlays,s.seconds);return false;}catch{return true;}
+}
 export function Board({w,act,go,shoot=false}){
   const [script,showScript]=useState(false),[cloud,showCloud]=useState(false);
   const [rows,setRows]=useState(w.board.shots),[index,select]=useState(0);
-  const shot=rows[index];
+  const [editLayers,showLayers]=useState(false);
+  const shot=rows[index],fields=scriptFields(shot),speech=scriptSpeech(shot);
   const legacy=!generated(shot),original=w.board.shots[index];
+  // Keep the active input stable while typing a new label or a partial quote.
+  const projected=shot.visual!=null||hasOverlayRequest(original.prompt)||
+    /(?:运镜|声音|音效|旁白|画外音|台词|对白)[：:]/u.test(original.prompt);
   const source=w.brief.files.find(f=>f.number===null&&/^(image|video)\//.test(f.type));
   const set=patch=>setRows(rows.map((item,i)=>{
     if(i!==index)return item;
     const next={...item,...patch};
+    if(patch.lines&&speech!==item.dialogue)next.dialogue=speech;
+    if(patch.dialogue===''&&speech)next.lines=[];
     if(patch.dialogue!==undefined&&item.lines){
       const list=next.dialogue.split('\n').filter(Boolean);
       next.lines=list.map((text,j)=>({...item.lines[j],text}));
@@ -203,11 +229,13 @@ export function Board({w,act,go,shoot=false}){
   const submission=rows.map((s,i)=>s.method===w.board.shots[i].method?s:{...s,offset:0});
   const dirty=JSON.stringify(w.board.shots)!==JSON.stringify(rows);
   const duration=total(rows);
-  const invalid=submission.some(s=>!s.prompt.trim()||!s.title.trim()||!Number.isInteger(s.seconds)||s.seconds<1||s.seconds>15||s.offset<0||s.offset>86400||s.generationSeconds!=null&&(!Number.isInteger(s.generationSeconds)||s.generationSeconds<1||s.generationSeconds>15));
+  const badTime=submission.findIndex(invalidOverlays);
+  const invalid=badTime!==-1||submission.some(s=>!s.prompt.trim()||s.visual!==undefined&&!s.visual.trim()||!s.title.trim()||!Number.isInteger(s.seconds)||s.seconds<1||s.seconds>15||s.offset<0||s.offset>86400||s.generationSeconds!=null&&(!Number.isInteger(s.generationSeconds)||s.generationSeconds<1||s.generationSeconds>15));
   const hasRoles=!!w.board.looks.scene;
-  const missing=Object.values(w.board.looks).filter(l=>!l.image||l.index!=null&&!w.assets?.[l.image]?.upload&&!l.number&&w.board.shots[l.index].prompt!==rows[l.index].prompt).length;
+  const missing=Object.values(w.board.looks).filter(l=>!l.image||l.index!=null&&!w.assets?.[l.image]?.upload&&!l.number&&
+    (w.board.shots[l.index].prompt!==rows[l.index].prompt||w.board.shots[l.index].visual!==rows[l.index].visual)).length;
   const pending=rows.filter((s,i)=>generated(s)&&(!s.media||
-    ['method','dialogue','prompt','generationSeconds','cast','actions','lines'].some(k=>JSON.stringify(s[k])!==JSON.stringify(w.board.shots[i][k]))));
+    ['method','dialogue','prompt','visual','camera','narration','sound','generationSeconds','cast','actions','lines'].some(k=>JSON.stringify(s[k])!==JSON.stringify(w.board.shots[i][k]))));
   const jobs=pending.length,work=videoJobs(pending);
   const start=()=>shoot&&work.notices.length?showCloud(true):act(shoot?'render':'looks',{shots:submission,allowGeneration:true});
   const confirmTitle=work.seedance&&work.cloud?'确认使用云端视频模型':work.seedance?'确认使用 Seedance':'确认使用 HappyWan';
@@ -217,7 +245,7 @@ export function Board({w,act,go,shoot=false}){
     {w.direction.synopsis&&<p className="sv-tip">{w.direction.synopsis}</p>}
     {script&&<Dialog title="完整剧本" close={()=>showScript(false)}>
       <div className="sv-stack">{rows.map((s,i)=><section key={i}><b>{i+1} · {s.title} · {s.seconds} 秒</b>
-        <p>{s.prompt}</p>{s.dialogue&&<div className="sv-quote">{s.dialogue}</div>}</section>)}</div>
+        <ScriptPreview shot={s}/></section>)}</div>
     </Dialog>}
     {shoot&&estimate(w,work.spark)&&<small>本地 Spark{estimate(w,work.spark)}</small>}
     {cloud&&<Dialog title={confirmTitle} close={()=>showCloud(false)} footer={<>
@@ -239,9 +267,22 @@ export function Board({w,act,go,shoot=false}){
         {shot.media&&<div className="sv-shot-media"><Media w={w} id={shot.media} alt={shot.title}/></div>}
         <fieldset className="sv-stack" disabled={shot.locked}>
           <label>标题<input maxLength={80} value={shot.title} onChange={e=>set({title:e.target.value})}/></label>
-          <label>画面与动作<textarea disabled={shoot} maxLength={1200} rows={4} value={shot.prompt} onChange={e=>set({prompt:e.target.value})}/></label>
-          <label>台词与声音<textarea maxLength={500} rows={2} value={shot.dialogue} onChange={e=>set({dialogue:e.target.value})}/></label>
-          {!shoot&&<ProductionNotes shot={shot} looks={w.board.looks} set={set}/>}
+          <label>画面<textarea aria-label="画面与动作" disabled={shoot} maxLength={1200} rows={3}
+            value={projected?fields.visual:shot.prompt} onChange={e=>set({[projected?'visual':'prompt']:e.target.value})}/></label>
+          {projected&&shot.prompt!==fields.visual&&<details className="sv-location">
+            <summary>查看分镜原文</summary><small>{shot.prompt}</small></details>}
+          <label>运镜<input maxLength={500} value={fields.camera} placeholder="如固定机位、缓慢推进" onChange={e=>set({camera:e.target.value})}/></label>
+          <label>台词<textarea aria-label="台词与声音" maxLength={500} rows={2} value={speech} onChange={e=>set({dialogue:e.target.value})}/></label>
+          <label>旁白<textarea maxLength={500} rows={2} value={fields.narration} placeholder="只写不在台词中的画外旁白" onChange={e=>set({narration:e.target.value})}/></label>
+          <label>声音<input maxLength={500} value={fields.sound} placeholder="环境声和音效" onChange={e=>set({sound:e.target.value})}/></label>
+          <div className="sv-row"><b className="sv-grow">后期文字</b>
+            <Btn onClick={()=>showLayers(true)}>编辑本镜字幕与标题</Btn></div>
+          <small>对白字幕由合成时的总开关控制，教学字幕和标题标注可独立启用。镜头中原有的招牌等实物文字可保留。</small>
+          {fields.overlays.map((r,i)=><small key={i}>{overlayLabels[r.kind]} · {r.start}–{r.end} 秒 · {r.text}{r.enabled?'':'（关闭）'}</small>)}
+          {!shot.overlays&&fields.overlays.length>0&&<small className="sv-warning">已从原文提取文字供核对，默认不叠加。</small>}
+          {editLayers&&<OverlayEditor shots={[shot]} settings={{captions:true}} storyboardIndex={index} close={()=>showLayers(false)}
+            apply={patch=>{set({overlays:patch.overlays[0]});showLayers(false);}}/>}
+          {!shoot&&<ProductionNotes shot={{...shot,dialogue:speech}} looks={w.board.looks} set={set}/>}
           {legacy&&<small>当前沿用原项目的本地制作方式{shot.method==='source'&&source?'（'+source.name+'）':''}。选择模型后才会切换。</small>}
           <div className="sv-row sv-shot-options"><label className="sv-grow">制作方式<select value={legacy?'':shot.method} onChange={e=>set({method:e.target.value})}>
             {legacy&&<option value="" hidden disabled>改用视频模型…</option>}
@@ -257,7 +298,8 @@ export function Board({w,act,go,shoot=false}){
         </fieldset>
       </div>
     </section>
-    {invalid||duration>300?<small>请补齐标题和画面，每镜 1–15 秒，全片不超过 300 秒。</small>:
+    {badTime!==-1?<small className="sv-warning">请核对镜头 {badTime+1} 的字幕和标题时间，不能超过镜头时长。</small>:
+      invalid||duration>300?<small>请补齐标题和画面，每镜 1–15 秒，全片不超过 300 秒。</small>:
       !shoot&&<small>锁定后保留该镜头。已有角色和场景参考图会直接沿用，其余图片由 Spark 生成。</small>}
     <div className="sv-row sv-footer"><Btn onClick={()=>go(shoot?'looks':'directions')}>上一步</Btn><span className="sv-grow"/>
       {shoot&&dirty&&<Btn disabled={invalid||duration>300} onClick={()=>act('saveForFrames',{shots:submission})}>保存镜头设置</Btn>}

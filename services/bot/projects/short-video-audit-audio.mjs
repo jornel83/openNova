@@ -3,6 +3,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {join,dirname} from 'node:path';
+import {independentNarration} from './short-video-overlays.mjs';
 
 const run=promisify(execFile);
 const script=fileURLToPath(new URL('./short-video-audit.py',import.meta.url));
@@ -74,6 +75,19 @@ function speechRegions(vad,energy,seconds){
     }
   }
   return result;
+}
+
+// Time transcription and on-screen dialogue against the same approved
+// utterances. Old boards can already include voice-over in lines/dialogue.
+function approvedSpeech(shot){
+  const narration=independentNarration(shot);
+  if(!narration)return shot;
+  const spoken=String(shot.dialogue??shot.lines?.map(l=>l.text).join('\n')??'').trim();
+  const rows=spoken.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  const lines=shot.lines?.map(l=>l.text).join('')===rows.join('')?shot.lines:rows.map(text=>({text}));
+  const voice=narration.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  return {...shot,dialogue:[...rows,...voice].join('\n'),
+    lines:[...lines,...voice.map(text=>({text,speaker:'旁白',offscreen:true}))]};
 }
 
 function phrases(shot){
@@ -155,6 +169,7 @@ function cueTiming(phrases,regions,duration,offset,rate){
 }
 
 export async function inspectSpeech({pcm,shot,duration,signal,asr,transcribe}){
+  shot=approvedSpeech(shot);
   const warnings=[],parts=phrases(shot),seconds=shot.seconds;
   let offset=Math.min(Math.max(0,duration-seconds),Math.max(0,Number(shot.offset)||0));
   let rate=1,transcriptMatched=null,window={};
