@@ -24,7 +24,7 @@ const defaults={prompt:'做一张旅行封面，标题写「秋日来信」',rat
   camera:1,tone:3,style:2,refs:[]};
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const id=()=>randomUUID();
-async function fixture(t){
+async function fixture(t,plan){
   const home=realpathSync(mkdtempSync(join(tmpdir(),'nova-social-host-'))),workspace=join(home,'default');
   const ops=new Operations({home,workspace}),store=new ProjectStore({ops,home,workspace});
   const projects=new ProjectService({store,ops,sessions:{activate:async()=>({sessionId:'new'}),capture:()=>({sessionId:'old'})},
@@ -60,7 +60,7 @@ async function fixture(t){
   f.restart=async()=>{
     await f.service?.close();
     const execute=createSocialImageRunner({home,projects,getRuntime,runner,pollMs:1});
-    f.service=createSocialImageService({home,projects,ops,getRuntime,identity:()=>settings.identity,execute});
+    f.service=createSocialImageService({home,projects,ops,getRuntime,identity:()=>settings.identity,execute,plan});
     f.handle=createControls({home,ops,requests,projects,socialImage:f.service,pickDirectory:prompt=>settings.pick(prompt)});
     f.service.recover();
   };
@@ -314,4 +314,315 @@ test('a revoked attachment cannot be re-read for the next operation in the same 
   assert.equal(f.calls.length,1);
   assert.equal(r.candidates[1].error,'project_asset_changed');
   await assert.rejects(f.submit('retry',{roundId:r.id,index:1}),/project_asset_changed/);
+});
+
+const portrait={...defaults,prompt:'画一组国风人像。长发女子身穿月白色衣衫，侧身低头，窗外的阳光洒进书房，安静自然。',
+  scene:0,ratio:'3:4',camera:0,tone:0,style:0};
+const nextIdea=(prompt,fields)=>({...portrait,scene:-1,prompt,ratio:'auto',count:1,...fields});
+const editPlan={intent:'edit',textMode:'remove',visual:'清除图片上覆盖的文字，自然恢复衣料纹理。'};
+
+test('portrait: use a single planner call for the group, bind 图1 on direct follow-up and honor explicit reuse',async t=>{
+  const plans=[];
+  const f=await fixture(t,async input=>{
+    plans.push(input);
+    return input.hint==='create'?{intent:'create',textMode:'none',visual:'长发女子身穿月白色衣衫，窗光柔和。'}:editPlan;
+  });
+  await f.submit('generate',portrait);
+  const first=await f.wait();
+  assert.equal(plans.length,1);
+  assert.equal(first.intent,'create');
+  assert.equal(first.textMode,'none');
+  assert.equal(first.prompt,portrait.prompt);
+  for(const {args} of f.calls){
+    assert.equal(args.mode,'create');
+    assert.match(args.prompt,/窗光柔和/);
+    assert.doesNotMatch(args.prompt,/安全区|逐字保留|指定文案|创作用途|成品比例|3:4/);
+  }
+  await f.restart();
+  const target=first.candidates[0].file;
+  const follow=nextIdea('帮我将上面图1里的文字删掉');
+  await f.submit('generate',follow);
+  const edit=await f.wait();
+  assert.equal(edit.intent,'edit');
+  assert.equal(edit.textMode,'remove');
+  assert.equal(edit.refs[0].id,target.id);
+  assert.equal(plans.at(-1).refCount,1);
+  assert.deepEqual(plans.at(-1).history,[{group:1,indices:[1,2],selected:null,prompt:portrait.prompt}]);
+  await f.submit('generate',nextIdea('帮我将图片里的文字删掉',{refs:[target.id]}));
+  const manual=await f.wait();
+  assert.equal(manual.refs[0].id,target.id);
+  assert.equal(plans.length,3);
+  assert.equal(f.calls.length,4);
+  for(const {args} of f.calls.slice(2)){
+    assert.deepEqual(args.references,[join(f.projects.project().workspace,target.name)]);
+    assert.equal(args.mode,'edit');
+    assert.match(args.prompt,/清除图片上覆盖的文字/);
+    assert.doesNotMatch(args.prompt,/逐字保留|安全区|突出主体|指定文案/);
+  }
+  assert.deepEqual(f.state().rounds[0],first);
+});
+
+test('history selection: ambiguity stops before a reservation, explicit group, selected and single targets take precedence',async t=>{
+  const f=await fixture(t);
+  const launch=async settings=>{await f.submit('generate',settings);return f.wait();};
+  const r=await launch(portrait);
+  const [one,two]=r.candidates.map(c=>c.file.id);
+  const n=f.ops.list('social_image_action').length;
+  for(const prompt of ['把上面的文字删掉','把图3里的文字删掉','删除第9组图1里面的文字']){
+    const ask=await f.submit('generate',nextIdea(prompt));
+    assert.equal(ask.needsReference,true);
+    assert.deepEqual(ask.choices.map(c=>c.file.id),[one,two]);
+    assert.doesNotMatch(JSON.stringify(ask.choices),/sha256|operationId|taskId|"path"|workspace/);
+  }
+  assert.equal(f.ops.list('social_image_action').length,n);
+  assert.equal(f.calls.length,2);
+  await f.submit('select',{roundId:r.id,index:1});
+  const selected=await launch(nextIdea('头发换成高马尾，其余不变'));
+  assert.equal(selected.refs[0].id,two);
+  const only=await launch(nextIdea('再亮一点'));
+  assert.equal(only.refs[0].id,selected.candidates[0].file.id);
+  const historical=await launch(nextIdea('第一组的图1去字'));
+  assert.equal(historical.refs[0].id,one);
+  const detached=await f.submit('generate',nextIdea('去字',{detached:true}));
+  assert.equal(detached.needsReference,true);
+  assert.equal(f.calls.length,5);
+  const fresh=await launch(nextIdea('再帮我画一组雪山风景'));
+  assert.equal(fresh.intent,'create');
+  assert.deepEqual(fresh.refs,[]);
+});
+
+test('a model-only edit can ask for an image but cannot invent a reference or override an independent new creation',async t=>{
+  const f=await fixture(t,async()=>editPlan);
+  await f.submit('generate',portrait);
+  const r=await f.wait();
+  const vague=nextIdea('这里不太合适');
+  assert.equal((await f.submit('generate',vague)).needsReference,true);
+  assert.equal(f.calls.length,2);
+  await f.submit('select',{roundId:r.id,index:0});
+  const choose=await f.submit('generate',vague);
+  assert.equal(choose.needsReference,true);
+  assert.equal(f.calls.length,2);
+  await f.submit('generate',{...vague,refs:[choose.choices[0].file.id]});
+  assert.equal((await f.wait()).refs[0].id,r.candidates[0].file.id);
+  await f.submit('generate',nextIdea('另画一张旅行风景'));
+  assert.deepEqual((await f.wait()).refs,[]);
+  await f.submit('generate',{...vague,detached:true});
+  assert.deepEqual((await f.wait()).refs,[]);
+});
+
+test('a delayed plan deduplicates requests, never charges for an ambiguous target, and checks project selection before Spark',async t=>{
+  const start=Promise.withResolvers(),release=Promise.withResolvers();
+  let plans=0;
+  const f=await fixture(t,async()=>{
+    plans++;
+    start.resolve();
+    return release.promise;
+  });
+  const input={...portrait,count:1,actionId:id()};
+  const waiting=f.submit('generate',input);
+  await start.promise;
+  const replay=f.submit('generate',input);
+  await assert.rejects(f.submit('generate',{...input,prompt:'另一张'}),/social_image_changed/);
+  await assert.rejects(f.submit('generate',portrait),/social_image_planning/);
+  assert.equal(f.calls.length,0);
+  await f.select(await f.create());
+  release.resolve(null);
+  for(const p of [waiting,replay])await assert.rejects(p,/project_state_changed/);
+  assert.equal(plans,1);
+  assert.equal(f.calls.length,0);
+  assert.equal(f.state(),null);
+  await f.select(f.projectId);
+  await f.submit('generate',input);
+  await f.wait();
+  await f.submit('generate',{...input,revision:0});
+  assert.equal(f.calls.length,1);
+  assert.equal(plans,2);
+});
+
+test('re-check source files and account after planning and before a new operation',async t=>{
+  let after;
+  const f=await fixture(t,async()=>{after?.();return null;});
+  await f.submit('generate',{...portrait,count:1});
+  const prior=await f.wait();
+  const follow=nextIdea('把上面的文字删掉');
+  after=()=>{f.settings.identity='changed';};
+  await assert.rejects(f.submit('generate',follow),/spark_api_identity_changed/);
+  f.settings.identity='user-one';
+  after=()=>writeFileSync(join(f.projects.project().workspace,prior.candidates[0].file.name),'changed');
+  await assert.rejects(f.submit('generate',follow),/social_image_file_changed/);
+  assert.equal(f.calls.length,1);
+  assert.deepEqual(f.state().rounds,[prior]);
+});
+
+test('closing during planning cannot fall through to a paid image generation',async t=>{
+  const signalSeen=Promise.withResolvers();
+  const f=await fixture(t,async({signal})=>{
+    signalSeen.resolve();
+    await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+    return null;
+  });
+  const submitting=assert.rejects(f.submit('generate',portrait),{name:'AbortError'});
+  await signalSeen.promise;
+  await f.restart();
+  await submitting;
+  assert.equal(f.state(),null);
+  assert.equal(f.calls.length,0);
+});
+
+test('weak stylistic language and quoted copy do not bind previous pictures, explicit deletion wins over a quantity',async t=>{
+  const f=await fixture(t);
+  for(const prompt of ['国风人像，保留自然的皮肤纹理','按照水墨风格创作山水画','画一张海报，加上标题「去字」',
+    '画一张海报，标题是『去掉文字』','生成一张海报，标题写「change」','画一张海报，加上图案','画两张人像，每张背景清楚一点']){
+    await f.submit('generate',nextIdea(prompt));
+    const round=await f.wait();
+    assert.deepEqual(round.refs,[]);
+    assert.equal(round.intent,'create');
+  }
+  const prior=f.state().rounds.at(-1).candidates[0].file.id;
+  await f.submit('generate',nextIdea('帮我将图片里的文字删掉，生成一张无字版'));
+  const edit=await f.wait();
+  assert.equal(edit.refs[0].id,prior);
+  assert.equal(edit.textMode,'remove');
+  assert.equal(edit.intent,'edit');
+});
+
+test('a request involving multiple groups must not silently choose the first file',async t=>{
+  const f=await fixture(t);
+  await f.submit('generate',portrait);await f.wait();
+  await f.submit('generate',portrait);await f.wait();
+  const choice=await f.submit('generate',nextIdea('将第一组图1和第二组图1合成'));
+  assert.equal(choice.needsReference,true);
+  assert.equal(choice.choices.length,4);
+  assert.equal(f.calls.length,4);
+});
+
+test('complete briefs bypass prior selection and contradictory model history, while short follow-ups keep their target',async t=>{
+  const requests=[];
+  const f=await fixture(t,async brief=>{requests.push(brief);return editPlan;});
+  const briefs=[
+    ['画一张国风人像，背景柔和一点','none'],
+    ['生成一张全新的人像写真，衣服颜色浅一些','none'],
+    ['国风海报，加上标题「春日」','add'],
+    ['画一张海报，把标题加上「春日」','add'],
+    ['画两张都用蓝天的海报','none'],
+    ['生成一张海报，不要在图片里写字','none'],
+    ['国风人像，不要在图上添加文字','none'],
+  ];
+  for(const [prompt,expected] of briefs){
+    const response=await f.submit('generate',nextIdea(prompt));
+    assert.ok(!response.needsReference,prompt);
+    const round=await f.wait(),{args}=f.calls.at(-1);
+    assert.equal(round.intent,'create',prompt);
+    assert.equal(round.textMode,expected,prompt);
+    assert.equal(args.mode,'create');
+    assert.deepEqual(args.references,[]);
+    assert.deepEqual(requests.at(-1).history,[]);
+    assert.equal(requests.at(-1).hint,'create');
+    if(expected==='none'){
+      assert.match(args.prompt,/无文字/);
+      assert.doesNotMatch(args.prompt,/写入新文案|只写指定|仅显示指定/);
+    }else{
+      assert.match(args.prompt,/春日/);
+      assert.doesNotMatch(args.prompt,/无文字|去除文字/);
+    }
+    await f.submit('select',{roundId:round.id,index:0});
+  }
+  const last=f.state().rounds.at(-1);
+  for(const prompt of ['背景柔和一点','衣服颜色浅一些','加上标题「春日」','参考上一张图，生成一张新的人像写真']){
+    const source=f.state().rounds.at(-1).candidates[0].file;
+    await f.submit('generate',nextIdea(prompt));
+    const edited=await f.wait(),{args}=f.calls.at(-1);
+    assert.equal(edited.refs[0].id,source.id,prompt);
+    assert.equal(args.mode,'edit');
+    assert.deepEqual(args.references,[join(f.projects.project().workspace,source.name)]);
+  }
+  assert.equal(f.calls.length,briefs.length+4);
+  assert.equal(last.selected,0);
+});
+
+test('multiple targets ask for a single choice even with a selected image and never reserve a batch',async t=>{
+  const f=await fixture(t);
+  await f.submit('generate',portrait);
+  const r=await f.wait();
+  await f.submit('select',{roundId:r.id,index:0});
+  const before=f.state(),receipts=f.ops.list('social_image_action').length;
+  for(const prompt of ['上面两张都去字','这两张图去文字','所有图片都去掉标题','第1和2张都换成蓝天','将这些图全部去字','上一轮的两张去字']){
+    const ask=await f.submit('generate',nextIdea(prompt));
+    assert.equal(ask.needsReference,true,prompt);
+    assert.deepEqual(ask.choices.map(c=>c.file.id),r.candidates.map(c=>c.file.id));
+  }
+  assert.deepEqual(f.state(),before);
+  assert.equal(f.ops.list('social_image_action').length,receipts);
+  assert.equal(f.calls.length,2);
+  const second=r.candidates[1].file;
+  await f.submit('generate',nextIdea('上面两张都去字',{refs:[second.id]}));
+  const chosen=await f.wait();
+  assert.equal(chosen.textMode,'remove');
+  assert.equal(f.calls.length,3);
+  assert.deepEqual(f.calls.at(-1).args.references,[join(f.projects.project().workspace,second.name)]);
+});
+
+test('fallback preserves the original and sends consistent negative and affirmative lettering instructions to the generator',async t=>{
+  const f=await fixture(t,async()=>null);
+  await f.submit('generate',portrait);
+  const r=await f.wait();
+  await f.submit('select',{roundId:r.id,index:0});
+  const second=r.candidates[1].file;
+  for(const [prompt,mode] of [
+    ['第2张去文字','remove'],
+    ['国风人像，不要在图上添加文字','preserve'],
+    ['不要显示任何文字','remove'],
+    ['删掉标题，不要在图片里加上其他文字','remove'],
+    ['不要删除原图上的文字','preserve'],
+    ['将标题改为「春日」','add'],
+  ]){
+    const fields=prompt==='第2张去文字'?{}:{refs:[second.id]};
+    await f.submit('generate',nextIdea(prompt,fields));
+    const round=await f.wait(),{args}=f.calls.at(-1);
+    assert.equal(round.prompt,prompt);
+    assert.equal(round.intent,'edit',prompt);
+    assert.equal(round.textMode,mode,prompt);
+    assert.equal(args.mode,'edit');
+    assert.deepEqual(args.references,[join(f.projects.project().workspace,second.name)]);
+    if(mode==='add')assert.match(args.prompt,/春日/);
+    else assert.doesNotMatch(args.prompt,/写入新文案|只写指定|仅显示指定/);
+    if(mode==='remove')assert.match(args.prompt,/自然补全/);
+    if(mode==='preserve')assert.doesNotMatch(args.prompt,/自然补全|写入新文案/);
+  }
+});
+
+test('an explicit history selection survives @ upload through the composer, host, and generator',local,async t=>{
+  const {imageSession,newDraft,insertImageMention,submitImageAction,withHistoryImage}=await import('../web/social-image-draft.mjs');
+  const f=await fixture(t),projectId=f.projectId;
+  await f.submit('generate',portrait);
+  const r=await f.wait(),selected=r.candidates[1].file;
+  const draft=withHistoryImage({...newDraft(),prompt:'把这张的背景换成蓝天，天空参考 @'},selected,r);
+  const {prompt}=insertImageMention(draft,draft.prompt.lastIndexOf('@'),2);
+  const sky=png(320,240);
+  let uploaded;
+  const api={
+    async call(name,body){
+      if(name==='projects')return {state:f.projects.state()};
+      assert.equal(name,'social-image-action');
+      return f.handle('/social-image-action',body,true);
+    },
+    async uploadProjectAsset({projectId,actionId,file}){
+      uploaded=await f.upload(Buffer.from(await file.arrayBuffer()),{projectId,actionId});
+      return uploaded;
+    },
+  };
+  await submitImageAction({api,session:imageSession(projectId),revision:f.state().revision,active:()=>true,
+    selectProject:()=>f.projects.state(),progress(){},
+    draft:{...draft,prompt,refs:[...draft.refs,{file:new File([sky],'天空.png',{type:'image/png'})}]}});
+  const edited=await f.wait();
+  const {args}=f.calls.at(-1);
+  assert.equal(edited.intent,'edit');
+  assert.deepEqual(edited.refs.map(r=>r.id),[selected.id,uploaded.reference.id]);
+  const first=join(f.projects.project().workspace,selected.name);
+  assert.deepEqual(args.references,[first,uploaded.path]);
+  assert.match(args.prompt,/图1.*蓝天.*图2/);
+  assert.equal(f.calls.length,3);
+  await f.submit('generate',nextIdea('用 @图2 的天空和 @图1 的人物，与 @图2 一致',{refs:[selected.id,uploaded.reference.id]}));
+  await f.wait();
+  assert.deepEqual(f.calls.at(-1).args.references,[uploaded.path,first]);
 });

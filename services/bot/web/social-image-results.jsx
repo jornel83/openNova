@@ -173,14 +173,18 @@ function CandidateStatus({round,item,context}){
   </div>;
 }
 
-export function ImageRound({round,context}){
+const intentNames={create:'全新创作',reference:'参考创作',edit:'修改原图'};
+const textModes={none:'无文字',preserve:'保留文字',add:'添加文字',remove:'去除文字'};
+
+export function ImageRound({round,group,context}){
   const {projectId,open,busy,run,edit,live,uncertain}=context;
   const {scene,refs,ratio,quality,prompt,count,id}=round;
   const items=[...round.candidates].sort((a,b)=>a.index-b.index);
   const chosen=items.find(item=>item.index===round.selected && ready(item));
   const aspects=round.width && round.height ? round.width/round.height : 0.75;
   const styles=selectedLooks(round).map(key=>looks[key][round[key]]);
-  const meta=[scenes[scene]?.title||'图片生成',ratioLabel(ratio),quality,count+' 张',...styles].join('　·　');
+  const meta=['第 '+group+' 组',intentNames[round.intent],scenes[scene]?.title,textModes[round.textMode],
+    ratioLabel(ratio),quality,count+' 张',...styles].filter(Boolean).join(' · ');
   return <article className="si-round" data-round-id={id}>
     <p>{prompt}</p>
     <div className="si-meta">
@@ -199,7 +203,7 @@ export function ImageRound({round,context}){
               <CandidateActions round={round} item={item} context={context}/>
             </div>
           </div>
-          <span className="si-pixels">{pixels(item.file)}</span>
+          <span className="si-pixels">图 {item.index+1} · {pixels(item.file)}</span>
         </>:<CandidateStatus round={round} item={item} context={context}/>}
       </div>)}
     </div>

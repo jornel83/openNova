@@ -7,6 +7,8 @@ import {checkedMediaFile,projectPath} from '../images/generator.mjs';
 import {sparkImageConnection} from '../images/spark-api.mjs';
 import {createSocialImageRunner} from '../images/social-image-runner.mjs';
 import {socialConfig,socialFrame,socialMentions,socialLooks,socialScenes} from '../images/social-image-spec.mjs';
+import {socialEditRequest,socialFreshRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
+import {planSocialImage,socialImagePrompts,socialDirectionCount} from './social-image-plan.mjs';
 import {readProjectMediaPreview,verifySocialImageUpload} from './assets.mjs';
 
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -50,7 +52,7 @@ function view(w){
       index,status,error,...file&&{file:publicFile(file)},
     }));
     return {id,scene,prompt,ratio,quality,count,camera,tone,style,width,height,frame,selected,createdAt,
-      refs:r.refs.map(publicFile),candidates};
+      ...(r.intent&&{intent:r.intent,textMode:r.textMode}),refs:r.refs.map(publicFile),candidates};
   });
   return {workflow:{projectId,revision,status,rounds}};
 }
@@ -66,19 +68,15 @@ function validate({prompt,scene,refs,ratio,quality,count,camera,tone,style}){
   }
 }
 
-// The create endpoint has no seed parameter. Pin a distinct art direction per candidate
-// while keeping the user text intact. For edits, also pin a separate Spark seed.
-const directions=['均衡构图，突出主体轮廓','前后景分层，留出呼吸感','以自然光影引导视线','以线条或透视组织画面',
-  '突出材质和局部细节','运用疏密对比与留白','以丰富的明暗层次表现空间','强调主体和背景的色彩对比'];
-function instructions(r,text,direction){
-  const looks=[r.camera&&socialLooks.camera[r.camera],r.tone&&socialLooks.tone[r.tone],r.style&&socialLooks.style[r.style]].filter(Boolean);
-  return [
-    text,
-    r.scene>=0&&'创作用途为'+socialScenes[r.scene]+'。',
-    looks.length&&'画面风格为'+looks.join('、')+'。',
-    '在符合以上要求的前提下，'+direction+'。只呈现用户要求的画面文字，逐字保留指定文案。',
-    '成品比例为 '+r.frame+'。主体、文字和重要细节放在画面中央的成品安全区内，四周留出可裁切的背景。',
-  ].filter(Boolean).join('\n');
+// Limit context to the relevant rounds in this project. Never send filenames,
+// project paths, generated prompts, images or task receipts to the text model.
+function historyFor(rounds,refs){
+  const related=refs.length?rounds.filter(r=>r.candidates.some(c=>refs.some(f=>f.id===c.file?.id))):rounds.slice(-2);
+  return related.slice(-4).map(r=>({
+    group:rounds.indexOf(r)+1,selected:r.selected==null?null:r.selected+1,
+    indices:r.candidates.filter(c=>c.status==='ready').map(c=>c.index+1),
+    prompt:r.prompt.slice(0,360).replace(/(?:https?:\/\/|file:|\/(?:Users|private|var)\/|[a-z]:\\|(?:token|api[_-]?key|secret|password)\s*[:=])\S+/giu,'[省略]'),
+  }));
 }
 
 function usedSeeds(w){
@@ -101,9 +99,10 @@ function allocate(r,index,prompt,taken){
     ...(seed&&{seed})};
 }
 
-export function createSocialImageService({home,ops,projects,getRuntime,events,identity=()=>profile(home),
+export function createSocialImageService({home,ops,projects,getRuntime,events,models,clientFactory,
+  plan=planSocialImage,identity=()=>profile(home),
   execute=createSocialImageRunner({home,ops,projects,getRuntime})}){
-  const active=new Map();
+  const active=new Map(),planning=new Map();
   let closed=false;
   const lookup=ops.db.prepare('SELECT body FROM records WHERE id=? AND kind=?');
   const read=(id,kind)=>JSON.parse(lookup.get(id,kind)?.body??'null');
@@ -221,21 +220,50 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,id
       return {path:actual.path,sha256:actual.sha256};
     });
   }
-  function newRound(w,body){
+  function prepareRound(w,body,inferred){
     validate(body);
-    const {prompt,scene,ratio,quality,count,camera,tone,style}=body;
-    const {order,text}=socialMentions(prompt,body.refs);
-    const refs=body.refs.map(id=>fileFor(w,id));
-    const r={id:'round-'+randomUUID(),createdAt:Date.now(),prompt,scene,ratio,quality,count,camera,tone,style,
-      refs,order,...socialFrame(body,refs[order[0]]),lookVersion:1,provider:'spark',selected:null};
+    const {prompt,scene,ratio,quality,count,camera,tone,style,detached}=body;
+    let ids=body.refs;
+    const fresh=socialFreshRequest(prompt);
+    const hint=socialEditRequest(prompt)?'edit':!ids.length&&(fresh||detached)?'create':undefined;
+    if(!ids.length){
+      // @图 numbers are explicit composer references. Do not silently redirect them.
+      socialMentions(prompt,ids);
+      const result=suggestSocialTarget(prompt,w.rounds);
+      if(result&&(!detached||hint==='edit')){
+        if(!result.target||detached)return {needsReference:true,choices:detached?[]:result.choices};
+        ids=[result.target.file.id];
+      }else if(!fresh&&!detached&&['edit','reference'].includes(inferred)){
+        // The model detected a follow-up that was not shown in the composer.
+        // Let the user bind the image before sending a new generation.
+        return {needsReference:true,choices:suggestSocialTarget(prompt,w.rounds,true).choices};
+      }
+    }
+    const {order,text}=socialMentions(prompt,ids);
+    const refs=ids.map(id=>fileFor(w,id));
+    const geometry=socialFrame(body,refs[order[0]]);
+    const r={prompt,scene,ratio,quality,count,camera,tone,style,refs,order,...geometry};
     inputs(w,r);
+    const brief={text,scene,camera,tone,style,frame:r.frame,refCount:order.length,hint,
+      history:hint==='create'?[]:historyFor(w.rounds,order.map(i=>refs[i]))};
+    return {r,brief};
+  }
+  function newRound(w,{r,brief},result){
+    r.id='round-'+randomUUID();
+    r.createdAt=Date.now();
+    r.lookVersion=2;
+    r.provider='spark';
+    r.selected=null;
     r.identity=identity();
     r.skillVersion=getRuntime().version;
-    r.direction=((w.rounds.at(-1)?.direction??randomInt(directions.length))+2)%directions.length;
+    r.direction=((w.rounds.at(-1)?.direction??randomInt(socialDirectionCount))+2)%socialDirectionCount;
+    const {intent,textMode,prompts}=socialImagePrompts({...brief,plan:result,direction:r.direction,count:r.count});
+    Object.assign(r,{intent,textMode});
     const seeds=usedSeeds(w);
-    r.candidates=Array.from({length:count},(_,i)=>allocate(r,i,instructions(r,text,directions[(r.direction+i)%directions.length]),seeds));
+    r.candidates=prompts.map((prompt,i)=>allocate(r,i,prompt,seeds));
     return r;
   }
+
   function commit(w,r,c,result){
     const row={id:c.operationId,operationId:c.operationId,requestId:c.requestId,kind:'tool',tool:'image_generate',
       operation:'image_generate',socialImage:true,workspace:w.directory,projectId:w.projectId,
@@ -317,17 +345,33 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,id
     // On a database write failure the last committed operation is still the recovery key.
     job.done.catch(()=>{});
   }
-  function action(body){
+  // Do not reserve Spark work until the plan is ready and all original guards
+  // have been checked again. Duplicate clicks share only the exact same request.
+  function planRound(body,w,receipt,brief){
+    const {projectId}=w,controller=new AbortController();
+    const guard={receipt,controller,profile:identity(),directory:w.directory,ino:w.ino,birthtimeMs:w.birthtimeMs};
+    const request=structuredClone(body);
+    guard.done=Promise.resolve().then(async()=>{
+      const result=await plan({home,models,clientFactory,signal:controller.signal,...brief});
+      controller.signal.throwIfAborted();
+      return action(request,{guard,result});
+    }).finally(()=>planning.delete(projectId));
+    planning.set(projectId,guard);
+    return guard.done;
+  }
+  function action(body,planned){
     if(closed)unavailable();
     const {action,actionId,expectedProject,revision,roundId,index}=body??{};
     if(!Object.hasOwn(actions,action)||!identifier(actionId)||!identifier(expectedProject?.projectId)||
        !Number.isSafeInteger(revision)||revision<0||
-       Object.keys(body).some(k=>!['action','actionId','expectedProject','revision',...actions[action]].includes(k)))invalid();
+       Object.keys(body).some(k=>!(action==='generate'&&k==='detached'&&body.detached===true)&&
+         !['action','actionId','expectedProject','revision',...actions[action]].includes(k)))invalid();
     const {projectId,focus}=projects.validateExpected(expectedProject);
     if(focus!=='work')throw Error('project_state_changed');
     const current=load(projectId),binding=directoryOf(projects,projectId,current);
     const receipt={id:'social-action-'+hash(actionId),kind:'social_image_action',projectId,
-      fingerprint:hash([projectId,action,revision,...actions[action].map(key=>body[key])])};
+      // Keep old request fingerprints valid across upgrades.
+      fingerprint:hash([projectId,action,revision,...actions[action].map(key=>body[key]),...(body.detached?[true]:[])])};
     const prior=read(receipt.id,receipt.kind);
     if(prior){
       if(receipt.fingerprint!==prior.fingerprint||!current)changed();
@@ -337,9 +381,24 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,id
     if(w.revision!==revision)changed();
     const job=active.get(projectId);
     if(job&&!['stop','select'].includes(action))throw Error('social_image_busy');
+    const waiting=planning.get(projectId);
+    if(waiting&&!planned){
+      if(receipt.id!==waiting.receipt.id)throw Error('social_image_planning');
+      if(receipt.fingerprint!==waiting.receipt.fingerprint)changed();
+      return waiting.done;
+    }
     let items,r;
     if(action==='generate'){
-      r=newRound(w,body);
+      if(planned){
+        const {guard}=planned;
+        if(guard!==waiting||guard.directory!==binding.directory||guard.ino!==binding.ino||
+           guard.birthtimeMs!==binding.birthtimeMs)changed();
+        if(identity()!==guard.profile)throw Error('spark_api_identity_changed');
+      }
+      const prepared=prepareRound(w,body,planned?.result?.intent);
+      if(prepared.needsReference)return {...view(current),...prepared};
+      if(!planned)return planRound(body,w,receipt,prepared.brief);
+      r=newRound(w,prepared,planned.result);
       w.rounds.push(r);
       items=r.candidates;
     }else{
@@ -389,10 +448,15 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,id
       if(r)launch(w,r,r.candidates.filter(busy));
     }
   }
-  const idle=()=>Promise.all([...active.values()].map(job=>job.done));
-  return {action,state,media,saveCopy,config,recover,idle,async close(){
+  const idle=async()=>{
+    await Promise.allSettled([...planning.values()].map(job=>job.done));
+    await Promise.all([...active.values()].map(job=>job.done));
+  };
+  return {action:body=>action(body),state,media,saveCopy,config,recover,idle,async close(){
     closed=true;
+    for(const job of planning.values())job.controller.abort();
     for(const job of active.values())job.controller.abort();
+    await Promise.allSettled([...planning.values()].map(job=>job.done));
     await Promise.allSettled([...active.values()].map(job=>job.done));
   }};
 }
