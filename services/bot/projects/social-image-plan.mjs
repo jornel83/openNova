@@ -60,11 +60,11 @@ export async function planSocialImage(options){
 }
 
 // Text shown in a title may itself say “删掉文字”. It must not change the operation.
-const quoted=/[「“『‘"]([^」”』’"\n]+)[」”』’"]/gu;
-const propText=/(?:瓶身|瓶子|罐身|罐子|包装|标签|招牌|店招|店牌|路牌|门牌|书脊|书页|衣服上|实物)[^，,。；;！？\n]{0,16}(?:(?<!数)字(?!符|形)|铭文|写着|印着|刻着|绣着|标识|logo|「」)/iu;
+const quoted=/[「“『‘"《]([^」”』’"》\n]+)[」”』’"》]/gu;
+const propText=/(?:瓶身|瓶子|罐身|罐子|包装|标签|招牌|店招|店牌|路牌|门牌|书脊|书页|衣服上|实物)[^，,。；;！？\n]{0,16}(?:(?<!数)字(?!符|形)|铭文|写着|印着|刻着|绣着|标识|logo|「」)|(?:瓶身|瓶子|罐身|罐子|包装|产品|商品)(?:上|原有)?的?标签/iu;
 const lettering='(?:文字|字幕|文案|标题|题字|正文|标语|标注|水印|(?<![数十八米金])字(?!节|母|典|符|形)|logo|text|caption|lettering)';
 const pair=(left,right)=>new RegExp(left+'[^，,。；;！？\\n]{0,16}'+right,'i');
-const erase='(?:去掉|去除|删除|删掉|移除|擦除|擦掉|抹去|消除|清除|清理|去(?=文字|字|水印|字幕)|删|抹掉|remove|erase)';
+const erase='(?:去掉|去除|删除|删掉|移除|擦除|擦掉|抹去|消除|清除|清理|拿掉|去(?=文字|字|水印|字幕|标题)|删|抹掉|remove|erase)';
 const keep='(?:保留|保持|不变|原样|原封不动|keep|preserve)';
 const negative="(?:不要|(?<![特分识区个级])别|不用|无需|不必|禁止|不允许|不需要|不许|不得|不想|不希望|不愿|不能|不可以|请勿|勿|do not |don't )";
 const noChange=new RegExp('(?:'+negative+'|不).{0,48}?(?:'+erase+'|改变|改|修改|动(?!画|态|效|物|感)|新增|增加|添加|加|(?<!手)写|印上|叠加|补上|标出|change|add|write)','i');
@@ -76,6 +76,15 @@ const noText=pair('(?:无|不带|没有|不含|不出现|不显示|不留|不保
 const hideAfter=pair(lettering,'(?:都)?(?:'+negative+'|不(?:再)?显示)(?:出现|保留|显示|了|$)');
 const addBefore=pair('(?:加上|加|写|配(?!色|饰|置|合|件|图)|印上|显示|题上|换成|改成|添加|补上|加入|放上|标出|add|write)',lettering);
 const addAfter=pair(lettering,'(?:换成|换为|改成|改为|为|写|叫|是|[:：]|「|“|")');
+const asTitle=/「」\s*(?:作为|用作|当作|当做|改为|换成|作|为|当|做)(?:主|副|大|小)?标题/u;
+const negativeTitle=new RegExp(negative+'(?:再)?(?:使用|采用|用|以|把|将|拿|选)?\\s*「」','u');
+// A date can be part of the brief. Treat it as lettering only when it is
+// itself the object of a change, not e.g. “按旅行日期安排场景” or “日期旁的花”.
+const mark=/(?:签名|落款|日期戳?|时间戳)/gu;
+const markVerb='(?:'+erase+'|'+keep+'|去|不动|别动|不改)';
+const markLocation='(?:图(?:片|像|\\d+)?|照片|画面|原图|的|[上下左右角侧方部中间]|原有|所有|叠加|显示|拍摄|手写|印刷){0,12}';
+const markTarget=new RegExp(markVerb+markLocation+mark.source+'(?:即可|就好|吧|了)?$|'+
+  mark.source+'(?:都|全部|请|不要|别|不|保持){0,4}'+markVerb,'iu');
 const edits=/只改|只把|仅改|换成|改成|换为|改为|改下|修改|调整|修复|不变|换个|换一下|替换|调亮|调暗|优化画面|增加光影|去掉|删掉|移除|擦除|\b(?:change|replace|remove|edit)\b/i;
 const hasLetters=new RegExp(lettering,'i');
 // Only split an unpunctuated follow-up after a complete deletion request.
@@ -89,7 +98,8 @@ function treatment(text,refCount){
     .split(/[，,。；;！？\n]+|但(?:是)?|然后|并且|同时|也(?=不要|别|勿)|并(?=在|去|删|加|写|保留|不要)/u);
   let remove=false,add=false,preserve=false,replace=false,retained=false;
   for(const part of clauses){
-    const action=part.trim().replace(/\s+/gu,' ').replace(/(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])/gu,'');
+    const clause=part.trim().replace(/\s+/gu,' ').replace(/(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])/gu,'');
+    const action=markTarget.test(clause)?clause.replace(mark,'文字'):clause;
     const write=/(?:写上|写着|印上)\s*[^，,。；;！？\s]|(?:加上|添加)\s*「」(?!风格|色调|画风|质感)/.test(action);
     const change=/(?:^|文字|标题|字样|字幕)\s*再?(?:改为|换为|换成|改成|替换为|替换成)\s*「」(?!风格|色调)/.test(action);
     const literal=/主题是\s*「|题字\s*[^，,。；;！？\s]/.test(action);
@@ -100,7 +110,7 @@ function treatment(text,refCount){
       continue;
     }
     retained||=prop;
-    if(noChange.test(action)){
+    if(noChange.test(action)||asTitle.test(action)&&negativeTitle.test(action)){
       preserve=true;
     }else if(removeBefore.test(action)||removeAfter.test(action)||noText.test(action)||hideAfter.test(action)||/纯图/.test(action)){
       remove=true;
@@ -110,7 +120,7 @@ function treatment(text,refCount){
       // constrains a new image too, regardless of which object bears the text.
       preserve=true;
       retained=true;
-    }else if(write||literal||addBefore.test(action)||addAfter.test(action)){
+    }else if(write||literal||asTitle.test(action)||addBefore.test(action)||addAfter.test(action)){
       add=true;
     }else if(change){
       replace=true;
@@ -123,8 +133,9 @@ function treatment(text,refCount){
   return {retained};
 }
 
-function usable(plan,text,textMode,refCount,intent){
+function usable(plan,text,textMode,refCount,intent,task){
   if(!plan||plan.textMode!==textMode||plan.intent!==intent)return false;
+  if(refCount===1&&!validH3Rewrite(plan,text,task))return false;
   const {visual}=plan;
   if(/自然补全被遮挡|不添加新字样|按要求写入新文案|以图1为原图，只修改指定内容/.test(visual.replace(quoted,'')))return false;
   // A rewritten caption cannot introduce copy or silently lose a quoted phrase.
@@ -154,11 +165,11 @@ function removalRequest(text,refCount){
 }
 
 export function socialImageTask({text,refCount}){
-  const {mode}=treatment(text,refCount);
+  const {mode,retained}=treatment(text,refCount);
   const whole=mode==='remove'&&removalRequest(text.trim(),refCount).whole;
   // Do not send a preview for literal copy, an explicitly scoped deletion
   // or a protected inscription. The original instruction wins verbatim.
-  if(refCount===1&&!whole&&(mode||hasLetters.test(text)))return 'literal';
+  if(refCount===1&&!whole&&(mode||retained||hasLetters.test(text)))return 'literal';
   return h3Task({text,refCount},whole);
 }
 
@@ -173,9 +184,9 @@ export async function planFromPreviews({brief,images,readNative,providerRef,sign
   if(result?.removal)return {removal:result.removal};
   if(result?.sources)return {sources:result.sources};
   const plan=parse(result?.plan);
-  if(!plan||plan.intent==='create'||!validH3Rewrite(plan,brief.text,task))return;
+  if(!plan||plan.intent==='create')return;
   if(brief.hint==='edit'&&plan.intent!=='edit')return;
-  if(!usable(plan,brief.text,plan.intent==='edit'?'preserve':'none',brief.refCount,plan.intent))return;
+  if(!usable(plan,brief.text,plan.intent==='edit'?'preserve':'none',brief.refCount,plan.intent,task))return;
   return {plan};
 }
 
@@ -192,7 +203,9 @@ export function socialImagePrompts(options){
   const intent=!refCount?'create':local||plan?.intent==='edit'?'edit':'reference';
   const textMode=intent==='reference'&&explicit==='remove'?'none':explicit??(intent==='edit'?'preserve':'none');
   if(textMode==='remove')return {intent,textMode,prompts:Array(count).fill(removalPrompt(text.trim(),refCount,options.source,options.removal))};
-  const rewritten=!retained&&!replace&&!scoped&&(!refCount||textMode!=='add')&&usable(plan,text,textMode,refCount,intent);
+  const literal=refCount===1&&(explicit||hasLetters.test(text));
+  const rewritten=!retained&&!replace&&!scoped&&!literal&&usable(plan,text,textMode,refCount,intent,
+    options.vision?h3Task(options,false):undefined);
   const visual=rewritten?plan.visual:text.trim();
   const english=rewritten&&options.vision&&/<Picture \d+>/.test(visual)&&/[a-z]{3,}/i.test(visual);
   const styles=looks(options);

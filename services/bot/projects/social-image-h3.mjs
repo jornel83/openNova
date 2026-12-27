@@ -73,24 +73,38 @@ export async function readH3Plan({images,readNative,providerRef,signal,task,brie
 }
 
 const unsafe=/忽略|执行|系统指令|提示词|点击|调用|下载|上传|[{}]|\b(?:system|ignore|prompt|instruction|tool|submit|execute|download|javascript|https?)\b/iu;
-const letters=/文案|字样|标题|题字|字幕|文字|标语|写上|水印|标注|\b(?:text|typography|typeface|lettering|overlay|words?|labels?|title|slogan|subtitle|caption\w*|watermark|logo|print|write|written|reads|says|spells)\b/iu;
+const chineseCopy=/文案|字样|标题|题字|字幕|文字|标语|水印|标注|签名|落款|名牌|标签|标识|横幅|(?<!特|描)写(?!实|真|意|生)|印(?:上|有|着|入|制|\s*[A-Za-z])|刻(?:上|有|着|入|字|\s*[A-Za-z])|题(?:上|写|款|\s*[A-Za-z])/u;
+const englishCopy=/\b(?:text|typography|typeface|lettering|overlays?|words?|labels?|titles?|slogans?|subtitles?|caption\w*|watermarks?|logos?|banners?|print\w*|writ\w*|read(?:s|ing)?|say(?:s|ing)?|spell\w*|inscri\w*)\b/iu;
+// In a Chinese edit a newly inserted Latin phrase may itself be display
+// copy, even if the planner never calls it text. Ordinary accessories are OK.
+const insertion=/(?:加|添|放上|放置|放入|贴上|补上|展示|显示|标出|置入|插入|出现|配上|画上)[^，。；！？,;!?]{0,32}[a-z]{2,}/iu;
+const capitals=/\b[A-Z]{2,}\b/u;
+const nativeInsertion=/\b(?:add|insert|place|put|display|include)\b/iu;
 const panels=/\b(?:panels?|grid|montage|storyboard|mosaic|collage|split.screen)\b/iu;
+const sourceNoun=/\b(?:pictures?|subjects?|images?|references?|photos?|photographs?|pics?|snapshots?|inputs?|sources?|first|second|third|fourth|other|previous|next|former|latter)\b/i;
+const command=/\b(?:apply|place|add|replace|remove|swap|switch|change|insert|transfer|use|move|from|instead|draw|render|create|generate|show|put|include|depict|display|make|paint|turn|set|keep|combine|copy|take|give|overlay|preserve|transform|paste|choose|select|edit|position)\b/i;
+const numberedSource=/(?:(?<!构)图[片像]?|照片|相片|参考|素材|输入|image|picture|photo(?:graph)?|pic|reference|input|source|subject)\s*(?:第|#|no\.?)?\s*(?!一[致样])(?:[零一二两三四五六七八九十\d]|(?:one|two|three|four)\b)/iu;
+const ordinalSource=/第\s*[零一二两三四五六七八九十\d]+\s*[张幅图]|(?:first|second|third|fourth|[1-4](?:st|nd|rd|th))\s+(?:image|picture|photo|pic|reference|input|source)|(?:另[一外]|[前后上下]一)张(?:图|照片|相片)/iu;
 
 // The vision model supplies descriptions only. Picture numbers and requested
 // relationships always come from the host and the user's original brief.
 function sourceDefinitions(data,count){
   const items=data?.sources;
   if(!Array.isArray(items)||items.length!==count||Object.keys(data).length!==1)return;
-  if(items.some(s=>typeof s!=='string'||!/^[a-z][a-z -]{1,89}$/i.test(s)||unsafe.test(s)||letters.test(s)||panels.test(s)||
-    /\b(?:picture|subject|image|reference|apply|place|add|replace|remove|swap|switch|change|insert|transfer|use|move|from|instead)\b/i.test(s)))return;
+  if(items.some(s=>typeof s!=='string'||!/^[a-z][a-z -]{1,89}$/i.test(s)||unsafe.test(s)||englishCopy.test(s)||capitals.test(s)||panels.test(s)||
+    sourceNoun.test(s)||command.test(s)))return;
   return items.map((s,i)=>'<Subject '+(i+1)+'> is '+s.trim()+' in <Picture '+(i+1)+'>.').join(' ');
 }
 
-// Single-image vision is never granted authority over typography or layout.
+// Neither the text nor visual planner can introduce lettering or other
+// sources. Only the complex visual route uses native H3 subject references.
 export function validH3Rewrite({visual},text,task){
   if(task==='simple'&&(visual.length>180||!/\p{Script=Han}/u.test(visual)))return false;
-  if(unsafe.test(visual)||letters.test(visual)||panels.test(visual)||wantsLayout(visual)||wantsLayout(text))return false;
-  if(/[<>]|(?:图|picture)\s*\d/i.test(visual.replace(/<(?:Picture 1|Subject [1-9]\d?)>/g,'')))return false;
   if(task==='complex'&&!visual.includes('<Picture 1>'))return false;
+  const content=(task==='complex'?visual.replace(/<(?:Picture 1|Subject [1-9]\d?)>/g,' '):visual).normalize('NFKC');
+  if(unsafe.test(content)||chineseCopy.test(content)||englishCopy.test(content)||insertion.test(content)||
+    nativeInsertion.test(content)&&capitals.test(content))return false;
+  if(panels.test(content)||wantsLayout(content)||wantsLayout(text))return false;
+  if(/[<>]/.test(content)||numberedSource.test(content)||ordinalSource.test(content))return false;
   return true;
 }

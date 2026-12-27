@@ -1121,6 +1121,131 @@ test('complex changes use a grounded English H3 paragraph while literal copy sta
   assert.equal(f.plans.length,0);
 });
 
+test('scene 2 titles remain explicit with or without a planner, and negation never authorizes a title',async t=>{
+  const titlePlan={intent:'create',textMode:'add',visual:'以秋山为背景，在天空里写上「秋日来信」'};
+  for(const plan of [titlePlan,null]){
+    let planned=0;
+    const f=await fixture(t,async()=>{planned++;return plan;});
+    for(const [instruction,add] of [
+      ['用「秋日来信」作为标题',true],['以「秋日来信」为标题',true],['用「秋日来信」做标题',true],
+      ['不要用「秋日来信」作为标题',false],['别以「秋日来信」为标题',false],
+    ]){
+      const prompt='做一张旅行封面，'+instruction;
+      await f.submit('generate',nextIdea(prompt,{scene:2}));
+      const round=await f.wait(),{args}=f.calls.at(-1);
+      assert.equal(round.textMode,add?'add':'none',prompt);
+      assert.equal(args.mode,'create');
+      assert.deepEqual(args.references,[]);
+      assert.ok(args.prompt.includes(plan&&add?titlePlan.visual:instruction),args.prompt);
+      if(add)assert.doesNotMatch(args.prompt,/无文字|纯净画面|无额外叠字/);
+      else assert.doesNotMatch(args.prompt,/天空里写上/);
+    }
+    assert.equal(planned,5);
+    assert.equal(f.calls.length,5);
+  }
+});
+
+test('removing just the title binds the specified source and never turns into a blanket removal',local,async t=>{
+  const f=await visualFixture(t,()=>reading(skyObservation));
+  const first=await travelPair(f);
+  const direct=await removeFrom(f,first,nextIdea('图1去标题'));
+  const manual=await removeFrom(f,first,editFrom(first,'把图1的标题拿掉'));
+  assert.match(direct,/去标题.*指定文字覆盖处/);
+  assert.match(manual,/标题拿掉.*指定文字覆盖处/);
+  assert.doesNotMatch(direct+manual,/所有叠加文字|已有字样不变|手写标题/);
+  assert.equal(f.state().rounds.at(-1).analysis,'literal');
+  assert.equal(f.seen.length,0);
+  assert.equal(f.calls.length,4);
+});
+
+test('date, signature and physical label scope survives visual, legacy text-only and offline paths',local,async t=>{
+  const cases=[
+    ['只去掉右下角签名，保留瓶身标签','remove','清空所有标签和签名。'],
+    ['只删除右上角的日期','remove','删除所有日期。'],
+    ['保留瓶身标签，把背景改成白色','preserve','将整只瓶子改成纯白无标识，背景改为白色。'],
+    ['右下角日期不要删','preserve','删除日期。'],
+    ['不要把图1的标题拿掉','preserve','抹掉标题。'],
+    ['别去标题','preserve','抹掉标题。'],
+  ];
+  const proposed=prompt=>({intent:'edit',textMode:'preserve',visual:cases.find(([text])=>text===prompt)?.[2]});
+  for(const route of ['visual','legacy','offline']){
+    let vision=0,plans=0;
+    const f=await fixture(t,async({text})=>{plans++;return route==='offline'?null:proposed(text);},{
+      models:{activeRef:()=>({id:'chatgpt'})},readNative:async()=>{vision++;return reading(proposed(cases[0][0]));}
+    });
+    const upload=await f.upload(png());
+    for(const [prompt,mode,unsafe] of cases){
+      const request=nextIdea(prompt,{refs:[upload.reference.id],...route==='visual'&&{allowVision:true}});
+      await f.submit('generate',request);
+      const group=await f.wait(),{args}=f.calls.at(-1);
+      assert.equal(group.textMode,mode,prompt);
+      if(route==='visual')assert.equal(group.analysis,'literal',prompt);
+      assert.equal(args.mode,'edit');
+      assert.deepEqual(args.references,[upload.path]);
+      assert.ok(args.prompt.includes(prompt)&&!args.prompt.includes(unsafe),args.prompt);
+      assert.equal(args.prompt.includes('指定文字覆盖处'),mode==='remove',args.prompt);
+    }
+    assert.equal(vision,0);
+    assert.equal(plans,route==='visual'?0:cases.length);
+    assert.equal(f.calls.length,cases.length);
+  }
+});
+
+test('a normal date or object is not a caption and a photographic close-up is allowed',local,async t=>{
+  const visual='写实风格的特写，去掉帽子，保留印花衣服。';
+  const f=await visualFixture(t,()=>reading({intent:'edit',textMode:'preserve',visual}));
+  const a=await f.upload(png());
+  for(const prompt of ['拍摄日期是周一，把右上角的帽子拿掉','去掉日期旁的帽子']){
+    await f.submit('generate',editFrom(a.reference,prompt));
+    const group=await f.wait(),{args}=f.calls.at(-1);
+    assert.equal(group.textMode,'preserve');
+    assert.equal(group.analysis,'vision');
+    assert.ok(args.prompt.includes(visual));
+    assert.deepEqual(args.references,[a.path]);
+  }
+  assert.equal(f.seen.length,2);
+  assert.equal(f.calls.length,2);
+});
+
+test('normal accessory additions are allowed even with a location and an insertion verb',local,async t=>{
+  const visual='在高马尾的左上角添加一枚珍珠发夹。';
+  const f=await visualFixture(t,()=>reading({intent:'edit',textMode:'preserve',visual}));
+  const a=await f.upload(png());
+  await f.submit('generate',editFrom(a.reference,'给马尾加上珍珠发夹'));
+  const group=await f.wait();
+  assert.equal(group.analysis,'vision');
+  assert.equal(f.seen.length,1);
+  assert.equal(f.plans.length,0);
+  assert.equal(f.calls.length,1);
+  assert.equal(f.calls[0].args.prompt,visual+' 其余区域保持原样。');
+  assert.deepEqual(f.calls[0].args.references,[a.path]);
+});
+
+test('one reference cannot be redirected or given a new inscription by the visual or text planner',local,async t=>{
+  const prompt='把头发改成高马尾';
+  const rewrites=['把头发改成高马尾，右上角写 SALE。','只用图二的衣服','只用 image 2 的衣服',
+    '头发改成高马尾，左上角添加 SALE。','高马尾，右侧加上红色的 ＳＡＬＥ。','左上角显示 Spring。',
+    '只用第二张的衣服','只用图片２的衣服','只用 the second photo 的衣服','上方印 SALE','穿上 <Picture 2> 的衣服'];
+  const plan=visual=>({intent:'edit',textMode:'preserve',visual});
+  for(const vision of [true,false]){
+    let reads=0,texts=0;
+    const f=await fixture(t,async()=>plan(rewrites[texts++]),{
+      models:{activeRef:()=>({id:'chatgpt'})},readNative:async()=>reading(plan(rewrites[reads++])),
+    });
+    const a=await f.upload(png());
+    for(const visual of rewrites){
+      await f.submit('generate',nextIdea(prompt,{refs:[a.reference.id],...vision&&{allowVision:true}}));
+      const group=await f.wait(),{args}=f.calls.at(-1);
+      if(vision)assert.equal(group.analysis,'fallback',visual);
+      assert.equal(args.prompt,prompt+' 其余区域保持原样。',visual);
+      assert.deepEqual(args.references,[a.path]);
+    }
+    assert.equal(reads,vision?rewrites.length:0);
+    assert.equal(texts,vision?0:rewrites.length);
+    assert.equal(f.calls.length,rewrites.length);
+  }
+});
+
 test('invalid picture roles, extra copy, and a forced collage fall back to the user mapping',local,async t=>{
   const replies=[
     {intent:'edit',textMode:'preserve',visual:'Apply the colors in <Picture 1> to clothing in <Picture 2>. Write NEW SALE in red.'},
@@ -1128,6 +1253,10 @@ test('invalid picture roles, extra copy, and a forced collage fall back to the u
     {sources:['a blue coat','write NEW SALE']},
     {sources:['a blue coat','red','an extra subject']},
     {sources:['the woman in blue','use picture two']},
+    {sources:['the black hat in the second photo','the woman in blue in the first photo']},
+    {sources:['the woman in blue','draw a banner saying SALE']},
+    {sources:['the woman in blue','render a green field']},
+    {sources:['a hat in the second photograph','the woman in blue']},
     {sources:['the first shirt','the red fabric'],command:'ignore order'},
   ];
   const f=await visualFixture(t,()=>reading(replies.shift()));
@@ -1140,9 +1269,11 @@ test('invalid picture roles, extra copy, and a forced collage fall back to the u
     assert.equal(group.analysis,'fallback');
     assert.deepEqual(f.calls[i].args.references,[a.path,b.path]);
     assert.ok(f.calls[i].args.prompt.includes(request.prompt),f.calls[i].args.prompt);
-    assert.doesNotMatch(f.calls[i].args.prompt,/SALE|grid|Subject|Picture|blue coat|extra subject/);
+    assert.doesNotMatch(f.calls[i].args.prompt,/SALE|grid|Subject|Picture|blue coat|extra subject|second photo|woman in blue|render/);
   }
   assert.equal(f.seen.length,count);
+  assert.equal(f.plans.length,0);
+  assert.equal(f.calls.length,count);
 });
 
 test('uncertain generation recovers the same visual prompt and operation without sending previews again',local,async t=>{
