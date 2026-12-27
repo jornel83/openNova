@@ -32,30 +32,37 @@ const subject=/(?:海报|封面|插画|头像|人像|写真|肖像|(?:古风|国
 const namedSet=/(?:上面|前面|之前|刚才|上一[组轮批]|这|那|前|上)的?(?:[两二三四五六七八九十几多2-9]|\d{2,})(?:张|幅)|(?:这些|那些)的?(?:图|照片)|(?:图|第)[一二两三四五六七八九十\d]+[和与及、][一二两三四五六七八九十\d]+/u;
 const countSet=/(?:所有|全部|每一?)的?(?:张|幅|图片?|照片|图像)|(?<!第)(?:[两二三四五六七八九十几多2-9]|\d{2,})(?:张|幅)(?:图片?|照片)?(?:都|全|一起|分别|同时|均|各)/u;
 
-// An independent brief can describe the outputs in order. Do not reinterpret
-// 图N, a lone ordinal, a possessive (“第一张的背景”), or an edit as a new view.
+// Numbered outputs need positive framing or pose evidence in *each* clause.
+// An unknown instruction after an ordinal may be an edit of a previous image.
+const outputView=/^(?:正脸|正面|侧脸|侧面|侧颜|背面|背影|回眸|侧身|正身|背身|低头|抬头|仰头|微笑|直视镜头|(?:人物|面部|脸部|眼部|局部)?(?:大特写|特写|中近景|近景|中景|中远景|远景|全景)|(?:上?半身|全身)(?:人像|写真|像|照|构图|景别)?|胸像|环境人像)+$/u;
 function describesOutputs(text){
   const slots=[...text.matchAll(slot)];
   const numbers=slots.map(m=>number(m[1]));
   if(numbers.length<2||new Set(numbers).size!==slots.length)return false;
   return slots.every((m,i)=>{
     if(!numbers[i]||numbers[i]>slots.length||!/[，,。;；:：、]/u.test(text[m.index-1]))return false;
-    const description=text.slice(m.index+m[0].length).replace(/^(?:图片?|照片)?[:：]?/u,'');
-    return description&&!/^(?:[，,。;；:：、]|的|和|与|及|都|参考|保留|沿用|继续|照旧|不变|调|改|换|加|删|去|.{0,6}(?:一点|一些))/u.test(description);
+    const description=text.slice(m.index+m[0].length).split(/[，,。;；、!！?？]/u,1)[0]
+      .replace(/^(?:图片?|照片)?[:：]?(?:是|为|采用|用)?/u,'');
+    return outputView.test(description);
   });
 }
 
 function classify(prompt){
-  const request=withoutNegativeLayout(instructions(prompt));
+  const original=instructions(prompt),request=withoutNegativeLayout(original);
+  const raw=original.replace(/\s+/gu,'');
   const t=request.replace(/\s+/gu,'').replace(/^[，,。;；:：、!！?？]+/u,'');
   if(startOver.test(t))return {fresh:true};
   const {groups,indices}=position(t);
   const creating=create.test(t);
-  const plural=namedSet.test(t)||(!creating&&countSet.test(t));
+  const numberedEdit=indices.length>1&&/第[\d一二两三四五六七八九十]+[张幅][^，,。；;、]{0,12}(?:不动|原样|提亮|压暗|不改|照旧|不处理|磨皮|调色)/u.test(t);
+  const strong=numberedEdit||correction.test(t)||/\b(?:remove|erase|delete|replace|retouch|edit|change)\b/i.test(request);
+  // Strip layout wording only for action detection. “这两张图” still identifies
+  // several originals even when the requested edit explicitly forbids a collage.
+  const plural=namedSet.test(raw)||(!creating&&countSet.test(raw))||
+    (request!==original&&strong&&/(?:它们|(?<!第)[两二三四五六七八九十几多2-9][张幅])/u.test(raw));
   const multiple=groups.length>1||indices.length>1||plural;
   const specified=plural||groups.length>0||prior.test(t);
   const source=specified||indices.length>0;
-  const strong=correction.test(t)||/\b(?:remove|erase|delete|replace|retouch|edit|change)\b/i.test(request);
   if(!specified&&!strong){
     const lead=t.split(/[，,。；;！!？?：:]/u,1)[0];
     const standalone=subject.test(lead)&&!/^(?:把|将|给|为|在|改|换|原来的|原先的)/u.test(lead);

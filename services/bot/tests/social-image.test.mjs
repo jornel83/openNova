@@ -576,6 +576,35 @@ test('complete briefs bypass prior selection and contradictory model history, wh
   assert.equal(last.selected,0);
 });
 
+test('history edits ask for both sources before planning, regardless of selection',async t=>{
+  const prompts=['不要把这两张图拼成一张，分别去掉字幕','国风人像，第一张不动，第二张提亮','国风女子，第一张保持原样，第二张提亮'];
+  for(const selected of [null,0,1])for(const prompt of prompts){
+    await t.test('selected='+selected+' '+prompt,async t=>{
+      let plans=0;
+      const f=await fixture(t,async()=>{plans++;return null;});
+      await f.submit('generate',portrait);
+      const r=await f.wait();
+      assert.deepEqual(r.candidates.map(c=>c.status),['ready','ready']);
+      if(selected!==null)await f.submit('select',{roundId:r.id,index:selected});
+      assert.equal(f.state().rounds[0].selected,selected);
+      const rounds=f.ops.list('social_image'),receipts=f.ops.list('social_image_action');
+      const ask=await f.submit('generate',nextIdea(prompt));
+      await f.service.idle();
+      assert.equal(ask.needsReference,true);
+      assert.deepEqual(ask.choices.map(c=>[c.group,c.index,c.file.id]),r.candidates.map(c=>[1,c.index+1,c.file.id]));
+      // A detached draft cannot silently turn a pending edit into a text-only creation.
+      const detached=await f.submit('generate',nextIdea(prompt,{detached:true}));
+      await f.service.idle();
+      assert.equal(detached.needsReference,true);
+      assert.deepEqual(detached.choices,[]);
+      assert.equal(plans,1);
+      assert.equal(f.calls.length,2);
+      assert.deepEqual(f.ops.list('social_image'),rounds);
+      assert.deepEqual(f.ops.list('social_image_action'),receipts);
+    });
+  }
+});
+
 test('multiple targets ask for a single choice even with a selected image and never reserve a batch',async t=>{
   const f=await fixture(t);
   await f.submit('generate',portrait);

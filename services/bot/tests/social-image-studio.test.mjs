@@ -735,3 +735,28 @@ test('a plural edit does not silently reuse a selected candidate',async t=>{
   assert.deepEqual(requests[0].refs,['photo-1']);
   assert.deepEqual(effectiveReferences(requests[0]),['photo-1']);
 });
+
+for(const selected of [null,0,1])for(const prompt of [
+  '不要把这两张图拼成一张，分别去掉字幕',
+  '国风人像，第一张不动，第二张提亮',
+  '国风女子，第一张保持原样，第二张提亮',
+])test('history edit requires an explicit choice with selected='+selected+' · '+prompt,async t=>{
+  const saved=workflow(['ready','ready']);
+  saved.rounds[0].selected=selected;
+  const {requests}=mockProject(t,body=>({...saved,revision:body.revision+1}));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(saved)});
+  await typePrompt(view,prompt);
+  const submit=view.getByRole('button',{name:'生成图片'});
+  assert.ok(submit.disabled);
+  assert.equal(view.container.querySelector('.si-ref'),null);
+  const choices=within(view.getByRole('group',{name:'选择要修改的图片'}));
+  for(const index of [1,2])assert.ok(!choices.getByRole('button',{name:'修改第 1 组 · 图 '+index}).disabled);
+  const input=view.getByRole('textbox');
+  await act(async()=>{
+    fireEvent.click(submit);
+    fireEvent.keyDown(input,{key:'Enter',metaKey:true});
+    fireEvent.keyDown(input,{key:'Enter',ctrlKey:true});
+  });
+  assert.equal(requests.length,0);
+  assert.equal(input.value,prompt);
+});
