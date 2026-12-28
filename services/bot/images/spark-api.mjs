@@ -5,7 +5,7 @@ import {request as httpsRequest} from 'node:https';
 import {join,sep} from 'node:path';
 import {ROOT} from '../../runtime/sources.mjs';
 import {sparkImageModel} from './providers.mjs';
-import {h3Capabilities} from './h3-native.mjs';
+import {h3Advertised} from './h3-native.mjs';
 import {sparkVeda} from '../aesthetic-video-models.mjs';
 import {accessProfile,accessRequest,accessResult,ownerBinding} from './spark-access.mjs';
 import {activateGuest,unsealGuest} from './spark-funnel.mjs';
@@ -184,7 +184,7 @@ function capabilities(data,connection){
   const models=supported.filter(id=>data.models.includes(id));
   if(!models.length)throw Error('spark_api_forbidden');
   const result={...queue(data),models,...accessProfile(data,connection)};
-  const h3Image=models.includes(sparkImageModel)&&h3Capabilities(data.h3Image);
+  const h3Image=models.includes(sparkImageModel)&&h3Advertised(data);
   if(h3Image)result.h3Image=h3Image;
   if(models.includes(sparkVeda.id)){
     if(data.vedaMemoryGiB!==64)throw Error('spark_api_invalid_response');

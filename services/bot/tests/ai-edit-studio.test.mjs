@@ -92,6 +92,22 @@ test('Spark locks the upright base ratio and validates native sizes per mode',()
   }
 });
 
+test('Spark edit selects the requested native tier independently for single and multi-image references',()=>{
+  const small=['960x1280','1024x1024','1280x960','864x1536','1536x864'];
+  const all=[...small,...nativeSizes.slice(0,5)];
+  const caps={version:1,create:all,edit:all,multi:all};
+  for(const [i,size] of small.entries()){
+    const [width,height]=size.split('x').map(Number);
+    for(const refs of [[],[asset('ref',1024,1024)]]){
+      const doc={base:asset('base',width,height),quality:'1K',ratio:'auto',refs};
+      const limited={...caps,[refs.length?'multi':'edit']:small};
+      for(const config of [caps,limited])assert.deepEqual(sparkSpec(doc,config),{size,width,height});
+      assert.equal(sparkSpec({...doc,quality:'2K'},caps).size,nativeSizes[i]);
+      assert.equal(sparkSpec({...doc,quality:'2K'},limited),null);
+    }
+  }
+});
+
 test('paste preserves order, rejects excess references and does not lose a valid photo on invalid replacement', async () => {
   const selection = await readImages({refs:[]},Array.from({length:17},(_,i)=>file('p'+i)),'paste');
   assert.equal(selection.base.name,'p0.png');
@@ -255,11 +271,12 @@ test('cloud key setup cannot trigger generation or leak a key into the workflow'
   assert.ok(!JSON.stringify(actions).includes('fake-local-key'));
 });
 
-test('a landscape split image keeps its 4:3 ratio for two 1K local edits without loading cloud credentials', async t=>{
+for(const native of [false,true])test('landscape edits keep 4:3 for two local 1K outputs with '+(native?'native 1K':'legacy 2K')+' support', async t=>{
   const actions=[], routes=[];
+  const capabilities=native?{...h3Image,edit:['1280x960',...nativeSizes]}:h3Image;
   t.mock.method(api,'call',async (name,body)=>{
     routes.push(name);
-    if(name==='ai-edit-config'&&body.action==='h3')return {h3Image};
+    if(name==='ai-edit-config'&&body.action==='h3')return {h3Image:capabilities};
     if (name==='project-media-preview') return new Blob(['photo']);
     if (name==='projects') return {state};
     if (name==='ai-edit-action') { actions.push(body); return {workflow:{projectId:'image'}}; }
@@ -276,7 +293,8 @@ test('a landscape split image keeps its 4:3 ratio for two 1K local edits without
   await click(view,'1K');
   await click(view,'2 张');
   assert.equal(view.container.querySelector('.ai-framed').getAttribute('style'),frame);
-  assert.match(view.container.textContent,/输出 1184 × 888 像素/);
+  assert.match(view.container.textContent,native?/输出 1280 × 960 像素/:/输出 1184 × 888 像素/);
+  assert.match(view.container.textContent,native?/原生 1280 × 960/:/原生 2048 × 1536/);
   assert.match(view.container.textContent,/依次生成 2 张/);
   assert.equal(send.disabled,false);
   await click(view,'生成');

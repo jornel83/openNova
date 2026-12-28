@@ -1,4 +1,4 @@
-import {h3AdditionalReference,h3Capabilities,h3Mode,sameRatio} from './h3-native.mjs';
+import {h3AdditionalReference,h3Capabilities,h3Mode,h3Quality,sameRatio} from './h3-native.mjs';
 import {arkCanvases} from './static-image-spec.mjs';
 
 // Shared with the host. Reject sensitive input before creating a project or storing its goal.
@@ -15,8 +15,8 @@ export const socialLooks={
 // The previous delivery sizes are only metadata on existing rounds. New
 // selections have a one-to-one mapping to an actual advertised H3 canvas.
 export const socialSizes={
-  '1:1':[[2048,2048]],'3:4':[[1536,2048]],'4:3':[[2048,1536]],
-  '9:16':[[1152,2048],[864,1536]],'16:9':[[2048,1152]],
+  '1:1':[[2048,2048],[1024,1024]],'3:4':[[1536,2048],[960,1280]],'4:3':[[2048,1536],[1280,960]],
+  '9:16':[[1152,2048],[864,1536]],'16:9':[[2048,1152],[1536,864]],
 };
 export const socialRatios=['auto',...Object.keys(socialSizes)];
 export const socialConfig={
@@ -27,7 +27,7 @@ export const socialConfig={
 
 export const socialSceneRatio=scene=>defaultRatios[scene]??'3:4';
 const nativeOptions=Object.entries(socialSizes).flatMap(([frame,sizes])=>
-  sizes.map(([width,height])=>({frame,width,height,size:width+'x'+height,quality:width===864?'1K':'2K'})));
+  sizes.map(([width,height])=>({frame,width,height,size:width+'x'+height,quality:h3Quality(width+'x'+height)})));
 
 function optionsFor(h3Image,first,refCount){
   const sizes=h3Capabilities(h3Image)?.[h3Mode(refCount)];

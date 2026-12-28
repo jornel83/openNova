@@ -14,6 +14,7 @@ from unittest.mock import patch
 from PIL import Image
 from tools import spark_api, spark_transport
 from tools.image.providers import ark_provider, spark_provider
+from tools.image.schema import ContractError
 from tools.image.tool import invoke
 
 
@@ -317,7 +318,19 @@ class SparkApiTest(unittest.TestCase):
         sizes = {'1536x2048': (768, 1024), '2048x2048': (1024, 1024), '2048x1536': (1024, 768),
                  '1152x2048': (576, 1024), '2048x1152': (1024, 576), '864x1536': (720, 1280)}
         self.capabilities['h3Image'] = dict(version=1, create=list(sizes)[:-1], edit=list(sizes), multi=list(sizes))
+        self.check_canvases(sizes, self.capabilities['h3Image'])
+        self.assertEqual(len(self.jobs), 17)
 
+    def test_native_rollout_in_all_modes_including_portrait_creation(self):
+        sizes = {'1024x1024': (1024, 1024), '960x1280': (768, 1024), '1280x960': (1024, 768),
+                 '864x1536': (720, 1280), '1536x864': (1024, 576),
+                 '1536x2048': (768, 1024), '2048x2048': (1024, 1024), '2048x1536': (1024, 768),
+                 '1152x2048': (576, 1024), '2048x1152': (1024, 576)}
+        self.capabilities['h3ImageNative'] = dict(version=1, create=list(sizes), edit=list(sizes), multi=list(sizes))
+        self.check_canvases(sizes, self.capabilities['h3ImageNative'])
+        self.assertEqual(len(self.jobs), 30)
+
+    def check_canvases(self, sizes, enabled):
         def marked(size):
             w, h = size
             img = Image.new('RGB', size, 'white')
@@ -345,12 +358,12 @@ class SparkApiTest(unittest.TestCase):
         auxiliary.write_bytes(marked((1600, 1200)))
         for size, base in sizes.items():
             w, h = map(int, size.split('x'))
-            delivery = (888, 1184) if size == '1536x2048' else (w//2, h//2)
+            delivery = (888, 1184) if size in ('1536x2048', '960x1280') else (w//2, h//2)
             self.png = marked((w, h))
             source = self.workspace / 'source.png'
             source.write_bytes(marked(delivery))
             for mode in ('create', 'edit', 'multi'):
-                if size not in self.capabilities['h3Image'][mode]:
+                if size not in enabled[mode]:
                     continue
                 with self.subTest(size=size, mode=mode):
                     index = len(self.jobs)
@@ -376,7 +389,138 @@ class SparkApiTest(unittest.TestCase):
                     self.assertEqual(raw.read_bytes(), self.png)
                     edges(Path(final['artifact']['path']).read_bytes(), delivery)
                     self.assertEqual(self.call(index, recover_only=True), final)
-        self.assertEqual(len(self.jobs), 17)
+
+    def test_native_is_authoritative_even_when_disabled_or_malformed(self):
+        source = self.workspace / 'square.png'
+        Image.new('RGB', (500, 500)).save(source)
+        size = '2048x2048'
+        self.input.update(mode='edit', size=size, references=[str(source)])
+        valid = dict(version=1, edit=[size], multi=[], create=['864x1536'])
+        # Legacy rollout permits this edit. Never fall back to it here.
+        for i, value in enumerate((None, False, {}, dict(valid, edit=[]), dict(valid, version=True),
+                                   dict(valid, version=2), dict(valid, extra=[]), dict(valid, edit=size),
+                                   dict(valid, multi=[size, size]), dict(valid, create=['960X1280']),
+                                   dict(valid, edit=[{}]), dict(valid, create=['1000x1000']))):
+            with self.subTest(value=value):
+                self.capabilities['h3ImageNative'] = value
+                result = self.call(i)
+                self.assertEqual(result['error']['code'], 'unsupported_spark_image_size')
+                self.assertEqual(result['generation']['remoteCalls'], 0)
+                self.assertEqual(result, self.call(i, recover_only=True))
+        self.assertTrue(all(method == 'GET' and path == '/v1/capabilities' for method, path in self.requests))
+        self.assertFalse(self.parts)
+        self.assertFalse(self.jobs)
+
+    def test_legacy_field_cannot_enable_new_canvases(self):
+        for i, size in enumerate(('1024x1024', '960x1280', '1280x960', '1536x864', '864x1536')):
+            with self.subTest(size=size):
+                self.capabilities['h3Image'].update(create=[size])
+                self.input.update(size=size)
+                self.assertEqual(self.call(i)['error']['code'], 'unsupported_spark_image_size')
+                if size != '864x1536':
+                    for mode in ('edit', 'multi'):
+                        spec = dict(version=1, create=[], edit=[], multi=[])
+                        spec[mode] = [size]
+                        with self.assertRaisesRegex(spark_api.ApiError, 'unsupported_h3_size'):
+                            spark_api.check_h3_size({'h3Image': spec}, mode, size, spark_provider.H3_SIZES)
+        self.assertFalse(self.jobs)
+
+    def test_native_mode_or_account_change_during_upload_never_submits(self):
+        source = self.workspace / 'source.png'
+        Image.new('RGB', (888, 1184)).save(source)
+        self.input.update(mode='edit', size='960x1280', references=[str(source)])
+        first = self.dispatch
+        for i, failure in enumerate(('revoke', 'downgrade', 'identity')):
+            self.parts.clear()
+            self.capabilities['h3ImageNative'] = dict(version=1, create=[], edit=['960x1280'], multi=[])
+
+            def change(method, path, body, headers):
+                reply = first(method, path, body, headers)
+                if method == 'PUT' and path.startswith('/v1/uploads/'):
+                    if failure == 'revoke':
+                        self.capabilities['h3ImageNative'].update(edit=[])
+                    elif failure == 'downgrade':
+                        self.capabilities.pop('h3ImageNative')
+                    else:
+                        self.capabilities['userId'] = 'different'
+                return reply
+            self.dispatch = change
+            with self.subTest(failure=failure):
+                result = self.call(i)
+                self.assertEqual(len(self.parts), 1)
+                self.assertEqual(result['error']['code'], 'spark_api_identity_changed'
+                                 if failure == 'identity' else 'unsupported_spark_image_size')
+                self.assertFalse(self.jobs)
+
+    def test_native_pending_job_uses_frozen_canvas_after_rollback(self):
+        self.capabilities['h3ImageNative'] = dict(version=1, create=['960x1280'], edit=[], multi=[])
+        self.input.update(size='960x1280')
+        pending = self.call()
+        self.assertEqual(pending['generation']['size'], '960x1280')
+        self.capabilities.pop('h3ImageNative')
+        self.requests.clear()
+        image = BytesIO()
+        Image.new('RGB', (960, 1280)).save(image, 'PNG')
+        self.png = image.getvalue()
+        self.receipt.update(status='succeeded', samplingSize='1536x2048', bytes=len(self.png), sha256=digest(self.png))
+        self.assertEqual(self.call(recover_only=True)['error']['code'], 'spark_image_receipt_mismatch')
+        self.assertFalse(self.ranges)
+        self.receipt.update(samplingSize='960x1280')
+        final = self.call(recover_only=True)
+        self.assertEqual(final['status'], 'completed')
+        self.assertEqual(final['generation']['taskId'], pending['generation']['taskId'])
+        self.assertEqual(final, self.call())
+        self.assertTrue(all(method == 'GET' for method, path in self.requests))
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_public_one_k_alias_resolves_exact_aspect_before_put_and_recovery(self):
+        self.capabilities['h3ImageNative'] = dict(version=1, create=['1024x1024', '960x1280'],
+                                                edit=['960x1280'], multi=[])
+        self.input.update(size='1K')
+        self.assertEqual(self.call()['generation']['size'], '1024x1024')
+        self.assertEqual(self.jobs[0]['references'], [])
+        self.input.update(width=888, height=1184)
+        self.assertEqual(self.call(1)['generation']['size'], '960x1280')
+        self.assertEqual(self.jobs[1]['references'], [])
+        self.input.update(width=889)
+        with self.assertRaisesRegex(ContractError, 'unsupported_spark_image_size'):
+            self.call(2)
+        self.input.pop('width')
+        self.input.pop('height')
+        source = self.workspace / 'old.png'
+        Image.new('RGB', (888, 1184)).save(source)
+        self.input.update(mode='edit', references=[str(source)])
+        self.assertEqual(self.call(3)['generation']['size'], '960x1280')
+        self.assertEqual(self.jobs[2]['size'], '960x1280')
+        with Image.open(BytesIO(self.parts[self.jobs[2]['references'][0]])) as uploaded:
+            self.assertEqual(uploaded.size, (768, 1024))
+        source.unlink()
+        self.assertEqual(self.call(3, recover_only=True)['generation']['size'], '960x1280')
+        self.assertEqual(len(self.jobs), 3)
+
+    def test_native_upgrade_without_size_preserves_old_defaults(self):
+        self.capabilities['h3ImageNative'] = dict(version=1, create=['1024x1024', '2048x2048'],
+                                                edit=['960x1280', '1536x2048', '1152x2048', '864x1536'], multi=[])
+        self.assertEqual(self.call()['generation']['size'], '2048x2048')
+        source = self.workspace / 'source.png'
+        self.input.update(mode='edit', references=[str(source)])
+        for i, (dimensions, canvas) in enumerate((((888, 1184), '1536x2048'), ((432, 768), '864x1536')), 1):
+            Image.new('RGB', dimensions).save(source)
+            self.assertEqual(self.call(i)['generation']['size'], canvas)
+            self.assertEqual(self.jobs[i]['size'], canvas)
+
+    def test_same_ratio_two_k_png_cannot_masquerade_as_native_one_k(self):
+        size = '1024x1024'
+        self.capabilities['h3ImageNative'] = dict(version=1, create=[size], edit=[], multi=[])
+        self.input.update(size=size, width=1024, height=1024)
+        self.call()
+        self.receipt.update(status='succeeded', samplingSize=size, **self.output)
+        for _ in range(2):
+            result = self.call(recover_only=True)
+            self.assertEqual(result['error']['code'], 'invalid_generated_image')
+            self.assertFalse((self.workspace / 'out-0.png').exists())
+        self.assertEqual(len(self.jobs), 1)
+        self.assertEqual(len(self.ranges), 1)
 
     def test_only_verified_sizes_for_the_exact_mode_before_upload(self):
         source = self.workspace / 'source.png'

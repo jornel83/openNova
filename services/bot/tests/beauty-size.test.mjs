@@ -40,6 +40,9 @@ test('Spark accepts only exact upright ratios and an explicitly advertised edit 
     assert.equal(beautySize(dimensions(w,h),'spark',h3Image),size);
   }
   assert.equal(beautySize(dimensions(900,1600),'spark',{...h3Image,edit:['864x1536']}),'864x1536');
+  const all={...h3Image,edit:['960x1280',...nativeSizes]};
+  assert.equal(beautySize(dimensions(888,1184),'spark',all),'1536x2048');
+  assert.equal(beautySize(dimensions(888,1184),'spark',{...all,edit:['960x1280']}),'960x1280');
   assert.equal(beautySize(dimensions(900,1600),'spark'),null);
   assert.deepEqual(beautyCapabilities(dimensions(1280,854)),{canSpark:false,canCloud:true,sparkUpscale:false});
   assert.deepEqual(beautyCapabilities(dimensions(1800,2400)),{canSpark:true,canCloud:true,sparkUpscale:true});

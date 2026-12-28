@@ -1,6 +1,6 @@
 import {sensitiveBrief,socialConfig,socialMentions,socialScenes,socialSceneRatio,socialOptions,socialFrame} from '../images/social-image-spec.mjs';
-import {h3Capabilities} from '../images/h3-native.mjs';
-import {arkCanvases,requestedProvider} from '../images/static-image-spec.mjs';
+import {h3Capabilities,h3Quality,sameRatio} from '../images/h3-native.mjs';
+import {arkCanvases,requestedDimensions,requestedProvider,requestedQuality} from '../images/static-image-spec.mjs';
 import {ambiguousSocialSources,excludedSocialSource,missingSocialSlot,socialEditRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
 export const {maxRefs,maxPrompt,looks}=socialConfig;
 
@@ -33,9 +33,9 @@ export function useExample(draft,scene){
   const item=scenes[scene];
   const custom=draft.prompt.trim() && draft.prompt!==referencePrompt && !scenes.some(s=>s.prompt===draft.prompt);
   if(!item || (draft.scene===scene && draft.prompt===item.prompt)){
-    return {...draft,scene:-1,ratio:'auto',quality:'2K',prompt:custom?draft.prompt:''};
+    return {...draft,scene:-1,ratio:'auto',prompt:custom?draft.prompt:''};
   }
-  return {...draft,scene,ratio:item.ratio,quality:'2K',prompt:custom?draft.prompt:item.prompt};
+  return {...draft,scene,ratio:item.ratio,prompt:custom?draft.prompt:item.prompt};
 }
 
 export function restoredDraft(round){
@@ -112,11 +112,30 @@ export function nativeSelection(draft,h3Image,rounds){
       '当前服务没有已验证的文生图尺寸。';
     return {options,issue};
   }
-  const match=socialFrame(draft,refs[0],h3Image,refs.length);
-  let size=options.find(item=>item.size===match?.size&&item.quality===draft.quality);
-  if(!size&&refs.length&&draft.ratio==='auto'&&draft.quality==='2K'&&!draft.chosen?.quality)size=options[0];
-  const issue=size?'':'当前尺寸不可用，请重新选择原生画幅。';
-  return {options,size,issue};
+  // Untouched smart framing can follow an explicit aspect or pixel request.
+  // Controls and historical selections always take precedence over the text.
+  const dims=draft.ratio==='auto'&&!draft.chosen?.ratio?requestedDimensions(draft.prompt):[];
+  const ratio=dims.length?options.find(o=>dims.every(([w,h])=>sameRatio(w,h,o.size)))?.frame:draft.ratio;
+  if(!ratio)return {options,issue:'描述中的画幅与当前可用比例不符，请核对尺寸或手动选择。'};
+  const tier=draft.chosen?.quality||requestedQuality(draft.prompt,dims);
+  if(tier===null)return {options,issue:'请在「比例与清晰度」中明确选择一个可用档位。'};
+  const resolve=quality=>{
+    const match=socialFrame({...draft,ratio,quality},refs[0],h3Image,refs.length);
+    return options.find(item=>item.size===match?.size&&item.quality===quality);
+  };
+  // A follow-up to an actual native 1K result inherits its tier. Legacy
+  // 888×1184 images also said “1K”, but never represented a native canvas.
+  const first=refs[0];
+  const inherited=first?.id&&!tier&&h3Image!==arkCanvases&&
+    h3Quality(first.width+'x'+first.height)==='1K'&&
+    rounds?.some(r=>r.quality==='1K'&&r.candidates?.some(c=>c.file?.id===first.id));
+  const preferred=tier||(inherited?'1K':draft.quality);
+  let size=resolve(preferred);
+  // Only an untouched default can adapt to a 1K-only service. Keep an
+  // explicit selection (including a restored draft) through config changes.
+  if(!size&&!inherited&&!tier&&draft.quality==='2K')size=resolve('1K');
+  const issue=size?'':'当前比例的 '+preferred+' 尺寸不可用，请重新选择原生画幅。';
+  return {options,size,issue,preferred};
 }
 
 export function imageRoute(config,prompt,frozen){
@@ -180,14 +199,22 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
     if(draft){
       // Pin the pixels displayed before the await. Even an auto selection
       // must not silently follow a service change during the click.
-      const pinned=requested?{...draft,ratio:requested.frame,quality:requested.quality}:draft;
+      const pinned=requested?{...draft,ratio:requested.frame,quality:requested.quality,chosen:requested}:draft;
       canvas=nativeSelection(pinned,caps,rounds).size;
       if(!canvas||requested&&requested.size!==canvas.size)throw Error(provider==='ark'?'unsupported_seedream_size':'unsupported_spark_image_size');
-    }else if(fields.action==='repair'){
-      const item=round?.candidates?.find(c=>c.index===fields.index);
-      if(!item?.file||item.canRepair===false||!['failed','uncertain'].includes(item.visualReview?.status)||fields.confirmed!==true||fields.allowVision!==true)
-        throw Error('image_repair_unavailable');
-      if(!socialOptions(caps,[item.file]).length)throw Error(provider==='ark'?'unsupported_seedream_size':'unsupported_spark_image_size');
+    }else{
+      if(!round)throw Error('social_image_changed');
+      let refs=round.order?.map(index=>round.refs[index])??round.refs;
+      if(fields.action==='repair'){
+        const item=round.candidates?.find(c=>c.index===fields.index);
+        if(!item?.file||item.canRepair===false||!['failed','uncertain'].includes(item.visualReview?.status)||fields.confirmed!==true||fields.allowVision!==true)
+          throw Error('image_repair_unavailable');
+        refs=[item.file];
+      }
+      // Repairs are edits of the reviewed result; retries use the initial
+      // ordered references. Recovering a receipt bypasses this new-job path.
+      canvas=socialOptions(caps,refs).find(o=>o.frame===(round.frame||round.ratio)&&o.quality===round.quality);
+      if(!canvas)throw Error(provider==='ark'?'unsupported_seedream_size':'unsupported_spark_image_size');
     }
   }
   if(!session.projectId){
@@ -227,9 +254,10 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
   }
   // When polling advanced after a lost receipt, never convert a repeated click
   // into a fresh paid request. Leave the draft intact for manual confirmation.
-  // A lost reply followed by a capabilities refresh can make “auto” resolve
-  // to a different size. Require a review instead of creating a second job.
-  const key=JSON.stringify(draft?{...payload,ratio:draft.ratio,quality:draft.quality}:{...payload,allowReview:undefined});
+  // An auto and an explicit pick may describe the same pixels. Compare the
+  // resolved canvas below, so neither a config refresh nor choosing the
+  // displayed tier again can turn a lost reply into a second job.
+  const key=JSON.stringify(draft?{...payload,ratio:undefined,quality:undefined}:{...payload,allowReview:undefined});
   const prior=session.pending.get(key),modelKey=JSON.stringify(authorization);
   if(prior&&(revision!==prior.revision||canvas?.size!==prior.size||prior.modelKey!==modelKey)){
     session.pending.delete(key);

@@ -76,7 +76,7 @@ export function ProjectImagePlan({record,Reference,projectId,drafts,disabled,onR
   }
   return <div className="wb-image-plan">
     <ImageRoute provider={provider} refs={!!refs.length}/>
-    <div>{[frame,size?.replace('x',' × '),plan.sourceId&&'基于上版修改'].filter(Boolean).join(' · ')}</div>
+    <div>{[frame,plan.quality,size?.replace('x',' × '),plan.sourceId&&'基于上版修改'].filter(Boolean).join(' · ')}</div>
     {plan.reason&&<div>{plan.reason}</div>}
     {recover&&<div className="wb-image-buttons">
       <button type="button" className="wb-btn-secondary" disabled={locked} onClick={()=>run('recover')}>仅取回原结果</button>

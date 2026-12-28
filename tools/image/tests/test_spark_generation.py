@@ -194,7 +194,7 @@ class SparkImageTest(unittest.TestCase):
 
     def test_workbench_frame_requires_trusted_flag_and_explicit_spark_edit_sizes(self):
         args = dict(self.args, mode="edit", references=["photo.png"], size=spark.SQUARE, width=1024, height=1024)
-        for invalid in (dict(args, mode="create", references=[]), dict(args, size="2K"),
+        for invalid in (dict(args, mode="create", references=[]), dict(args, size="2K"), dict(args, size="1K"),
                         dict(args, model=SEEDREAM_MODEL),
                         {k: v for k, v in args.items() if k != "size"},
                         {k: v for k, v in args.items() if k not in ("width", "height")}):
@@ -208,7 +208,7 @@ class SparkImageTest(unittest.TestCase):
 
     def test_bad_model_reference_size_and_provider_are_rejected_before_submission(self):
         bad = ({"provider": "ark"}, {"references": ["x.png"]}, {"watermark": True},
-               {"size": "1K"}, {"mode": "edit", "references": ["a.png", "b.png"]})
+               {"size": "1.5K"}, {"mode": "edit", "references": ["a.png", "b.png"]})
         create = dict(self.args)
         for change in bad:
             with self.subTest(change=change), self.assertRaises(ContractError):
@@ -220,7 +220,8 @@ class SparkImageTest(unittest.TestCase):
         self.assertEqual(self.submits, 0)
 
     def test_new_canvases_cannot_be_sent_to_legacy_ssh(self):
-        for canvas in ("1536x2048", "2048x1536", "1152x2048", "2048x1152"):
+        for canvas in ("1536x2048", "2048x1536", "1152x2048", "2048x1152",
+                       "1024x1024", "960x1280", "1280x960", "864x1536", "1536x864"):
             with self.subTest(canvas=canvas):
                 self.host["operation_id"] = "create-" + canvas
                 self.args.update(size=canvas)

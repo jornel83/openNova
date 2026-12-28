@@ -53,32 +53,31 @@ function LookPicker({draft,tab,setTab,setLook,samples,close}){
 }
 
 const pixels=option=>option.width+' × '+option.height;
-function RatioMenu({draft,change,canvas:{options,size}}){
+function RatioMenu({draft,change,canvas:{options,size,preferred}}){
   const frames=[...new Set(options.map(item=>item.frame))];
   const ratios=draft.refs.length||frames.length===1?frames:['auto',...frames];
-  const same=options.filter(item=>item.frame===(size?.frame||frames[0]));
+  const frame=size?.frame||(draft.refs.length?frames[0]:draft.ratio);
+  const same=options.filter(item=>item.frame===frame);
   const selected=draft.refs.length?size?.frame:draft.ratio;
-  function choose(ratio){
-    const option=options.find(item=>item.frame===ratio&&item.quality===draft.quality)
-      ??options.find(item=>item.frame===ratio);
-    change({ratio,quality:option?.quality??'2K'});
-  }
+  const quality=size?.quality||preferred||draft.quality;
   return <>
     <h3>{draft.refs.length?'匹配原图比例':'画面比例'}</h3>
     {ratios.length>1||!size?<div className="si-options si-ratios">
       {ratios.map(ratio=>{
         const [x,y]=ratio.split(':').map(Number);
-        return <button key={ratio} aria-pressed={selected===ratio&&!!size} onClick={()=>choose(ratio)}>
+        const available=ratio==='auto'?options:options.filter(o=>o.frame===ratio);
+        const tier=available.find(o=>o.quality===quality)?.quality||available[0].quality;
+        return <button key={ratio} aria-pressed={selected===ratio&&!!size} onClick={()=>change({ratio,quality:tier})}>
           {ratio==='auto'?<Icon name="spark"/>:<i style={{width:Math.min(22,22*x/y),height:Math.min(22,22*y/x)}}/>}
-          {ratioLabel(ratio)}
+          {ratioLabel(ratio)}{tier!==quality&&' · '+tier}
         </button>;
       })}
     </div>:<strong>{size.frame}</strong>}
-    {same.length>1?<><h3>原生尺寸</h3>
-      <div className="si-options">
+    {same.length>1||!size&&same.length===1?<><h3>原生尺寸</h3>
+      <div className="si-options si-sizes">
         {same.map(item=><button key={item.size} aria-pressed={size?.size===item.size}
-          onClick={()=>change({ratio:item.frame,quality:item.quality})}>{pixels(item)}</button>)}
-      </div></>:size&&<p>原生尺寸 {pixels(size)} px</p>}
+          onClick={()=>change({ratio:item.frame,quality:item.quality})}>{item.quality} <span>{pixels(item)} px</span></button>)}
+      </div></>:size&&<p>原生尺寸 {pixels(size)} px · {size.quality}</p>}
     {!size&&<p>请选择当前可用的原生画幅。</p>}
   </>;
 }
@@ -253,7 +252,7 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
       </div>
       <div className="si-controls">
         {tool('scene','创作场景','image',scenes[draft.scene]?.title||'图片生成')}
-        {options.length?tool('ratio','比例与清晰度','layout',<>{ratioText}{size&&<small> · {size.size.replace('x','×')}</small>}</>):
+        {options.length?tool('ratio','比例与清晰度','layout',<>{ratioText}{size&&<> · {size.quality}<small> · {size.size.replace('x','×')}</small></>}</>):
           <span className="si-tool si-unavailable"><Icon name="layout"/>{ratioText}</span>}
         {tool('count','生成张数','files',resolved.count+' 张')}
         {tool('style','画面风格','tune','画面风格')}

@@ -117,7 +117,8 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
 
   function useReference(round,file){
     setPreview(null);
-    const source=suggestion?draft:{...newDraft(),prompt:referencePrompt};
+    const source=suggestion?draft:{...newDraft(),prompt:referencePrompt,
+      ...draft.chosen?.quality&&{quality:draft.quality,chosen:{quality:draft.quality}}};
     change(withHistoryImage(source,file));
     if(!suggestion)update({notice:'已放入参考图，可直接修改描述。'});
     focus();

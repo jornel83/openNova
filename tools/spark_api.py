@@ -55,13 +55,23 @@ def configured():
     return 'OPENNOVA_SPARK_API_FD' in os.environ
 
 
+# The .102 wire format never offered small canvases, except for 9:16 edits.
+# Freeze that contract independently from the evolving native allowlist.
+_LEGACY_H3_CREATE = frozenset({'1536x2048', '2048x2048', '2048x1536', '1152x2048', '2048x1152'})
+_LEGACY_H3_EDIT = _LEGACY_H3_CREATE | {'864x1536'}
+
+
 def check_h3_size(info, mode, size, allowed):
     """Only an explicit, well-formed v1 rollout can authorize a new job."""
-    spec = info.get('h3Image') if isinstance(info, dict) else None
-    if (not isinstance(spec, dict) or set(spec) != {'version', *allowed}
+    native = isinstance(info, dict) and 'h3ImageNative' in info
+    spec = info.get('h3ImageNative' if native else 'h3Image') if isinstance(info, dict) else None
+    if (mode not in allowed or not isinstance(spec, dict) or set(spec) != {'version', *allowed}
             or type(spec['version']) is not int or spec['version'] != 1):
         raise ApiError('spark_api_unsupported_h3_size')
     for name, sizes in allowed.items():
+        if not native:
+            legacy = _LEGACY_H3_CREATE if name == 'create' else _LEGACY_H3_EDIT
+            sizes = legacy.intersection(sizes)
         enabled = spec[name]
         if (not isinstance(enabled, list) or len(enabled) > len(sizes)
                 or not all(isinstance(v, str) and v in sizes for v in enabled)

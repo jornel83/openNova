@@ -191,6 +191,24 @@ test('quick image admission requires the square create capability before any PUT
   assert.equal((await start('video')).job.status,'queued');
 });
 
+test('quick image uses the native grant without silently changing its fixed 2K square or retrying a saved job',async t=>{
+  const {remote,start,run}=fixture(t);
+  const profile={version:1,create:['1024x1024','864x1536'],edit:[],multi:[]};
+  for(const malformed of [null,{...profile,create:[size,'111x111']}]){
+    remote.profile.h3ImageNative=malformed;
+    await assert.rejects(start(),/spark_image_capabilities_unavailable/);
+  }
+  remote.profile.h3ImageNative=profile;
+  await assert.rejects(start(),/unsupported_spark_image_size/);
+  assert.equal(remote.puts.length,0);
+  remote.profile.h3ImageNative={...profile,create:[...profile.create,size]};
+  const {job:{id}}=await start();
+  assert.equal(remote.puts[0].body.size,size);
+  remote.profile.h3ImageNative=null;
+  assert.equal((await run('refresh',{id})).job.status,'succeeded');
+  assert.equal(remote.puts.length,1);
+});
+
 test('only an explicit size refusal after admission checks releases the quick image reservation',async t=>{
   const {remote,start,run}=fixture(t);
   remote.unprocessable='unsupported_h3_size';

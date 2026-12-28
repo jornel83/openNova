@@ -6,7 +6,7 @@ import {open} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 import {sparkVeda} from './aesthetic-video-models.mjs';
-import {h3Capabilities} from './images/h3-native.mjs';
+import {h3Advertised} from './images/h3-native.mjs';
 import {sparkImageModel} from './images/providers.mjs';
 import {exchangeSpark,sparkConnection,sparkMusicModel} from './images/spark-api.mjs';
 import {sparkErrors} from './spark-messages.mjs';
@@ -178,7 +178,7 @@ export async function sparkQuickControl(body,home,{request,crypt,downloads=join(
       check(info?.role==='guest'&&info.instanceId===instanceId&&info.userId===userId,'spark_api_identity_changed');
       check(Array.isArray(info.models)&&info.models.length,'spark_api_invalid_response');
       if(put&&job.kind==='image'&&info.models.includes(model)){
-        const profile=h3Capabilities(info.h3Image);
+        const profile=h3Advertised(info);
         check(profile,'spark_image_capabilities_unavailable');
         check(profile.create.includes(imageSize),'unsupported_spark_image_size');
       }

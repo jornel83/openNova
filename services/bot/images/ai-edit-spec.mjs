@@ -1,4 +1,4 @@
-import {h3AdditionalReference,h3Capabilities,h3Mode,sameRatio} from './h3-native.mjs';
+import {h3AdditionalReference,h3Capabilities,h3Mode,h3Quality,sameRatio} from './h3-native.mjs';
 
 // Shared by the workbench and the host. A reference's number is independent
 // from its current index in the ordered list of pictures sent to the model.
@@ -37,11 +37,12 @@ export function validSparkSource(image) {
 }
 
 // The base image sets the frame. An explicitly selected aspect ratio must
-// match it exactly. 1K is an optional proportional reduction of a native PNG.
+// match it exactly. Keep the old proportional deliveries for deployments
+// without a matching 1K canvas. A native offer always takes precedence.
 export const defaultEditQuality = '2K';
-const deliveries={
+const reducedDeliveries={
   '2048x2048':[1024,1024], '1536x2048':[888,1184], '2048x1536':[1184,888],
-  '1152x2048':[864,1536], '2048x1152':[1536,864], '864x1536':[864,1536],
+  '1152x2048':[864,1536], '2048x1152':[1536,864],
 };
 export function sparkSpec({base,refs=[],ratio,quality},h3Image){
   if(!validSparkSource(base)||!Array.isArray(refs)||refs.length>15||
@@ -53,9 +54,12 @@ export function sparkSpec({base,refs=[],ratio,quality},h3Image){
   const options=supported?.filter(size=>sameRatio(width,height,size)&&
     refs.every(ref=>h3AdditionalReference(ref?.width,ref?.height,size)));
   if(!options?.length)return null;
-  const size=quality==='1K'&&options.includes('864x1536')?'864x1536':options[0];
-  if(quality==='2K'&&size==='864x1536')return null;
-  const [w,h]=quality==='1K'?deliveries[size]:size.split('x').map(Number);
+  const native=options.find(size=>h3Quality(size)===quality);
+  if(!native&&quality==='2K')return null;
+  const size=native??options[0];
+  const dimensions=native?size.split('x').map(Number):reducedDeliveries[size];
+  if(!dimensions)return null;
+  const [w,h]=dimensions;
   return {size,width:w,height:h};
 }
 

@@ -443,3 +443,130 @@ for(const stage of ['responded','succeeded','rejected','submitting']){
     assert.equal(f.renders.length,1);
   });
 }
+
+const native1K={'1:1':'1024x1024','3:4':'960x1280','4:3':'1280x960','9:16':'864x1536','16:9':'1536x864'};
+const canvases=['1536x2048','2048x2048','2048x1536','1152x2048','2048x1152',...Object.values(native1K)];
+const expanded={version:1,create:canvases,edit:canvases,multi:canvases};
+
+test('chat creates all five exact 1K canvases without references, holds the selected dimensions through review',async t=>{
+  for(const [ratio,size] of Object.entries(native1K)){
+    const f=fixture(t,{caps:expanded});
+    f.newTurn('做一张 '+ratio+'、１ｋ 的饮料广告，标题「2K」');
+    const card=await f.submit({...create,width:1536,height:2048,size:'2K'});
+    assert.equal(card.status,'awaiting_confirmation',card.error);
+    const plan=f.ops.get(card.id).imagePlan;
+    assert.deepEqual([plan.frame,plan.quality,plan.size,plan.refs],[ratio,'1K',size,[]]);
+    const r=await f.confirm(card.id);
+    assert.equal(r.status,'completed',r.error);
+    assert.equal(r.visualReview.status,'passed');
+    const {arguments:a}=f.renders[0].env;
+    assert.deepEqual([a.provider,a.model,a.mode,a.size,a.width+'x'+a.height,a.references],
+      ['spark','minimax-h3-image','create',size,size,[]]);
+    assert.equal(r.generation.samplingSize,size);
+    assert.equal(f.renders.length,1);
+    assert.deepEqual(f.reads.map(r=>r.filename),['result.jpg']);
+  }
+});
+
+test('chat honors precise 1K pixels, user tiers, and legacy defaults without importing Spark sizes into Ark',async t=>{
+  const grants={caps:expanded},f=fixture(t,grants);
+  const resolve=patch=>f.pipeline.resolve({text:'画柚子海报',...patch});
+  for(const [input,size] of [
+    [{text:'生成 1280 × 960 海报'},'1280x960'],
+    [{text:'尺寸：960×1280'},'960x1280'],
+    [{text:'色温5000K，画幅：1:1，精度1K'},'1024x1024'],
+    [{text:'新建海报，画幅：4:3.'},'2048x1536'],
+    [{text:'晚上 8:30 开播的预告，1K 9:16'},'864x1536'],
+    [{text:'标题「1K 9:16」'},'1536x2048'],
+    [{size:'1K'},'960x1280'],
+    [{size:'960x1280'},'960x1280'],
+    [{width:1536,height:864},'1536x864'],
+    [{width:888,height:1184},'1536x2048'],
+    [{text:'画一张1K 9:16 直播海报'},'864x1536'],
+    [{refs:[{width:960,height:1280}]},'1536x2048'],
+    [{refs:[{width:960,height:1280,operationId:'previous'}]},'960x1280'],
+    [{text:'把这张改为 2K',refs:[{width:960,height:1280}],size:'1K'},'1536x2048'],
+    [{text:'用1K修改海报',refs:[{width:888,height:1184}],size:'1536x2048'},'960x1280'],
+  ])assert.equal((await resolve(input)).size,size);
+  for(const text of ['生成 2K 960×1280 海报','用 1K 2K 画海报','画 1K 21:9 海报']){
+    await assert.rejects(resolve({text}),/unsupported_spark_image_size/);
+  }
+  grants.caps=caps;
+  await assert.rejects(resolve({text:'用 1K 画 3:4'}),/unsupported_spark_image_size/);
+  await assert.rejects(resolve({text:'生成960x1280'}),/unsupported_spark_image_size/);
+  await assert.rejects(resolve({refs:[{width:960,height:1280,slot:{index:1}}]}),/unsupported_spark_image_size/);
+  grants.caps=expanded;
+  f.pipeline.settings({provider:'ark',revision:'initial'});
+  for(const size of Object.values(native1K)){
+    await assert.rejects(resolve({text:'生成 '+size}),/unsupported_seedream_size/);
+    await assert.rejects(resolve({size}),/unsupported_seedream_size/);
+  }
+  assert.equal((await resolve({text:'做 3:4 海报'})).size,'1536x2048');
+  assert.equal((await resolve({text:'用 Spark 制作 1K 3:4'})).size,'960x1280');
+  assert.equal(f.renders.length,0);
+});
+
+test('1K selected historical edits, ordered uploads, and approved repairs keep the same native route',async t=>{
+  for(const multi of [false,true]){
+    const f=fixture(t,{caps:expanded,review:{status:'failed',reason:'截字',issues:['截字'],suggestion:'缩小字号'}});
+    const [a,b]=multi?[await f.attach('左.png',52),await f.attach('右.png',63)]:[f.bind(),f.bind('图二.png',73)];
+    if(multi)f.newTurn('1K，将@图2改成@图1的配色',{images:[a,b]});
+    else{f.social(1,[a,b]);f.newTurn(text+'，1K 输出');}
+    const {id}=await f.submit({...edit,width:888,height:1184});
+    assert.equal(f.ops.get(id).imagePlan.size,'960x1280');
+    await assert.rejects(f.confirm(id,{allowVision:false}),/image_authorization_required/);
+    assert.equal(f.renders.length,0);
+    const first=await f.confirm(id);
+    assert.equal(first.visualReview.status,'failed');
+    assert.deepEqual(first.inputs.map(r=>r.sha256),multi?[b.sha256,a.sha256]:[b.sha256]);
+    await f.reopen();
+    const body={action:'repair',actionId:'repair-confirmed'};
+    const next=await f.confirm(id,body);
+    assert.equal(next.status,'completed',next.error);
+    await f.confirm(id,body);
+    assert.deepEqual(f.renders.map(r=>r.env.arguments.size),['960x1280','960x1280']);
+    assert.deepEqual(f.renders[1].env.arguments.references,[first.artifact.path]);
+  }
+});
+
+test('a withdrawn 1K grant cannot drift to 2K, but a pending task still permits lookup without a new grant',async t=>{
+  const config={caps:expanded};
+  const f=fixture(t,config);
+  f.newTurn('做 1K 3:4 的饮料广告');
+  const {id}=await f.submit(create);
+  config.caps=caps;
+  const blocked=await f.confirm(id);
+  assert.equal(blocked.error,'unsupported_spark_image_size');
+  assert.deepEqual([f.renders.length,f.reads.length,f.plans.length],[0,0,0]);
+  config.caps=expanded;
+  config.runner=(env,{recoverOnly},done)=>recoverOnly?done(env):{tool:env.tool,operationId:env.context.operationId,
+    binding:env.context.binding,status:'pending',error:{code:'spark_image_status_unavailable'},
+    generation:{provider:'spark',model:'minimax-h3-image',size:'960x1280',mode:'create',status:'pending',taskId}};
+  const pending=await f.confirm(id,{actionId:'explicit-retry'});
+  assert.equal(pending.status,'pending',pending.error);
+  config.caps=caps;
+  await f.reopen();
+  assert.equal(f.ops.get(id).status,'completed');
+  assert.deepEqual(f.renders.map(({env,opt})=>[env.arguments.size,opt.recoverOnly]),[['960x1280',false],['960x1280',true]]);
+  assert.deepEqual(f.renders[0].env,f.renders[1].env);
+});
+
+test('after reopening, a 1K result is carried forward as 1K without silently upgrading when the grant is withdrawn',async t=>{
+  const config={caps:expanded},f=fixture(t,config);
+  f.newTurn('做一张 1K 3:4 海报');
+  const first=await f.submit(create),r=await f.confirm(first.id);
+  assert.equal(r.status,'completed',r.error);
+  await f.reopen();
+  config.caps=caps;
+  f.newTurn('把这张的标题换成夏日柚子');
+  const denied=await f.submit({...edit,outputPath:'未授权.png'});
+  assert.equal(denied.error,'unsupported_spark_image_size');
+  assert.equal(f.renders.length,1);
+  config.caps=expanded;
+  f.newTurn('把这张的标题换成夏日柚子');
+  const second=await f.submit({...edit,outputPath:'新标题.png'});
+  const row=await f.confirm(second.id);
+  assert.equal(row.status,'completed',row.error);
+  assert.deepEqual(f.renders[1].env.arguments.references,[r.artifact.path]);
+  assert.deepEqual(f.renders.map(x=>x.env.arguments.size),['960x1280','960x1280']);
+});

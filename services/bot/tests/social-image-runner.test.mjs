@@ -172,7 +172,7 @@ class OfflineClient:
     def check(self,binding,model):
         if binding!=self.binding:
             raise spark_api.ApiError('spark_api_identity_changed')
-        return {'h3Image':dict(version=1,**{mode:sorted(values) for mode,values in spark.H3_SIZES.items()})}
+        return {'h3ImageNative':dict(version=1,**{mode:sorted(values) for mode,values in spark.H3_SIZES.items()})}
     def upload(self,digest,data):
         assert sha(data)==digest
         (home/digest).write_bytes(data)
@@ -252,7 +252,7 @@ with Image.open(sys.argv[1]) as im:
   assert.ok(data[3]>10&&Math.abs(data[3]-data[4])<=2,'center square must keep its aspect ratio');
 }
 
-test('five native creation modes preserve all four source corners and recover without export or resubmission',local,async t=>{
+test('all ten native creation canvases preserve all four source corners and recover without export or resubmission',local,async t=>{
   const {input,home,execute}=fixture(t);
   const {worker,submissions}=offline(t,home);
   const calls=[];
@@ -260,7 +260,6 @@ test('five native creation modes preserve all four source corners and recover wi
   const tasks=new Set();
   let index=0;
   for(const [ratio,sizes] of Object.entries(socialSizes))for(const [width,height] of sizes){
-    if(width===864)continue;
     const request={...input,size:width+'x'+height,width,height,prompt:input.prompt+'，构图 '+(++index),operationId:'create-'+index,
       outputPath:'图片创作-'+index+'.png'};
     const result=await run(request);
@@ -286,8 +285,8 @@ test('five native creation modes preserve all four source corners and recover wi
       assert.equal(recovered.taskId,result.taskId);
     }
   }
-  assert.equal(tasks.size,5);
-  assert.equal(submissions().length,5);
+  assert.equal(tasks.size,10);
+  assert.equal(submissions().length,10);
   assert.equal(calls.filter(([tool])=>tool==='media_export').length,0);
   assert.ok(submissions().every(([,mode,,seed,additional])=>mode==='create'&&seed===null&&!additional));
 });
@@ -303,15 +302,17 @@ test('3:4 edited and multi-reference native outputs preserve original framing th
       String(width),String(height)]);
     writeFileSync(join(directory,path),bytes);
     refs.push({path,sha256:sha(bytes)});
-    const request={...input,refs:[...refs],size:'1536x2048',width:1536,height:2048,
-      operationId:'edit-'+width,outputPath:'结果-'+width+'.png',seed:width};
-    const result=await execute(worker)(request);
-    assert.equal(result.generation.samplingSize,request.size);
-    assert.deepEqual(result.inputs.map(f=>f.sha256),refs.map(f=>f.sha256));
-    checkPixels(result.file.path,1536,2048);
+    for(const [w,h] of socialSizes['3:4']){
+      const request={...input,refs:[...refs],size:w+'x'+h,width:w,height:h,
+        operationId:'edit-'+width+'-'+w,outputPath:'结果-'+width+'-'+w+'.png',seed:width};
+      const result=await execute(worker)(request);
+      assert.equal(result.generation.samplingSize,request.size);
+      assert.deepEqual(result.inputs.map(f=>f.sha256),refs.map(f=>f.sha256));
+      checkPixels(result.file.path,w,h);
+    }
   }
   assert.deepEqual(submissions().map(([,mode,,,additional,size])=>[mode,additional,size]),
-    [['edit',0,'1536x2048'],['edit',1,'1536x2048']]);
+    [['edit',0,'1536x2048'],['edit',0,'960x1280'],['edit',1,'1536x2048'],['edit',1,'960x1280']]);
 });
 
 test('offline edit freezes ordered inputs, keeps independent seeds, and recovers after deleting originals',local,async t=>{

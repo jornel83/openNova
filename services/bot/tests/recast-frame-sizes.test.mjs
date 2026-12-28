@@ -36,7 +36,8 @@ test('recast checks the original portrait and template without padding or approx
   const shot={shotId:'opening',frameIndex:0,portrait:'after',purpose:'wardrobe'};
   const still={geometry:'still',check(){},waitMs:0};
   const calls=[],reads=[],probes=[];
-  const full={version:1,create:[],edit:['864x1536','2048x2048'],multi:[]};
+  // Recast pins its own template sizes even when both tiers are enabled.
+  const full={version:1,create:['864x1536'],edit:['1024x1024','1152x2048','864x1536','2048x2048'],multi:[]};
   let profile=full, incorrectSize=false, wrongSampling=false, afterRead;
   const opts={home,getRuntime:()=>({version:'test'}),
     async readH3Image(path){

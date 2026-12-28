@@ -23,8 +23,8 @@ const safeError=error=>/^(?:project_|image_|edit_reference_|invalid_image_|inval
 const get=(ops,id)=>{try{return ops.get(id);}catch(error){if(error.message!=='unknown_id')throw error;}};
 function publicPlan(slot){
   const {route,sourceId,text,refs,allowVision,allowReview,report}=slot;
-  const {provider,model,modelRevision,frame,size,width,height,analysisModel}=route;
-  return {version:1,text,provider,model,modelRevision,frame,size,width,height,analysisModel,
+  const {provider,model,modelRevision,frame,quality,size,width,height,analysisModel}=route;
+  return {version:1,text,provider,model,modelRevision,frame,quality,size,width,height,analysisModel,
     allowVision:!!allowVision,allowReview:!!allowReview,canRepair:false,...(sourceId&&{sourceId}),
     refs:refs.map((f,i)=>({name:f.name,sha256:f.sha256,width:f.width,height:f.height,
       role:i?'参考图':'修改目标',...(f.attachment?{id:f.id}:{path:relative(slot.workspace,f.path)})})),

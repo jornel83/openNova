@@ -41,7 +41,10 @@ test('API definitions come from an immutable version and include valid nested ex
   const [imageTool]=taskMediaDefinitions({...config,media:{operation:'image_generate'}});
   assert.ok(imageTool[2].provider.enum.includes('spark'));assert.ok(imageTool[2].model.enum.includes('minimax-h3-image'));
   assert.match(imageTool[1],/原生尺寸.*保持首图比例/);
-  assert.match(imageTool[2].size.description,/1536x2048.*864x1536.*等比/);
+  const sizes=imageTool[2].size.description;
+  assert.match(sizes,/1K.*2K.*等比/);
+  for(const size of ['1024x1024','960x1280','1280x960','864x1536','1536x864',
+    '2048x2048','1536x2048','2048x1536','1152x2048','2048x1152'])assert.ok(sizes.includes(size));
   const schema=join(snapshot.archiveRoot,'tools/image/tool-definitions.json');
   chmodSync(schema,0o600);writeFileSync(schema,'[]');
   assert.throws(()=>taskMediaDefinitions(config),/skill_snapshot_changed/);

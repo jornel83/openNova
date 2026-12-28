@@ -1081,6 +1081,32 @@ test('H3 uses the verified 3:4 canvas and preserves all edges; unsupported bases
   assert.equal(context.expectedReferenceHashes[args.references[0]],base.sha256);
   assert.doesNotMatch(args.prompt,/灰色补边|居中裁切|扩图/);
 });
+test('an explicit 1K edit sends 960x1280 for a legacy 888x1184 base, never substituting 2K on a grant change',local,async t=>{
+  for(const revoke of [false,true]){
+    const runs=[];
+    let checks=0;
+    const caps={...h3Image,edit:[...nativeSizes,'960x1280']};
+    const f=await fixture(t,{
+      readH3Image:async()=>++checks===1||!revoke?caps:h3Image,
+      runner:async env=>{
+        runs.push(env);
+        return sparkOutput(env,'h3-image-'+'5'.repeat(32),960,1280);
+      },
+    });
+    const base=await f.upload(pixels(45,'PNG',888,1184),'ai-base','.png');
+    await f.action({...f.start,provider:'spark',base,quality:'1K'});
+    const candidate=(await f.state()).rounds[0].candidates[0];
+    assert.equal(checks,2);
+    assert.equal(candidate.status,revoke?'failed':'ready');
+    assert.equal(runs.length,revoke?0:1);
+    if(revoke)continue;
+    const {arguments:args,context}=runs[0];
+    assert.deepEqual([args.size,args.width,args.height],['960x1280',960,1280]);
+    assert.equal(context.expectedReferenceHashes[args.references[0]],base.sha256);
+    assert.deepEqual(savedEdit(f).rounds[0].sparkFrame,{size:'960x1280',width:960,height:1280});
+  }
+});
+
 test('H3 loss of multi capability before submission fails every unstarted candidate without a remote request',local,async t=>{
   let checks=0,runs=0;
   const f=await fixture(t,{readH3Image:async()=>++checks===1?h3Image:{...h3Image,multi:[]},runner:()=>{runs++;}});
