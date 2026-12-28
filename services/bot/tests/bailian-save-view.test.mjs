@@ -37,6 +37,7 @@ function openMedia(t, managed = false) {
   let configured = managed;
   t.mock.method(api, 'call', async (name, body) => {
     calls.push([name, body]);
+    if (name==='media-image-model') return {provider:'spark',revision:'initial',available:{spark:false,ark:false}};
     if (body.provider !== 'bailian') return {status:'missing', configured:false};
     if (name === 'media-credential-save') configured = true;
     return {status:configured ? 'configured' : 'missing', configured, managed};
@@ -46,7 +47,7 @@ function openMedia(t, managed = false) {
   return {card, calls};
 }
 
-const reads = [['media-credentials', {provider:'spark'}], ['media-credentials', {}], ['media-credentials', {provider:'bailian'}]];
+const reads = [['media-image-model', {}], ['media-credentials', {provider:'spark'}], ['media-credentials', {}], ['media-credentials', {provider:'bailian'}]];
 
 test('Bailian first save and replacement use only the save action and leave Ark unchanged', async t => {
   const {card, calls} = openMedia(t);

@@ -16,7 +16,7 @@ function position(text){
 
 // An explicit source or correction is stronger than a requested output count.
 // A complete independent brief wins over softer styling and lettering phrases.
-const prior=/(?:上一张|上一幅|上一轮|上一组|上面那|上图(?!案|标|形|片)|这张|原图|参考图|刚才那|原来那|沿用|同一人物|同一个人|(?:保留|参照|基于|按照|照着|继续用|参考)(?:原来|原有|原人物|刚才|上|这|前一|选定)|保留(?:原构图|标题|字幕|文案|文字|字样))/u;
+const prior=/(?:上一张|上一幅|上一轮|上一组|上面(?:那|这[张个幅]|的图)|上图(?!案|标|形|片)|这张|原图|参考图|刚才那|原来那|沿用|同一人物|同一个人|(?:保留|参照|基于|按照|照着|继续用|参考)(?:原来|原有|原人物|刚才|上|这|前一|选定)|保留(?:原构图|标题|字幕|文案|文字|字样))/u;
 const correction=/(?:去(?:掉|除|文字|字|水印|字幕|标题)|删字|移除|消除|清除|清理掉|擦掉|抹掉|擦除|删掉|删除|拿掉|换掉|改掉|改为|改成|改下|换成|替换|改一下|修改|调成|调亮|调暗|调高|调低|修复|修一下|修图|重绘|优化画面|裁掉|抠出|保持.{0,12}不变|其他不变|其余不变)/u;
 const directed=/(?:把|将).{0,24}(?:换|改|删|去|变|加|调|挪|放大|缩小)|(?:文字|字|水印|标题|字幕)(?:都|全部)?(?:不要了|删了)|(?:头发|发型|背景|衣服|颜色|人物|脸|肤色|光线|画面|表情).{0,6}(?:一点|一些|些吧|再.{1,4}点)|(?:再|稍微)(?:亮|暗|清晰|自然|柔和|鲜艳|大|小|高|低)[一几]?[点些]/u;
 const startOver=/(?:不要|不用|不再|无需|别)(?:参考|沿用|关联|使用|用)(?:之前|上|原|这|前)|不用(?:上一版|上个版本|之前的图)|全新创作|从零开始/u;
@@ -81,7 +81,7 @@ const afterSource='(?:'+transfer+'|[用发](?=$|[,。;、!?]))';
 const excluded=new RegExp([
   '(?:'+denial+'(?:用|发|'+transfer+')|排除|忽略)'+address,
   denial+'(?:把|将)?'+address+afterSource,
-  address+'[,、]?'+denial+afterSource,
+  address+'[,、]?'+denial+'(?:参与|允许)?'+afterSource,
 ].join('|'),'u');
 export function excludedSocialSource(text){
   return excluded.test(instructions(text).replace(/\s+/gu,''));

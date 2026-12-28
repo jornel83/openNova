@@ -1,4 +1,5 @@
 import {h3AdditionalReference,h3Capabilities,h3Mode,sameRatio} from './h3-native.mjs';
+import {arkCanvases} from './static-image-spec.mjs';
 
 // Shared with the host. Reject sensitive input before creating a project or storing its goal.
 export const sensitiveBrief=/(?:https?:\/\/|file:|data:image\/|\/(?:Users|private|var|home)\/|[a-z]:\\|(?:token|api[_-]?key|secret|password|authorization)\s*[:=]|\b(?:sk-[a-z0-9_-]{10,}|bearer\s+\S+)|<think>)/iu;
@@ -38,7 +39,7 @@ function optionsFor(h3Image,first,refCount){
 export function socialOptions(h3Image,refs=[]){
   if(!Array.isArray(refs))return [];
   return optionsFor(h3Image,refs[0],refs.length)
-    .filter(({size})=>refs.slice(1).every(f=>h3AdditionalReference(f?.width,f?.height,size)))
+    .filter(({size})=>h3Image===arkCanvases||refs.slice(1).every(f=>h3AdditionalReference(f?.width,f?.height,size)))
     .map(item=>({...item}));
 }
 

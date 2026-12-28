@@ -78,7 +78,7 @@ export function directImagePlan(brief){
 }
 
 function analysisBase(brief,providerRef){
-  return {model:nameOf(providerRef),executionModel:h3Guide.model,attempted:false,channel:brief.refCount?'vision':'text'};
+  return {model:nameOf(providerRef),executionModel:brief.executionModel??h3Guide.model,attempted:false,channel:brief.refCount?'vision':'text'};
 }
 function failure(base,code){
   const [stage,reason]=failures[code];

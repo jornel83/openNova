@@ -185,7 +185,7 @@ function RunDecision({item,expectedProject,online,onUpdate}) {
 function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepted,grouped,previewEnabled,compactReport}) {
   const {state,onUpdate,onActivate,busy,online} = useContext(FilmReviewContext);
   const recast = useContext(RecastStoryboardContext);
-  const {feedback,onOpenTask,focus,feedbackVersions,records,proposalIds} = useContext(DeliveryContext);
+  const {feedback,onOpenTask,focus,feedbackVersions,records,proposalIds,renderImagePlan,imageControls} = useContext(DeliveryContext);
   const {working,error,run} = useDeliveryAction();
   const [applied,setApplied] = useState(false), [submitted,setSubmitted] = useState('');
   const [lookup,setLookup] = useState({}), lookupLock=useRef(false);
@@ -279,6 +279,7 @@ function DeliveryRow({item,visibility,VisibilityButton,selected,toggle,onAccepte
       project={expectedProject} api={api} offline={!online || !bound} disabled={busy || !bound}
       visibleReviewIds={proposalIds} onRefresh={async()=>onUpdate?.()}/>}
     {source.sourceId && bound && <EditionLink sourceId={source.sourceId} title="阅读完整版本" api={api} project={expectedProject} offline={!online}/>}
+    {operation?.operation==='image_generate'&&renderImagePlan?.(operation,{...imageControls,disabled:imageControls.disabled||disabled})}
     {operation?.operation==='image_generate' && <details><summary>查看生成记录</summary><pre>{[
       operation.artifact?.path && '已保存　'+operation.artifact.path,
       '操作编号　'+operation.id, operation.generation?.taskId && '生成任务　'+operation.generation.taskId,

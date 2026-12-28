@@ -206,6 +206,12 @@ test('remote generations, image work, automation and unfinished cleanup are prot
   f.ops.db.prepare('INSERT INTO opennova_ai_edit VALUES (?,?)').run(projectId,JSON.stringify({status:'running'}));
   await assert.rejects(f.invoke(f.prepare),/project_delete_busy/);
   f.ops.db.exec('DELETE FROM opennova_ai_edit');
+  const image={id:'chat-image',kind:'tool',operation:'image_generate',projectId,imagePlan:{version:1}};
+  for(const [status,phase] of [['running','planning'],['pending','generating'],['completed','reviewing']]){
+    f.ops.put({...image,status,phase});
+    await assert.rejects(f.invoke(f.prepare),/project_delete_busy/);
+  }
+  f.ops.put({...image,status:'completed',phase:'committed'});
   const receipt={id:'delivered',taskId:task.id,following:false};
   f.put('task_video_remote',receipt);
   await f.invoke(await f.confirm());

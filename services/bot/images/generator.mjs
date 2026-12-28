@@ -1,3 +1,4 @@
+import {createChatImages} from './chat-image.mjs';
 import {isFixedRecast} from '../fixed-recast-policy.mjs';
 import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -95,7 +96,7 @@ export function complete(record,result){
   return {artifact,file,status:'completed',phase:'committed',generation:cleanGeneration(result.generation),runtime:result.runtime,visualReview:{status:'not_checked'},fileValidation:result.fileValidation,
     inputs:(result.inputs??[]).map(({originalPath,sha256,bytes})=>({path:originalPath,sha256,bytes})),contextSelected:false,finishedAt:Date.now()};
 }
-export function createImageGenerator({home,ops,context,projects,getRequest,getRuntime,runner=runImageGenerator,retryDelayMs=3000}){
+export function createImageGenerator({home,ops,context,projects,getRequest,getRuntime,getChatRuntime=getRuntime,pipeline,runner=runImageGenerator,retryDelayMs=3000}){
   const stateDir=join(realpathSync(home),'image-generations'),running=new Map(),followers=new Map();
   const lifetime=new AbortController();
   function journal(record){
@@ -106,6 +107,8 @@ export function createImageGenerator({home,ops,context,projects,getRequest,getRu
       return saved.tool==='image_generate'&&saved.operationId===record.id&&saved.binding?.projectId===record.projectId&&saved.binding?.requestId===record.requestId?saved:null;
     }catch{return null;}
   }
+  const chat=pipeline&&createChatImages({home,ops,context,projects,getRequest,getRuntime:getChatRuntime,pipeline,runner,retryDelayMs,
+    stateDir,signal:lifetime.signal,journal,cleanGeneration,schema});
   function saveFile(record,patch){
     ops.put({...patch.file,kind:'file',requestId:record.requestId,createdAt:Date.now()});
   }
@@ -163,7 +166,9 @@ export function createImageGenerator({home,ops,context,projects,getRequest,getRu
     return pending;
   }
   async function recover(){
-    for(const row of ops.list('tool').filter(r=>r.operation==='image_generate'&&['running','unknown','interrupted','pending'].includes(r.status))){
+    for(const row of ops.list('tool').filter(r=>r.operation==='image_generate')){
+      if(row.imagePlan){chat?.recover(row);continue;}
+      if(!['running','unknown','interrupted','pending'].includes(row.status))continue;
       const saved=journal(row);
       try{
         if(resumeSpark(row,saved))continue;
@@ -194,6 +199,8 @@ export function createImageGenerator({home,ops,context,projects,getRequest,getRu
       projects.state().focus==='work'&&projects.state().projectId===binding.projectId&&projects.state().revision===binding.revision;
     if(!live())throw Error('project_request_mismatch');
     if(isFixedRecast(projects,binding))throw Error('recast_local_first_frames_required');
+    if(chat)return chat.prepare(input,{request,binding,live,callId,
+      signal:AbortSignal.any([lifetime.signal,request.signal,signal].filter(Boolean))});
     const id='image-'+hash([binding.projectId,request.id,callId].join('\0')).slice(0,40);
     const fingerprint=hash(JSON.stringify(canonicalObject([request.id,binding.projectId,binding.cwd,input])));
     // A replayed tool call can have a fresh provider call ID in the same turn.
@@ -274,11 +281,12 @@ export function createImageGenerator({home,ops,context,projects,getRequest,getRu
     running.set(id,promise);
     try{return await promise;}finally{running.delete(id);}
   }
-  return {generate,recover,async close(){lifetime.abort();await Promise.allSettled([...running.values(),...followers.values()]);}};
+  return {generate,recover,action:chat?.action,idle:chat?.idle,async close(){lifetime.abort();await Promise.allSettled([...running.values(),...followers.values(),chat?.idle()]);}};
 }
-export const IMAGE_GENERATION_INSTRUCTIONS='用户在工作项目要求生成或修改静态图片时用 image_generate。默认使用 Seedream 5.5；用户指定 Spark 或 Minimax H3 Image 时使用 model=minimax-h3-image。Spark 按当前授权和 create、单图 edit、多图 edit 分别开放原生 size，可选范围为 1536x2048、2048x2048、2048x1536、1152x2048、2048x1152，改图另兼容 864x1536。改图须与第一张参考图比例完全一致，禁止自动裁切、补边或拉伸。返回 pending 时告知已提交，成果卡将自动更新。生成须有用户的生图授权。参考定稿形象或上一张图时用 mode=edit；references 填该项目内的参考图，用户说“改这张”可省略以使用本轮绑定的当前图片。生成新图可用 mode=create。选择项目内已存在的目录，每次改稿使用新的文件名；width/height 是最终像素，使用 Spark 时须与 size 严格等比，例如 3:4 可用 1536×2048。工具返回 completed 后报告实际图片。若返回 unknown（请求结果不确定），向用户说明状态，等用户明确要求再生成。';
+export const IMAGE_GENERATION_INSTRUCTIONS='用户要求生成或修改项目图片时，调用一次 image_generate 创建待确认卡。模型、授权和实际提示由工作台根据用户原文及设置确定，省略 model、provider、size，不能自行指定或更换模型。若说上面这张、上一张、文字被截断等，选 edit 并沿用本轮上传、当前选图或图片创作已选结果。可省略 references，只有用户明确点名的项目图片可填写原路径。多张图未指明时先询问目标，禁止改成 create。只有独立新图选 create。输出到项目内现有目录的全新 PNG 文件。返回 awaiting_confirmation 时只提示用户查看确认卡，尚未提交，不得再调用或自行确认。生成、审阅和返工均以项目卡为准，禁止改文件名或参数重复提交。';
 export function createImageGenerateTool(generator){
   return ['image_generate','生成或编辑项目内的静态图片，输出新文件。'+IMAGE_GENERATION_INSTRUCTIONS,{...mediaModelParameters(schema),
-    characterId:{type:'string',description:'由当前项目角色配置返回；使用时选择 edit。'}},
+    provider:{type:'string',description:'由工作台设置决定，请省略。'},
+    model:{type:'string',description:'由用户和工作台指定，请省略。'}},
     (input,exec)=>generator.generate(input,{callId:exec?.callId,signal:exec?.signal})];
 }

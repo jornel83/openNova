@@ -101,7 +101,8 @@ html[data-theme="dark"] .si-studio {
 }
 .si-controls { margin-top:16px; gap:5px; flex-wrap:wrap; }
 .si-analysis-note { margin-top:6px; font-size:12px; line-height:1.5; color:var(--si-sub); }
-.si-analysis-note + .si-controls { margin-top:8px; }
+.si-model { display:flex; flex-wrap:wrap; gap:4px 14px; margin-top:6px; }
+.si-model + .si-controls { margin-top:8px; }
 .si-tool { padding:8px 10px; gap:7px; font-size:13px; white-space:nowrap; font-weight:490; border-radius:9px; }
 .si-tool small { font-size:inherit; }
 .si-unavailable { color:var(--si-sub); }

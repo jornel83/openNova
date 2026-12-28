@@ -1,0 +1,17 @@
+.wb-image-route, .wb-image-opt, .wb-image-review, .wb-image-plan {
+  min-width:0; overflow-wrap:anywhere; line-height:1.55; font-size:12px; color:var(--ink-muted);
+}
+.wb-image-route strong,.wb-image-review strong,.wb-image-plan strong { color:var(--ink-strong); font-weight:590; }
+.wb-image-opt { display:flex; gap:6px; align-items:flex-start; cursor:pointer; }
+.wb-image-opt input[type=checkbox] { margin:3px 0 0; width:13px; height:13px; flex:none; accent-color:var(--accent); }
+.wb-image-review { margin-top:6px; border-radius:10px; background:var(--surface-subtle); padding:9px 11px; }
+.wb-image-review[data-status=failed] strong { color:var(--danger-ink); }
+.wb-image-review ul { margin:5px 0; padding-inline-start:17px; }
+.wb-image-review button,.wb-image-plan button { font-size:12px; }
+.wb-image-review>button { margin-top:7px; display:block; }
+.wb-image-confirm,.wb-image-plan { display:grid; gap:6px; margin-top:8px; }
+.wb-image-buttons { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.wb-image-refs { display:flex; flex-wrap:wrap; gap:10px; }
+.wb-image-refs figure { width:114px; max-width:100%; margin:0; }
+.wb-image-refs .jr-chat-image,.wb-image-refs .jr-gallery-image { width:90px; max-width:100%; height:90px; object-fit:contain; }
+.wb-image-refs img { width:100%; height:100%; object-fit:contain; }

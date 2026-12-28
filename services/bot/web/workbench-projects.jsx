@@ -1673,7 +1673,9 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
               {!!imageTasks.length && (
                 <section aria-label="最近图片生成" className="wb-project-image-tasks">
                   <strong>最近图片生成</strong>
-                  {imageTasks.map(record => <ImageGenerationCardView key={record.id} props={imageGenerationCard(record).props} />)}
+                  {imageTasks.map(record => <ImageGenerationCardView key={record.id} props={imageGenerationCard(record).props}
+                    record={record} controls={{projectId:id,drafts,onRefresh:()=>{conv.reload();detail.reload();},
+                      disabled:busy||sending||productionBusy||!conv.online||!!detail.error}}/>)}
                 </section>
               )}
               {showInfo === 'tasks' && !imageTasks.length && !tasks.length && <p className="subtle">项目还没有关联任务。</p>}

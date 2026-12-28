@@ -1,4 +1,4 @@
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {constants,closeSync,fsyncSync,fstatSync,lstatSync,mkdirSync,openSync,readSync,realpathSync,renameSync,unlinkSync,writeFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {basename,dirname,join,resolve,sep} from 'node:path';
@@ -144,6 +144,24 @@ function saveFile(file,key){
   }
 }
 
+// Keep the executor's explicit-file precedence even if an override is invalid.
+function imageCredential(env,includeKey=false){
+  const config=join(env.HOME||homedir(),'.config','opennova');
+  const imageFile=env.OPENNOVA_IMAGE_ARK_KEY_FILE?absoluteArkPath(env.OPENNOVA_IMAGE_ARK_KEY_FILE,env.HOME||homedir()):join(config,'ark-image-gif.key');
+  try{
+    if(env.OPENNOVA_IMAGE_ARK_KEY_FILE||existingEntry(imageFile))return fileStatus(imageFile,includeKey);
+    if(env.OPENNOVA_ARK_KEY_FILE)return fileStatus(absoluteArkPath(env.OPENNOVA_ARK_KEY_FILE,env.HOME||homedir()),includeKey);
+    const key=env.ARK_API_KEY?.trim();
+    if(key)return tokenIsValid(key)?(includeKey?{key}:result('configured')):result('invalid');
+    return fileStatus(join(config,'ark.key'),includeKey);
+  }catch{return result('invalid');}
+}
+
+export function arkImageIdentity(env=process.env){
+  const {key}=imageCredential(env,true);
+  return key?createHash('sha256').update('opennova-image-ark\0').update(key).digest('hex'):null;
+}
+
 export function mediaCredentialControl(path,body={},env=process.env,workbenchHome=env.OPENNOVA_BOT_HOME,fetchImpl=fetch){
   if(body?.provider==='spark')return sparkApiControl(path,body,workbenchHome);
   if(body?.provider==='bailian'){
@@ -167,12 +185,5 @@ export function mediaCredentialControl(path,body={},env=process.env,workbenchHom
   }
   if(path!=='/media-credentials')throw Error('unknown_route');
   if(Object.keys(body).length)throw Error('invalid_request');
-  try{
-    // Match the image executor's precedence, including invalid explicit files.
-    if(env.OPENNOVA_IMAGE_ARK_KEY_FILE||existingEntry(imageFile))return fileStatus(imageFile);
-    if(env.OPENNOVA_ARK_KEY_FILE)return fileStatus(absoluteArkPath(env.OPENNOVA_ARK_KEY_FILE,home));
-    const envKey=env.ARK_API_KEY?.trim();
-    if(envKey)return result(tokenIsValid(envKey)?'configured':'invalid');
-    return fileStatus(join(config,'ark.key'));
-  }catch{return result('invalid');}
+  return imageCredential(env);
 }

@@ -4,7 +4,7 @@ import {Icon} from './icons.jsx';
 import {formStore} from './ai-edit-studio.jsx';
 import {validSparkSource} from '../images/ai-edit-spec.mjs';
 import {localAsset} from './ai-edit-draft.mjs';
-import {historySuggestion,imageSession,insertImageMention,invalidDraft,maxRefs,nativeConfig,nativeSelection,newDraft,referencePrompt,restoredDraft,running,
+import {historySuggestion,imageSession,insertImageMention,invalidDraft,maxRefs,imageRoute,nativeSelection,newDraft,referencePrompt,restoredDraft,reviewing,running,
   submitImageAction,useExample,withHistoryImage} from './social-image-draft.mjs';
 import {Composer,Inspiration} from './social-image-composer.jsx';
 import {AnalysisProgress} from './social-image-analysis.jsx';
@@ -37,11 +37,12 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   const [samples,setSamples]=useState(null),[sampleFailure,setSampleFailure]=useState(false),[retrySamples,reloadSamples]=useState(0);
   const mounted=useRef(false),idea=useRef(null),flow=useRef(null);
   const config=useWorkbenchRead('social-image-config',{},30000);
-  const h3Image=config.error?null:nativeConfig(config.value);
-  const unavailable=config.loading?'正在读取 Spark 原生画幅…':
-    config.error?'未能读取可用画幅，请检查 Spark 连接。':
-    config.value?.configured===false?'请重新连接 Spark 后再生成图片。':
-    !h3Image?'暂时无法确认当前服务支持的原生画幅。':'';
+  const routeFor=(prompt,frozen)=>imageRoute(config.error?null:config.value,prompt,frozen);
+  const route=routeFor(draft.prompt);
+  const unavailable=config.loading?'正在读取图片模型和原生画幅…':
+    config.error?'未能读取可用画幅，请检查模型连接。':
+    route.error==='spark_api_disconnected'?'请重新连接 Spark 后再生成图片。':
+    route.error?message(route.error):'';
   // Existing projects already poll the workbench. A new creation has no
   // project page until its first request finishes, so follow it here.
   const creation=useWorkbenchRead(!projectId&&pending?'social-image-state':null,{projectId:pending?.projectId},2000);
@@ -57,7 +58,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   const target=suggestion?.target||suggestion?.targets?.[0];
   const bound=target?withHistoryImage(draft,target.file):draft;
   const resolved=suggestion?.targets?.length?{...bound,refs:suggestion.targets.map(item=>item.file),originalId:undefined}:bound;
-  const canvas=h3Image?nativeSelection(resolved,h3Image,rounds):{options:[],issue:unavailable};
+  const canvas=route.caps?nativeSelection(resolved,route.caps,rounds):{options:[],issue:unavailable};
   const needsReference=!!suggestion&&!target;
   const live=rounds.find(r=>r.candidates.some(running));
   const uncertain=rounds.some(r=>r.candidates.some(c=>c.status==='unknown'));
@@ -66,7 +67,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   const enlarged=preview&&rounds.find(r=>r.id===preview.id);
   const active=()=>mounted.current;
   const focus=()=>requestAnimationFrame(()=>idea.current?.focus());
-  const change=form=>update({form,error:'',notice:'',
+  const change=form=>update({form:form.allowReview===undefined&&draft.allowReview===false?{...form,allowReview:false}:form,error:'',notice:'',
     choices:form.prompt===draft.prompt&&!form.refs.length&&form.detached===draft.detached?choices:null});
   const choose=index=>{change(useExample(draft,index));focus();};
   const history=()=>update({screen:'history'});
@@ -74,7 +75,8 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   const open=(id,index)=>setPreview({id,index});
   useEffect(()=>{
     mounted.current=true;
-    return ()=>{mounted.current=false;};
+    window.addEventListener('opennova.image-settings.changed',config.reload);
+    return ()=>{mounted.current=false;window.removeEventListener('opennova.image-settings.changed',config.reload);};
   },[]);
   useEffect(()=>{
     let ignore=false;
@@ -126,8 +128,12 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     if(!fields&&!repeat&&needsReference)return;
     const generation=fields?null:repeat?restoredDraft(repeat):resolved;
     if(generation&&(invalidDraft(generation,rounds)||live||uncertain))return;
-    if(!h3Image&&!['select','stop','recover'].includes(fields?.action))return;
-    const requested=generation&&(repeat?nativeSelection(generation,h3Image,rounds):canvas).size;
+    const source=fields&&rounds.find(r=>r.id===fields.roundId);
+    const selectedRoute=source?routeFor('',source.provider||'spark'):repeat?routeFor(generation.prompt):route;
+    if(!selectedRoute.caps&&!['select','stop','recover'].includes(fields?.action)){
+      update({error:message(selectedRoute.error)});return;
+    }
+    const requested=generation&&(repeat?nativeSelection(generation,selectedRoute.caps,rounds):canvas).size;
     if(generation&&!requested){
       if(repeat)update({error:'这组图片的原尺寸当前不可用，请点「重新编辑」选择原生画幅。'});
       return;
@@ -136,12 +142,13 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
       if(fields.roundId!==rounds.at(-1)?.id||live||uncertain&&fields.action!=='reanalyze')return;
     }
     if(fields?.action==='retry'&&live)return;
+    if(fields?.action==='repair'&&(live||uncertain))return;
     // Freeze the exact target before sending. If the reply is lost, a new
     // result arriving through polling must not change the retry payload.
     if(!fields&&!repeat&&target)change(generation);
     update({status:'正在核对项目…',error:'',notice:''});
     try{
-      const next=await submitImageAction({api,session,revision,draft:generation,fields,active,rounds,requested,
+      const next=await submitImageAction({api,session,revision,draft:generation,fields,active,rounds,requested,route:selectedRoute,
         planning:planning=>update({planning}),
         selectProject:(id,state)=>selectProject(id,state,onChange),progress:status=>update({status})});
       if(!next)return;
@@ -157,12 +164,13 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
         if(active())onCreated(next.projectId);
         return;
       }
-      if(generation)update({screen:'history',...(get().form===generation?{form:newDraft(),choices:null}:{})});
+      if(generation)update({screen:'history',...(get().form===generation?{form:{...newDraft(),allowReview:generation.allowReview},choices:null}:{})});
       if(!active())return;
       setReceipt(next);
       if(fields?.action==='stop'){
         const round=next.rounds.find(r=>r.id===fields.roundId);
-        update({notice:round?.candidates.some(c=>c.status==='unknown'||c.status==='running')
+        update({notice:live?.candidates.some(reviewing)?'已请求停止审阅，本轮未提交的图片将取消，已出图保留。':
+          round?.candidates.some(c=>c.status==='unknown'||c.status==='running')
           ?'已停止等待，任务仍可能在运行。请按原任务取回结果。':'已取消排队，已完成的图片仍可查看。'});
       }
       read.reload();
@@ -170,7 +178,8 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     }catch(e){
       const code=e.code||e.message;
       const changed=code==='social_image_changed'||code==='project_state_changed';
-      if(active()&&['unsupported_spark_image_size','spark_image_capabilities_unavailable','spark_api_disconnected'].includes(code))config.reload();
+      if(active()&&['unsupported_spark_image_size','spark_image_capabilities_unavailable','spark_api_disconnected',
+          'image_model_changed','image_model_unavailable','unsupported_seedream_size'].includes(code))config.reload();
       if(code==='social_image_recheck')update({screen:'history'});
       update({error:code==='social_image_recheck'?'上次操作后记录已更新，本次未重复提交。请先核对结果。':changed?'项目已更新，请刷新后核对当前结果，再决定是否继续。':
         message(e,'操作未收到确认，请核对项目记录。再次提交相同请求会沿用原操作编号。')});
@@ -178,7 +187,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     }finally{update({status:'',planning:null});}
   }
 
-  const context={projectId,revision,busy:busy||!!read?.error,canGenerate:!!h3Image,live,uncertain,open,run,useReference,
+  const context={projectId,revision,busy:busy||!!read?.error,routeFor,live,uncertain,open,run,useReference,
     retryRoundId:planning?.retryRoundId??pending?.retryRoundId,
     edit:round=>{change(restoredDraft(round));focus();}};
   const hasFiles=e=>Array.from(e.dataTransfer.types).includes('Files');
@@ -217,12 +226,12 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
         {!status&&intro&&rounds.length>0&&<button onClick={history}>查看结果</button>}
         {!status&&notice&&<button aria-label="关闭提示" onClick={()=>update({notice:''})}><Icon name="close"/></button>}
       </div>}
-    <Composer {...{projectId,draft,resolved,suggestion,rounds,change,choose,addFiles,samples,idea,busy,canvas}}
+    <Composer {...{projectId,draft,resolved,suggestion,rounds,change,choose,addFiles,samples,idea,busy,canvas,route}}
       reload={config.loading?null:config.reload} submit={()=>run()}
       pick={({group,file})=>useReference(rounds[group-1],file)}
       reconnect={()=>{update({form:{...draft,detached:false},choices:null});focus();}}
       stop={live&&!read?.error?()=>run({action:'stop',roundId:live.id}):null}
-      stopLabel={live?.candidates.some(c=>c.status==='running')?'停止等待':'取消排队'}
+      stopLabel={live?.candidates.some(reviewing)?'停止本轮审阅':live?.candidates.some(c=>c.status==='running')?'停止等待':'取消排队'}
       blocked={uncertain||!!read?.error||needsReference}/>
     {enlarged&&<ImagePreview round={enlarged} index={preview.index} context={context} error={read?.error||error}
       close={()=>setPreview(null)} jump={index=>open(preview.id,index)}/>}

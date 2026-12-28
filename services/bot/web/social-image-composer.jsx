@@ -3,6 +3,7 @@ import {Icon} from './icons.jsx';
 import {imageAnalysisNote,insertImageMention,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
   moveReference,removeReference,scenes,selectedLooks,referenceOrder} from './social-image-draft.mjs';
 import {Photo} from './social-image-results.jsx';
+import {ImageRoute,ReviewPermission} from './image-review.jsx';
 
 export function Inspiration({draft,samples,choose,history,count,busy,onBack}){
   const [page,setPage]=useState(draft.scene>2?1:0);
@@ -119,7 +120,7 @@ function HistoryLink({projectId,suggestion,pick,draft,rounds,reconnect}){
   </div>;
 }
 
-export function Composer({projectId,draft,resolved,canvas,reload,suggestion,rounds,pick,reconnect,change,choose,addFiles,samples,idea,busy,submit,stop,stopLabel,blocked}){
+export function Composer({projectId,draft,resolved,canvas,reload,suggestion,rounds,pick,reconnect,change,choose,addFiles,samples,idea,busy,submit,stop,stopLabel,blocked,route}){
   const [menu,setMenu]=useState(''),[tab,setTab]=useState('style'),[offset,setOffset]=useState(0);
   const wrap=useRef(null),files=useRef(null),at=useRef(0),addAt=useRef(null);
   const dragging=useRef(null);
@@ -246,6 +247,10 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
       {!!resolved.refs.length&&!issue&&<div className="si-analysis-note">
         {resolved.refs.length>1&&'本轮按顺序引用'+referenceOrder(resolved)+'。'}{imageAnalysisNote}
       </div>}
+      <div className="si-model">
+        {['ark','spark'].includes(route.provider)&&<ImageRoute provider={route.provider} refs={!!resolved.refs.length}/>}
+        <ReviewPermission checked={draft.allowReview!==false} refs={!!resolved.refs.length} onChange={allowReview=>change({...draft,allowReview})}/>
+      </div>
       <div className="si-controls">
         {tool('scene','创作场景','image',scenes[draft.scene]?.title||'图片生成')}
         {options.length?tool('ratio','比例与清晰度','layout',<>{ratioText}{size&&<small> · {size.size.replace('x','×')}</small>}</>):
@@ -291,7 +296,7 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
     <div className="si-request-note">
       {suggestion&&!suggestion.target&&!suggestion.targets?.length?<span>选好原图后再提交修改</span>:issue&&draft.prompt.trim()?<span role="alert">{issue}</span>:<>
         {size&&<span>原生 {pixels(size)} px</span>}
-        {size&&<span>{resolved.count===2?'Spark 分两次生成，结果逐张返回':'由 Spark 生成 1 张图片'}</span>}
+        {size&&<span>{resolved.count===2&&route.provider==='spark'?'Spark 分两次生成，结果逐张返回':'生成 '+resolved.count+' 张图片'}</span>}
       </>}
     </div>
   </div>;

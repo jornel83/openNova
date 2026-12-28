@@ -3,14 +3,16 @@ import {createHash,randomInt,randomUUID} from 'node:crypto';
 import {closeSync,constants,copyFileSync,linkSync,openSync,realpathSync,statSync,unlinkSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {analyzeImageRound,directImagePlan,interruptedAnalysis} from './social-image-analysis.mjs';
-import {imageAnalysisProgress,imageAnalysisTimeoutMs,withinImageBudget} from './social-image-timing.mjs';
+import {imageAnalysisProgress} from './social-image-timing.mjs';
 import {imagePreview} from '../images/vision-preview.mjs';
 import {validSparkSource} from '../images/ai-edit-spec.mjs';
 import {checkedMediaFile,projectPath} from '../images/generator.mjs';
-import {h3Capabilities} from '../images/h3-native.mjs';
+import {createStaticImagePipeline} from '../images/static-image-pipeline.mjs';
+import {repairText,staticModels} from '../images/static-image-spec.mjs';
+import {uncertainReview} from '../images/static-image-review.mjs';
 import {sparkH3Image,sparkImageConnection} from '../images/spark-api.mjs';
 import {createSocialImageRunner} from '../images/social-image-runner.mjs';
-import {sensitiveBrief,socialConfig,socialFrame,socialOptions,socialMentions,socialLooks,socialScenes} from '../images/social-image-spec.mjs';
+import {sensitiveBrief,socialConfig,socialMentions,socialLooks,socialScenes} from '../images/social-image-spec.mjs';
 import {ambiguousSocialSources,socialEditRequest,socialFreshRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
 import {socialDirectionCount} from './social-image-plan.mjs';
 import {h3Guide} from './social-image-h3.mjs';
@@ -23,11 +25,11 @@ const changed=()=>{throw Error('social_image_changed');};
 const unavailable=()=>{throw Error('social_image_project_unavailable');};
 const actions={
   generate:['prompt','scene','refs','ratio','quality','count','camera','tone','style'],
-  reanalyze:['roundId'],confirmPlan:['roundId'],direct:['roundId','confirmed'],
+  repair:['roundId','index','confirmed'],reanalyze:['roundId'],confirmPlan:['roundId'],direct:['roundId','confirmed'],
   stop:['roundId'],select:['roundId','index'],retry:['roundId','index'],recover:['roundId','index'],
 };
-const busy=c=>c.status==='pending'||c.status==='running';
-const errorCode=e=>/^(?:unsupported_spark_|social_image_|image_|spark_|project_|ai_edit_)[a-z0-9_]{1,80}$/.test(e?.message)?
+const busy=c=>c.status==='pending'||c.status==='running'||c.visualReview?.status==='pending';
+const errorCode=e=>/^(?:unsupported_spark_|unsupported_seedream_|seedream_|ark_|social_image_|image_|spark_|project_|ai_edit_)[a-z0-9_]{1,80}$/.test(e?.message)?
   e.message:'social_image_unconfirmed';
 
 function profile(home){
@@ -49,20 +51,25 @@ function directoryOf(projects,projectId,prior){
 }
 
 const publicFile=({id,name,width,height})=>({id,name,width,height});
-function candidateView({index,status,error,file,prompt,taskId}){
-  const dispatch=taskId||status==='ready'?'submitted':status==='pending'?'pending':
+function candidateView({index,status,error,file,prompt,taskId,visualReview,remoteReceipt}){
+  const dispatch=taskId||remoteReceipt||status==='ready'?'submitted':status==='pending'?'pending':
     ['running','unknown'].includes(status)?'unconfirmed':'not_sent';
   return {index,status,error,...file&&{file:publicFile(file)},dispatch,
+    ...visualReview&&{visualReview:structuredClone(visualReview)},
     ...typeof prompt==='string'&&!sensitiveBrief.test(prompt)&&{prompt}};
 }
 
 function view(w){
   if(!w)return {workflow:null};
   const {projectId,revision,status}=w;
+  const repaired=new Set(w.rounds.map(r=>r.repairOf).filter(Boolean));
   const rounds=w.rounds.map(r=>{
     const {id,scene,prompt,ratio,quality,count,camera,tone,style,width,height,frame,selected,createdAt}=r;
-    const candidates=r.candidates.map(candidateView);
+    const candidates=r.candidates.map(c=>({...candidateView(c),
+      ...c.visualReview&&{canRepair:c.status==='ready'&&['failed','uncertain'].includes(c.visualReview.status)&&!repaired.has(c.operationId)}}));
     return {id,scene,prompt,ratio,quality,count,camera,tone,style,width,height,frame,selected,createdAt,order:r.order,
+      provider:r.provider??'spark',model:r.model??staticModels[r.provider??'spark'],allowReview:r.allowReview===true,
+      ...r.repairOf&&{repairOf:r.repairOf},
       ...r.report&&{report:structuredClone(r.report)},
       ...(r.intent&&{intent:r.intent,textMode:r.textMode}),...(r.analysis&&{analysis:r.analysis}),refs:r.refs.map(publicFile),candidates};
   });
@@ -113,7 +120,7 @@ function usedSeeds(w){
 function allocate(r,index,prompt,taken){
   const key=randomUUID();
   let seed;
-  if(r.order.length){
+  if(r.order.length&&r.provider!=='ark'){
     do{seed=randomInt(1,2147483645);}while(taken.has(seed));
     taken.add(seed);
   }
@@ -123,9 +130,11 @@ function allocate(r,index,prompt,taken){
 }
 
 export function createSocialImageService({home,ops,projects,getRuntime,events,models,clientFactory,readNative,
-  plan,analyze=analyzeImageRound,identity=()=>profile(home),
+  pipeline,plan,analyze=analyzeImageRound,identity=()=>profile(home),
   readH3Image=signal=>sparkH3Image(home,{signal}),
   execute=createSocialImageRunner({home,ops,projects,getRuntime})}){
+  pipeline??=createStaticImagePipeline({home,ops,models,readNative,clientFactory,plan,analyze,
+    sparkIdentity:identity,arkIdentity:()=>null,readH3Image});
   const active=new Map(),planning=new Map();
   let closed=false;
   const lookup=ops.db.prepare('SELECT body FROM records WHERE id=? AND kind=?');
@@ -146,28 +155,28 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     return current;
   }
   async function config(){
-    let configured=false,h3Image=null;
-    try{
-      const before=identity();
-      configured=!!before;
-      if(configured){
-        const caps=await readH3Image();
-        if(before===identity())h3Image=h3Capabilities(caps);
-      }
-    }catch{/* The editor and previous results remain available offline. */}
-    return {...socialConfig,configured,h3Image};
+    return {...socialConfig,...await pipeline.config()};
   }
-  // A fresh grant is scoped to one mode and one exact canvas. Do not
-  // substitute a different "auto" choice between planning and admission.
+  function assertAccount(r){
+    const provider=r.provider??'spark';
+    if(pipeline.identity(provider)!==r.identity)
+      throw Error(provider==='spark'?'spark_api_identity_changed':'image_model_changed');
+  }
+  function routeFor(r,body){
+    const frozen=!!r.provider;
+    if(frozen)assertAccount(r);
+    if(frozen&&body.provider&&body.provider!==r.provider)throw Error('image_model_changed');
+    const route=pipeline.bind({text:r.prompt,provider:r.provider??body.provider,modelRevision:body.modelRevision,frozen});
+    // A pre-upgrade client only ever offered Spark. Never infer permission
+    // to dispatch to a different provider, including after a settings change.
+    if((body.provider===undefined||body.modelRevision===undefined)&&
+       (route.provider!=='spark'||route.modelRevision!=='initial'||body.allowReview))throw Error('image_model_consent');
+    return route;
+  }
   async function checkFrame(r,signal){
     const refs=r.order.map(i=>r.refs[i]);
-    const caps=h3Capabilities(await readH3Image(signal));
-    if(!caps)throw Error('spark_image_capabilities_unavailable');
-    const frame=r.size?r:socialFrame(r,refs[0],caps,refs.length);
-    if(!frame||!socialOptions(caps,refs).some(o=>o.size===frame.size&&o.width===frame.width&&
-      o.height===frame.height&&o.frame===frame.frame&&o.quality===r.quality))
-      throw Error('unsupported_spark_image_size');
-    return {frame:frame.frame,size:frame.size,width:frame.width,height:frame.height};
+    if(r.size)return pipeline.verify(r,refs,signal);
+    return pipeline.resolve({...r,frozen:true,refs,signal});
   }
   function fileFor(w,id){
     if(!identifier(id))invalid();
@@ -301,9 +310,26 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     return {r,brief:briefFor(r,text,w.rounds)};
   }
 
+  function prepareRepair(w,body){
+    const from=w.rounds.find(item=>item.id===body.roundId);
+    const item=Number.isInteger(body.index)&&from?.candidates[body.index];
+    if(body.confirmed!==true||body.allowVision!==true||item?.status!=='ready'||
+       !['failed','uncertain'].includes(item.visualReview?.status)||!item.operationId||
+       w.rounds.some(r=>r.repairOf===item.operationId))throw Error('image_repair_unavailable');
+    assertAccount(from);
+    const originalPrompt=from.originalPrompt??from.boundText??from.prompt;
+    const originalCopy=from.originalCopy??from.report?.copy;
+    const prompt=repairText(originalPrompt+(originalCopy?'\n指定文案：'+originalCopy:''),item.visualReview);
+    const r={prompt,originalPrompt,originalCopy,scene:-1,ratio:from.frame,quality:from.quality,
+      count:1,camera:0,tone:0,style:0,refs:[fileFor(w,item.file.id)],order:[0],hint:'edit',
+      repairOf:item.operationId,provider:from.provider??'spark',identity:from.identity};
+    inputs(w,r);
+    return {r,brief:briefFor(r,prompt,w.rounds)};
+  }
   function proposalHash(r){
     return hash([r.id,r.prompt,r.refs,r.order,r.frame,r.width,r.height,r.size,r.identity,r.count,r.hint,
-      r.skillVersion,r.report,r.promptGuide]);
+      r.skillVersion,r.report,r.promptGuide,...r.modelRevision?[r.provider,r.model,r.modelRevision,r.analysisBinding,
+        r.allowVision,r.allowReview,r.repairOf,r.boundText,r.originalPrompt,r.originalCopy]:[]]);
   }
   // Only the most recent, unexecuted analysis can authorize work. Never take
   // prompts, geometry, source IDs or a model from a confirmation request.
@@ -312,10 +338,10 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     const planned=body.action==='confirmPlan';
     if(!r||r.id!==body.roundId||r.report?.state!==(planned?'planned':'failed')||r.candidates.length||
       !r.proposal||r.proposal!==proposalHash(r))changed();
-    if(r.identity!==identity())throw Error('spark_api_identity_changed');
+    assertAccount(r);
     const rounds=w.rounds.slice(0,-1);
     inputs(w,r);
-    const {order,text}=socialMentions(r.prompt,r.refs,rounds);
+    const {order,text}=r.repairOf?{order:[0],text:r.prompt}:socialMentions(r.prompt,r.refs,rounds);
     if(hash(order)!==hash(r.order))changed();
     if(body.allowVision&&!r.refs.length)invalid();
     return {r,brief:briefFor(r,text,rounds)};
@@ -323,7 +349,9 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
 
   function acceptPlan(w,r,direct=false){
     const report=r.report;
-    if(report.prompts.length!==r.count||r.candidates.length||r.identity!==identity())changed();
+    assertAccount(r);
+    pipeline.assert(r);
+    if(report.prompts.length!==r.count||r.candidates.length)changed();
     if(w.rounds.some(round=>round.candidates.some(c=>c.status==='unknown')))throw Error('social_image_unconfirmed');
     inputs(w,r);
     const seeds=usedSeeds(w);
@@ -339,8 +367,8 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
 
   function recordPlan(w,{r,brief},report,retry,waitForApproval){
     if(!retry){
-      Object.assign(r,{id:'round-'+randomUUID(),createdAt:Date.now(),lookVersion:2,provider:'spark',
-        selected:null,identity:identity(),skillVersion:getRuntime().version,candidates:[]});
+      Object.assign(r,{id:'round-'+randomUUID(),createdAt:Date.now(),lookVersion:2,
+        selected:null,skillVersion:getRuntime().version,candidates:[]});
       w.rounds.push(r);
     }
     // A newly analysed draft has no provider receipt. An old executor
@@ -355,7 +383,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       report.priorFailures=[...(r.report.priorFailures??[]),{code,reason,stage,timing,model}].slice(-5);
     }
     r.report=report;
-    r.promptGuide={...h3Guide,input:report.state==='planned'?report.channel:'none'};
+    r.promptGuide={...r.provider==='ark'?{model:r.model}:h3Guide,input:report.state==='planned'?report.channel:'none'};
     if(report.state==='failed'&&report.canDirect){
       // A direct run requires a separate confirmation. If the original
       // request cannot be submitted safely, retain the analysis diagnostic.
@@ -372,15 +400,17 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     const output=original?join(dirname(c.outputPath),'.social-native-'+c.operationId+'.png'):c.outputPath;
     const width=original?2048:r.width,height=original?2048:r.height;
     const row={id:c.operationId,operationId:c.operationId,requestId:c.requestId,kind:'tool',tool:'image_generate',
-      operation:'image_generate',socialImage:true,workspace:w.directory,projectId:w.projectId,
+      operation:'image_generate',socialImage:true,imageEdit:true,workspace:w.directory,projectId:w.projectId,
       description:'图片创作 · 第 '+(w.rounds.indexOf(r)+1)+' 轮 · 图 '+(c.index+1),
       targetPath:projectPath(w.directory,output),createdAt:c.createdAt,skillVersion:r.skillVersion};
     if(result.operationId!==c.operationId||result.requestId!==c.requestId||result.width!==width||result.height!==height||
        c.taskId&&result.taskId!==c.taskId||result.format!=='png')throw Error('social_image_invalid_receipt');
     const {artifact,file,status,phase,generation,inputs,runtime,fileValidation,visualReview,finishedAt}=result;
     if(status!=='completed'||file.path!==row.targetPath||file.projectId!==w.projectId||artifact.requestId!==c.requestId||
-       artifact.sha256!==file.sha256||generation.taskId!==result.taskId)throw Error('social_image_invalid_receipt');
+       artifact.sha256!==file.sha256||generation.taskId!==result.taskId||generation.provider!==(r.provider??'spark')||
+       generation.model!==staticModels[r.provider??'spark'])throw Error('social_image_invalid_receipt');
     const receipt={artifact,file,status,phase,generation,inputs,runtime,fileValidation,visualReview,finishedAt,contextSelected:false};
+    c.visualReview=receipt.visualReview={status:'pending',issues:[],reason:'成图已保存，正在核对画面。'};
     const {id,name,sha256,ino}=file;
     projects.store.transaction(()=>{
       ops.put({...receipt.file,kind:'file',createdAt:c.createdAt,requestId:c.requestId});
@@ -393,12 +423,37 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     });
   }
 
+  function storeReview(w,c,visualReview){
+    const receipt=read(c.operationId,'tool');
+    if(receipt?.projectId!==w.projectId||receipt.file?.sha256!==c.file.sha256||
+        receipt.requestId!==c.requestId)throw Error('image_review_changed');
+    projects.store.transaction(()=>{
+      c.visualReview=visualReview;
+      ops.put({...receipt,visualReview});
+      save(w);
+    });
+  }
+  async function review(job,c,recoverOnly){
+    const {workflow:w,round:r,expectedProject,controller:{signal}}=job;
+    if(recoverOnly)return uncertainReview('已取回原图，未重新发送审阅预览，请人工核对。');
+    const verify=()=>{
+      signal.throwIfAborted();
+      projects.validateExpected(expectedProject);
+      directoryOf(projects,w.projectId,w);
+      inputs(w,r);
+      fileFor(w,c.file.id);
+    };
+    const absolute=f=>({...f,path:projectPath(w.directory,f.path)});
+    return pipeline.review({route:r,signal,verify,text:r.originalPrompt??r.boundText??r.prompt,
+      copy:r.originalCopy??r.report?.copy,keep:r.report?.keep,allowReview:r.allowReview,allowVision:r.allowVision,
+      refs:r.order.map(i=>absolute(r.refs[i])),result:absolute(c.file)});
+  }
   async function run(job){
     const {workflow:w,round:r,items,controller:{signal}}=job;
     const assertCurrent=()=>{
       signal.throwIfAborted();
       directoryOf(projects,w.projectId,w);
-      if(identity()!==r.identity)throw Error('spark_api_identity_changed');
+      assertAccount(r);
     };
     for(const c of items){
       if(signal.aborted)break;
@@ -406,9 +461,11 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       const recoverOnly=c.status==='running';
       try{
         assertCurrent();
-        if(!recoverOnly&&c!==items[0]){
-          await checkFrame(r,signal);
+        if(!recoverOnly){
+          if(c!==items[0])await checkFrame(r,signal);
           assertCurrent();
+          pipeline.assert(r);
+          projects.validateExpected(job.expectedProject);
         }
         const refs=inputs(w,r);
         c.status='running';
@@ -416,7 +473,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
         save(w); // A crash beyond this point can only resume the same operation.
         started=true;
         const result=await execute({project:projects.store.active(w.projectId),directory:w.directory,
-          operationId:c.operationId,requestId:c.requestId,taskId:c.taskId,prompt:c.prompt,refs,
+          operationId:c.operationId,requestId:c.requestId,taskId:c.taskId,prompt:c.prompt,refs,provider:r.provider,
           size:r.size,width:r.width,height:r.height,seed:c.seed,outputPath:c.outputPath,
           recoverOnly,signal,nativeVersion:r.nativeVersion??0,skillVersion:r.skillVersion,assertCurrent,
           onProgress:({taskId})=>{
@@ -431,12 +488,20 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
         if(closed)return; // Leave in-flight operations for receipt-only recovery.
         delete c.file;
         c.taskId??=error?.taskId;
+        if(error?.remoteReceipt)c.remoteReceipt=error.remoteReceipt;
         c.status=!started&&!recoverOnly||error?.definitive===true?'failed':'unknown';
         c.error=signal.aborted?'social_image_wait_stopped':errorCode(error);
         save(w);
         // Never dispatch further operations after an uncertain submission or a lost permission.
-        if(c.status==='unknown'||!started||c.error.startsWith('spark_api_'))break;
+        if(c.status==='unknown'||!started||r.provider==='ark'||c.error.startsWith('spark_api_'))break;
+        continue;
       }
+      // The published receipt is final. Review failure, cancellation or loss
+      // of access must never turn it back into a generation retry.
+      events?.publish('delivery.updated',{projectId:w.projectId});
+      const verdict=await review(job,c,recoverOnly).catch(()=>uncertainReview());
+      if(closed)return;
+      storeReview(w,c,signal.aborted?uncertainReview('审阅已停止，已保留成图，请人工核对。'):verdict);
     }
     if(!closed){
       for(const c of items){
@@ -448,14 +513,14 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       events?.publish('delivery.updated',{projectId:w.projectId});
     }
   }
-  function launch(w,r,items){
-    const job={workflow:w,round:r,items,controller:new AbortController()};
+  function launch(w,r,items,expectedProject){
+    const job={workflow:w,round:r,items,expectedProject:structuredClone(expectedProject),controller:new AbortController()};
     active.set(w.projectId,job);
     job.done=Promise.resolve().then(()=>run(job)).finally(()=>active.delete(w.projectId));
     // On a database write failure the last committed operation is still the recovery key.
     job.done.catch(()=>{});
   }
-  // Do not reserve Spark work until the plan is ready and all original guards
+  // Do not reserve generation work until the plan is ready and all original guards
   // have been checked again. Duplicate clicks share only the exact same request.
   function activeModel(){
     try{return models?.activeRef()??null;}catch{return null;}
@@ -467,11 +532,12 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
   // Re-enter the normal revision and identity checks after the capability read.
   function authorize(body,w,receipt,r){
     const {projectId}=w,controller=new AbortController(),progress=imageAnalysisProgress();
-    const guard={id:body.actionId,receipt,controller,progress};
+    const route=routeFor(r,body);
+    const guard={id:body.actionId,receipt,controller,progress,route};
     const request=structuredClone(body);
-    progress.update('正在核对 Spark 原生画幅');
+    progress.update('正在核对原生画幅');
     guard.done=Promise.resolve().then(async()=>{
-      await checkFrame(r,controller.signal);
+      await checkFrame({...r,...route},controller.signal);
       controller.signal.throwIfAborted();
       if(!r.nativeVersion)throw Error('social_image_legacy_size');
       return action(request,{guard});
@@ -481,9 +547,11 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
   }
   function planRound(body,w,receipt,{r,brief}){
     const {projectId}=w,controller=new AbortController();
+    const route=routeFor(r,body);
+    Object.assign(r,route);
     const providerRef=activeModel();
     const progress=imageAnalysisProgress();
-    const guard={receipt,controller,progress,id:body.actionId,profile:identity(),directory:w.directory,ino:w.ino,birthtimeMs:w.birthtimeMs,
+    const guard={receipt,controller,progress,id:body.actionId,route,directory:w.directory,ino:w.ino,birthtimeMs:w.birthtimeMs,
       retryRoundId:body.action==='reanalyze'?r.id:undefined,
       sources:sourceKey(r,brief),provider:hash(providerRef)};
     const request=structuredClone(body);
@@ -493,7 +561,8 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       projects.validateExpected(request.expectedProject);
       directoryOf(projects,projectId,w);
       inputs(w,r);
-      if(identity()!==guard.profile)throw Error('spark_api_identity_changed');
+      assertAccount(r);
+      pipeline.assert(route);
       if(hash(activeModel())!==guard.provider)changed();
     };
     const previews=async signal=>{
@@ -515,22 +584,21 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     };
     guard.done=Promise.resolve().then(async()=>{
       verify();
-      progress.update('正在核对 Spark 原生画幅');
+      progress.update('正在核对原生画幅');
       const geometry=await checkFrame(r,controller.signal);
       verify();
-      brief.frame=geometry.frame;
+      Object.assign(brief,{frame:geometry.frame,executionModel:route.model,provider:route.provider});
       let report;
       try{
-        report=await withinImageBudget(controller.signal,imageAnalysisTimeoutMs,signal=>
-          analyze({brief,providerRef,readNative,home,models,clientFactory,plan,signal,progress,
-            allowVision:request.allowVision===true,previews,verify,ambiguous:ambiguousSocialSources(brief.text,brief.refCount)}));
+        report=await pipeline.plan({text:brief.text,brief,route:geometry,repair:!!r.repairOf,signal:controller.signal,progress,verify,
+          refs:r.order.map(i=>r.refs[i]),allowVision:request.allowVision===true,previews});
       }catch(error){
         if(closed||!guard.cancelled&&error?.name!=='TimeoutError')throw error;
         if(!guard.cancelled)report=interruptedAnalysis(brief,providerRef,'timeout',progress);
       }
-      if(!guard.cancelled&&report.state==='planned'&&body.action==='generate'){
+      if(!guard.cancelled&&report.state==='planned'&&body.action!=='reanalyze'){
         verify();
-        progress.update('正在复核 Spark 原生画幅');
+        progress.update('正在复核原生画幅');
         try{await checkFrame({...r,...geometry},controller.signal);}
         catch{
           // Never rerun a completed analysis or substitute another canvas.
@@ -558,10 +626,16 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       job.controller.abort();
       return {cancelled:true};
     }
+    const scoped=['generate','repair','reanalyze','retry','confirmPlan','direct'].includes(action);
+    const authorization=['provider','modelRevision','allowReview'];
+    if((body?.provider!==undefined&&!['spark','ark'].includes(body.provider))||
+       (body?.modelRevision!==undefined&&!identifier(body.modelRevision))||
+       (body?.allowReview!==undefined&&typeof body.allowReview!=='boolean'))invalid();
     if(!Object.hasOwn(actions,action)||!identifier(actionId)||!identifier(expectedProject?.projectId)||
        !Number.isSafeInteger(revision)||revision<0||
        Object.keys(body).some(k=>!(action==='generate'&&k==='detached'&&body.detached===true)&&
-         !(k==='allowVision'&&body.allowVision===true&&(action==='reanalyze'||action==='generate'&&body.refs?.length))&&
+         !(scoped&&authorization.includes(k))&&
+         !(k==='allowVision'&&body.allowVision===true&&(action==='repair'||action==='reanalyze'||action==='generate'&&body.refs?.length))&&
          !['action','actionId','expectedProject','revision',...actions[action]].includes(k)))invalid();
     const {projectId,focus}=projects.validateExpected(expectedProject);
     if(focus!=='work')throw Error('project_state_changed');
@@ -569,7 +643,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     const receipt={id:'social-action-'+hash(actionId),kind:'social_image_action',projectId,
       // Keep old request fingerprints valid across upgrades.
       fingerprint:hash([projectId,action,revision,...actions[action].map(key=>body[key]),...(body.detached?[true]:[]),
-        ...(body.allowVision?['vision']:[])])};
+        ...(body.allowVision?['vision']:[]),...authorization.filter(k=>Object.hasOwn(body,k)).map(k=>[k,body[k]])])};
     const prior=read(receipt.id,receipt.kind);
     if(prior){
       if(receipt.fingerprint!==prior.fingerprint||!current)changed();
@@ -586,20 +660,21 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       return waiting.done;
     }
     let items,r;
-    if(action==='generate'||action==='reanalyze'){
+    if(action==='generate'||action==='reanalyze'||action==='repair'){
       const retry=action==='reanalyze';
-      const prepared=retry?pendingRound(w,body):prepareRound(w,body);
+      const prepared=retry?pendingRound(w,body):action==='repair'?prepareRepair(w,body):prepareRound(w,body);
       if(prepared.needsReference)return {...view(current),...prepared};
       if(!planned)return planRound(body,w,receipt,prepared);
       const {guard,report,direction}=planned;
       if(guard!==waiting||guard.directory!==binding.directory||guard.ino!==binding.ino||
         guard.birthtimeMs!==binding.birthtimeMs||sourceKey(prepared.r,prepared.brief)!==guard.sources)changed();
-      if(identity()!==guard.profile)throw Error('spark_api_identity_changed');
+      assertAccount(guard.route);
+      pipeline.assert(guard.route);
       if(report.needsReference){
         const choices=suggestSocialTarget(prepared.brief.text,w.rounds,true)?.choices??[];
         return {...view(current),needsReference:true,choices};
       }
-      Object.assign(prepared.r,planned.geometry);
+      Object.assign(prepared.r,planned.geometry,{boundText:prepared.brief.text,allowReview:body.allowReview===true,allowVision:body.allowVision===true});
       prepared.brief.frame=planned.geometry.frame;
       prepared.brief.direction=direction;
       r=recordPlan(w,prepared,report,retry,guard.waitForApproval);
@@ -608,9 +683,10 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       const pending=pendingRound(w,body);
       r=pending.r;
       if(action==='direct'&&(body.confirmed!==true||!r.report.canDirect))invalid();
-      if(ambiguousSocialSources(pending.brief.text,r.order.length))invalid();
+      if(!r.repairOf&&ambiguousSocialSources(pending.brief.text,r.order.length))invalid();
       if(!planned)return authorize(body,w,receipt,r);
       if(planned.guard!==waiting)changed();
+      Object.assign(r,planned.guard.route,{allowReview:body.allowReview===true});
       acceptPlan(w,r,action==='direct');
       items=r.candidates;
     }else{
@@ -628,11 +704,13 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
         r.selected=index;
       }else{
         if(!c||(action==='retry'?!['failed','cancelled'].includes(c.status):c.status!=='unknown'))invalid();
-        if(r.identity!==identity())throw Error('spark_api_identity_changed');
+        assertAccount(r);
         inputs(w,r);
         if(action==='retry'){
           if(!planned)return authorize(body,w,receipt,r);
           if(planned.guard!==waiting)changed();
+          pipeline.assert(planned.guard.route);
+          Object.assign(r,planned.guard.route,{allowReview:body.allowReview===true});
           const {attempts=[],...old}=c;
           const next=allocate(r,index,c.prompt,usedSeeds(w));
           next.attempts=[...attempts,old];
@@ -646,7 +724,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     }
     projects.store.transaction(()=>{save(w);ops.put(receipt);});
     if(action==='stop')job.controller.abort();
-    if(items)launch(w,r,items);
+    if(items)launch(w,r,items,expectedProject);
     return view(w);
   }
   function recover(){
@@ -655,7 +733,11 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       const w=JSON.parse(row.body);
       if(active.has(w.projectId))continue;
       for(const r of w.rounds){
-        for(const c of r.candidates)if(c.status==='pending')c.status='cancelled';
+        for(const c of r.candidates){
+          if(c.status==='pending')c.status='cancelled';
+          if(c.status==='ready'&&c.visualReview?.status==='pending')
+            storeReview(w,c,uncertainReview('上次审阅中断，已保留成图，请人工核对。'));
+        }
       }
       save(w);
       const r=w.rounds.find(r=>r.candidates.some(busy));
