@@ -1,6 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {api} from './workbench-data.mjs';
 import {labels} from './api.mjs';
+import {ImageAnalysis} from './social-image-analysis.jsx';
 import {Icon} from './icons.jsx';
 import {imageAnalysisNote,looks,ratioLabel,scenes,selectedLooks,running} from './social-image-draft.mjs';
 
@@ -176,26 +177,27 @@ function CandidateStatus({round,item,context}){
 const intentNames={create:'全新创作',reference:'参考创作',edit:'修改原图'};
 const textModes={none:'无文字',preserve:'保留文字',add:'添加文字',remove:'去除文字'};
 
-export function ImageRound({round,group,context}){
+export function ImageRound({round,group,context,latest}){
   const {projectId,open,busy,run,edit,live,uncertain}=context;
   const {scene,refs,ratio,quality,prompt,count,id}=round;
   const items=[...round.candidates].sort((a,b)=>a.index-b.index);
   const chosen=items.find(item=>item.index===round.selected && ready(item));
   const aspects=round.width && round.height ? round.width/round.height : 0.75;
   const styles=selectedLooks(round).map(key=>looks[key][round[key]]);
+  const slots=round.order??refs.map((_,i)=>i);
   const textLabel=round.textMode==='remove'&&items.some(ready)?'去字效果请核对':textModes[round.textMode];
-  const analysis=round.analysis==='vision'?'已分析参考图':round.analysis==='fallback'?'按文字要求规划':'';
+  const analysis=round.report?'':round.analysis==='vision'?'已分析参考图':round.analysis==='fallback'?'旧版降级记录':'';
   const meta=['第 '+group+' 组',intentNames[round.intent],scenes[scene]?.title,textLabel,analysis,
     ratioLabel(ratio),quality,count+' 张',...styles].filter(Boolean).join(' · ');
   return <article className="si-round" data-round-id={id}>
     <p>{prompt}</p>
     <div className="si-meta">
-      {refs.map((ref,i)=><span className="si-reference" key={i} title={'图'+(i+1)+' · '+ref.name}>
-        <Photo projectId={projectId} item={ref} lazy alt={'图'+(i+1)}/>
+      {slots.map(i=>refs[i]&&<span className="si-reference" key={i} title={'图'+(i+1)+' · '+refs[i].name}>
+        <Photo projectId={projectId} item={refs[i]} lazy alt={'图'+(i+1)}/>
       </span>)}
       <span>{meta}</span>
     </div>
-    <div className="si-grid" style={{'--cols':Math.min(2,items.length),'--crop':aspects}}>
+    {!!items.length&&<div className="si-grid" style={{'--cols':Math.min(2,items.length),'--crop':aspects}}>
       {items.map(item=><div key={item.index} className={'si-tile'+(round.selected===item.index?' si-chosen':'')}>
         {ready(item)?<>
           <div className="si-result">
@@ -208,12 +210,13 @@ export function ImageRound({round,group,context}){
           <span className="si-pixels">图 {item.index+1} · {pixels(item.file)}</span>
         </>:<CandidateStatus round={round} item={item} context={context}/>}
       </div>)}
-    </div>
+    </div>}
+    <ImageAnalysis key={items.length?'results':context.revision} {...{round,items,context,latest}}/>
     <div className="si-round-actions">
       <button className="si-small" disabled={busy} onClick={()=>edit(round)}><Icon name="compose"/>重新编辑</button>
-      <button className="si-small" disabled={busy||!!live||uncertain} title={refs.length?imageAnalysisNote:undefined} onClick={()=>run(null,round)}>
+      {!!items.length&&<button className="si-small" disabled={busy||!!live||uncertain} title={refs.length?imageAnalysisNote:undefined} onClick={()=>run(null,round)}>
         <Icon name="refresh"/>再来一组
-      </button>
+      </button>}
       {items.some(running)&&<button className="si-small" disabled={busy}
         aria-label={items.some(i=>i.status==='running')?'停止等待本轮生成':'取消本轮排队'}
         onClick={()=>run({action:'stop',roundId:id})}>

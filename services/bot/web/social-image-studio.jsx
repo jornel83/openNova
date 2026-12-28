@@ -37,10 +37,12 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   const mounted=useRef(false),idea=useRef(null),flow=useRef(null);
   const polled=read?.value?.workflow;
   const workflow=receipt&&(!polled||receipt.revision>polled.revision)?receipt:polled;
-  const rounds=workflow?.rounds||[],revision=workflow?.revision||0;
+  const rounds=(workflow?.rounds||[]).map(round=>round.candidates?round:{...round,candidates:[]});
+  const revision=workflow?.revision||0;
   const suggestion=historySuggestion(draft,rounds,choices);
-  const target=suggestion?.target;
-  const resolved=target?withHistoryImage(draft,target.file,rounds[target.group-1]):draft;
+  const target=suggestion?.target||suggestion?.targets?.[0];
+  const bound=target?withHistoryImage(draft,target.file,rounds[target.group-1]):draft;
+  const resolved=suggestion?.targets?.length?{...bound,refs:suggestion.targets.map(item=>item.file),originalId:undefined}:bound;
   const needsReference=!!suggestion&&!target;
   const live=rounds.find(r=>r.candidates.some(running));
   const uncertain=rounds.some(r=>r.candidates.some(c=>c.status==='unknown'));
@@ -105,18 +107,22 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     if(get().status||read?.error)return;
     if(!fields&&!repeat&&needsReference)return;
     const generation=fields?null:repeat?restoredDraft(repeat):resolved;
-    if(generation&&(invalidDraft(generation)||live||uncertain))return;
+    if(generation&&(invalidDraft(generation,rounds)||live||uncertain))return;
+    if(['reanalyze','confirmPlan','direct'].includes(fields?.action)){
+      if(fields.roundId!==rounds.at(-1)?.id||live||uncertain&&fields.action!=='reanalyze')return;
+    }
     if(fields?.action==='retry'&&live)return;
     // Freeze the exact target before sending. If the reply is lost, a new
     // result arriving through polling must not change the retry payload.
     if(!fields&&!repeat&&target)change(generation);
     update({status:'正在核对项目…',error:'',notice:''});
     try{
-      const next=await submitImageAction({api,session,revision,draft:generation,fields,active,
+      const next=await submitImageAction({api,session,revision,draft:generation,fields,active,rounds,
         selectProject:(id,state)=>selectProject(id,state,onChange),progress:status=>update({status})});
       if(!next)return;
       if(next.needsReference){
-        if(repeat)update({notice:'请先用这组图片中的一张作为参考，再提交修改要求。'});
+        if(fields?.action==='reanalyze')update({notice:'需要明确图片来源。请重新编辑本轮要求并添加图片。'});
+        else if(repeat)update({notice:'请先用这组图片中的一张作为参考，再提交修改要求。'});
         else update({choices:next.choices});
         return;
       }
@@ -145,7 +151,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     }finally{update({status:''});}
   }
 
-  const context={projectId,busy:busy||!!read?.error,live,uncertain,open,run,useReference,
+  const context={projectId,revision,busy:busy||!!read?.error,live,uncertain,open,run,useReference,
     edit:round=>{change(restoredDraft(round));focus();}};
   const hasFiles=e=>Array.from(e.dataTransfer.types).includes('Files');
   return <section className={'si-studio'+(drag?' si-drag':'')} aria-label="图片创作"
@@ -166,7 +172,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
             {onBack&&<button className="si-small" onClick={onBack}>项目对话</button>}
             <button className="si-small" disabled={busy} onClick={fresh}><Icon name="plus"/>新建图片</button>
           </div>
-          <div>{rounds.map((round,i)=><ImageRound key={round.id} round={round} group={i+1} context={context}/>)}</div>
+          <div>{rounds.map((round,i)=><ImageRound key={round.id} round={round} group={i+1} latest={i===rounds.length-1} context={context}/>)}</div>
         </div>}
     </div>
     {sampleFailure&&<div className="si-info" role="alert">示例图读取失败。

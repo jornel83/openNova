@@ -1,5 +1,5 @@
-import {socialConfig, socialMentions, socialScenes, socialFrame} from '../images/social-image-spec.mjs';
-import {socialEditRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
+import {sensitiveBrief, socialConfig, socialMentions, socialScenes, socialFrame} from '../images/social-image-spec.mjs';
+import {missingSocialSlot,socialEditRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
 export const {maxRefs,maxPrompt,ratios,looks}=socialConfig;
 
 // The scene and look indices are part of the persisted request format.
@@ -16,7 +16,7 @@ export const lookTitles={camera:'相机',tone:'配色',style:'风格'};
 export const ratioLabel=value=>value==='auto'?'智能比例':value;
 export const promptHint='上传参考图、输入文字或 @ 主体，描述你想生成的图片。';
 export const referencePrompt='保留参考图主体与主要构图，优化画面细节和光影。';
-export const imageAnalysisNote='需要看图时，会将所选图片的预览发给当前模型分析。';
+export const imageAnalysisNote='会将所选图片的预览发给当前模型分析，可能使用云端服务。';
 export const lookKeys=Object.keys(looks);
 export const selectedLooks=draft=>lookKeys.filter(key=>draft[key] && looks[key][draft[key]]);
 export const running=({status})=>status==='pending'||status==='running';
@@ -96,11 +96,21 @@ export function effectiveReferences({prompt,refs}){
   return socialMentions(prompt,refs).order.map(i=>refs[i]);
 }
 
-export function invalidDraft(draft){
+export function referenceOrder({prompt,refs,order}){
+  if(!refs.length)return '';
+  const selected=order??socialMentions(prompt,refs).order;
+  return selected.map(i=>'图'+(i+1)).join('、');
+}
+
+export function invalidDraft(draft,rounds=[]){
   if(![1,2].includes(draft.count))return '每轮只能生成 1 或 2 张图片。';
   if(draft.refs.length>maxRefs)return '最多可添加 4 张参考图。';
   if(draft.prompt.length>maxPrompt)return '图片描述最多 1400 字，请精简后再试。';
-  try{ effectiveReferences(draft); }
+  if(sensitiveBrief.test(draft.prompt))return '请先移除图片描述中的密钥、链接或文件路径。';
+  try{
+    const {text,order}=socialMentions(draft.prompt,draft.refs,rounds);
+    if(draft.refs.length&&missingSocialSlot(text,order.length))return '图号与所选图片不符，请核对图号或补充图片。';
+  }
   catch{ return '找不到引用的参考图，请重新输入 @ 选择主体。'; }
   if(!draft.prompt.trim()&&!draft.refs.length)return '请添加描述或参考图。';
   return '';
@@ -112,8 +122,8 @@ export function imageSession(projectId){
 
 // The create, each individual file and the generation have distinct replay
 // keys. A second click after a lost response may only replay the same payload.
-export async function submitImageAction({api,session,selectProject,revision,fields,draft,progress,active}){
-  if(draft && invalidDraft(draft))throw Error('social_image_invalid');
+export async function submitImageAction({api,session,selectProject,revision,fields,draft,progress,active,rounds}){
+  if(draft && invalidDraft(draft,rounds))throw Error('social_image_invalid');
   if(!session.projectId){
     progress('正在检查 Spark 连接…');
     const config=await api.call('social-image-config',{});
@@ -159,7 +169,8 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
     session.pending.delete(key);
     throw Error('social_image_recheck');
   }
-  progress(payload.allowVision?'正在核对参考图和修改要求…':draft?'正在理解创作要求，优化图片提示词…':'正在同步项目…');
+  progress(payload.action==='reanalyze'?'正在重新分析，暂不生成图片…':
+    payload.allowVision?'正在核对参考图和修改要求…':draft?'正在理解创作要求，优化图片提示词…':'正在同步项目…');
   const {state}=await api.call('projects',{});
   if(!active())return;
   const expectedProject=await selectProject(id,state);
@@ -169,7 +180,7 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
   session.pending.set(key,{actionId,revision});
   session.submitted=true;
   const response=await api.call('social-image-action',{...payload,actionId,expectedProject,revision});
-  if(draft&&response?.needsReference===true){
+  if((draft||payload.action==='reanalyze')&&response?.needsReference===true){
     if(response.workflow&&response.workflow.projectId!==id)throw Error('social_image_changed');
     // The planner requested clarification and has not started a generation.
     session.pending.delete(key);

@@ -161,6 +161,22 @@ html[data-theme="dark"] .si-look-grid button[aria-pressed=true] span { outline-c
 .si-round p { font-size:16px; line-height:1.7; white-space:pre-wrap; overflow-wrap:anywhere; }
 .si-meta { font-size:12px; color:var(--si-sub); gap:8px; margin:8px 0 17px; flex-wrap:wrap; }
 .si-reference { width:28px; height:28px; }
+.si-plan { margin-top:10px; line-height:1.65; font-size:13px; color:var(--si-hint); overflow-wrap:anywhere; }
+.si-plan summary { cursor:pointer; color:var(--accent-ink); padding-block:4px; font-size:12.5px; width:fit-content; }
+.si-plan summary:hover { text-decoration:underline; }
+.si-plan strong { font-weight:560; }
+.si-plan-waiting { border:1px solid var(--line-soft); border-radius:14px; padding:14px 16px; background:var(--surface-elevated); }
+.si-plan-waiting>strong { font-size:14px; }
+.si-plan-note { margin-block:5px; white-space:pre-wrap; }
+.si-plan dl { margin:6px 0 10px; }
+.si-plan dl>div { display:grid; grid-template-columns:5em minmax(0,1fr); gap:10px; margin-block:4px; }
+.si-plan dt { color:var(--si-sub); }
+.si-plan dd { margin:0; white-space:pre-wrap; color:var(--ink-strong); }
+.si-plan-prompt { margin-top:8px; background:var(--surface-muted); border-radius:10px; padding:10px 12px; }
+.si-plan-prompt strong { color:var(--si-hint); font-size:12px; }
+.si-plan-prompt>div { margin-top:4px; white-space:pre-wrap; color:var(--ink-strong); user-select:text; }
+.si-plan-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+.si-plan-actions button { font-size:13px; padding:7px 12px; }
 .si-grid {
   display:grid; grid-template-columns:repeat(var(--cols),minmax(0,1fr)); gap:12px;
   width:min(100%,calc(min(460px, max(212px,100cqh - 221px) * var(--crop)) * var(--cols)));
@@ -256,6 +272,9 @@ html[data-theme="dark"] .si-look-grid button[aria-pressed=true] span { outline-c
   .si-actions button { width:28px; height:28px; }
 }
 @container si (max-width:540px) {
+  .si-plan-waiting { padding:12px; }
+  .si-plan dl>div { grid-template-columns:4.4em minmax(0,1fr); gap:6px; }
+  .si-plan-actions button { padding-inline:10px; }
   .si-targets,.si-context { margin:0 0 8px; gap:5px; }
   .si-choices { width:100%; }
   .si-choices button { padding-right:5px; gap:4px; }

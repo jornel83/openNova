@@ -354,7 +354,7 @@ export class WebApi {
     let response;
     if(name==='computer-use'&&body.action==='status'&&globalThis.document?.hidden)return null;
     const timeout=name==='computer-use'&&['status','stop'].includes(body.action)?3000:['recast-storyboard-prepare','recast-storyboard-confirm','background-task-feature-upgrade'].includes(name)?330000:
-      name==='social-image-action'&&body.action==='generate'?60000:
+      name==='social-image-action'&&['generate','reanalyze'].includes(body.action)?60000:
       name==='project-action'&&body.action==='delete'?60000:
       name==='project-directory-pick'||name==='social-image-save'||(name==='music-action'&&body.action==='save')?125000:['recast-storyboard-regenerate','recast-edition-discard','recast-edition-options'].includes(name)?120000:name==='computer-summary'?60000:30000;
     try{response=await fetch(this.base+'/web/api/'+name,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-OpenNova-Web':'1','X-OpenNova-CSRF':this.csrf},body:JSON.stringify(body),signal:AbortSignal.timeout(timeout)});}
