@@ -69,6 +69,18 @@ for(const id of ['google','openai','compatible'])test(id+' passes ordered immuta
   assert.doesNotMatch(JSON.stringify(body),/private-reference|providerRef|fixture-key/);
 });
 
+test('vision timing excludes local rejection and reports an attempted HTTP call even on provider error',async()=>{
+  const calls=[],onModelRequest=(...args)=>calls.push(args);
+  const args={...source(),requireVision:true,onModelRequest};
+  assert.equal((await fixture('deepseek').read(args)).status,'unreadable');
+  const f=fixture('compatible',{respond:()=>{calls.push('fetch');return new Response('private',{status:503});}});
+  await assert.rejects(f.read({...args,bytes:null}),{code:'invalid_request'});
+  assert.deepEqual(calls,[]);
+  await assert.rejects(f.read(args),{code:'model_endpoint_rejected',status:503});
+  assert.deepEqual(calls,[[],'fetch']);
+  assert.doesNotMatch(JSON.stringify(f.calls[0].body),/onModelRequest/);
+});
+
 test('multimodal references cannot downgrade to OCR or be silently dropped on visual rejection',async()=>{
   const image={mime:'image/jpeg',bytes:Buffer.from('feedback')};
   const data={...source(),requireVision:true,referenceImages:[image]};

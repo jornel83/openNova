@@ -945,6 +945,7 @@ async function visualFixture(t,respond,provider='chatgpt'){
   const models={activeRef:()=>({id:provider,model:'test-vision',endpointKey:'private-key'})};
   const f=await fixture(t,async input=>{plans.push(input);return {intent:"create",textMode:"none",visual:"秋日晴空下的湖面倒映远山，枫叶金黄。"};},{models,readNative:async input=>{
     seen.push(input);
+    input.onModelRequest?.();
     return respond(input,seen.length);
   }});
   return Object.assign(f,{seen,plans});
@@ -1595,4 +1596,133 @@ test('mixed ordinals and @ use the same source roles for the vision model and ac
       assert.ok(args.prompt.includes(results[i].prompts[0]));
     }
   }
+});
+
+const summerPoster={...portrait,scene:1,
+  prompt:'给柚子气泡水做一张夏日海报。易拉罐悬在空中，周围是新鲜柚子切片、绿叶和透明气泡，清爽明亮。'};
+const summerPlan={intent:'create',textMode:'none',roles:[],prompts:[
+  '蓝天映衬柚子气泡水易拉罐，前景为果切，绿叶环绕。','仰拍果切与气泡托起空中的饮料罐，夏日阳光透过叶片。']};
+const endpoint={id:'chatgpt',model:'test-analysis'};
+const analysisModels={activeRef:()=>endpoint,resolveRef:r=>r};
+
+test('summer poster timeout survives reload and retries analysis only, late SDK answer cannot submit a second pair',async t=>{
+  const entered=Promise.withResolvers(),gate=Promise.withResolvers();
+  const inputs=[];
+  const f=await fixture(t,undefined,{models:analysisModels,clientFactory:async()=>({async streamResponse(r){
+    inputs.push(r.input);
+    r.onTransport({type:'request-dispatched'});
+    if(inputs.length===1){entered.resolve(r.signal);await gate.promise;}
+    const text=JSON.stringify(summerPlan);
+    r.onDelta(text);
+    return {text};
+  }})});
+  const now=Date.now();
+  t.mock.timers.enable({apis:['Date','setTimeout'],now});
+  t.mock.method(performance,'now',()=>Date.now()-now);
+  const start={...summerPoster,actionId:id(),revision:0};
+  const pending=f.submit('generate',start),signal=await entered.promise;
+  const twin=f.submit('generate',start);
+  t.mock.timers.tick(95_000);
+  const active=f.service.state({projectId:f.projectId});
+  assert.equal(active.workflow,null);
+  assert.equal(active.planning.id,start.actionId);
+  assert.equal(active.planning.elapsedMs,95_000);
+  assert.equal(active.planning.requestElapsedMs,95_000);
+  assert.match(active.planning.stage,/等待模型/);
+  assert.doesNotMatch(JSON.stringify(active.planning),/柚子|prompt|input|bytes|apiKey|references/);
+  assert.equal(signal.aborted,false);
+  t.mock.timers.tick(25_000);
+  await Promise.all([pending,twin]);
+  t.mock.timers.reset();
+  assert.equal(signal.aborted,true);
+  const failed=await f.wait();
+  assert.equal(failed.report.code,'timeout');
+  assert.equal(failed.report.timing.elapsedMs,120_000);
+  assert.equal(failed.candidates.length,0);
+  assert.equal(failed.prompt,summerPoster.prompt);
+  assert.equal(f.service.state({projectId:f.projectId}).planning,undefined);
+  assert.equal(f.calls.length,0);
+  await f.restart();
+  await f.submit('generate',start);
+  assert.equal(inputs.length,1);
+  const roundId=failed.id;
+  await f.submit('reanalyze',{roundId});
+  const proposal=await f.wait();
+  assert.equal(proposal.report.state,'planned');
+  assert.equal(proposal.report.priorFailures[0].code,'timeout');
+  assert.deepEqual(proposal.report.priorFailures[0].timing,failed.report.timing);
+  assert.doesNotMatch(JSON.stringify(proposal.report.priorFailures),/柚子|prompts|apiKey/);
+  assert.equal(inputs.length,2);
+  assert.deepEqual(inputs[0],inputs[1]);
+  assert.equal(f.calls.length,0);
+  const confirm={roundId,revision:f.state().revision,actionId:id()};
+  await f.submit('confirmPlan',confirm);
+  await f.wait();
+  const before=f.state();
+  gate.resolve();
+  await new Promise(resolve=>setImmediate(resolve));
+  await f.submit('confirmPlan',confirm);
+  assert.deepEqual(f.state(),before);
+  assert.equal(f.calls.length,2);
+  assert.equal(inputs.length,2);
+  assert.ok(f.calls.every(c=>c.args.mode==='create'&&c.args.references.length===0));
+});
+
+test('a cancelled visual analysis accepts only its own project and action, keeps its input, and ignores late success',local,async t=>{
+  const gate=Promise.withResolvers(),started=Promise.withResolvers();
+  const f=await visualFixture(t,async({signal},n)=>{
+    if(n===1){started.resolve(signal);await gate.promise;}
+    return reading(adPlan);
+  });
+  const file=await f.upload(png()),projectId=f.projectId;
+  const body={...editFrom(file.reference,adRequest),actionId:id(),revision:0};
+  const pending=f.submit('generate',body),signal=await started.promise;
+  const cancel={action:'cancelAnalysis',projectId,planningId:body.actionId};
+  const invoke=(data=cancel,interactive=true)=>f.handle('/social-image-action',data,interactive);
+  await assert.rejects(invoke(cancel,false),/social_image_unavailable/);
+  await assert.rejects(invoke({...cancel,planningId:id()}),/social_image_changed/);
+  await assert.rejects(invoke({...cancel,projectId:id()}),/social_image_changed/);
+  assert.equal(signal.aborted,false);
+  assert.deepEqual(await invoke(),{cancelled:true});
+  await pending;
+  assert.equal(signal.aborted,true);
+  const failed=await f.wait(),roundId=failed.id;
+  assert.equal(failed.report.code,'cancelled');
+  assert.equal(failed.report.canDirect,false);
+  assert.ok(failed.report.timing.requestStartedAt);
+  assert.equal(failed.refs[0].id,file.reference.id);
+  assert.equal(failed.prompt,adRequest);
+  assert.equal(f.calls.length,0);
+  await assert.rejects(invoke(),/social_image_changed/);
+  await assert.rejects(f.submit('direct',{roundId,confirmed:true}),/social_image_invalid/);
+  await f.submit('generate',body);
+  assert.equal(f.seen.length,1);
+  await f.submit('reanalyze',{roundId,allowVision:true});
+  const plan=await f.wait();
+  assert.equal(plan.report.state,'planned');
+  assert.equal(plan.report.priorFailures[0].code,'cancelled');
+  assert.deepEqual(f.seen[0].bytes,f.seen[1].bytes);
+  assert.equal(f.calls.length,0);
+  gate.resolve();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(f.state().rounds,[plan]);
+  await f.submit('confirmPlan',{roundId});
+  await f.wait();
+  assert.equal(f.calls.length,1);
+  assert.deepEqual(f.calls[0].args.references,[file.path]);
+  assert.equal(f.calls[0].args.prompt,plan.report.prompts[0]);
+});
+
+test('an A to B to A switch invalidates delayed analysis even if the same project is active again',async t=>{
+  const started=Promise.withResolvers(),finish=Promise.withResolvers();
+  const f=await fixture(t,async({onModelRequest})=>{onModelRequest();started.resolve();return finish.promise;},
+    {models:analysisModels});
+  const p=f.submit('generate',summerPoster);
+  await started.promise;
+  await f.select(await f.create());
+  await f.select(f.projectId);
+  finish.resolve(summerPlan);
+  await assert.rejects(p,/project_state_changed/);
+  assert.deepEqual(f.service.state({projectId:f.projectId}),{workflow:null});
+  assert.equal(f.calls.length,0);
 });

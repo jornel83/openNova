@@ -122,7 +122,7 @@ export function imageSession(projectId){
 
 // The create, each individual file and the generation have distinct replay
 // keys. A second click after a lost response may only replay the same payload.
-export async function submitImageAction({api,session,selectProject,revision,fields,draft,progress,active,rounds}){
+export async function submitImageAction({api,session,selectProject,revision,fields,draft,progress,planning,active,rounds}){
   if(draft && invalidDraft(draft,rounds))throw Error('social_image_invalid');
   if(!session.projectId){
     progress('正在检查 Spark 连接…');
@@ -169,8 +169,7 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
     session.pending.delete(key);
     throw Error('social_image_recheck');
   }
-  progress(payload.action==='reanalyze'?'正在重新分析，暂不生成图片…':
-    payload.allowVision?'正在核对参考图和修改要求…':draft?'正在理解创作要求，优化图片提示词…':'正在同步项目…');
+  progress('正在同步项目…');
   const {state}=await api.call('projects',{});
   if(!active())return;
   const expectedProject=await selectProject(id,state);
@@ -179,6 +178,9 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
   const actionId=prior?.actionId||crypto.randomUUID();
   session.pending.set(key,{actionId,revision});
   session.submitted=true;
+  if(draft||payload.action==='reanalyze')planning?.({projectId:id,id:actionId,startedAt:Date.now(),
+    ...payload.action==='reanalyze'&&{retryRoundId:payload.roundId},
+    stage:payload.action==='reanalyze'?'等待重新分析，暂不生成图片':'等待分析进度'});
   const response=await api.call('social-image-action',{...payload,actionId,expectedProject,revision});
   if((draft||payload.action==='reanalyze')&&response?.needsReference===true){
     if(response.workflow&&response.workflow.projectId!==id)throw Error('social_image_changed');

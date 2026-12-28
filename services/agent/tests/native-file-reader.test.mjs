@@ -31,6 +31,31 @@ test('PDF bytes reach native input_file without tools, browser authorization or 
   await f.read(args);assert.equal(f.factories.length,1);
 });
 
+test('native file reader reports only an authenticated SDK dispatch and ignores late events',async()=>{
+  const calls=[],onModelRequest=(...args)=>calls.push(args);
+  const picture={...input(),filename:'preview.png',mime:'image/png',requireVision:true,onModelRequest};
+  const locked=fixture(()=>{throw Error('sign_in_required');});
+  await assert.rejects(locked.read(picture),{code:'sign_in_required'});
+  const entered=deferred(),controller=new AbortController();
+  const late=fixture(({onTransport})=>{entered.resolve(onTransport);return Promise.resolve(response());});
+  const pending=late.read({...picture,signal:controller.signal});
+  const observe=await entered.promise;
+  controller.abort();
+  observe({type:'request-dispatched'});
+  await assert.rejects(pending,{code:'cancelled'});
+  assert.deepEqual(calls,[]);
+  const f=fixture(({onTransport})=>{
+    onTransport({type:'request-dispatched',private:'fixture'});
+    onTransport({type:'request-dispatched'});
+    onTransport({type:'model-text',outputChars:3});
+    return response();
+  },{timeoutMs:120000});
+  const timings=[];
+  assert.deepEqual(await f.read({...picture,onTiming:t=>timings.push(t)}),reading);
+  assert.equal(timings[0].timeoutMs,120000);
+  assert.deepEqual(calls,[[]]);
+});
+
 for(const mime of ['image/png','image/jpeg','image/webp'])test(`${mime} sends actual bytes as input_image`,async()=>{
   const f=fixture(),bytes=Uint8Array.of(0,1,2,254,255);
   await f.read({...input(),bytes,filename:'picture.'+mime.split('/')[1],mime});

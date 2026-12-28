@@ -4,6 +4,7 @@ import {chatCompletionChunks} from './chat-completions.mjs';
 import {supportsChatImages} from './chat-vision.mjs';
 import {checkFileReadTimeout,fileImageTypes,fileReadInstructions,maxFileReadingJSON,parseFileReading,snapshotReferences,timedFileRead,validateFileInput} from './file-reading.mjs';
 import {safeError} from './errors.mjs';
+import {observeModelRequest} from './model-response-error.mjs';
 
 const imageLimit='当前模型通道无法读取图片像素，不能核对画面、人物外观或动作。';
 const unreadable=limitation=>({status:'unreadable',content:'',limitation});
@@ -18,9 +19,9 @@ function inputBlocks(parts,question){
   return [...blocks,{type:'text',text:'\n读取目标：'+question}];
 }
 
-async function readCompletion(selected,options,config,transportOptions){
+async function readCompletion(selected,options,config,transportOptions,observe){
   let text='',completed=false;
-  for await(const chunk of chatCompletionChunks(selected,options,config,undefined,transportOptions)){
+  for await(const chunk of chatCompletionChunks(selected,options,config,observe,transportOptions)){
     if(chunk.type==='block-end'){
       if(chunk.block.type!=='text')throw Error('invalid_tool_call');
       text+=chunk.block.text;
@@ -46,6 +47,7 @@ export function createProviderFileReader({getProvider,modelProviderHome,readChat
       // Snapshot before preparation, OAuth refresh, or an endpoint retry can yield.
       const {filename,mime,question,requireVision}=input;
       const bytes=Buffer.from(input.bytes),signal=context.signal;
+      const observe=observeModelRequest(input.onModelRequest,signal);
       const references=snapshotReferences(input);
       const image=fileImageTypes.has(mime);
       const vision=supportsChatImages(selected);
@@ -66,7 +68,7 @@ export function createProviderFileReader({getProvider,modelProviderHome,readChat
         const messages=[{role:'user',content:inputBlocks(prepared.parts,question)}];
         context.nextStage('model');
         const text=await readCompletion(selected,{system,messages,tools:[],signal},
-          {modelProviderHome,allowedTools:[],maxResponseChars:maxFileReadingJSON},transportOptions);
+          {modelProviderHome,allowedTools:[],maxResponseChars:maxFileReadingJSON},transportOptions,observe);
         context.nextStage('decode');
         const result=parseFileReading(text);
         if(!limitation)return result;

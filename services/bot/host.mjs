@@ -47,6 +47,7 @@ import {createAiEditService} from './projects/ai-edit.mjs';
 import {observeVideo} from './projects/short-video-browser.mjs';
 import {createShortVideoService} from './projects/short-video.mjs';
 import {createSocialImageService} from './projects/social-image.mjs';
+import {imageModelTimeoutMs} from './projects/social-image-timing.mjs';
 import {createMusicService} from './projects/music.mjs';
 import {createImageEditService} from './projects/image-edit.mjs';
 import {archiveBundle,captureBundle} from './skills/bundle.mjs';
@@ -116,10 +117,10 @@ export const inject=['shell','fs','llm','tools','systemPrompt','sessionControlle
 export const textResult=value=>({isError:false,value:JSON.stringify(value),content:[{type:'text',text:JSON.stringify(value)}]});
 
 export function createHostFileReaders({getProvider,modelProviderHome,nativeFileReader}){
-  const reader=options=>createProviderFileReader({getProvider,modelProviderHome,
+  const reader=(options,timeoutMs)=>createProviderFileReader({getProvider,modelProviderHome,timeoutMs,
     readChatGPT:nativeFileReader(options),prepareDocument:prepareModelDocument});
-  // Only first-frame descriptions and their reference images need extra ChatGPT time.
-  return {readNative:reader(),readRecastFrame:reader({timeoutMs:180_000})};
+  return {readNative:reader(),readRecastFrame:reader({timeoutMs:180_000}),
+    readSocialImage:reader({timeoutMs:imageModelTimeoutMs},imageModelTimeoutMs)};
 }
 
 export async function apply(ctx,config) {
@@ -220,7 +221,7 @@ export async function apply(ctx,config) {
     return `${id==='chatgpt'?NOVA_PROVIDER:id}/${model}`;
   };
   const nativeFileReader=config.nativeFileReaderModule?(await import(pathToFileURL(config.nativeFileReaderModule).href)).createNativeFileReader:createNativeFileReader;
-  const {readNative,readRecastFrame}=createHostFileReaders({getProvider:ref=>ref?modelProviders.resolveRef(ref):modelProviders.active(),
+  const {readNative,readRecastFrame,readSocialImage}=createHostFileReaders({getProvider:ref=>ref?modelProviders.resolveRef(ref):modelProviders.active(),
     modelProviderHome:config.home,nativeFileReader});
   const files=createFileReader({home:config.home,ops,context,getRequest:()=>requests.active,readNative});
   const documentGenerator=createDocumentGenerator({home:config.home,ops,context,getRequest:()=>requests.active});
@@ -251,7 +252,7 @@ export async function apply(ctx,config) {
   const aiEdit=createAiEditService({...mediaOptions,events,imageEdit,readNative,providerRef:modelProviders.activeRef,getRuntime:cropRuntime});
   resources.add(()=>aiEdit.close());
   aiEdit.recover();
-  const socialImage=createSocialImageService({...mediaOptions,events,getRuntime:cropRuntime,readNative,
+  const socialImage=createSocialImageService({...mediaOptions,events,getRuntime:cropRuntime,readNative:readSocialImage,
     models:modelProviders,clientFactory:config.chatGPTClientFactory});
   resources.add(()=>socialImage.close());
   socialImage.recover();
