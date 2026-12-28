@@ -18,6 +18,9 @@ from pathlib import Path
 def run(run_id, prompt, reference_path, on_running, *, size, on_sampling, seed=42, count=1, on_image=None):
     with Path('starts').open('x') as log:
         log.write(size)
+    base = Path.cwd() / 'reference.png'
+    others = sorted(Path.cwd().glob('reference-*.png'))
+    assert reference_path == ([base, *others] if others else base if base.exists() else None)
     on_running()
     output = Path('profile/test.png')
     for index in range(count):
@@ -54,7 +57,7 @@ class H3WorkerTests(fixtures.Fixture):
         self.assertEqual(supervisor.EDIT_INPUTS, store.H3_INPUTS)
         create = store.image_job(fixtures.ID, fixtures.CREATE)
         with chdir(folder):
-            for size in [None, True, [], '864x1536', '1536X2048', '1536x2048 ', '768x1024']:
+            for size in [None, True, [], '888x1184', '1536X2048', '1536x2048 ', '768x1024']:
                 Path('job.json').write_text(json.dumps(dict(create, size=size)))
                 with self.subTest(size=size), self.assertRaises(ValueError):
                     supervisor.read_job()
@@ -88,25 +91,57 @@ class H3WorkerTests(fixtures.Fixture):
         for name in ('job.json', 'state.json'):
             self.assertEqual(json.loads((folder / name).read_text())['size'], SIZE)
 
-    def test_detached_edit_supervisor_preserves_every_canvas(self):
+    def test_detached_supervisor_preserves_every_canvas_with_zero_one_or_two_references(self):
+        auxiliary = fixtures.png(512, 512)
+        self.assertEqual(len(store.H3_SIZES), 10)
         for index, size in enumerate(store.H3_SIZES, 1):
-            with self.subTest(size=size):
-                folder = self.root / f'h3-image-{index:032x}'
-                folder.mkdir()
-                (folder / 'profile').symlink_to(self.profile, target_is_directory=True)
-                raw = fixtures.png(*map(int, size.split('x')))
-                (self.profile / 'test.png').write_bytes(raw)
-                base = fixtures.png(*store.H3_INPUTS[size])
-                spec = dict(fixtures.CREATE, mode='edit', references=[store.digest(base)], size=size)
-                job = store.image_job(folder.name, spec)
-                (folder / 'job.json').write_text(json.dumps(job))
-                (folder / 'reference.png').write_bytes(base)
-                (folder / 'prompt.txt').write_text(spec['prompt'])
-                result = worker.invoke(self.image, folder, 'run')
-                self.assertEqual(result, dict(job, status='succeeded', samplingSize=size,
-                                              bytes=len(raw), sha256=store.digest(raw)))
-                self.assertEqual((folder / 'starts').read_text(), size)
-                self.assertEqual((folder / 'output.png').read_bytes(), raw)
+            raw = fixtures.png(*map(int, size.split('x')))
+            (self.profile / 'test.png').write_bytes(raw)
+            base = fixtures.png(*store.H3_INPUTS[size])
+            for count in range(3):
+                with self.subTest(size=size, references=count):
+                    folder = self.root / f'h3-image-{index*3+count:032x}'
+                    folder.mkdir()
+                    (folder / 'profile').symlink_to(self.profile, target_is_directory=True)
+                    refs = [base, auxiliary][:count]
+                    for name, data in zip(('reference.png', 'reference-02.png'), refs):
+                        (folder / name).write_bytes(data)
+                    spec = dict(fixtures.CREATE, mode='edit' if refs else 'create', size=size,
+                                references=[store.digest(data) for data in refs])
+                    job = store.image_job(folder.name, spec)
+                    (folder / 'job.json').write_text(json.dumps(job))
+                    (folder / 'prompt.txt').write_text(spec['prompt'])
+                    result = worker.invoke(self.image, folder, 'run')
+                    self.assertEqual(result, dict(job, status='succeeded', samplingSize=size,
+                                                  bytes=len(raw), sha256=store.digest(raw)))
+                    self.assertEqual((folder / 'starts').read_text(), size)
+                    self.assertEqual((folder / 'output.png').read_bytes(), raw)
+
+    def test_portrait_creation_has_no_legacy_edit_input(self):
+        os.environ['OPENNOVA_H3_IMAGE'] = json.dumps(dict(version=1, create=['864x1536'], edit=[], multi=[]))
+        spec = dict(fixtures.CREATE, size='864x1536')
+        self.put(spec)
+        raw = fixtures.png(864, 1536)
+        (self.profile / 'test.png').write_bytes(raw)
+        receipt = self.complete()
+        self.assertEqual(receipt['samplingSize'], '864x1536')
+        self.assertIsNone(receipt['referenceSha256'])
+        self.assertEqual(self.request(fixtures.URL + '/outputs/0')[0], raw)
+        self.assertEqual(self.put(spec), receipt)
+        folder, = (self.root / 'work').iterdir()
+        self.assertFalse(list(folder.glob('reference*.png')))
+
+    def test_same_base_cannot_substitute_2k_output_for_1k_request(self):
+        os.environ['OPENNOVA_H3_IMAGE'] = json.dumps(dict(version=1, create=[], edit=['960x1280', SIZE], multi=[]))
+        self.assertEqual(store.H3_INPUTS['960x1280'], store.H3_INPUTS[SIZE])
+        self.edit('960x1280')
+        base = fixtures.png(768, 1024)
+        self.put(dict(fixtures.CREATE, mode='edit', size=SIZE, references=[store.digest(base)]), status=409)
+        (self.profile / 'test.png').write_bytes(fixtures.png(1536, 2048))
+        receipt = self.complete()
+        self.assertEqual(receipt['reason'], 'spark_image_output_publish_failed')
+        self.assertNotIn('samplingSize', receipt)
+        self.request(fixtures.URL + '/outputs/0', status=404)
 
     def test_explicit_legacy_portrait_edit_keeps_720_input(self):
         self.edit('864x1536')

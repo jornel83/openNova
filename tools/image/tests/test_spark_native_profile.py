@@ -14,7 +14,9 @@ import test_spark_series_profile as series
 H3 = "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3"
 CANVASES = {
     (1536, 2048): (768, 1024), (2048, 2048): (1024, 1024), (2048, 1536): (1024, 768),
-    (1152, 2048): (576, 1024), (2048, 1152): (1024, 576), (864, 1536): (720, 1280),
+    (1152, 2048): (576, 1024), (2048, 1152): (1024, 576),
+    (1024, 1024): (1024, 1024), (960, 1280): (768, 1024), (1280, 960): (1024, 768),
+    (864, 1536): (720, 1280), (1536, 864): (1024, 576),
 }
 
 
@@ -157,11 +159,9 @@ class NativeProfile(unittest.TestCase):
                                 count=count, on_sampling=self.events.append,
                                 on_image=lambda i, path: self.events.append(i))
 
-    def test_native_pipeline_all_17_combinations_including_legacy_portrait_edits(self):
+    def test_native_pipeline_all_30_combinations_including_portrait_create(self):
         for canvas in CANVASES:
             for n in (0, 1, 2):
-                if not n and canvas == (864, 1536):
-                    continue
                 with self.subTest(canvas=canvas, n=n):
                     size = "%dx%d" % canvas
                     path = self.native(size + "-" + str(n), canvas, n)
@@ -169,10 +169,24 @@ class NativeProfile(unittest.TestCase):
                         self.assertEqual(output.size, canvas)
                     self.assertEqual(self.events, [size])
                     self.assertTrue((path.parent.parent / "passed").is_file())
+                    proof = json.loads((path.parent / "sampling-42.json").read_text())
+                    self.assertEqual((proof["width"], proof["height"]), canvas)
+                    self.assertEqual(proof["latent"], [canvas[1]//16, canvas[0]//16])
+                    self.assertEqual(proof["rows"], canvas[0]*canvas[1]//1024)
+                    self.assertEqual(len(proof["references"]), n)
+                    if n:
+                        w, h = CANVASES[canvas]
+                        if canvas == (864, 1536):
+                            w, h = 576, 1024
+                        elif w == h:
+                            w, h = 768, 768
+                        self.assertEqual(proof["references"][0], [h//16, w//16])
+                    else:
+                        self.assertFalse((path.parent.parent / "refs").exists())
                     inputs = self.pack.call_args.kwargs
                     self.assertEqual(len(inputs["ref_blocks"]), n)
                     self.assertEqual((inputs["latent_h"], inputs["latent_w"]), (canvas[1]//16, canvas[0]//16))
-        self.assertEqual(self.fake.loads, 17)
+        self.assertEqual(self.fake.loads, 30)
         self.profile.square.prepare_geometry.assert_not_called()
         self.profile.square_edit.prepare_geometry.assert_not_called()
 
@@ -184,7 +198,7 @@ class NativeProfile(unittest.TestCase):
     def test_missing_changed_or_resized_draw_never_publishes(self):
         for self.bad in ("resize", "swap", "swapped_tensor", "absent", "tamper"):
             with self.subTest(self.bad), self.assertRaises((RuntimeError, FileNotFoundError)):
-                self.native(self.bad, (1536, 2048), 1)
+                self.native(self.bad, (960, 1280), 1)
             self.assertFalse(self.events)
             self.assertFalse((self.root / "runs" / self.bad / "passed").exists())
 
@@ -221,8 +235,6 @@ class NativeProfile(unittest.TestCase):
     def test_native_image_command_preserves_guards_and_axes(self):
         for canvas in CANVASES:
             for n in (0, 1, 2):
-                if n == 0 and canvas == (864, 1536):
-                    continue
                 self.base.touch()
                 refs = [None, self.base, [self.base, self.aux]][n]
                 args = self.fake.image_command(canvas=canvas, reference=refs, on_sampling=self.events.append,
@@ -236,6 +248,16 @@ class NativeProfile(unittest.TestCase):
                 self.assertIn("--pipeline-config-path", args)
                 spec = json.loads((self.root / "sampling.json").read_text())
                 self.assertEqual(spec["min_generation_area"], canvas[0]*canvas[1])
+
+    def test_peak_counter_optional_and_separate_from_current_usage(self):
+        counter = self.root / "memory.peak"
+        for value in (None, "max", "0", "-1", "3221225472\n"):
+            if value is not None:
+                counter.write_text(value)
+            sample = {"memory_current": 1024}
+            self.stage.sample_memory_peak(self.root, sample)
+            self.assertEqual(sample["memory_current"], 1024)
+            self.assertEqual(sample.get("memory_peak_bytes"), 3221225472 if value == "3221225472\n" else None)
 
     def test_cpu_command_uses_only_requested_references_and_native_pipeline(self):
         model = self.root / "models/MiniMax-H3-Image"
