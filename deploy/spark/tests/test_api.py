@@ -133,6 +133,7 @@ class Tests(Fixture):
         self.assertEqual(self.request('/v1/capabilities', **ok), dict(version=1, userId='owner',
                          instanceId=self.auth['instanceId'], models=[store.MODEL, store.VEDA_MODEL, store.MUSIC_MODEL],
                          h3Image=dict(version=1, create=[], edit=[], multi=[]),
+                         h3ImageNative=dict(version=1, create=[], edit=[], multi=[]),
                          vedaMemoryGiB=64, vedaRatios=['9:16', '16:9'], running=0, queued=0))
         with patch('api.memory', return_value=dict(availableKiB=123, someAvg10=1, fullAvg10=.1)):
             self.assertEqual(self.request('/v1/readiness', **ok)['availableKiB'], 123)

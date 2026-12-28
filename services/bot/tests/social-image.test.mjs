@@ -27,6 +27,9 @@ const png=(w=160,h=120)=>execFileSync(python,['-I','-B','-c',
   'import sys;from PIL import Image;Image.new("RGB",('+w+','+h+'),"red").save(sys.stdout.buffer,"PNG")']);
 const native=['1536x2048','2048x2048','2048x1536','1152x2048','2048x1152'];
 const caps={version:1,create:native,edit:[...native,'864x1536'],multi:[...native,'864x1536']};
+const oneK={'1:1':'1024x1024','3:4':'960x1280','4:3':'1280x960','9:16':'864x1536','16:9':'1536x864'};
+const allSizes=[...native,...Object.values(oneK)];
+const allCaps={version:1,create:allSizes,edit:allSizes,multi:allSizes};
 const defaults={prompt:'做一张旅行封面，标题写「秋日来信」',ratio:'auto',quality:'2K',count:2,scene:2,
   camera:1,tone:3,style:2,refs:[]};
 const portrait={...defaults,prompt:'画一组国风人像。长发女子身穿月白色衣衫，侧身低头，窗外的阳光洒进书房，安静自然。',
@@ -135,9 +138,18 @@ test('only an interactive workbench may start social image operations, and all p
 
 test('native modes expose exact canvases and lock the first source without nearest-ratio fallback',()=>{
   for(const [ratio,sizes] of Object.entries(socialSizes))for(const [width,height] of sizes){
-    const size=width+'x'+height,quality=width===864?'1K':'2K';
+    const size=width+'x'+height,quality=oneK[ratio]===size?'1K':'2K';
     const first={width:width/2,height:height/2};
     const desired={width,height,size,frame:ratio};
+    for(const n of [0,1,2]){
+      assert.deepEqual(socialFrame({ratio,quality},n?first:null,allCaps,n),desired);
+      if(n)assert.deepEqual(socialFrame({ratio:'auto',quality},first,allCaps,n),desired);
+    }
+    if(quality==='1K'&&width!==864){
+      assert.equal(socialFrame({ratio,quality},first,caps),null);
+      assert.equal(socialFrame({ratio,quality},undefined,caps),null);
+      continue;
+    }
     assert.deepEqual(socialFrame({ratio,quality},first,caps),desired);
     assert.deepEqual(socialFrame({ratio:'auto',quality},first,caps),desired);
     assert.deepEqual(socialFrame({ratio,quality},undefined,caps),width===864?null:desired);
@@ -2282,4 +2294,73 @@ test('unified multi-reference repair binds only the result and treats historical
   assert.equal(f.seen[2].referenceImages.length,0);
   assert.equal(f.seen[3].referenceImages.length,1);
   assert.deepEqual(f.calls[1].args.references,[join(f.projects.project().workspace,first.candidates[0].file.name)]);
+});
+
+test('native 1K creation uses each authorized ratio and never sends a source or changes the default tier',local,async t=>{
+  const f=await visualFixture(t,()=>reading(reviewSuccess));
+  f.settings.caps=allCaps;
+  for(const [ratio,size] of Object.entries(oneK)){
+    const [w,h]=size.split('x').map(Number);
+    f.settings.image=()=>png(w,h);
+    await f.submit('generate',{...enabled,count:1,ratio,quality:'1K',prompt:'创作一张柚子气泡水海报'});
+    const round=await f.wait(),{args,operationId}=f.calls.at(-1);
+    assert.equal(round.candidates[0].visualReview.status,'passed');
+    assert.deepEqual([args.provider,args.mode,args.references,args.size,args.width,args.height],['spark','create',[],size,w,h]);
+    assert.equal(f.ops.get(operationId).generation.samplingSize,size);
+  }
+  assert.equal(f.calls.length,5);
+  assert.equal(f.seen.length,5);
+  await f.restart();
+  assert.equal(f.calls.length,5);
+  assert.deepEqual(f.state().rounds.map(r=>[r.quality,r.width+'x'+r.height]),Object.values(oneK).map(s=>['1K',s]));
+  f.settings.ark='test-only';
+  const ark=await configFor(f,{provider:'ark',revision:'initial'});
+  for(const ratio of Object.keys(oneK)){
+    await assert.rejects(f.submit('generate',{...grantFor(ark),ratio,quality:'1K',count:1}),/unsupported_seedream_size/);
+  }
+  assert.equal(f.calls.length,5);
+  assert.equal(f.plans.length,5);
+});
+
+test('native 1K edit and multi grants stay separate for historical aspect, ordered references, retry and confirmed repair',local,async t=>{
+  let reviews=0;
+  const f=await visualFixture(t,data=>reading(data.filename==='result.jpg'?
+    (++reviews===1?reviewFailure:reviewSuccess):data.referenceImages.length?
+    {...adPlan,roles:['修改目标','配色参考']}:adPlan));
+  const a=await f.upload(png(888,1184)),b=await f.upload(png(240,240));
+  const result=png(960,1280);
+  f.settings.image=()=>result;
+  f.settings.caps={...allCaps,multi:native};
+  const multi=nextIdea('将@图2的标题补全，参考@图1的颜色',
+    {...enabled,refs:[b.reference.id,a.reference.id],quality:'1K',allowVision:true});
+  await assert.rejects(f.submit('generate',multi),/unsupported_spark_image_size/);
+  assert.equal(f.seen.length,0);
+  f.settings.caps=allCaps;
+  await f.submit('generate',multi);
+  const first=await f.wait(),candidate=first.candidates[0];
+  assert.equal(candidate.visualReview.status,'failed');
+  assert.deepEqual(f.calls[0].args.references,[a.path,b.path]);
+  const repair={...enabled,roundId:first.id,index:0,allowVision:true,confirmed:true};
+  f.settings.caps=caps;
+  await assert.rejects(f.submit('repair',repair),/unsupported_spark_image_size/);
+  assert.equal(f.calls.length,1);
+  f.settings.caps={...allCaps,multi:[]};
+  await f.submit('repair',repair);
+  const second=await f.wait();
+  assert.equal(second.candidates[0].visualReview.status,'passed');
+  assert.deepEqual(f.calls[1].args.references,[join(f.projects.project().workspace,candidate.file.name)]);
+  f.settings.fail=n=>n===3;
+  await f.submit('generate',editFrom(a.reference,'修改这张图的标题',{...enabled,quality:'1K'}));
+  const failed=await f.wait();
+  assert.equal(failed.candidates[0].status,'failed');
+  await f.restart();
+  const retry={...enabled,roundId:failed.id,index:0};
+  f.settings.caps=caps;
+  await assert.rejects(f.submit('retry',retry),/unsupported_spark_image_size/);
+  assert.equal(f.calls.length,3);
+  f.settings.caps=allCaps;
+  await f.submit('retry',retry);
+  assert.equal((await f.wait()).candidates[0].status,'ready');
+  assert.equal(f.calls[2].args.prompt,f.calls[3].args.prompt);
+  assert.deepEqual(f.calls.map(({args})=>[args.mode,args.size]),Array(4).fill(['edit','960x1280']));
 });

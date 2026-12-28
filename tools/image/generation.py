@@ -69,8 +69,12 @@ def _request(arguments, workspace, *, spark_edit_frame=False):
         size = req.get('size', spark.SQUARE if req['mode'] == 'create' else None)
         if size == '2K':
             size = spark.SQUARE
-        sizes = spark.CREATE_SIZES if req['mode'] == 'create' else spark.NATIVE_SIZES
-        if size is not None and size not in sizes:
+        elif size == '1K':
+            # Only a public edit without delivery dimensions needs to wait for
+            # the frozen, orientation-corrected reference to select a canvas.
+            if 'width' in req or req['mode'] == 'create':
+                size = spark.one_k_size((req.get('width', 1), req.get('height', 1)))
+        elif size is not None and size not in spark.H3_SIZES[req['mode']]:
             raise OperationError('unsupported_spark_image_size')
         limit = SPARK_EDIT_MAX_INPUTS if spark_edit_frame is True else 1
         if len(req['references']) > (limit if req['mode'] == 'edit' else 0):
@@ -410,7 +414,7 @@ def _spark_step(record, path, *, submit, hook=None, cancel_check=None):
             record['sparkImageVersion'] = 1
             gen['transport'] = 'api'
         else:
-            if gen['size'] not in (spark.SQUARE, spark.PORTRAIT):
+            if gen['size'] != spark.SQUARE and not (req['mode'] == 'edit' and gen['size'] == spark.PORTRAIT):
                 raise OperationError('unsupported_spark_image_size')
             record['sparkHost'] = spark.host()
         record.update(stage='submitting_spark', sparkReferenceSha256=digests[0] if digests else None)
@@ -781,7 +785,7 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
                         (type(record['sparkImageVersion']) is not int or record['sparkImageVersion'] != 1
                          or 'sparkApi' not in record or 'sparkHost' in record
                          or record['generation'].get('transport') != 'api'
-                         or ('size' in req and record['generation'].get('size') != req['size'])))
+                         or not spark.matches_canvas(req, record['generation'].get('size'))))
                     or record.get('sparkEditFrame', False) is not spark_edit_frame
                     or record.get('sparkSeries') != spark_series
                     or not _seed_matches(record, 'sparkSeed', spark_seed)

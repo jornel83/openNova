@@ -14,6 +14,8 @@ import subprocess
 import time
 
 HERE = Path(__file__).resolve().parent
+# Share the exact release policy and .102 projection even under python -I.
+STORE = runpy.run_path(str(HERE / 'store.py'))
 IMAGE = HERE.parents[1] / 'tools/image/providers'
 VIDEO = HERE.parents[1] / 'tools/video'
 PENDING = Path.home() / '.local/share/opennova/spark-pairing/pending.json'
@@ -85,12 +87,21 @@ def auth_record(config, login_hash):
 
 
 def parse_h3(raw):
-    # Reuse the release's exact allowlist even when invoked with python -I.
-    store = runpy.run_path(str(HERE / 'store.py'))
     try:
-        return store['parse_h3_capabilities'](raw)
-    except (ValueError, RecursionError, store['Error']) as exc:
+        return STORE['parse_h3_capabilities'](raw)
+    except (ValueError, RecursionError, STORE['Error']) as exc:
         raise ValueError('Invalid H3 image allowlist') from exc
+
+
+def checked_h3(values, require_native):
+    """Validate the effective list and ensure .102 never sees newer sizes."""
+    native = 'h3ImageNative' in values
+    check(native or not require_native, 'Missing H3 native image allowlist')
+    check('h3Image' in values, 'Missing H3 image allowlist')
+    legacy = parse_h3(json.dumps(values['h3Image']))
+    approved = parse_h3(json.dumps(values['h3ImageNative'])) if native else legacy
+    check(legacy == STORE['legacy_h3_capabilities'](approved), 'Incorrect H3 legacy image allowlist')
+    return approved
 
 
 def install(config, login_hash, *, h3_image=None):
@@ -117,13 +128,15 @@ def probe(config, *, require_veda=False, require_music=False, require_access=Fal
             reply = client.getresponse()
             check(reply.status == expected, f'{route}: unexpected HTTP {reply.status}')
             if auth:
-                values = json.loads(reply.read(8192))
+                try:
+                    values = json.loads(reply.read(8192), object_pairs_hook=STORE['unique_keys'])
+                except STORE['Error'] as exc:
+                    raise ValueError('Duplicate response field') from exc
                 if route == 'capabilities':
                     check(all(values.get(k) == config[k] for k in ('instanceId', 'userId')) and
                           values['version'] == 1 and 'minimax-h3-image' in values['models'], 'Incorrect pairing')
-                    if require_h3 or expected_h3 is not None or 'h3Image' in values:
-                        check('h3Image' in values, 'Missing H3 image allowlist')
-                        approved = parse_h3(json.dumps(values['h3Image']))
+                    if require_h3 or expected_h3 is not None or 'h3Image' in values or 'h3ImageNative' in values:
+                        approved = checked_h3(values, require_h3)
                         check(expected_h3 is None or approved == expected_h3, 'H3 image allowlist differs from request')
                         print('H3 Image native sizes:', json.dumps(approved))
                     video = 'minimax-h3-veda' in values['models']
@@ -156,7 +169,7 @@ def main():
     args.add_argument('--funnel-on', action='store_true', help='Expose only the installed guest gateway on 8443')
     args.add_argument('--funnel-off', action='store_true', help='Remove only the OpenNova guest Funnel on 8443')
     parser.add_argument('--h3-image', type=parse_h3, metavar='JSON',
-                        help='With --stage only, replace the complete verified H3 v1 create/edit/multi allowlist. '
+                        help='With --stage only, replace the full verified 1K/2K H3 v1 create/edit/multi allowlist. '
                              'Omit to preserve the installed list (initially empty).')
     flags = parser.parse_args()
     if flags.h3_image is not None and not flags.stage:

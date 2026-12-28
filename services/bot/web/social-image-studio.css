@@ -131,6 +131,8 @@ html[data-theme="dark"] .si-studio {
 .si-ratios { grid-template-columns:repeat(3,minmax(0,1fr)); margin-bottom:12px; }
 .si-ratios button { flex-direction:column; height:61px; font-size:12px; }
 .si-ratios i { border:1.5px solid currentColor; border-radius:3px; }
+.si-sizes button { flex-direction:column; gap:3px; font-weight:600; }
+.si-sizes button span { font-size:12px; font-weight:400; }
 .si-subject { width:100%; padding:6px 9px; text-align:left; font-size:13px; border-radius:8px; overflow-wrap:anywhere; }
 .si-subject .si-photo { width:32px; height:32px; flex:none; }
 .si-chips { flex-wrap:wrap; gap:7px; margin:0 0 6px; }

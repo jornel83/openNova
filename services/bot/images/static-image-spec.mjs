@@ -1,10 +1,9 @@
 import {sparkImageModel} from './providers.mjs';
-import {h3NativeSizes} from './h3-native.mjs';
+import {h3TwoKSizes as sizes,h3Quality,sameRatio} from './h3-native.mjs';
 
 export const staticModels=Object.freeze({spark:sparkImageModel,ark:'doubao-seedream-5-5-261028'});
 export const imageModelName=provider=>provider==='spark'?'Spark · MiniMax H3 Image':
   provider==='ark'?'方舟 · Seedream 5.5':'未指定图片模型';
-const sizes=Object.freeze(h3NativeSizes.filter(s=>s!=='864x1536'));
 export const arkCanvases=Object.freeze({version:1,create:sizes,edit:sizes,multi:sizes});
 
 const unquoted=prompt=>String(prompt??'').normalize('NFKC')
@@ -13,7 +12,9 @@ const unquoted=prompt=>String(prompt??'').normalize('NFKC')
 // A chat tool can suggest a canvas, but only the user's own numeric
 // dimensions can constrain or conflict with the bound input's aspect.
 export function requestedDimensions(prompt){
-  const matches=unquoted(prompt).matchAll(/(?<![\d.:])(\d{1,5})\s*([:×xX])\s*(\d{1,5})(?![\d.:])/gu);
+  // A launch time in a poster brief isn't a second conflicting aspect.
+  const text=unquoted(prompt).replace(/(?:凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|今晚|明晚)\s*(?:[01]?\d|2[0-3]):[0-5]\d|(?:[01]?\d|2[0-3]):[0-5]\d(?=\s*(?:开播|开售|开始|[ap]m\b))/giu,' ');
+  const matches=text.matchAll(/(?<![\d.])(?<!\d:)(\d{1,5})\s*([:×xX])\s*(\d{1,5})(?!\d|[.:]\d)/gu);
   const dimensions=[];
   for(const [,w,sep,h] of matches){
     if(!Number(w)||!Number(h)||sep===':'&&(w.length>2||h.length>2||h.startsWith('0')))continue;
@@ -21,6 +22,51 @@ export function requestedDimensions(prompt){
     dimensions.push([Number(w),Number(h)]);
   }
   return dimensions;
+}
+
+export function requestedQuality(text,dimensions=requestedDimensions(text)){
+  const tiers=new Set([...unquoted(text).matchAll(/(?<![\da-z.])(\d(?:\.\d+)?)\s*k(?![\da-z])/giu)]
+    .map(m=>m[1]+'K'));
+  for(const [w,h] of dimensions){
+    const tier=h3Quality(w+'x'+h);
+    if(tier)tiers.add(tier);
+  }
+  const [tier]=tiers;
+  if(!tier)return undefined;
+  return tiers.size===1&&(tier==='1K'||tier==='2K')?tier:null;
+}
+
+// Select a concrete, advertised canvas before any vision work. A reference
+// locks aspect, not resolution. Old non-native files (e.g. 888×1184) still
+// get the usual 2K preference. A model hint cannot override the user's size.
+export function chatFrame(options,{text,refs=[],width,height,size,quality,provider}){
+  const dimensions=requestedDimensions(text);
+  let tier=requestedQuality(text,dimensions);
+  if(tier===null)return null;
+  tier??=quality;
+  const first=refs[0];
+  const shape=/^([1-9]\d{1,4})[xX×]([1-9]\d{1,4})$/.exec(size);
+  const hints=[];
+  if(shape)hints.push([+shape[1],+shape[2]]);
+  if(width!==undefined||height!==undefined)hints.push([width,height]);
+  if(!first&&!dimensions.length&&!hints.length&&size!=null&&!['1K','1.5K','2K'].includes(size))return null;
+  const shapes=dimensions.length?dimensions:first?[]:hints;
+  let allowed=options.filter(item=>shapes.every(([w,h])=>sameRatio(w,h,item.size)));
+  if(!tier){
+    if(size==='1K'||size==='2K')tier=size;
+    else for(const [w,h] of hints){
+      if(!allowed.some(item=>sameRatio(w,h,item.size)))continue;
+      tier=h3Quality(w+'x'+h);
+      if(tier)break;
+    }
+  }
+  // A generated 1K result can continue on its own canvas, while a newly
+  // uploaded photo's pixel count alone is not a user choice of tier.
+  if(!tier&&provider==='spark'&&(first?.slot||first?.operationId)&&
+     h3Quality(first.width+'x'+first.height)==='1K')tier='1K';
+  if(tier)allowed=allowed.filter(item=>item.quality===tier);
+  if(first)return allowed[0];
+  return allowed.find(item=>item.frame==='3:4')??allowed[0];
 }
 
 // Only an explicit provider selection in the user's own request can supersede

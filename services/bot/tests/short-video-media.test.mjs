@@ -612,6 +612,24 @@ test('Spark frame generation checks mode, exact ratio and auxiliary grid before 
   await g.invoke();
   assert.equal(g.images[0].env.arguments.size,'1152x2048');
 });
+test('short-video frames keep their native 2K default and can use exact 1K only grants by mode',async t=>{
+  const sizes=['1536x864','864x1536','960x1280','1280x960','1024x1024',...nativeSizes.slice(0,5)];
+  const all={version:1,create:sizes,edit:sizes,multi:sizes};
+  for(const [mode,count,ratio,small,large] of [
+    ['create',0,'9:16','864x1536','1152x2048'],
+    ['edit',1,'16:9','1536x864','2048x1152'],
+    ['multi',2,'16:9','1536x864','2048x1152'],
+  ]){
+    for(const [capabilities,size] of [[all,large],[{...all,[mode]:[small]},small]]){
+      const f=fixture(t,'image',count,ratio);
+      const result=await f.invoke({readH3Image:async()=>capabilities});
+      assert.equal(f.images.length,1);
+      assert.equal(f.images[0].env.arguments.size,size);
+      assert.equal(result.receipt.image.size,size);
+      assert.equal(result.width+'x'+result.height,size);
+    }
+  }
+});
 test('a wrong sampling canvas never starts video or authorizes a second submission',async t=>{
   const f=fixture(t,'video',2),calls=[];
   let result;

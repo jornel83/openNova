@@ -4520,6 +4520,19 @@ function imageConversation(record,extra={}){
     focus:'work',projectId:project.id,revision:12}},messages:[{id:'request',input:'画一张海报',text:'请确认',status:'completed',createdAt:1}],...extra});
 }
 
+test('project image plans and finished cards show the saved tier and exact native pixels, without guessing a legacy tier',()=>{
+  const record=proposedImage({imagePlan:{quality:'1K',size:'960x1280',width:960,height:1280,refs:[]}});
+  const view=render(imageConversation(record));
+  const label=()=>view.container.querySelector('.wb-image-plan').textContent;
+  assert.match(label(),/3:4 · 1K · 960 × 1280/);
+  view.rerender(imageConversation({...record,status:'completed',phase:'completed'}));
+  assert.match(label(),/3:4 · 1K · 960 × 1280/);
+  view.rerender(imageConversation(proposedImage({imagePlan:{quality:'2K',refs:[]}})));
+  assert.match(label(),/3:4 · 2K · 1536 × 2048/);
+  view.rerender(imageConversation(proposedImage({imagePlan:{refs:[]}})));
+  assert.match(label(),/3:4 · 1536 × 2048/);
+});
+
 test('project image confirmation previews the selected sources locally and sends exactly one explicitly authorized action',async t=>{
   const requests=[],previews=[],deferred=Promise.withResolvers();
   const state={focus:'work',projectId:'design-test',revision:12};

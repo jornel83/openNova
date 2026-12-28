@@ -1,6 +1,6 @@
 /** One persisted social-image candidate. The caller owns ordering, authorizations and project records. */
 import {staticModels} from './static-image-spec.mjs';
-import {h3NativeSizes,h3ReceiptMatches,sameRatio} from './h3-native.mjs';
+import {h3NativeSizes,h3TwoKSizes,h3ReceiptMatches,sameRatio} from './h3-native.mjs';
 import {lstatSync,realpathSync,statSync} from 'node:fs';
 import {dirname,extname,join,relative} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -92,8 +92,8 @@ export function createSocialImageRunner({home,projects,getRuntime,runner=runImag
       check(edit&&!ark?Number.isInteger(seed)&&seed>=1&&seed<=2147483644:seed===undefined,'invalid_spark_image_seed');
       const legacy=recovery&&nativeVersion===0;
       const mismatch=ark?'seedream_image_size_mismatch':'spark_image_size_mismatch';
-      if(ark)check(h3NativeSizes.includes(size)&&size!=='864x1536','unsupported_seedream_size');
-      check(h3NativeSizes.includes(size)&&(edit||size!=='864x1536'),'unsupported_spark_image_size');
+      if(ark)check(h3TwoKSizes.includes(size),'unsupported_seedream_size');
+      check(h3NativeSizes.includes(size),'unsupported_spark_image_size');
       const [nativeWidth,nativeHeight]=size.split('x').map(Number);
       check(Number.isSafeInteger(width)&&width>0&&width<=nativeWidth&&
         Number.isSafeInteger(height)&&height>0&&height<=nativeHeight&&

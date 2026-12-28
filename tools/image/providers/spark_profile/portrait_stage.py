@@ -18,6 +18,17 @@ HERE = Path(__file__).resolve().parent
 UNSET_SEED = object()
 
 
+def sample_memory_peak(group, record):
+    """Sample the container high-water mark when available, alongside memory.current."""
+    try:
+        peak = int((group / "memory.peak").read_text())
+    except (OSError, ValueError):
+        # Older kernels and containers finishing between reads may lack the counter.
+        return
+    if peak > 0:
+        record["memory_peak_bytes"] = peak
+
+
 def first_seed(seed):
     if seed is UNSET_SEED:
         return 42
@@ -198,6 +209,7 @@ def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None
                     try:
                         group = Path("/sys/fs/cgroup") / procfile.read_text().split("0::",1)[1].strip().lstrip("/")
                         rec["memory_current"] = int((group/"memory.current").read_text())
+                        sample_memory_peak(group, rec)
                         rec["memory_events"] = (group/"memory.events").read_text()
                         memstat_keys = {
                             "anon", "file", "kernel", "slab", "pagetables", "shmem",

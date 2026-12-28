@@ -124,6 +124,20 @@ class GatewayTests(fixtures.Fixture):
         self.admin(dict(action='revokeDevice', id=codes.MEMBER, revision=2, deviceId=p5.device()['id']))
         self.guest(out, status=401)
 
+    def test_public_h3_native_and_legacy_views_share_one_quota_and_rollout(self):
+        self.activate()
+        policy = dict(version=1, create=['864x1536', '2048x2048'], edit=['960x1280'], multi=['864x1536'])
+        with patch.dict('os.environ', OPENNOVA_H3_IMAGE=store.encode(policy)):
+            caps = self.guest(p5.CAPS)
+            self.assertEqual(caps['h3ImageNative'], policy)
+            self.assertEqual(caps['h3Image'], dict(version=1, create=['2048x2048'], edit=[], multi=['864x1536']))
+            self.guest(fixtures.URL, 'PUT', dict(fixtures.CREATE, size='960x1280'), status=422)
+            request = dict(fixtures.CREATE, size='864x1536')
+            receipt = self.guest(fixtures.URL, 'PUT', request, status=202)
+        with patch.dict('os.environ', OPENNOVA_H3_IMAGE=''):
+            self.assertEqual(self.guest(fixtures.URL, 'PUT', request, status=202), receipt)
+            self.assertEqual(self.guest(p5.CAPS)['usage']['daily'], 1)
+
 
 class GatewayDeployment(unittest.TestCase):
     def test_slow_download_budget_is_exclusive_to_verified_output_and_bounded(self):

@@ -21,13 +21,16 @@ NATIVE = {
     (2048, 1536): ((1024, 768), 768),
     (1152, 2048): ((576, 1024), 768),
     (2048, 1152): ((1024, 576), 768),
+    (1024, 1024): ((1024, 1024), 768),
+    (960, 1280): ((768, 1024), 768),
+    (1280, 960): ((1024, 768), 768),
     (864, 1536): ((720, 1280), 576),
+    (1536, 864): ((1024, 576), 768),
 }
 
 
 def native_layout(canvas, count):
-    if (canvas not in NATIVE or not 0 <= count <= 16
-            or (not count and canvas == (864, 1536))):
+    if canvas not in NATIVE or not 0 <= count <= 16:
         raise ValueError("unexpected native canvas or input count")
     return NATIVE[canvas]
 

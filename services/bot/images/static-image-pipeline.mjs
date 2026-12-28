@@ -2,9 +2,9 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {sparkImageConnection,sparkH3Image} from './spark-api.mjs';
 import {arkImageIdentity} from './ark-credentials.mjs';
-import {staticModels,arkCanvases,requestedProvider,requestedDimensions} from './static-image-spec.mjs';
+import {staticModels,arkCanvases,requestedProvider,chatFrame} from './static-image-spec.mjs';
 import {socialOptions,socialFrame,sensitiveBrief} from './social-image-spec.mjs';
-import {sameRatio,h3Capabilities} from './h3-native.mjs';
+import {h3Capabilities} from './h3-native.mjs';
 import {validSparkSource} from './ai-edit-spec.mjs';
 import {ambiguousSocialSources} from './social-image-target.mjs';
 import {analyzeImageRound} from '../projects/social-image-analysis.mjs';
@@ -92,16 +92,7 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
       const selected=socialFrame({ratio,quality,scene},refs[0],caps,refs.length);
       frame=options.find(item=>item.size===selected?.size);
     }else{
-      const requested=requestedDimensions(text);
-      if(requested.length)frame=options.find(item=>requested.every(([w,h])=>sameRatio(w,h,item.size)));
-      else if(refs.length)frame=options[0];
-      else{
-        const shape=/^([1-9]\d{1,4})[xX×]([1-9]\d{1,4})$/.exec(size);
-        if(width!==undefined||height!==undefined||shape){
-          frame=options.find(item=>(!shape||sameRatio(+shape[1],+shape[2],item.size))&&
-            (width===undefined&&height===undefined||sameRatio(width,height,item.size)));
-        }else if(size==null||['1K','1.5K','2K'].includes(size))frame=options.find(item=>item.frame==='3:4')??options[0];
-      }
+      frame=chatFrame(options,{text,refs,width,height,size,quality,provider:route.provider});
     }
     if(!frame)throw Error(ark?'unsupported_seedream_size':'unsupported_spark_image_size');
     return {...route,...frame};

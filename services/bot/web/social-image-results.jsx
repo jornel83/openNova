@@ -198,7 +198,7 @@ export function ImageRound({round,group,context,latest}){
   const textLabel=round.textMode==='remove'&&items.some(ready)?'去字效果请核对':textModes[round.textMode];
   const analysis=round.report?'':round.analysis==='vision'?'已分析参考图':round.analysis==='fallback'?'旧版降级记录':'';
   const meta=['第 '+group+' 组',intentNames[round.intent],scenes[scene]?.title,textLabel,analysis,imageModelName(provider),
-    ratioLabel(ratio),quality,count+' 张',...styles].filter(Boolean).join(' · ');
+    ratioLabel(round.frame||ratio),quality,pixels(round),count+' 张',...styles].filter(Boolean).join(' · ');
   return <article className="si-round" data-round-id={id}>
     <p>{prompt}</p>
     <div className="si-meta">

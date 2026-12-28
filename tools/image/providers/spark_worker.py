@@ -19,7 +19,9 @@ STATE = Path("state.json")
 MAX_OUTPUT_BYTES = 20 * 1024 * 1024
 EDIT_INPUTS = {
     "1536x2048": (768, 1024), "2048x2048": (1024, 1024), "2048x1536": (1024, 768),
-    "1152x2048": (576, 1024), "2048x1152": (1024, 576), "864x1536": (720, 1280),
+    "1152x2048": (576, 1024), "2048x1152": (1024, 576),
+    "1024x1024": (1024, 1024), "960x1280": (768, 1024), "1280x960": (1024, 768),
+    "864x1536": (720, 1280), "1536x864": (1024, 576),
 }
 
 
@@ -44,8 +46,7 @@ def read_job():
             or (job["mode"] == "edit" and not is_digest(job["referenceSha256"]))
             or (job["mode"] == "create" and job["referenceSha256"] is not None)):
         raise ValueError("Invalid Spark image job")
-    if "size" in job and (not isinstance(job["size"], str) or job["size"] not in EDIT_INPUTS
-                          or (job["mode"] == "create" and job["size"] == "864x1536")):
+    if "size" in job and (not isinstance(job["size"], str) or job["size"] not in EDIT_INPUTS):
         raise ValueError("Invalid Spark image size")
     if "count" in job and (job["mode"] != "edit" or type(job["count"]) is not int or not 2 <= job["count"] <= 4):
         raise ValueError("Invalid Spark image series")

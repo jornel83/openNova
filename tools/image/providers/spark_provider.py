@@ -18,13 +18,18 @@ HERE = Path(__file__).resolve().parent
 PROFILE = ("generate.py", "portrait_stage.py", "edit_probe.py", "portrait_pipeline.json")
 SQUARE = "2048x2048"
 PORTRAIT = "864x1536"
+# Keep the original order for edits without an explicit canvas. In particular,
+# the existing 9:16 edit still uses a 720x1280 input and an 864x1536 output.
 EDIT_INPUT_SIZES = {
     SQUARE: (1024, 1024), PORTRAIT: (720, 1280),
     "1536x2048": (768, 1024), "2048x1536": (1024, 768),
     "1152x2048": (576, 1024), "2048x1152": (1024, 576),
+    "1024x1024": (1024, 1024), "960x1280": (768, 1024),
+    "1280x960": (1024, 768), "1536x864": (1024, 576),
 }
 NATIVE_SIZES = {key: tuple(map(int, key.split("x"))) for key in EDIT_INPUT_SIZES}
-CREATE_SIZES = frozenset(NATIVE_SIZES) - {PORTRAIT}
+ONE_K_SIZES = {name: size for name, size in NATIVE_SIZES.items() if max(size) < 2048}
+CREATE_SIZES = frozenset(NATIVE_SIZES)
 H3_SIZES = {"create": CREATE_SIZES, "edit": NATIVE_SIZES, "multi": NATIVE_SIZES}
 
 
@@ -54,6 +59,20 @@ def same_ratio(source, target):
     return source[0] * target[1] == source[1] * target[0]
 
 
+def one_k_size(dimensions):
+    for name, size in ONE_K_SIZES.items():
+        if same_ratio(dimensions, size):
+            return name
+    raise OperationError("unsupported_spark_image_size")
+
+
+def matches_canvas(request, native):
+    """A public edit may have deferred selection to the frozen source."""
+    if request.get("size") == "1K":
+        return isinstance(native, str) and native in ONE_K_SIZES
+    return "size" not in request or request["size"] == native
+
+
 def require_delivery_size(request, native):
     if not isinstance(native, str) or native not in NATIVE_SIZES:
         raise OperationError("unsupported_spark_image_size")
@@ -66,11 +85,14 @@ def prepare_reference(snapshot, requested_size, *, frame=False):
     """Resolve an exact base ratio. The legacy small 9:16 edit remains the default for that ratio."""
     # Old workbench calls include frame=True. It still requires an explicit
     # size but never authorizes padding, cropping, or a change of aspect.
-    if (frame or requested_size is not None) and (
+    infer_one_k = not frame and requested_size == "1K"
+    if not infer_one_k and (frame or requested_size is not None) and (
             not isinstance(requested_size, str) or requested_size not in EDIT_INPUT_SIZES):
         raise OperationError("unsupported_spark_image_size")
     with Image.open(snapshot) as source:
         upright = ImageOps.exif_transpose(source)
+        if infer_one_k:
+            requested_size = one_k_size(upright.size)
         native = requested_size or next(
             (name for name, size in NATIVE_SIZES.items() if same_ratio(upright.size, size)), None)
         if native is None:

@@ -16,9 +16,14 @@ import zlib
 MODEL = 'minimax-h3-image'
 H3_INPUTS = {
     '1536x2048': (768, 1024), '2048x2048': (1024, 1024), '2048x1536': (1024, 768),
-    '1152x2048': (576, 1024), '2048x1152': (1024, 576), '864x1536': (720, 1280),
+    '1152x2048': (576, 1024), '2048x1152': (1024, 576),
+    '1024x1024': (1024, 1024), '960x1280': (768, 1024), '1280x960': (1024, 768),
+    '864x1536': (720, 1280), '1536x864': (1024, 576),
 }
-H3_SIZES = tuple(size for size in H3_INPUTS if size != '864x1536')
+H3_SIZES = tuple(H3_INPUTS)
+# The .102 client validates every size in all three lists before submitting.
+H3_LEGACY_CREATE = frozenset({'1536x2048', '2048x2048', '2048x1536', '1152x2048', '2048x1152'})
+H3_LEGACY_EDIT = H3_LEGACY_CREATE | {'864x1536'}
 VEDA_MODEL = 'minimax-h3-veda'
 MUSIC_MODEL = 'ace-music-v1-flash'
 VEDA_MEMORY_GIB = 64
@@ -119,11 +124,17 @@ def parse_h3_capabilities(raw):
     require(type(settings['version']) is int and settings['version'] == 1)
     for mode in ('create', 'edit', 'multi'):
         sizes = settings[mode]
-        allowed = H3_SIZES if mode == 'create' else H3_INPUTS
-        require(isinstance(sizes, list) and len(sizes) <= len(allowed)
-                and all(isinstance(size, str) and size in allowed for size in sizes)
+        require(isinstance(sizes, list) and len(sizes) <= len(H3_SIZES)
+                and all(isinstance(size, str) and size in H3_SIZES for size in sizes)
                 and len(set(sizes)) == len(sizes))
     return settings
+
+
+def legacy_h3_capabilities(policy):
+    """Project the active policy without broadening any mode's permissions."""
+    return dict(version=1, create=[s for s in policy['create'] if s in H3_LEGACY_CREATE],
+                edit=[s for s in policy['edit'] if s in H3_LEGACY_EDIT],
+                multi=[s for s in policy['multi'] if s in H3_LEGACY_EDIT])
 
 
 def h3_capabilities():
@@ -281,7 +292,7 @@ def image_job(job_id, spec):
     job = dict(id=job_id, mode=mode, promptSha256=digest(prompt.encode()), referenceSha256=refs[0] if refs else None)
     if 'size' in spec:
         size = spec['size']
-        require(isinstance(size, str) and size in (H3_INPUTS if refs else H3_SIZES))
+        require(isinstance(size, str) and size in H3_SIZES)
         job['size'] = size
     if len(refs) > 1:
         job['additionalReferenceSha256'] = refs[1:]

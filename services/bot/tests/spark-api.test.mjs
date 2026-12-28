@@ -194,7 +194,21 @@ test('H3 rollout grants are bound to the model and current identity, filtered by
   await f.save();
   assert.deepEqual(await read({}),h3Image);
   assert.deepEqual((await f.call('-check',{},f.reply({...info,h3Image}))).h3Image,h3Image);
-  for(const invalid of [null,undefined,{...h3Image,version:2},{version:1,create:[]},{...h3Image,edit:'2048x2048'},
+  const h3ImageNative={version:1,create:['960x1280','864x1536'],edit:['1536x864'],multi:['1280x960']};
+  assert.deepEqual(await read({h3ImageNative}),h3ImageNative);
+  assert.deepEqual(await read({h3ImageNative,h3Image:null}),h3ImageNative);
+  const denied={version:1,create:[],edit:[],multi:[]};
+  assert.deepEqual(await read({h3ImageNative:denied}),denied);
+  assert.deepEqual((await f.call('-check',{},f.reply({...info,h3Image,h3ImageNative}))).h3Image,h3ImageNative);
+  for(const invalid of [null,[],false,'',1,{...denied,version:2},{version:1,create:[]},
+    {...denied,token},{...denied,create:['960x1280','960x1280']},{...denied,edit:['888x1184']},
+    {...denied,multi:['960X1280']},{...denied,create:'960x1280'}]){
+    await assert.rejects(read({h3ImageNative:invalid}),/spark_image_capabilities_unavailable/);
+  }
+  await assert.rejects(read({h3ImageNative,models:['ace-music-v1-flash']}),/spark_api_forbidden/);
+  await assert.rejects(read({h3ImageNative,userId:'other'}),/spark_api_identity_changed/);
+  assert.deepEqual(await read({}),h3Image);
+  for(const invalid of [null,undefined,{...h3Image,edit:['960x1280']},{...h3Image,create:['1024x1024']},{...h3Image,version:2},{version:1,create:[]},{...h3Image,edit:'2048x2048'},
     {...h3Image,multi:[null]},{...h3Image,create:['864x1536']},{...h3Image,create:['888x1184']},
     {...h3Image,edit:['2048x2048','2048x2048']},{...h3Image,token}]){
     await assert.rejects(read({h3Image:invalid}),/spark_image_capabilities_unavailable/);

@@ -18,6 +18,10 @@ import store
 
 OFF = dict(version=1, create=[], edit=[], multi=[])
 PORTRAIT = dict(version=1, create=['1536x2048'], edit=['1536x2048', '864x1536'], multi=[])
+ONE_K = ['1024x1024', '960x1280', '1280x960', '864x1536', '1536x864']
+TWO_K = ['2048x2048', '1536x2048', '2048x1536', '1152x2048', '2048x1152']
+FULL = dict(version=1, create=ONE_K + TWO_K, edit=ONE_K + TWO_K, multi=ONE_K + TWO_K)
+COMPAT = dict(version=1, create=TWO_K, edit=['864x1536'] + TWO_K, multi=['864x1536'] + TWO_K)
 NAME = 'test.private.ts.net'
 CONFIG = dict(endpoint='https://' + NAME + ':9443', token='a'*64, userId='owner', instanceId='b'*32)
 
@@ -70,7 +74,7 @@ class H3Release(unittest.TestCase):
     def test_only_stage_accepts_complete_allowlist_and_rejects_before_pairing(self):
         with patch.object(provision, 'identity') as identity, redirect_stderr(io.StringIO()):
             for command, policy in (('--check', PORTRAIT), ('--activate', OFF), ('--stage', {'version': 1}),
-                                    ('--stage', OFF | {'create': ['864x1536']})):
+                                    ('--stage', OFF | {'create': ['888x1184']})):
                 with patch.object(sys, 'argv', ['provision.py', command, '--h3-image', json.dumps(policy)]), \
                         self.assertRaises(SystemExit):
                     provision.main()
@@ -80,12 +84,15 @@ class H3Release(unittest.TestCase):
         with (patch.object(provision, 'remote_action') as send, patch.object(provision, 'probe') as check,
               patch.object(provision, 'identity', return_value=(CONFIG['endpoint'], 'c'*64)),
               patch.object(provision, 'pairing', return_value=CONFIG), patch.object(os, 'umask'),
-              patch.object(sys, 'argv', ['provision.py', '--stage', '--h3-image', json.dumps(PORTRAIT)])):
+              patch.object(sys, 'argv', ['provision.py', '--stage', '--h3-image', json.dumps(FULL)])):
             provision.main()
-            self.assertEqual(check.call_args.kwargs['expected_h3'], PORTRAIT)
+            self.assertEqual(check.call_args.kwargs['expected_h3'], FULL)
             self.assertTrue(check.call_args.kwargs['require_h3'])
             payload, = send.call_args.args
-            self.assertEqual(payload['h3Image'], PORTRAIT)
+            self.assertEqual(payload['h3Image'], FULL)
+            self.assertEqual(self.stage(payload), FULL)
+            (self.staging / 'h3-image.env').rename(self.current / 'h3-image.env')
+            self.assertEqual(self.stage({}), FULL)
             self.assertNotIn(CONFIG['token'], json.dumps(payload))
             self.assertIn('image/spark_profile/edit_probe.py', payload['files'])
             for service in (host.SERVICES[0], host.SERVICES[2]):
@@ -111,6 +118,40 @@ class H3Release(unittest.TestCase):
             probe(expected_h3=PORTRAIT)
         info['h3Image'] = PORTRAIT
         probe(expected_h3=PORTRAIT)
+        with self.assertRaisesRegex(RuntimeError, 'Missing H3 native'):
+            probe(require_h3=True)
+        info.update(h3Image=COMPAT, h3ImageNative=FULL)
+        probe(expected_h3=FULL, require_h3=True)
+        with self.assertRaisesRegex(RuntimeError, 'differs'):
+            probe(expected_h3=COMPAT)
+
+    def test_check_reports_full_mixed_allowlist_without_deployment(self):
+        mixed = dict(version=1, create=['864x1536', '2048x2048'], edit=['960x1280', '864x1536'], multi=['1280x960'])
+        legacy = dict(version=1, create=['2048x2048'], edit=['864x1536'], multi=[])
+        info = dict(version=1, instanceId=CONFIG['instanceId'], userId='owner', models=[store.MODEL],
+                    h3Image=legacy, h3ImageNative=mixed)
+        with (patch.object(provision, 'remote_action') as send, patch.object(os, 'umask'),
+              patch.object(provision, 'identity', return_value=(CONFIG['endpoint'], 'c'*64)),
+              patch.object(provision, 'pairing', return_value=CONFIG),
+              patch.object(provision.http.client, 'HTTPSConnection') as conn,
+              patch.object(sys, 'argv', ['provision.py', '--check']), redirect_stdout(io.StringIO()) as output):
+            conn.return_value.getresponse.side_effect = [
+                Mock(status=401), Mock(status=200, read=lambda _: json.dumps(info)),
+                Mock(status=200, read=lambda _: '{"availableKiB":123}')]
+            provision.main()
+            send.assert_not_called()
+            self.assertIn(json.dumps(mixed), output.getvalue())
+
+    def test_bad_native_field_never_falls_back_and_invalid_legacy_projection_fails(self):
+        for invalid in (None, {}, [], FULL | {'version': True}, FULL | {'multi': ['960x1280'] * 2},
+                        FULL | {'create': ['888x1184']}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'Invalid H3'):
+                provision.checked_h3(dict(h3Image=COMPAT, h3ImageNative=invalid), False)
+        for response in (dict(h3ImageNative=FULL), dict(h3Image=FULL), dict(h3Image=OFF, h3ImageNative=FULL),
+                         dict(h3Image=FULL, h3ImageNative=FULL),
+                         dict(h3Image=OFF | {'create': ['864x1536']})):
+            with self.subTest(response=response), self.assertRaises(RuntimeError):
+                provision.checked_h3(response, False)
 
     def test_failed_service_check_restores_previous_policy_and_pairing(self):
         data = self.home / 'data'
