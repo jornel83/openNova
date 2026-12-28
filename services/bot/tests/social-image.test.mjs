@@ -1726,3 +1726,27 @@ test('an A to B to A switch invalidates delayed analysis even if the same projec
   assert.deepEqual(f.service.state({projectId:f.projectId}),{workflow:null});
   assert.equal(f.calls.length,0);
 });
+
+test('ordered caption layout is checked before dispatch and persisted as one inscription on the verified source',local,async t=>{
+  const phrase='山间风起，心自在';
+  const visual='在茶杯上方留白处添加广告语「'+phrase+'」。分两行横排，第一行「山间风起，」，第二行「心自在」，左对齐。仅添加上述文字，保留杯身商标和背景。';
+  const f=await visualFixture(t,(_,n)=>reading({...adPlan,copy:'“'+phrase+'”',
+    prompts:[n===1?visual:visual.replace('第二行','第一行')]}));
+  const file=await f.upload(png());
+  const request=editFrom(file.reference,'帮我在图1上方加一句广告语，突出自在的感觉');
+  await f.submit('generate',request);
+  const accepted=await f.wait();
+  assert.equal(accepted.report.state,'submitted');
+  assert.equal(accepted.report.copy,phrase);
+  assert.equal(f.calls.length,1);
+  const {args}=f.calls[0];
+  assert.deepEqual(args.references,[file.path]);
+  assert.equal(args.prompt,accepted.candidates[0].prompt);
+  assert.deepEqual(accepted.report.prompts,[args.prompt]);
+  assert.match(args.prompt,/上方.*「山间风起，心自在」。分两行横排.*5、3个字符.*左对齐.*保留杯身商标和背景/);
+  assert.equal(args.prompt.match(/山间风起|心自在/gu).length,2);
+  await f.submit('generate',request);
+  assert.equal((await f.wait()).report.code,'conflict');
+  assert.equal(f.seen.length,2);
+  assert.equal(f.calls.length,1);
+});
