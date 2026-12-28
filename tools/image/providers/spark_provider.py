@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,8 +18,14 @@ HERE = Path(__file__).resolve().parent
 PROFILE = ("generate.py", "portrait_stage.py", "edit_probe.py", "portrait_pipeline.json")
 SQUARE = "2048x2048"
 PORTRAIT = "864x1536"
-NATIVE_SIZES = {SQUARE: (2048, 2048), PORTRAIT: (864, 1536)}
-EDIT_INPUT_SIZES = {SQUARE: (1024, 1024), PORTRAIT: (720, 1280)}
+EDIT_INPUT_SIZES = {
+    SQUARE: (1024, 1024), PORTRAIT: (720, 1280),
+    "1536x2048": (768, 1024), "2048x1536": (1024, 768),
+    "1152x2048": (576, 1024), "2048x1152": (1024, 576),
+}
+NATIVE_SIZES = {key: tuple(map(int, key.split("x"))) for key in EDIT_INPUT_SIZES}
+CREATE_SIZES = frozenset(NATIVE_SIZES) - {PORTRAIT}
+H3_SIZES = {"create": CREATE_SIZES, "edit": NATIVE_SIZES, "multi": NATIVE_SIZES}
 
 
 def host():
@@ -43,51 +50,60 @@ def revision():
     return hashlib.sha256("".join(sha(p) for p in (Path(__file__), *parts)).encode()).hexdigest()
 
 
+def same_ratio(source, target):
+    return source[0] * target[1] == source[1] * target[0]
+
+
+def require_delivery_size(request, native):
+    if not isinstance(native, str) or native not in NATIVE_SIZES:
+        raise OperationError("unsupported_spark_image_size")
+    if "width" in request and not same_ratio(NATIVE_SIZES[native], (request["width"], request["height"])):
+        raise OperationError("spark_reference_size_mismatch" if request["mode"] == "edit"
+                             else "unsupported_spark_image_size")
+
+
 def prepare_reference(snapshot, requested_size, *, frame=False):
-    """Select a deployed edit geometry and normalize a single frozen reference to its input size."""
+    """Resolve an exact base ratio. The legacy small 9:16 edit remains the default for that ratio."""
+    # Old workbench calls include frame=True. It still requires an explicit
+    # size but never authorizes padding, cropping, or a change of aspect.
+    if (frame or requested_size is not None) and (
+            not isinstance(requested_size, str) or requested_size not in EDIT_INPUT_SIZES):
+        raise OperationError("unsupported_spark_image_size")
     with Image.open(snapshot) as source:
         upright = ImageOps.exif_transpose(source)
-        width, height = upright.size
-        tolerance = max(1, 0.005 * width)
-        if frame:
-            if requested_size not in EDIT_INPUT_SIZES:
-                raise OperationError("unsupported_spark_image_size")
-            native = requested_size
-        elif abs(width - height * 9 / 16) <= tolerance:
-            native = PORTRAIT
-        elif abs(width - height) <= tolerance:
-            native = SQUARE
-        else:
+        native = requested_size or next(
+            (name for name, size in NATIVE_SIZES.items() if same_ratio(upright.size, size)), None)
+        if native is None:
             raise OperationError("unsupported_spark_reference_aspect_ratio")
-        if requested_size not in (None, native):
-            raise OperationError("spark_reference_size_mismatch")
         input_size = EDIT_INPUT_SIZES[native]
-        if frame:
-            # Keep the whole source visible to the model. Only the generated
-            # result is cropped to the requested delivery aspect ratio.
-            image = ImageOps.pad(upright.convert("RGB"), input_size, method=Image.Resampling.LANCZOS, color="#808080")
-            image.info.clear()
-        elif upright.size == input_size and source.format == "PNG" and source.getexif().get(274, 1) == 1:
+        if not same_ratio(upright.size, input_size):
+            raise OperationError("spark_reference_size_mismatch")
+        if upright.size == input_size and source.format == "PNG" and source.mode == "RGB" and not source.info:
             return Path(snapshot).read_bytes(), native
-        else:
-            image = upright.convert("RGB").resize(input_size, Image.Resampling.LANCZOS)
+        image = upright.convert("RGB").resize(input_size, Image.Resampling.LANCZOS)
+        image.info.clear()
         buffer = io.BytesIO()
         image.save(buffer, "PNG")
         return buffer.getvalue(), native
 
 
-def prepare_additional_reference(snapshot):
+def prepare_additional_reference(snapshot, native=SQUARE):
     """Preserve orientation and framing without sending full-resolution originals."""
+    if not isinstance(native, str) or native not in NATIVE_SIZES:
+        raise OperationError("unsupported_spark_image_size")
     with Image.open(snapshot) as source:
         image = ImageOps.exif_transpose(source).convert("RGB")
-        # Bound each input to the compact encoder's short edge and a 7:3
-        # aspect ratio. Pad only outliers instead of stretching or cropping.
-        image.thumbnail((1792, 768) if image.width > image.height else (768, 1792),
-                        Image.Resampling.LANCZOS)
-        w, h = image.size
-        padded = max(w, (3*h + 6) // 7), max(h, (3*w + 6) // 7)
-        if padded != image.size:
-            image = ImageOps.pad(image, padded, color="#808080")
+        # A rounded thumbnail can change the ratio, especially when the two
+        # dimensions are coprime. Use an integer multiple of the reduced pair.
+        short, long = sorted(image.size)
+        divisor = math.gcd(short, long)
+        grid_limit = 576 if native == PORTRAIT else 768
+        scale = min(divisor, 768 // (short // divisor), 1792 // (long // divisor))
+        if 3 * long > 7 * short or 32 * (short // divisor) > grid_limit or not scale:
+            raise OperationError("unsupported_spark_reference_aspect_ratio")
+        if scale != divisor:
+            size = tuple(side // divisor * scale for side in image.size)
+            image = image.resize(size, Image.Resampling.LANCZOS)
         image.info.clear()
         buffer = io.BytesIO()
         image.save(buffer, "PNG")
@@ -110,6 +126,8 @@ def api_payload(record):
     if record['sparkReferenceSha256']:
         references = [record['sparkReferenceSha256'], *record.get('sparkAdditionalReferenceSha256', [])]
     payload = dict(model=request['model'], mode=request['mode'], prompt=request['prompt'], references=references)
+    if record.get('sparkImageVersion') == 1:
+        payload['size'] = record['generation']['size']
     if 'sparkSeries' in record:
         payload['count'] = record['sparkSeries']['count']
     if 'sparkSeed' in record:

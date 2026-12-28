@@ -1,15 +1,14 @@
 import {spawn} from 'node:child_process';
 import {imageRuntimeEnv, legacyImagePython} from './runtime.mjs';
+import {h3NativeSize,h3NativeSizes,sameRatio} from './h3-native.mjs';
 import {validBeautySource} from './beauty-plan.mjs';
 
 // The original is measured upright, before the analysis preview is reduced.
 // This is the provider's native size, not the size of the delivered JPEG.
-export function beautySize(image, provider) {
+export function beautySize(image, provider, h3Image) {
   const {width, height} = image ?? {};
   if (provider === 'spark') {
-    // Use the closer canvas to minimize padding (geometric midpoint of 9:16 and 1:1).
-    if (!validBeautySource(image)) return null;
-    return width*4 < height*3 ? '864x1536' : '2048x2048';
+    return validBeautySource(image)?h3NativeSize(width,height,'edit',h3Image):null;
   }
   if (![width, height].every(n => Number.isInteger(n) && n > 14 && n <= 8192)) return null;
   if (provider !== 'cloud' || Math.min(width, height) < 128 ||
@@ -20,7 +19,8 @@ export function beautySize(image, provider) {
 
 // Evaluate on read, including projects analyzed with an earlier release.
 export function beautyCapabilities(base) {
-  const size = beautySize(base, 'spark');
+  // Geometry only. The workbench and generation path recheck live capabilities.
+  const size = validBeautySource(base)&&h3NativeSizes.find(id=>sameRatio(base.width,base.height,id));
   const [w,h] = size ? size.split('x').map(Number) : [];
   return {canCloud:!!beautySize(base, 'cloud'), canSpark:!!size,
     sparkUpscale:!!size && (base.width > w || base.height > h)};
@@ -52,10 +52,8 @@ with Image.open(io.BytesIO(data), formats=[format_name]) as source:
     else:
         image = source.convert("RGB")
         if target[0] * generated[1] != target[1] * generated[0]:
-            # Undo Spark's centered input padding and resample just once.
-            # Keep the historical same-aspect conversion byte-identical.
-            image = ImageOps.fit(image, target, method=Image.Resampling.LANCZOS)
-        elif target != generated:
+            raise ValueError("aspect mismatch")
+        if target != generated:
             image = image.resize(target, Image.Resampling.LANCZOS)
         # Retain the original pixel dimensions even for large portraits.
         for quality in (95, 90, 85, 80):
@@ -72,7 +70,8 @@ with Image.open(io.BytesIO(data), formats=[format_name]) as source:
 // project paths, API keys or temporary image files are passed to the decoder.
 export async function beautyJpeg(bytes, image, size, provider, signal) {
   signal?.throwIfAborted();
-  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxBytes || !size || size !== beautySize(image, provider))
+  const validSize=provider==='spark'?validBeautySource(image)&&sameRatio(image.width,image.height,size):size===beautySize(image,provider);
+  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxBytes || !size || !validSize)
     throw Error('beauty_output_invalid');
   const format = provider === 'cloud' ? 'JPEG' : 'PNG';
   return new Promise((resolve, reject) => {

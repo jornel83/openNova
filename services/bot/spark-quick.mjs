@@ -6,11 +6,13 @@ import {open} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 import {sparkVeda} from './aesthetic-video-models.mjs';
+import {h3Capabilities} from './images/h3-native.mjs';
 import {sparkImageModel} from './images/providers.mjs';
 import {exchangeSpark,sparkConnection,sparkMusicModel} from './images/spark-api.mjs';
 import {sparkErrors} from './spark-messages.mjs';
 import {sparkFunnelHost} from './spark-invite.mjs';
 
+const imageSize='2048x2048';
 const kinds={
   image:{prefix:'h3-image-',ext:'png',mime:'image/png',max:20,model:sparkImageModel,params:{mode:'create',references:[]}},
   video:{prefix:'veda_',ext:'mp4',mime:'video/mp4',max:512,model:sparkVeda.id,params:{seconds:4,seed:1101,references:[]}},
@@ -49,6 +51,7 @@ function load(path,identity){
     const job=JSON.parse(readFileSync(fd,'utf8'));
     check(job?.identity===identity&&Object.hasOwn(kinds,job.kind)&&typeof job.id==='string'&&
       job.id.startsWith(kinds[job.kind].prefix)&&/^[a-f0-9]{32}$/.test(job.id.slice(kinds[job.kind].prefix.length))&&
+      (!Object.hasOwn(job,'size')||job.kind==='image'&&job.size===imageSize)&&
       validPrompt(job.prompt)&&[...statuses,...terminal,'uncertain','missing'].includes(job.status),'spark_quick_changed');
     return job;
   }finally{closeSync(fd);}
@@ -57,7 +60,14 @@ function load(path,identity){
 function verify(job,data){
   const {model,params,max}=kinds[job.kind];
   check(data?.id===job.id&&data.promptSha256===hash(job.prompt));
-  if(job.kind==='image')check(data.mode==='create'&&data.referenceSha256===null&&!Object.hasOwn(data,'count'));
+  if(job.kind==='image'){
+    check(data.mode==='create'&&data.referenceSha256===null&&!Object.hasOwn(data,'count')&&!Object.hasOwn(data,'outputs'));
+    // Old reservations predate explicit sizes. Never change their fingerprint,
+    // but reject inconsistent fields if a newer gateway sends them.
+    if(job.size||Object.hasOwn(data,'size'))check(data.size===imageSize,'spark_image_size_mismatch');
+    if((job.size&&data.status==='succeeded')||Object.hasOwn(data,'samplingSize'))
+      check(data.samplingSize===imageSize,'spark_image_size_mismatch');
+  }
   else{
     check(data.model===model&&data.seconds===params.seconds&&data.seed===params.seed);
     if(job.kind==='music')check(data.lyricsSha256===hash(''));
@@ -84,17 +94,18 @@ async function download(job,downloads,call,current){
   const dir=mkdtempSync(join(directory(downloads,false),'OpenNova-'));
   const path=join(dir,job.id+'.'+ext),temp=join(dir,'.download');
   try{
+    let head=Buffer.alloc(0);
     await call('/outputs/0',{accept:mime,consume:async response=>{
       const headers=response.headers;
       check(headers['content-type']===mime&&headers['content-length']===String(job.bytes)&&
         headers['x-content-sha256']===job.sha256&&!headers['content-encoding']);
       const file=await open(temp,'wx',0o600),sha=createHash('sha256');
-      let length=0,head=Buffer.alloc(0);
+      let length=0;
       try{
         for await(const chunk of response){
           length+=chunk.length;
           check(length<=job.bytes);
-          if(head.length<12)head=Buffer.concat([head,chunk.subarray(0,12-head.length)]);
+          if(head.length<24)head=Buffer.concat([head,chunk.subarray(0,24-head.length)]);
           sha.update(chunk);
           await file.writeFile(chunk);
         }
@@ -106,6 +117,8 @@ async function download(job,downloads,call,current){
       }finally{await file.close();}
     }});
     current();
+    if(job.kind==='image')check(head.length===24&&head.readUInt32BE(8)===13&&head.toString('latin1',12,16)==='IHDR'&&
+      head.readUInt32BE(16)+'x'+head.readUInt32BE(20)===imageSize,'spark_image_size_mismatch');
     renameSync(temp,path);
     return path;
   }catch(error){
@@ -146,7 +159,8 @@ export async function sparkQuickControl(body,home,{request,crypt,downloads=join(
       check(body.binding===binding(),'spark_quick_changed');
       check(!job||terminal.includes(job.status),'spark_quick_busy');
       if(job)save(join(dir,job.id+'.json'),job);
-      job={identity,id:kinds[body.kind].prefix+uuid(),kind:body.kind,prompt:body.prompt.trim()};
+      job={identity,id:kinds[body.kind].prefix+uuid(),kind:body.kind,prompt:body.prompt.trim(),
+        ...(body.kind==='image'?{size:imageSize}:{})};
     }else{
       check(['retry','refresh','download'].includes(action)&&exact(body,'action','id',...(put?['confirmed']:[])),
         'spark_quick_invalid');
@@ -163,6 +177,11 @@ export async function sparkQuickControl(body,home,{request,crypt,downloads=join(
       const {model}=kinds[job.kind];
       check(info?.role==='guest'&&info.instanceId===instanceId&&info.userId===userId,'spark_api_identity_changed');
       check(Array.isArray(info.models)&&info.models.length,'spark_api_invalid_response');
+      if(put&&job.kind==='image'&&info.models.includes(model)){
+        const profile=h3Capabilities(info.h3Image);
+        check(profile,'spark_image_capabilities_unavailable');
+        check(profile.create.includes(imageSize),'unsupported_spark_image_size');
+      }
       return info.models.includes(model);
     }
     if(put){
@@ -174,7 +193,7 @@ export async function sparkQuickControl(body,home,{request,crypt,downloads=join(
     }
     const {model,params}=kinds[job.kind];
     try{
-      const receipt=await call('',{payload:put?{model,...params,prompt:job.prompt}:undefined});
+      const receipt=await call('',{payload:put?{model,...params,prompt:job.prompt,...(job.size?{size:job.size}:{})}:undefined});
       current();
       job=verify(job,receipt);
       if(action==='download'){
@@ -191,7 +210,7 @@ export async function sparkQuickControl(body,home,{request,crypt,downloads=join(
       else if(!put&&code==='spark_api_expired')job.status='expired';
       else if(action==='refresh'&&code==='spark_api_missing'&&['uncertain','missing'].includes(job.status))job.status='missing';
       else{
-        if(put&&['spark_api_unauthorized','spark_api_forbidden','spark_api_quota_daily','spark_api_quota_video_daily',
+        if(put&&['unsupported_spark_image_size','spark_api_unauthorized','spark_api_forbidden','spark_api_quota_daily','spark_api_quota_video_daily',
           'spark_api_duration_limit','spark_api_queue_full','spark_api_storage_full','spark_api_rate_limited'].includes(code))
           save(path,{...job,status:'failed'});
         throw error;

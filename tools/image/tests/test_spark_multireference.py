@@ -34,7 +34,7 @@ class MultiReferenceTest(unittest.TestCase):
         exif = Image.Exif()
         exif[274] = 6
         Image.new('RGB', (1200, 800), 'blue').save(self.inputs[1], exif=exif)
-        Image.new('RGB', (3600, 300), 'white').save(self.inputs[2])
+        Image.new('RGB', (3500, 1500), 'white').save(self.inputs[2])
         self.hashes = {str(path): sha(path) for path in self.inputs}
         self.args = dict(provider='spark', mode='edit', prompt='图 1 换上图 2 的服装，参考图 3 的背景',
                          references=list(self.hashes), size=spark.SQUARE, width=1024, height=1024)
@@ -102,7 +102,7 @@ def run(task, prompt, refs, on_running, *, count=1, on_image=None, seed=None):
             self.assertEqual(dress.size, (768, 1152))
             self.assertNotIn('exif', dress.info)
             self.assertEqual(window.size, (1792, 768))
-            self.assertEqual(window.getpixel((0, 0)), (128, 128, 128))
+            self.assertEqual(window.getpixel((0, 0)), (255, 255, 255))
             self.assertEqual(window.getpixel((0, 384)), (255, 255, 255))
         self.run_worker()
         self.assertEqual((self.remote / 'order').read_text(), 'reference.png reference-02.png reference-03.png')
@@ -190,6 +190,31 @@ def run(task, prompt, refs, on_running, *, count=1, on_image=None, seed=None):
         self.assertFalse((self.remote / 'started').exists())
         self.assertEqual(self.call()['status'], 'failed')
         self.assertEqual((self.sent, self.downloads), (1, 0))
+
+    def test_reference_too_wide_or_not_exactly_scalable_never_dispatches(self):
+        for i, size in enumerate(((3600, 300), (1537, 1024), (2048, 877), (500, 520))):
+            with self.subTest(size=size):
+                Image.new('RGB', size, 'white').save(self.inputs[2])
+                self.hashes[str(self.inputs[2])] = sha(self.inputs[2])
+                result = self.call(i)
+                self.assertEqual(result['error']['code'], 'unsupported_spark_reference_aspect_ratio')
+                self.assertEqual(result['generation']['remoteCalls'], 0)
+        self.assertEqual(self.sent, 0)
+
+    def test_auxiliary_grid_limit_matches_the_selected_base_without_rounding(self):
+        for units, native, allowed in [(18, spark.PORTRAIT, True), (19, spark.PORTRAIT, False),
+                                        (19, '1536x2048', True), (24, spark.SQUARE, True), (25, spark.SQUARE, False)]:
+            with self.subTest(units=units, native=native):
+                source = self.inputs[1]
+                pixels = units * 20, (units + 1) * 20
+                Image.new('RGB', pixels, 'blue').save(source)
+                if not allowed:
+                    with self.assertRaisesRegex(ContractError, 'unsupported_spark_reference_aspect_ratio'):
+                        spark.prepare_additional_reference(source, native)
+                else:
+                    data = spark.prepare_additional_reference(source, native)
+                    with Image.open(BytesIO(data)) as loaded:
+                        self.assertEqual(loaded.size, pixels)
 
     def test_multi_input_is_private_and_requires_checked_project_sources(self):
         for params in (dict(spark_edit_frame=False), dict(binding={}),

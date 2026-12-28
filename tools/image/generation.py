@@ -66,8 +66,8 @@ def _request(arguments, workspace, *, spark_edit_frame=False):
         size = req.get('size', spark.SQUARE if req['mode'] == 'create' else None)
         if size == '2K':
             size = spark.SQUARE
-        sizes = (spark.SQUARE,) if req['mode'] == 'create' else (None, spark.PORTRAIT, spark.SQUARE)
-        if size not in sizes:
+        sizes = spark.CREATE_SIZES if req['mode'] == 'create' else spark.NATIVE_SIZES
+        if size is not None and size not in sizes:
             raise OperationError('unsupported_spark_image_size')
         limit = SPARK_EDIT_MAX_INPUTS if spark_edit_frame is True else 1
         if len(req['references']) > (limit if req['mode'] == 'edit' else 0):
@@ -151,6 +151,9 @@ def _follow_series(record, state_dir, target):
             or leader['request']['outputPath'] == str(target)
             or generation.get('taskId') != series['taskId'] or generation.get('seriesIndex') != 0
             or generation.get('seriesCount') != series['count']
+            or ('sparkImageVersion' in leader and
+                (type(leader['sparkImageVersion']) is not int or leader['sparkImageVersion'] != 1
+                 or 'sparkApi' not in leader or generation.get('size') != record['request'].get('size')))
             or not _seed_matches(generation, 'seed', record.get('sparkSeed', _FIRST_SEED))):
         raise OperationError('operation_id_conflict')
     if (generation.get('remoteCalls') != 1 or not leader.get('sparkReferenceSha256')
@@ -170,6 +173,8 @@ def _follow_series(record, state_dir, target):
         if not leader.get('sparkApi') or generation.get('transport') != 'api' or 'sparkHost' in leader:
             raise OperationError('operation_id_conflict')
         record['sparkApi'] = leader['sparkApi']
+        if 'sparkImageVersion' in leader:
+            record['sparkImageVersion'] = leader['sparkImageVersion']
         record['generation']['transport'] = 'api'
     else:
         record['sparkHost'] = leader['sparkHost']
@@ -273,17 +278,22 @@ def _spark_inputs(record):
         return []
     reference, gen['size'] = spark.prepare_reference(
         record['inputs'][0]['snapshotPath'], req.get('size'), frame=record.get('sparkEditFrame', False))
-    return [reference, *(spark.prepare_additional_reference(item['snapshotPath']) for item in record['inputs'][1:])]
+    return [reference, *(spark.prepare_additional_reference(item['snapshotPath'], gen['size'])
+                         for item in record['inputs'][1:])]
 
 
-def _api_state(record, path, client, inputs, hook):
+def _api_state(record, path, client, inputs, hook, cancel_check):
     gen = record['generation']
     task_id = gen['taskId']
     if not isinstance(task_id, str) or not _SPARK_TASK_ID.fullmatch(task_id) or 'sparkHost' in record:
         raise OperationError('operation_id_conflict')
-    client.check(record.get('sparkApi'), gen['model'])
+    info = client.check(record.get('sparkApi'), gen['model'])
     if record['stage'] != 'submitting_spark':
         return client.status(task_id)
+    # New submissions carry an explicit canvas. Old accepted jobs take only
+    # the status path above, independent of changes to the deployed size list.
+    if record.get('sparkImageVersion') != 1:
+        raise OperationError('image_recovery_not_submitted')
     if (gen.get('status') != 'uploading' or gen.get('seriesIndex', 0) != 0
             or record['runtime'] != _runtime('spark')):
         raise OperationError('image_operation_state_invalid')
@@ -296,8 +306,23 @@ def _api_state(record, path, client, inputs, hook):
     payload = spark.api_payload(record)
     if [hashlib.sha256(data).hexdigest() for data in inputs] != payload['references']:
         raise OperationError('input_snapshot_changed')
+    mode = 'multi' if len(inputs) > 1 else payload['mode']
+    spark.require_delivery_size(record['request'], gen['size'])
+    spark_api.check_h3_size(info, mode, gen['size'], spark.H3_SIZES)
+
+    def check_active():
+        if cancel_check and cancel_check():
+            gen.update(status='not_submitted', remoteCalls=0)
+            raise OperationError('media_cancelled')
+
     for digest, data in zip(payload['references'], inputs):
+        check_active()
         client.upload(digest, data)
+    if inputs:
+        # Uploads may span an identity or capability change.
+        info = client.check(record['sparkApi'], gen['model'])
+        spark_api.check_h3_size(info, mode, gen['size'], spark.H3_SIZES)
+    check_active()
     # Once this boundary is crossed, all further invocations are GET-only.
     # A crash here, an ambiguous PUT or even a 404 must never trigger a replay.
     gen['status'] = 'submitted'
@@ -311,14 +336,14 @@ def _api_state(record, path, client, inputs, hook):
     except spark_api.ApiError as error:
         # Only a definite refusal of this first PUT proves non-admission.
         # Permission errors on later reads must not discard a known job.
-        if error.code in ('spark_api_quota_daily', 'spark_api_queue_full', 'spark_api_forbidden',
+        if error.code in ('spark_api_unsupported_h3_size', 'spark_api_invalid_reference_size',
+                          'spark_api_quota_daily', 'spark_api_queue_full', 'spark_api_forbidden',
                           'spark_api_unauthorized', 'spark_api_storage_full', 'spark_api_rate_limited'):
             gen.update(status='not_submitted', remoteCalls=0)
-            raise OperationError(error.code) from None
         raise
 
 
-def _spark_step(record, path, *, submit, hook=None):
+def _spark_step(record, path, *, submit, hook=None, cancel_check=None):
     """Reserve an ID and destination before the first remote write."""
     req, gen = record['request'], record['generation']
     series = record.get('sparkSeries')
@@ -327,6 +352,7 @@ def _spark_step(record, path, *, submit, hook=None):
         if series and series['index'] != 0:
             raise OperationError('invalid_host_context')
         inputs = _spark_inputs(record)
+        spark.require_delivery_size(req, gen['size'])
         digests = [hashlib.sha256(data).hexdigest() for data in inputs]
         if len(digests) > 1:
             record['sparkAdditionalReferenceSha256'] = digests[1:]
@@ -334,8 +360,11 @@ def _spark_step(record, path, *, submit, hook=None):
         if spark_api.configured():
             client = spark_api.Client.from_fd()
             record['sparkApi'] = client.binding
+            record['sparkImageVersion'] = 1
             gen['transport'] = 'api'
         else:
+            if gen['size'] not in (spark.SQUARE, spark.PORTRAIT):
+                raise OperationError('unsupported_spark_image_size')
             record['sparkHost'] = spark.host()
         record.update(stage='submitting_spark', sparkReferenceSha256=digests[0] if digests else None)
         gen.update(status='uploading' if client else 'submitted', taskId=task_id, remoteCalls=1)
@@ -346,8 +375,15 @@ def _spark_step(record, path, *, submit, hook=None):
     if 'sparkApi' in record or gen.get('transport') == 'api':
         try:
             client = client or spark_api.Client.from_fd()
-            state = _api_state(record, path, client, inputs, hook)
+            state = _api_state(record, path, client, inputs, hook, cancel_check)
         except spark_api.ApiError as error:
+            if (gen.get('status') in ('uploading', 'not_submitted') and
+                    error.code in ('spark_api_unsupported_h3_size', 'spark_api_invalid_reference_size')):
+                gen.update(status='not_submitted', remoteCalls=0)
+                raise OperationError('unsupported_spark_image_size' if error.code == 'spark_api_unsupported_h3_size'
+                                     else 'spark_reference_size_mismatch') from None
+            if gen.get('status') == 'not_submitted':
+                raise OperationError(error.code) from None
             if error.code == 'spark_api_missing':
                 return _record_unknown(record, path, reason='spark_image_submit_unconfirmed')
             if error.code in ('spark_api_conflict', 'spark_api_expired', 'spark_api_invalid_response'):
@@ -385,7 +421,11 @@ def _spark_step(record, path, *, submit, hook=None):
         return _record_unknown(record, path)
     if status == 'submitting':
         return _spark_pending(record, path)
+    native = record.get('sparkImageVersion') == 1
     if (state.get('mode') != req['mode'] or
+            ((native or 'size' in state) and state.get('size') != gen['size']) or
+            (('samplingSize' in state or native and (status == 'succeeded' or state.get('outputs')))
+             and state.get('samplingSize') != gen['size']) or
             not _seed_matches(state, 'seed', record.get('sparkSeed', ...)) or
             state.get('promptSha256') != hashlib.sha256(req['prompt'].encode()).hexdigest() or
             state.get('referenceSha256') != record['sparkReferenceSha256'] or
@@ -396,6 +436,7 @@ def _spark_step(record, path, *, submit, hook=None):
         raise OperationError('media_cancelled')
     if status not in ('queued', 'running', 'succeeded', 'failed'):
         return _record_unknown(record, path, reason='invalid_spark_image_receipt')
+    sampling = state.get('samplingSize')
     if series:
         state = _series_output(state, series)
         if state is None:
@@ -417,6 +458,8 @@ def _spark_step(record, path, *, submit, hook=None):
         raise OperationError(reason)
     if not re.fullmatch(r'[0-9a-f]{64}', str(state.get('sha256'))):
         raise OperationError('invalid_spark_image_receipt')
+    if native:
+        gen['samplingSize'] = sampling
 
     expected = state.get('bytes')
     if type(expected) is not int or not 0 < expected <= MAX_INPUT_BYTES:
@@ -662,6 +705,11 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
             record = json.loads(path.read_text())
             if (record.get('tool') != 'image_generate' or record.get('fingerprint') != fingerprint
                     or ('sparkApi' in record and record.get('request') != req)
+                    or ('sparkImageVersion' in record and
+                        (type(record['sparkImageVersion']) is not int or record['sparkImageVersion'] != 1
+                         or 'sparkApi' not in record or 'sparkHost' in record
+                         or record['generation'].get('transport') != 'api'
+                         or ('size' in req and record['generation'].get('size') != req['size'])))
                     or record.get('sparkEditFrame', False) is not spark_edit_frame
                     or record.get('sparkSeries') != spark_series
                     or not _seed_matches(record, 'sparkSeed', spark_seed)
@@ -685,7 +733,7 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
                 _prepare(record, directory, workspace, root)
                 atomic_json(path, record)
             if record['stage'] in ('submitting_spark', 'awaiting_provider'):
-                pending = _spark_step(record, path, submit=False, hook=hook)
+                pending = _spark_step(record, path, submit=False, hook=hook, cancel_check=cancel_check)
                 if pending:
                     return pending
             if record['stage'] == 'submitting':
@@ -703,7 +751,7 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
                 if target.exists() or identity(target.parent) != record['parentIdentity']:
                     raise OperationError('target_changed')
                 if req['provider'] == 'spark':
-                    terminal = _spark_step(record, path, submit=True, hook=hook)
+                    terminal = _spark_step(record, path, submit=True, hook=hook, cancel_check=cancel_check)
                 else:
                     credential = ark.resolve_credential(repo_root=ROOT)
                     if credential is None:
@@ -721,10 +769,14 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
             record['stage'] = 'delivering'
             atomic_json(path, record)
             spec = {'action':'convert_image','sourcePath':source['path'],'outputPath':str(target)}
+            if req['provider'] == 'spark':
+                gen = record['generation']
+                spark.require_delivery_size(req, gen['size'])
+                if ((source['width'], source['height']) != spark.NATIVE_SIZES[gen['size']] or
+                        ('sparkImageVersion' in record and gen.get('samplingSize') != gen['size'])):
+                    raise OperationError('spark_image_receipt_mismatch')
             if 'width' in req:
                 spec.update(action='resize', width=req['width'], height=req['height'])
-                if spark_edit_frame:
-                    spec['fit'] = 'cover'
             if req['outputFormat'] == 'jpeg':
                 spec['background'] = '#FFFFFF'
             publish = 'publish' if 'publishAttempt' not in record else 'publish-' + str(record['publishAttempt'])

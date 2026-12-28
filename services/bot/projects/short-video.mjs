@@ -913,6 +913,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       }
       const code=w.error=errorName(e);
       if(['bailian_credentials_unavailable','happywan_credentials','spark_veda_oom','spark_image_output_empty',
+        'spark_frame_size','spark_frame_result','spark_image_capabilities_unavailable',
         'video_credentials_unavailable','seedance_credentials','seedance_submit_unconfirmed','seedance_first_frame',
         'seedance_reference_rejected'].includes(e.reason))w.job.reason=e.reason;
       if(['short_video_frame_unknown','short_video_frame_text'].includes(code)&&!w.job.receipt?.video){

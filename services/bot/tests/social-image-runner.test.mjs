@@ -24,7 +24,7 @@ function fixture(t){
   const projects={store:{active:id=>id===project.id?project:null},availability:()=>'available'};
   const deps={home,projects,pollMs:1};
   const input={project,directory,requestId:'social-round',operationId:'social-candidate-1',
-    prompt:'做一张旅行封面，标题写「秋日来信」',refs:[],size:'2048x2048',width:1024,height:1024,outputPath:'图片创作-1.png'};
+    prompt:'做一张旅行封面，标题写「秋日来信」',refs:[],size:'2048x2048',width:2048,height:2048,outputPath:'图片创作-1.png'};
   const execute=(runner,options)=>createSocialImageRunner({...deps,runner,...options});
   return {deps,input,execute,home,directory,project};
 }
@@ -135,7 +135,7 @@ test('rejects a stale binding, wrong seed, series receipt, or unverified output'
   writeFileSync(file,bytes);
   for(const patch of [r=>r.binding={...r.binding,projectId:'other'},r=>r.operationId='other',
     r=>r.generation.mode='create',r=>r.generation.seed++,r=>r.generation.seriesCount=2,
-    r=>r.generation.provider='other',r=>r.generation.size='864x1536',r=>r.generation.remoteCalls=2,
+    r=>r.generation.provider='other',r=>r.generation.remoteCalls=2,
     r=>r.generation.taskId='unknown',r=>{r.status='completed';r.generation.status='succeeded';}]){
     const run=execute(async e=>{const r=pending(e);patch(r);return r;});
     await assert.rejects(run({...input,refs:[{path,sha256:sha(bytes)}],seed:44}),
@@ -163,56 +163,62 @@ spark._ssh = forbidden
 spark.host = lambda: 'offline-spark'
 def sha(data):
     return hashlib.sha256(data).hexdigest()
-def submit(host, task_id, mode, prompt, reference, *, seed=None, additional_references=()):
-    assert host == 'offline-spark'
-    if mode == 'create':
-        assert reference is None and seed is None and not additional_references
-        w,h = 2048,2048
-    else:
-        assert seed and reference is not None
-        with Image.open(io.BytesIO(reference)) as im:
-            w,h = (864,1536) if im.size == (720,1280) else (2048,2048)
-    image = Image.new('RGB', (w,h), (0,40,160))
-    side = min(w,h)//4
-    x,y = (w-side)//2,(h-side)//2
-    ImageDraw.Draw(image).rectangle((x,y,x+side-1,y+side-1),fill=(255,180,10))
-    target = home/(task_id+'.png')
-    image.save(target)
-    data = target.read_bytes()
-    receipt = dict(id=task_id,mode=mode,status='succeeded',promptSha256=sha(prompt.encode()),
-        referenceSha256=sha(reference) if reference else None,additionalReferenceSha256=list(map(sha,additional_references)),
-        bytes=len(data),sha256=sha(data))
-    if seed is not None:
-        receipt['seed']=seed
-    with (home/'submitted.jsonl').open('a') as log:
-        print(json.dumps([task_id,mode,prompt,seed,len(additional_references)]),file=log)
-    (home/(task_id+'.json')).write_text(json.dumps(receipt))
-    return dict(receipt,status='queued') if '等待' in prompt else receipt
-spark.submit=submit
-spark.status=lambda host, task_id: json.loads((home/(task_id+'.json')).read_text())
-spark.download=lambda host, task_id, dest, expected: dest.write_bytes((home/(task_id+'.png')).read_bytes())
-if (home/'account').exists():
-    from tools import spark_api
-    class OfflineClient:
-        binding={'userId':(home/'account').read_text(),'instanceId':'offline'}
-        @classmethod
-        def from_fd(cls):
-            return cls()
-        def check(self, binding, model):
-            if binding != self.binding:
-                raise spark_api.ApiError('spark_api_identity_changed')
-        def submit(self, task_id, payload):
-            assert set(payload)=={'mode','model','prompt','references'} and payload['references']==[]
-            submit('offline-spark',task_id,payload['mode'],payload['prompt'],None)
-            # The remote accepted the PUT but the local caller never got its response.
+from tools import spark_api
+class OfflineClient:
+    binding={'userId':(home/'account').read_text() if (home/'account').exists() else 'owner','instanceId':'offline'}
+    @classmethod
+    def from_fd(cls):
+        return cls()
+    def check(self,binding,model):
+        if binding!=self.binding:
+            raise spark_api.ApiError('spark_api_identity_changed')
+        return {'h3Image':dict(version=1,**{mode:sorted(values) for mode,values in spark.H3_SIZES.items()})}
+    def upload(self,digest,data):
+        assert sha(data)==digest
+        (home/digest).write_bytes(data)
+    def submit(self,task_id,payload):
+        mode=payload['mode']
+        prompt=payload['prompt']
+        seed=payload.get('seed')
+        refs=payload['references']
+        size=payload['size']
+        w,h=map(int,size.split('x'))
+        assert size in spark.H3_SIZES['multi' if len(refs)>1 else mode]
+        if mode=='create':
+            assert not refs and seed is None
+        else:
+            assert refs and seed
+            with Image.open(home/refs[0]) as im:
+                assert im.size==spark.EDIT_INPUT_SIZES[size]
+                assert im.getpixel((0,0))==(0,40,160)
+        image=Image.new('RGB',(w,h),(0,40,160))
+        draw=ImageDraw.Draw(image)
+        side=min(w,h)//4
+        x,y=(w-side)//2,(h-side)//2
+        draw.rectangle((x,y,x+side-1,y+side-1),fill=(255,180,10))
+        for a,b,c in [(w-16,0,'red'),(0,h-16,'green'),(w-16,h-16,'yellow')]:
+            draw.rectangle((a,b,a+15,b+15),fill=c)
+        target=home/(task_id+'.png')
+        image.save(target)
+        data=target.read_bytes()
+        receipt=dict(id=task_id,mode=mode,status='succeeded',promptSha256=sha(prompt.encode()),
+            referenceSha256=refs[0] if refs else None,additionalReferenceSha256=refs[1:],
+            size=size,samplingSize=size,bytes=len(data),sha256=sha(data))
+        if seed is not None:
+            receipt['seed']=seed
+        with (home/'submitted.jsonl').open('a') as log:
+            print(json.dumps([task_id,mode,prompt,seed,len(refs[1:]),size]),file=log)
+        (home/(task_id+'.json')).write_text(json.dumps(receipt))
+        if (home/'account').exists():
             raise spark_api.ApiError('spark_api_unavailable')
-        def status(self, task_id):
-            return spark.status(None,task_id)
-        def download(self, task_id, index, dest, expected):
-            assert index==0
-            spark.download(None,task_id,dest,expected)
-    spark_api.configured=lambda: True
-    spark_api.Client=OfflineClient
+        return dict(receipt,status='queued') if '等待' in prompt else receipt
+    def status(self,task_id):
+        return json.loads((home/(task_id+'.json')).read_text())
+    def download(self,task_id,index,dest,expected):
+        assert index==0
+        dest.write_bytes((home/(task_id+'.png')).read_bytes())
+spark_api.configured=lambda: True
+spark_api.Client=OfflineClient
 sys.argv=sys.argv[3:]
 raise SystemExit(tool.main())
 `;
@@ -237,6 +243,7 @@ import json,sys
 from PIL import Image
 with Image.open(sys.argv[1]) as im:
     w,h=im.size
+    assert [im.getpixel(p)[:3] for p in ((w-1,0),(0,h-1),(w-1,h-1))]==[(255,0,0),(0,128,0),(255,255,0)]
     row=im.crop((0,h//2,w,h//2+1)).getchannel('R')
     col=im.crop((w//2,0,w//2+1,h)).getchannel('R')
     print(json.dumps([w,h,list(im.getpixel((0,0)))[:3],sum(v>=128 for v in row.get_flattened_data()),sum(v>=128 for v in col.get_flattened_data())]))
@@ -245,7 +252,7 @@ with Image.open(sys.argv[1]) as im:
   assert.ok(data[3]>10&&Math.abs(data[3]-data[4])<=2,'center square must keep its aspect ratio');
 }
 
-test('offline create delivers six ratios at both resolutions, including a 2.35:1 center crop',local,async t=>{
+test('five native creation modes preserve all four source corners and recover without export or resubmission',local,async t=>{
   const {input,home,execute}=fixture(t);
   const {worker,submissions}=offline(t,home);
   const calls=[];
@@ -253,7 +260,8 @@ test('offline create delivers six ratios at both resolutions, including a 2.35:1
   const tasks=new Set();
   let index=0;
   for(const [ratio,sizes] of Object.entries(socialSizes))for(const [width,height] of sizes){
-    const request={...input,width,height,prompt:input.prompt+'，构图 '+(++index),operationId:'create-'+index,
+    if(width===864)continue;
+    const request={...input,size:width+'x'+height,width,height,prompt:input.prompt+'，构图 '+(++index),operationId:'create-'+index,
       outputPath:'图片创作-'+index+'.png'};
     const result=await run(request);
     const {artifact,file}=result;
@@ -270,24 +278,47 @@ test('offline create delivers six ratios at both resolutions, including a 2.35:1
     assert.equal(file.imageOperationId,request.operationId);
     tasks.add(result.taskId);
     checkPixels(artifact.path,width,height);
-    if(ratio==='2.35:1'){
+    assert.equal(result.generation.samplingSize,request.size);
+    if(ratio==='3:4'){
       // Simulate a crash after publication but before the caller registers it.
       const recovered=await execute(worker)({...request,taskId:result.taskId,recoverOnly:true});
       assert.equal(recovered.sha256,result.sha256);
       assert.equal(recovered.taskId,result.taskId);
     }
   }
-  assert.equal(tasks.size,12);
-  assert.equal(submissions().length,12);
-  assert.equal(calls.filter(([tool])=>tool==='media_export').length,10);
+  assert.equal(tasks.size,5);
+  assert.equal(submissions().length,5);
+  assert.equal(calls.filter(([tool])=>tool==='media_export').length,0);
   assert.ok(submissions().every(([,mode,,seed,additional])=>mode==='create'&&seed===null&&!additional));
+});
+
+test('3:4 edited and multi-reference native outputs preserve original framing through the Python bridge',local,async t=>{
+  const {input,home,execute,directory}=fixture(t);
+  const {worker,submissions}=offline(t,home);
+  const refs=[];
+  for(const [width,height] of [[888,1184],[3000,1500]]){
+    const path='测试图-'+width+'.png';
+    const bytes=execFileSync(python,['-I','-B','-c',
+      "import sys;from PIL import Image;Image.new('RGB',tuple(map(int,sys.argv[1:])),(0,40,160)).save(sys.stdout.buffer,'PNG')",
+      String(width),String(height)]);
+    writeFileSync(join(directory,path),bytes);
+    refs.push({path,sha256:sha(bytes)});
+    const request={...input,refs:[...refs],size:'1536x2048',width:1536,height:2048,
+      operationId:'edit-'+width,outputPath:'结果-'+width+'.png',seed:width};
+    const result=await execute(worker)(request);
+    assert.equal(result.generation.samplingSize,request.size);
+    assert.deepEqual(result.inputs.map(f=>f.sha256),refs.map(f=>f.sha256));
+    checkPixels(result.file.path,1536,2048);
+  }
+  assert.deepEqual(submissions().map(([,mode,,,additional,size])=>[mode,additional,size]),
+    [['edit',0,'1536x2048'],['edit',1,'1536x2048']]);
 });
 
 test('offline edit freezes ordered inputs, keeps independent seeds, and recovers after deleting originals',local,async t=>{
   const {input,home,execute,directory}=fixture(t);
   const {worker,submissions}=offline(t,home);
   const run=execute(worker);
-  const first=await run(input);
+  const first=await run({...input,size:'1152x2048',width:1152,height:2048});
   const refs=[first];
   for(let i=1;i<=3;i++){
     const path='素材-'+i+'.png';
@@ -296,7 +327,7 @@ test('offline edit freezes ordered inputs, keeps independent seeds, and recovers
     writeFileSync(join(directory,path),bytes);
     refs.push({path,sha256:sha(bytes)});
   }
-  const edit={...input,refs,operationId:'edit-1',outputPath:'编辑1.png',seed:123,width:1152,height:2048};
+  const edit={...input,size:'1152x2048',refs,operationId:'edit-1',outputPath:'编辑1.png',seed:123,width:1152,height:2048};
   const second=await run(edit);
   checkPixels(second.file.path,1152,2048);
   assert.equal(second.generation.seed,123);
@@ -321,31 +352,52 @@ test('offline edit freezes ordered inputs, keeps independent seeds, and recovers
   assert.equal(submissions().length,3);
 });
 
-test('a failed local publish retries only the crop and cannot overwrite a changed delivery',local,async t=>{
-  const {input,home,execute,directory}=fixture(t);
-  const {worker,submissions}=offline(t,home);
-  const target=join(directory,input.outputPath);
-  const request={...input,width:2048,height:871};
-  let task;
-  const run=execute(async(e,o)=>{
-    if(e.tool==='media_export')writeFileSync(target,'user file');
-    return worker(e,o);
-  });
-  await assert.rejects(run({...request,onProgress:p=>{task=p.taskId;}}),{code:'media_target_exists',...recoveryOnly});
-  assert.ok(task);
-  assert.equal(readFileSync(target,'utf8'),'user file');
-  rmSync(target);
-  const resume=execute(worker);
-  await assert.rejects(resume({...request,recoverOnly:true,taskId:task,height:1152}),
-    {code:'operation_id_conflict',...recoveryOnly});
-  const retried=await resume({...request,recoverOnly:true,taskId:task});
-  assert.equal(retried.taskId,task);
-  checkPixels(target,2048,871);
-  writeFileSync(target,'replaced');
-  await assert.rejects(resume({...request,recoverOnly:true,taskId:task}),
-    {code:'committed_artifact_changed',...recoveryOnly});
-  assert.equal(readFileSync(target,'utf8'),'replaced');
-  assert.equal(submissions().length,1);
+test('no local crop or padding on mismatched deliveries, including edits',async t=>{
+  const {input,execute,directory}=fixture(t);
+  const run=execute(()=>assert.fail('no dispatch'));
+  const ref={path:'test.png',sha256:sha('input')};
+  writeFileSync(join(directory,ref.path),'input');
+  for(const request of [{width:2048,height:871},{width:888,height:1184},
+    {size:'1536x2048',width:1535,height:2048},{refs:[ref],seed:11,width:888,height:1184}]){
+    await assert.rejects(run({...input,...request}),{code:'unsupported_spark_image_size',...retryable});
+  }
+});
+
+test('a legacy non-square creation only resumes its existing square source, without a new crop',async t=>{
+  const {input,execute,directory}=fixture(t);
+  const original=join(directory,'.social-native-'+input.operationId+'.png');
+  const marker=Buffer.from('old source');
+  writeFileSync(original,marker);
+  let calls=0;
+  const result=await execute(async(e,o)=>{
+    calls++;
+    assert.equal(o.recoverOnly,true);
+    assert.equal(e.tool,'image_generate');
+    assert.equal(e.arguments.outputPath,original);
+    assert.equal(e.arguments.width,undefined);
+    const r=pending(e);
+    r.generation.status='succeeded';
+    return {...r,status:'completed',fileValidation:{status:'passed'},artifact:{width:2048,height:2048,
+      path:original,format:'png',sha256:sha(marker),bytes:marker.length}};
+  })({...input,width:888,height:1184,taskId,nativeVersion:0,recoverOnly:true});
+  assert.equal(result.file.path,original);
+  assert.deepEqual([result.width,result.height],[2048,2048]);
+  assert.equal(calls,1);
+  assert.equal(existsSync(join(directory,input.outputPath)),false);
+});
+
+test('new receipts require matching output and sampling evidence, never start a second job',async t=>{
+  const {input,execute}=fixture(t);
+  let calls=0;
+  for(const evidence of [{},{size:'864x1536'},{samplingSize:'1536x2048'},{samplingSize:'2048x2048',sourceArtifact:{width:888,height:1184}}]){
+    await assert.rejects(execute(async e=>{
+      calls++;
+      const r=pending(e);
+      Object.assign(r.generation,{status:'succeeded'},evidence);
+      return {...r,status:'completed'};
+    })(input),{code:'spark_image_size_mismatch',taskId,...recoveryOnly});
+  }
+  assert.equal(calls,4);
 });
 
 test('a lost API submit reply survives process restart and does not follow a different account',local,async t=>{

@@ -2,7 +2,8 @@
 import {createHash,randomInt,randomUUID} from 'node:crypto';
 import {allocateCandidate,branchOf,inputOf,loadInputs,newProjectBinding,promptFor,readArtifact} from '../images/ai-edit-files.mjs';
 import {createAiEditRunner,failCandidate} from '../images/ai-edit-runner.mjs';
-import {aiRatios,aiQualities,sparkSpec} from '../images/ai-edit-spec.mjs';
+import {aiRatios,aiQualities,sparkSpec,canSubmitSparkFrame} from '../images/ai-edit-spec.mjs';
+import {sparkH3Image} from '../images/spark-api.mjs';
 import {assertImageDirectory,restoreImageDirectory} from '../images/image-directory.mjs';
 import {preflightMinimaxEdit} from '../images/minimax-edit.mjs';
 import {minimaxCredentials} from '../images/ark-credentials.mjs';
@@ -72,18 +73,11 @@ function freshSparkSeed(w,count){
 // Store the exact request instructions in the round. Reconnecting to an
 // existing operation must never rebuild a prompt from newer defaults.
 function frameSparkEdit(r,frame){
-  // Beauty keeps the native PNG for recovery. Its final crop and JPEG
-  // conversion are performed together, including for originals over 4096px.
-  const {width,height}=r.plan?r.base:frame;
-  const [w,h]=frame.size.split('x').map(Number);
   const prompt=[
     'The person in <Picture 1> is <Subject 1>.',
     r.prompt,
-    r.plan ? '保持原照中人物的大小、位置与五官对齐。画幅外侧如有灰色补边，仅用于适配画幅，请勿重新取景或移动主体。'
-      : r.refs.length ? '除非本次要求另有说明，请让场景自然铺满画面四边，保持人物比例自然。'
-      : '参考图外侧的灰色补边仅用于适配画幅。请将真实场景自然延伸至四边，保持人物比例自然。',
-    width*h!==height*w ? `最终画面将居中裁切为 ${width} × ${height}。请将主体和要求保留的细节完整放在中央取景区域。` : '',
-  ].filter(Boolean).join('\n');
+    r.plan?'保持原照中人物的大小、位置与五官对齐。':'保留底图画幅和完整构图，保持人物比例自然。',
+  ].join('\n');
   // A series varies only the seed. Keep per-slot prompts for standalone retries.
   const alternatives=r.plan
     ? ['','严格遵守已确认的方案和程度。','各部位均按确认的程度处理。','保持各项调整的既定程度。']
@@ -95,6 +89,7 @@ function frameSparkEdit(r,frame){
 
 export function createAiEditService(deps){
   const {ops,projects,events,imageEdit,home,getRuntime}=deps;
+  const readH3Image=deps.readH3Image??sparkH3Image;
   const credentials=deps.credentials??minimaxCredentials(home);
   const db=ops.db,active=new Map(),busy=new Set(),controller=new AbortController(),{signal}=controller;
   const execute=createAiEditRunner(deps);
@@ -150,8 +145,11 @@ export function createAiEditService(deps){
     const apiKey=r.provider==='cloud'?credentials.read():null;
     if(r.provider==='cloud'&&!apiKey)throw Error('ai_edit_key_required');
     const images=await loadInputs(projects,w,r,split,signal);
+    const capabilities=r.provider==='spark'?await readH3Image(home,{signal}):null;
     if(r.plan){
-      r.size=beautySize(r.base,r.provider);
+      const size=beautySize(r.base,r.provider,capabilities);
+      if(!r.candidates.length||r.provider==='cloud')r.size=size;
+      else if(!size||!r.sparkFrame)throw Error('beauty_size_unsupported');
       if(!r.size)throw Error('beauty_size_unsupported');
     }
     if(r.provider==='cloud'){
@@ -166,10 +164,13 @@ export function createAiEditService(deps){
          r.base.width*r.base.height>36000000||r.prompt.length>32000)throw Error('ai_edit_spark_unsupported');
       if(!r.candidates.length){
         const [width,height]=r.plan?r.size.split('x').map(Number):[];
-        const frame=r.plan?{size:r.size,width,height}:sparkSpec(r);
+        const frame=r.plan?{size:r.size,width,height}:sparkSpec(r,capabilities);
         if(!frame)throw Error('ai_edit_spark_unsupported');
         frameSparkEdit(r,frame);
       }
+      // Existing tasks use their original request for lookup only. A retry is
+      // a new dispatch and requires an exact, still-supported frozen envelope.
+      if(!canSubmitSparkFrame(r,capabilities))throw Error('ai_edit_spark_unsupported');
       r.skillVersion??=getRuntime?.()?.version;
     }
     return r.provider==='cloud'?{images,apiKey}:{};
@@ -240,8 +241,9 @@ export function createAiEditService(deps){
           params=await prepare(w,r,split,1);
           const replacement=allocateCandidate(w,r,index);
           const attempt={operationId:c.operationId,requestId:c.requestId,reason:c.reason};
-          // Only an explicit retry creates a new request. Legacy rounds retain
-          // their pinned runtime's original parameters, including its fixed seed.
+          // Only an explicit retry creates a new request. Use today's verified
+          // executor for this slot, never change old siblings' recovery snapshots.
+          if(r.provider==='spark'&&getRuntime)replacement.skillVersion=getRuntime().version;
           if(r.sparkSeed!==undefined){
             attempt.seed=c.sparkSeed??r.sparkSeed+index;
             replacement.sparkSeed=freshSparkSeed(w,1);
@@ -264,7 +266,7 @@ export function createAiEditService(deps){
         w.batch={version:r.version,indices};
         if(params){
           const requestId='ai-'+randomUUID();
-          for(const i of indices)Object.assign(r.candidates[i],{requestId,createdAt:Date.now()});
+          for(const i of indices)Object.assign(r.candidates[i],{requestId,createdAt:Date.now(),...(r.provider==='spark'&&{nativeH3:true})});
         }
       }
       projects.store.transaction(()=>{
@@ -276,6 +278,10 @@ export function createAiEditService(deps){
     }finally{busy.delete(projectId);}
   }
   return {state,action,beautyState:body=>state(body,true),beautyAction:(body,docs)=>action(body,docs,true),
-    recover,config:credentials.control,async idle(){await Promise.all(active.values());},
+    recover,async config(body){
+      if(body?.action!=='h3')return credentials.control(body);
+      if(Object.keys(body).length!==1)invalid();
+      return {h3Image:await readH3Image(home,{signal})};
+    },async idle(){await Promise.all(active.values());},
     async close(){controller.abort();await Promise.allSettled(active.values());}};
 }

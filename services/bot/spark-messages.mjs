@@ -1,4 +1,12 @@
 export const sparkErrors={
+  unsupported_spark_image_size:'当前生成方式不支持此原生尺寸。请重新选择可用画幅，改图时保持首图原比例。',
+  spark_image_capabilities_unavailable:'暂时无法确认 Spark 支持的原生画幅，请检查连接并刷新后重试。',
+  spark_image_size_mismatch:'生成尺寸或采样画布与请求不一致。请核对原任务，避免重复提交。',
+  spark_image_receipt_mismatch:'图片回执与原任务不符，请核对任务编号、请求尺寸和采样画布。请勿重新提交。',
+  spark_image_output_mismatch:'图片文件与原任务回执不符，请核对后取回原结果。',
+  invalid_generated_image:'返回的图片格式或尺寸不符合要求，请核对原任务。',
+  unsupported_spark_reference_aspect_ratio:'当前 MiniMax H3 Image 模式无法按参考图的原始比例处理。请换一张比例受支持的参考图。',
+  spark_reference_size_mismatch:'目标画幅和参考图比例不匹配，请保持首图原比例，或使用手动裁剪工具另存一份。',
   spark_quick_invalid:'请选择图片、视频或音乐，填写 1～2000 字的生成描述。',
   spark_quick_busy:'请先核对已有任务，任务成功后先下载成品。',
   spark_quick_save:'无法安全保存文件。请检查下载文件夹权限和磁盘空间。',

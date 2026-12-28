@@ -9,6 +9,7 @@ export const labels={
   social_image_unavailable:'图片创作仅可在工作台中使用，请重新打开项目。',
   social_image_project_unavailable:'项目目录已更改或不可用，请恢复原目录后再试。',
   social_image_invalid:'请检查描述、参考图和画面设置，每轮可以生成 1～2 张图片。',
+  social_image_legacy_size:'旧版生成方式不支持原生画幅。请重新编辑并选择可用尺寸，已有结果可以继续查看和取回。',
   social_image_changed:'创作记录已更新，请刷新后核对结果。',
   social_image_planning:'正在理解图片要求，请稍候再试。',
   social_image_wait_timeout:'等待分析结果超时，请先核对项目进度，避免重复提交。',
@@ -92,10 +93,7 @@ Object.assign(labels,{
   spark_image_download_pending:'正在从 Spark 取回同一任务的图片。',
   spark_image_output_publish_failed:'Spark 已生成图片，保存到任务目录时失败。',
   spark_image_generation_failed:'Spark 图片任务执行失败。可按 Spark 任务编号核对运行日志。',
-  unsupported_spark_image_size:'Spark 文生图和方图编辑原生输出 2048×2048，竖图编辑原生输出 864×1536。可用 width 和 height 指定交付尺寸。',
-  unsupported_spark_reference_aspect_ratio:'Minimax H3 Image 编辑需要一张方图或 9:16 竖图。',
-  spark_reference_size_mismatch:'size 和参考图比例不匹配。可省略 size，让 Spark 按参考图选择原生尺寸。',
-  invalid_spark_image_reference_count:'Minimax H3 Image 编辑需要一张参考图；文生图无需参考图。',
+  invalid_spark_image_reference_count:'MiniMax H3 Image 改图需要至少一张参考图，文生图无需参考图。',
   spark_image_gpu_reserved:'Spark GPU 正在执行另一项独占任务。',
   spark_image_memory_pressure:'Spark 触发了资源保护，可能是显卡或容器繁忙、可用内存不足或内存压力过高。请等负载降低后再试。',
   spark_image_memory_busy:'Spark 内存压力或可用内存尚未达到启动条件。请等内存释放后再试。',
@@ -158,7 +156,7 @@ Object.assign(labels,{
   ai_edit_image_invalid:'图片无法解码，请使用静态 JPG、PNG 或 WebP。',
   ai_edit_missing_reference:'要求中使用了不存在的图号，请重新选择参考图。',
   ai_edit_history_reference:'原来的改图要求用到了参考图，请带入对应的参考图，或从原图重新开始。',
-  ai_edit_spark_unsupported:'本地 Spark 支持 1 张底图和最多 15 张参考图，可生成 1K 或 2K。请检查图片规格和修改要求。',
+  ai_edit_spark_unsupported:'本地 Spark 仅支持与底图精确同幅的生成尺寸。请核对服务能力、底图、参考图和清晰度。',
   minimax_request_too_large:'图片和要求合计超过 64 MiB，请减少参考图或换用较小的图片。',
   minimax_invalid_request:'请核对输入图片、累计修改要求和输出规格。',
   image_edit_invalid:'请核对输入图片、要求及要修改的分组后再试。',
@@ -357,7 +355,7 @@ export class WebApi {
     if(name==='computer-use'&&body.action==='status'&&globalThis.document?.hidden)return null;
     const imagePlanning=name==='social-image-action'&&['generate','reanalyze'].includes(body.action);
     const timeout=name==='computer-use'&&['status','stop'].includes(body.action)?3000:['recast-storyboard-prepare','recast-storyboard-confirm','background-task-feature-upgrade'].includes(name)?330000:
-      imagePlanning?165000:
+      imagePlanning?185000:
       name==='project-action'&&body.action==='delete'?60000:
       name==='project-directory-pick'||name==='social-image-save'||(name==='music-action'&&body.action==='save')?125000:['recast-storyboard-regenerate','recast-edition-discard','recast-edition-options'].includes(name)?120000:name==='computer-summary'?60000:30000;
     const signal=AbortSignal.timeout(timeout);

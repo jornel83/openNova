@@ -1,8 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {Icon} from './icons.jsx';
-import {socialFrame,socialConfig} from '../images/social-image-spec.mjs';
-import {effectiveReferences,imageAnalysisNote,insertImageMention,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
-  ratios,moveReference,removeReference,scenes,selectedLooks,referenceOrder} from './social-image-draft.mjs';
+import {imageAnalysisNote,insertImageMention,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
+  moveReference,removeReference,scenes,selectedLooks,referenceOrder} from './social-image-draft.mjs';
 import {Photo} from './social-image-results.jsx';
 
 export function Inspiration({draft,samples,choose,history,count,busy,onBack}){
@@ -52,24 +51,34 @@ function LookPicker({draft,tab,setTab,setLook,samples,close}){
   </div>;
 }
 
-function RatioMenu({draft,change,size}){
+const pixels=option=>option.width+' × '+option.height;
+function RatioMenu({draft,change,canvas:{options,size}}){
+  const frames=[...new Set(options.map(item=>item.frame))];
+  const ratios=draft.refs.length||frames.length===1?frames:['auto',...frames];
+  const same=options.filter(item=>item.frame===(size?.frame||frames[0]));
+  const selected=draft.refs.length?size?.frame:draft.ratio;
+  function choose(ratio){
+    const option=options.find(item=>item.frame===ratio&&item.quality===draft.quality)
+      ??options.find(item=>item.frame===ratio);
+    change({ratio,quality:option?.quality??'2K'});
+  }
   return <>
-    <h3>画面比例</h3>
-    <div className="si-options si-ratios">
+    <h3>{draft.refs.length?'匹配原图比例':'画面比例'}</h3>
+    {ratios.length>1||!size?<div className="si-options si-ratios">
       {ratios.map(ratio=>{
         const [x,y]=ratio.split(':').map(Number);
-        return <button key={ratio} aria-pressed={draft.ratio===ratio} onClick={()=>change({ratio})}>
+        return <button key={ratio} aria-pressed={selected===ratio&&!!size} onClick={()=>choose(ratio)}>
           {ratio==='auto'?<Icon name="spark"/>:<i style={{width:Math.min(22,22*x/y),height:Math.min(22,22*y/x)}}/>}
           {ratioLabel(ratio)}
         </button>;
       })}
-    </div>
-    <h3>清晰度</h3>
-    <div className="si-options">
-      {socialConfig.qualities.map(quality=><button key={quality} aria-pressed={draft.quality===quality}
-        onClick={()=>change({quality})}>{quality}</button>)}
-    </div>
-    {size&&<p>预计交付 {size.width} × {size.height} px</p>}
+    </div>:<strong>{size.frame}</strong>}
+    {same.length>1?<><h3>原生尺寸</h3>
+      <div className="si-options">
+        {same.map(item=><button key={item.size} aria-pressed={size?.size===item.size}
+          onClick={()=>change({ratio:item.frame,quality:item.quality})}>{pixels(item)}</button>)}
+      </div></>:size&&<p>原生尺寸 {pixels(size)} px</p>}
+    {!size&&<p>请选择当前可用的原生画幅。</p>}
   </>;
 }
 
@@ -110,12 +119,14 @@ function HistoryLink({projectId,suggestion,pick,draft,rounds,reconnect}){
   </div>;
 }
 
-export function Composer({projectId,draft,resolved,suggestion,rounds,pick,reconnect,change,choose,addFiles,samples,idea,busy,submit,stop,stopLabel,blocked}){
+export function Composer({projectId,draft,resolved,canvas,reload,suggestion,rounds,pick,reconnect,change,choose,addFiles,samples,idea,busy,submit,stop,stopLabel,blocked}){
   const [menu,setMenu]=useState(''),[tab,setTab]=useState('style'),[offset,setOffset]=useState(0);
   const wrap=useRef(null),files=useRef(null),at=useRef(0),addAt=useRef(null);
   const dragging=useRef(null);
   const selected=selectedLooks(draft),issue=invalidDraft(resolved,rounds);
-  const size=!issue||!draft.prompt.trim()?socialFrame(resolved,effectiveReferences(resolved)[0]):null;
+  const {size,options}=canvas;
+  const ratioText=size?(resolved.ratio==='auto'&&!resolved.refs.length&&options.length>1?'智能 · '+size.frame:size.frame):
+    options.length?'选择画幅':'画幅不可用';
   const close=()=>setMenu('');
   const finish=patch=>{change({...draft,...patch});close();};
   const setting=patch=>finish({...patch,chosen:{...draft.chosen,...patch}});
@@ -223,7 +234,7 @@ export function Composer({projectId,draft,resolved,suggestion,rounds,pick,reconn
               onKeyDown={e=>{
                 if(!e.nativeEvent.isComposing&&e.key==='Enter'&&(e.metaKey||e.ctrlKey)){
                   e.preventDefault();
-                  if(!busy&&!issue&&!stop&&!blocked)submit();
+                  if(!busy&&!issue&&!stop&&!blocked&&size)submit();
                 }
               }}/>
             {!draft.prompt&&<div className="si-hint">
@@ -237,13 +248,18 @@ export function Composer({projectId,draft,resolved,suggestion,rounds,pick,reconn
       </div>}
       <div className="si-controls">
         {tool('scene','创作场景','image',scenes[draft.scene]?.title||'图片生成')}
-        {tool('ratio','比例与清晰度','layout',<>{ratioLabel(resolved.ratio)}<small> · {resolved.quality}</small></>)}
+        {options.length?tool('ratio','比例与清晰度','layout',<>{ratioText}{size&&<small> · {size.size.replace('x','×')}</small>}</>):
+          <span className="si-tool si-unavailable"><Icon name="layout"/>{ratioText}</span>}
         {tool('count','生成张数','files',resolved.count+' 张')}
         {tool('style','画面风格','tune','画面风格')}
-        <button className="si-go" type="button" disabled={!stop&&(!!issue||blocked)} title={stop?stopLabel:'生成图片'}
+        <button className="si-go" type="button" disabled={!stop&&(!!issue||blocked||!size)} title={stop?stopLabel:'生成图片'}
           aria-label={stop?stopLabel:'生成图片'} onClick={stop||submit}><Icon name={stop?'stop':'send'} width="20" height="20"/></button>
       </div>
-      {menu==='style'?<LookPicker {...{draft,tab,setTab,setLook,samples,close}}/>:menu&&
+      {!size&&(!issue||!resolved.prompt.trim())&&<div className="si-canvas-status" role={reload?'alert':'status'}>
+        <span>{canvas.issue}</span>
+        {reload&&!options.length&&<button type="button" onClick={reload}>刷新画幅</button>}
+      </div>}
+      {menu==='style'?<LookPicker {...{draft,tab,setTab,setLook,samples,close}}/>:menu&&(menu!=='ratio'||!!options.length)&&
         <div className={'si-menu si-menu-'+menu} style={{'--offset':offset+'px'}}>
           {menu==='scene'&&<>
             <h3>创作场景</h3>
@@ -254,7 +270,7 @@ export function Composer({projectId,draft,resolved,suggestion,rounds,pick,reconn
                 }}>{name}</button>)}
             </div>
           </>}
-          {menu==='ratio'&&<RatioMenu draft={resolved} change={setting} size={size}/>}
+          {menu==='ratio'&&<RatioMenu draft={resolved} change={setting} canvas={canvas}/>}
           {menu==='count'&&<>
             <h3>生成张数</h3>
             <div className="si-options">
@@ -274,8 +290,8 @@ export function Composer({projectId,draft,resolved,suggestion,rounds,pick,reconn
     </fieldset>
     <div className="si-request-note">
       {suggestion&&!suggestion.target&&!suggestion.targets?.length?<span>选好原图后再提交修改</span>:issue&&draft.prompt.trim()?<span role="alert">{issue}</span>:<>
-        {size&&<span>{size.width} × {size.height} px</span>}
-        <span>{resolved.count===2?'Spark 分两次生成，结果逐张返回':'由 Spark 生成 1 张图片'}</span>
+        {size&&<span>原生 {pixels(size)} px</span>}
+        {size&&<span>{resolved.count===2?'Spark 分两次生成，结果逐张返回':'由 Spark 生成 1 张图片'}</span>}
       </>}
     </div>
   </div>;

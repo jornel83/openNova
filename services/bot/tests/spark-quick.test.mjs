@@ -6,6 +6,7 @@ import {Readable} from 'node:stream';
 import {mkdirSync,mkdtempSync,readdirSync,readFileSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {crc32,deflateSync} from 'node:zlib';
 import {sparkQuickControl} from '../spark-quick.mjs';
 import {createControls} from '../controls.mjs';
 
@@ -13,8 +14,19 @@ const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const token='f'.repeat(64),endpoint='https://spark.test.ts.net:8443';
 const connection={endpoint,userId:'guest_'+'1'.repeat(32),instanceId:'a'.repeat(32),token};
 const models=['minimax-h3-image','minimax-h3-veda','ace-music-v1-flash'];
+const size='2048x2048';
+function png(width,height){
+  const uint=n=>{const value=Buffer.alloc(4);value.writeUInt32BE(n);return value;};
+  const chunk=(tag,bytes)=>{
+    const data=Buffer.concat([Buffer.from(tag),bytes]);
+    return Buffer.concat([uint(bytes.length),data,uint(crc32(data))]);
+  };
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),
+    chunk('IHDR',Buffer.concat([uint(width),uint(height),Buffer.from([1,0,0,0,0])])),
+    chunk('IDAT',deflateSync(Buffer.alloc((1+width/8)*height))),chunk('IEND',Buffer.alloc(0))]);
+}
 const files=[
-  [Buffer.from('89504e470d0a1a0a0000000d','hex'),'image/png'],
+  [png(2048,2048),'image/png'],
   [Buffer.from('0000ftypisom'),'video/mp4'],
   [Buffer.from('RIFF0000WAVE'),'audio/wav'],
 ];
@@ -29,24 +41,25 @@ function fixture(t){
     writeFileSync(join(home,'credentials/spark-api.json'),JSON.stringify(value.disabled?value:{sealedGuest}),{mode:0o600});
   }
   install();
-  const remote={profile:{...connection,models,role:'guest'},puts:[]};
+  const remote={profile:{...connection,models,role:'guest',h3Image:{version:1,create:[size],edit:[],multi:[]}},puts:[]};
   const request=(url,opts,callback)=>{
     const req=new EventEmitter();
     req.end=body=>{
       const path=url.slice(endpoint.length),id=path.split('/')[3];
-      const reply=(data,code=200,headers)=>callback(Object.assign(Readable.from([Buffer.isBuffer(data)?data:
-        Buffer.from(JSON.stringify(data))]),{statusCode:code,headers}));
+      const reply=(data,code=200,headers)=>callback(Object.assign(Readable.from(Buffer.isBuffer(data)?
+        [data.subarray(0,9),data.subarray(9,18),data.subarray(18)]:[Buffer.from(JSON.stringify(data))]),{statusCode:code,headers}));
       if(path==='/v1/capabilities')return reply(remote.profile);
       if(remote.deny)return reply({},403);
       if(body){
         remote.puts.push({id,body:JSON.parse(body)});
         if(remote.fail)return req.emit('error',Error(token));
         if(remote.quota)return reply({error:'quota_daily'},429);
+        if(remote.unprocessable)return reply({error:remote.unprocessable},422);
         remote.payload=JSON.parse(body);
       }
       if(!remote.payload)return reply({},404);
       const {model,prompt,seed,seconds}=remote.payload;
-      const [bytes,mime]=files[models.indexOf(model)];
+      const [bytes,mime]=remote.file??files[models.indexOf(model)];
       if(path.endsWith('/outputs/0')){
         remote.output?.();
         return reply(remote.corrupt?Buffer.alloc(bytes.length):bytes,200,{
@@ -54,7 +67,8 @@ function fixture(t){
       }
       const status=body?'queued':seconds===4?'completed':'succeeded';
       reply({status,id,promptSha256:hash(prompt),mode:'create',referenceSha256:null,model,seed,seconds,lyricsSha256:hash(''),
-        memory_limit_gib:64,bytes:bytes.length,sha256:hash(bytes)},body?202:200);
+        memory_limit_gib:64,bytes:bytes.length,sha256:hash(bytes),size:remote.payload.size,
+        samplingSize:body?undefined:remote.payload.size,...remote.receipt},body?202:200);
     };
     return req;
   };
@@ -96,6 +110,7 @@ for(const [idx,kind] of ['image','video','music'].entries()){
     assert.deepEqual(readFileSync(result.job.path),files[idx][0]);
     assert.deepEqual(await run('state'),result);
     assert.equal(remote.puts.length,1);
+    assert.equal(remote.puts[0].body.size,kind==='image'?size:undefined);
     for(const source of [JSON.stringify(result),readFileSync(join(home,'spark-quick',readdirSync(join(home,'spark-quick'))[0]),'utf8')])
       assert.ok(!source.includes(token));
     await assert.rejects(run('download',{id}),/quick_changed/);
@@ -114,6 +129,10 @@ test('lost reply reserves ID and requires explicit same-ID retry after missing G
   await assert.rejects(run('retry',{id,confirmed:false}),/quick_changed/);
   assert.equal(remote.puts.length,1);
   remote.fail=false;
+  remote.profile.h3Image.create=[];
+  await assert.rejects(run('retry',{id,confirmed:true}),/unsupported_spark_image_size/);
+  assert.equal(remote.puts.length,1);
+  remote.profile.h3Image.create=[size];
   await run('retry',{id,confirmed:true});
   assert.equal(remote.puts.length,2);
   assert.deepEqual(remote.puts[0],remote.puts[1]);
@@ -157,4 +176,80 @@ test('download never follows a user-replaced output folder symlink',async t=>{
   await run('refresh',{id});
   symlinkSync(home,downloads);
   await assert.rejects(run('download',{id}),/quick_save/);
+});
+
+test('quick image admission requires the square create capability before any PUT',async t=>{
+  const {remote,start,run}=fixture(t);
+  for(const profile of [null,{version:2,create:[size],edit:[],multi:[]},{version:1,create:[size]}]){
+    remote.profile.h3Image=profile;
+    await assert.rejects(start(),/spark_image_capabilities_unavailable/);
+  }
+  remote.profile.h3Image={version:1,create:['1536x2048'],edit:[size],multi:[size]};
+  await assert.rejects(start(),/unsupported_spark_image_size/);
+  assert.equal(remote.puts.length,0);
+  assert.equal((await run('state')).job,null);
+  assert.equal((await start('video')).job.status,'queued');
+});
+
+test('only an explicit size refusal after admission checks releases the quick image reservation',async t=>{
+  const {remote,start,run}=fixture(t);
+  remote.unprocessable='unsupported_h3_size';
+  await assert.rejects(start(),/unsupported_spark_image_size/);
+  assert.equal((await run('state')).job.status,'failed');
+  remote.unprocessable='other_reason';
+  await assert.rejects(start(),/spark_api_unavailable/);
+  assert.equal((await run('state')).job.status,'uncertain');
+  assert.equal(remote.puts.length,2);
+});
+
+test('quick image rejects mismatched and missing native receipt fields without resubmission',async t=>{
+  const {remote,start,run}=fixture(t);
+  remote.receipt={size:undefined};
+  await assert.rejects(start(),/spark_image_size_mismatch/);
+  const {job:{id,status}}=await run('state');
+  assert.equal(status,'uncertain');
+  for(const key of ['size','samplingSize']){
+    for(const value of [undefined,'1536x2048']){
+      remote.receipt={[key]:value};
+      await assert.rejects(run('refresh',{id}),/spark_image_size_mismatch/);
+    }
+  }
+  remote.receipt={};
+  assert.equal((await run('refresh',{id})).job.status,'succeeded');
+  assert.equal(remote.puts.length,1);
+});
+
+for(const image of [png(2048,1536),png(1024,2048),files[0][0].subarray(0,19)])
+  test('quick image rejects wrong or incomplete IHDR even with matching digest '+hash(image).slice(0,6),async t=>{
+    const {remote,start,run,downloads}=fixture(t);
+    remote.file=[image,'image/png'];
+    const {job:{id}}=await start();
+    await run('refresh',{id});
+    await assert.rejects(run('download',{id}),/spark_image_size_mismatch/);
+    assert.deepEqual(readdirSync(downloads),[]);
+    assert.equal(remote.puts.length,1);
+  });
+
+for(const missing of [false,true])test('legacy image '+(missing?'confirmed retry keeps payload':'GET needs no native profile'),async t=>{
+  const {remote,start,run,home}=fixture(t);
+  const {job:{id}}=await start();
+  const dir=join(home,'spark-quick'),path=join(dir,readdirSync(dir)[0]);
+  const stored=JSON.parse(readFileSync(path));
+  delete stored.size;
+  delete remote.payload.size;
+  const legacy={...remote.payload};
+  if(missing){
+    stored.status='uncertain';
+    delete remote.payload;
+  }
+  writeFileSync(path,JSON.stringify(stored));
+  if(missing){
+    assert.equal((await run('refresh',{id})).job.status,'missing');
+    await run('retry',{id,confirmed:true});
+    assert.deepEqual(remote.puts[1],{id,body:legacy});
+  }
+  delete remote.profile.h3Image;
+  assert.equal((await run('refresh',{id})).job.status,'succeeded');
+  assert.equal((await run('download',{id})).job.status,'saved');
+  assert.equal(remote.puts.length,missing?2:1);
 });

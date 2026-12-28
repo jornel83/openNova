@@ -1,3 +1,5 @@
+import {h3AdditionalReference,h3Capabilities,h3Mode,sameRatio} from './h3-native.mjs';
+
 // Shared with the host. Reject sensitive input before creating a project or storing its goal.
 export const sensitiveBrief=/(?:https?:\/\/|file:|data:image\/|\/(?:Users|private|var|home)\/|[a-z]:\\|(?:token|api[_-]?key|secret|password|authorization)\s*[:=]|\b(?:sk-[a-z0-9_-]{10,}|bearer\s+\S+)|<think>)/iu;
 
@@ -9,14 +11,11 @@ export const socialLooks={
   tone:['空','清透','暖调','柔和','黑白','琥珀橙','青蓝','低饱和'],
   style:['空','3D 动画风','治愈日漫风','复古印刷','日系写真','电影夜景','梦幻花园','东方古韵','水墨写意','青绿山水','新中式','月夜幻想'],
 };
-// Pixel dimensions, never enlarged beyond the original raster. The banner is exactly 47:20.
+// The previous delivery sizes are only metadata on existing rounds. New
+// selections have a one-to-one mapping to an actual advertised H3 canvas.
 export const socialSizes={
-  '1:1':[[1024,1024],[2048,2048]],
-  '3:4':[[888,1184],[1536,2048]],
-  '4:3':[[1184,888],[2048,1536]],
-  '9:16':[[864,1536],[1152,2048]],
-  '16:9':[[1536,864],[2048,1152]],
-  '2.35:1':[[1504,640],[1974,840]],
+  '1:1':[[2048,2048]],'3:4':[[1536,2048]],'4:3':[[2048,1536]],
+  '9:16':[[1152,2048],[864,1536]],'16:9':[[2048,1152]],
 };
 export const socialRatios=['auto',...Object.keys(socialSizes)];
 export const socialConfig={
@@ -25,20 +24,30 @@ export const socialConfig={
   provider:'spark',requestsPerImage:1,canStopWaiting:true,canCancelPending:true,
 };
 
-export function socialFrame({ratio,quality,scene},first){
-  let frame=ratio;
-  if(frame==='auto'){
-    frame=defaultRatios[scene]??'3:4';
-    if(first){
-      const diff=key=>{
-        const [w,h]=socialSizes[key][0];
-        return Math.abs(w/h-first.width/first.height);
-      };
-      frame=Object.keys(socialSizes).reduce((a,b)=>diff(a)<=diff(b)?a:b);
-    }
-  }
-  const [width,height]=socialSizes[frame][quality==='2K'?1:0];
-  const size=first&&frame==='9:16'&&quality==='1K'?'864x1536':'2048x2048';
+export const socialSceneRatio=scene=>defaultRatios[scene]??'3:4';
+const nativeOptions=Object.entries(socialSizes).flatMap(([frame,sizes])=>
+  sizes.map(([width,height])=>({frame,width,height,size:width+'x'+height,quality:width===864?'1K':'2K'})));
+
+function optionsFor(h3Image,first,refCount){
+  const sizes=h3Capabilities(h3Image)?.[h3Mode(refCount)];
+  if(!sizes||!Number.isInteger(refCount)||refCount<0||refCount>socialConfig.maxRefs)return [];
+  return nativeOptions.filter(({size})=>sizes.includes(size)&&
+    (!refCount||sameRatio(first?.width,first?.height,size)));
+}
+
+export function socialOptions(h3Image,refs=[]){
+  if(!Array.isArray(refs))return [];
+  return optionsFor(h3Image,refs[0],refs.length)
+    .filter(({size})=>refs.slice(1).every(f=>h3AdditionalReference(f?.width,f?.height,size)))
+    .map(item=>({...item}));
+}
+
+export function socialFrame({ratio,quality,scene},first,h3Image,refCount=first?1:0){
+  const options=optionsFor(h3Image,first,refCount).filter(o=>o.quality===quality);
+  const match=ratio==='auto'?(options.find(o=>o.frame===socialSceneRatio(scene))??options[0]):
+    options.find(o=>o.frame===ratio);
+  if(!match)return null;
+  const {frame,width,height,size}=match;
   return {frame,width,height,size};
 }
 

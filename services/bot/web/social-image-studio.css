@@ -104,6 +104,9 @@ html[data-theme="dark"] .si-studio {
 .si-analysis-note + .si-controls { margin-top:8px; }
 .si-tool { padding:8px 10px; gap:7px; font-size:13px; white-space:nowrap; font-weight:490; border-radius:9px; }
 .si-tool small { font-size:inherit; }
+.si-unavailable { color:var(--si-sub); }
+.si-canvas-status { display:flex; gap:8px; align-items:center; padding:8px 5px 0; font-size:12px; color:var(--si-hint); }
+.si-canvas-status button { flex:none; color:var(--accent-ink); }
 .si-go { margin-left:auto; border-radius:50%; width:36px; height:36px; display:grid; place-items:center; flex:none; color:white; background:var(--primary-btn); }
 .si-go svg { stroke-width:2.2; }
 .si-go:hover { filter:brightness(1.1); }
@@ -124,7 +127,7 @@ html[data-theme="dark"] .si-studio {
   border-radius:9px; font-size:13px; gap:6px; color:var(--si-hint);
 }
 .si-options button[aria-pressed=true] { border-color:var(--accent); color:var(--accent-ink); background:var(--surface-picked); }
-.si-ratios { grid-template-columns:repeat(4,minmax(0,1fr)); margin-bottom:18px; }
+.si-ratios { grid-template-columns:repeat(3,minmax(0,1fr)); margin-bottom:12px; }
 .si-ratios button { flex-direction:column; height:61px; font-size:12px; }
 .si-ratios i { border:1.5px solid currentColor; border-radius:3px; }
 .si-subject { width:100%; padding:6px 9px; text-align:left; font-size:13px; border-radius:8px; overflow-wrap:anywhere; }
@@ -290,12 +293,11 @@ html[data-theme="dark"] .si-look-grid button[aria-pressed=true] span { outline-c
   .si-request-note { gap:6px; font-size:11px; }
 }
 @container si (max-width:350px) {
-  .si-style-tool span,.si-request-note span:first-child:not(:only-child) { display:none; }
+  .si-style-tool span,.si-request-note span:last-child:not(:only-child) { display:none; }
   .si-look-tabs button { padding-inline:6px; }
   .si-request-note { top:calc(100% - var(--si-foot) + 3px); }
   .si-menu { padding:8px; }
   .si-looks { padding:0; }
-  .si-ratios { grid-template-columns:repeat(3,minmax(0,1fr)); }
   .si-state { padding:6px; }
   .si-state button { padding:5px; }
 }

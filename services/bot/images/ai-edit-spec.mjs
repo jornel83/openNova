@@ -1,3 +1,5 @@
+import {h3AdditionalReference,h3Capabilities,h3Mode,sameRatio} from './h3-native.mjs';
+
 // Shared by the workbench and the host. A reference's number is independent
 // from its current index in the ordered list of pictures sent to the model.
 export const aiRatios = Object.freeze(['auto','21:9','16:9','4:3','1:1','3:4','9:16','4:5','5:4','9:21']);
@@ -34,21 +36,34 @@ export function validSparkSource(image) {
     width*height <= 36_000_000 && Math.max(width,height) <= 16*Math.min(width,height);
 }
 
-// Spark has two pinned generation geometries. Keep the model's size separate
-// from the delivered frame. AI edits never stretch the input or upscale a result.
+// The base image sets the frame. An explicitly selected aspect ratio must
+// match it exactly. 1K is an optional proportional reduction of a native PNG.
 export const defaultEditQuality = '2K';
-export function sparkSpec({base, refs = [], ratio, quality}) {
-  if (!Array.isArray(refs) || refs.length > 15 || !refs.every(validSparkSource) ||
-      !aiRatios.includes(ratio) || !['1K','2K'].includes(quality)) return null;
-  if (!validSparkSource(base)) return null;
-  const {width:w, height:h} = base;
-  const [x,y] = ratio === 'auto' ? [w,h] : ratio.split(':').map(Number);
-  const aspect = x/y;
-  const portrait = quality === '1K' && aspect <= 9/16;
-  const size = portrait ? '864x1536' : '2048x2048';
-  const edge = quality === '2K' ? 2048 : portrait ? 1536
-    : Math.min(1536, Math.round(1024 * Math.sqrt(Math.max(aspect, 1/aspect))));
-  const width = Math.round(edge * x / Math.max(x,y));
-  const height = Math.round(edge * y / Math.max(x,y));
-  return {size, width, height};
+const deliveries={
+  '2048x2048':[1024,1024], '1536x2048':[888,1184], '2048x1536':[1184,888],
+  '1152x2048':[864,1536], '2048x1152':[1536,864], '864x1536':[864,1536],
+};
+export function sparkSpec({base,refs=[],ratio,quality},h3Image){
+  if(!validSparkSource(base)||!Array.isArray(refs)||refs.length>15||
+    !aiRatios.includes(ratio)||!['1K','2K'].includes(quality))return null;
+  const {width,height}=base;
+  const [x,y]=ratio==='auto'?[width,height]:ratio.split(':').map(Number);
+  if(x*height!==y*width)return null;
+  const supported=h3Capabilities(h3Image)?.[h3Mode(refs.length+1)];
+  const options=supported?.filter(size=>sameRatio(width,height,size)&&
+    refs.every(ref=>h3AdditionalReference(ref?.width,ref?.height,size)));
+  if(!options?.length)return null;
+  const size=quality==='1K'&&options.includes('864x1536')?'864x1536':options[0];
+  if(quality==='2K'&&size==='864x1536')return null;
+  const [w,h]=quality==='1K'?deliveries[size]:size.split('x').map(Number);
+  return {size,width:w,height:h};
+}
+
+export function canSubmitSparkFrame({sparkFrame:frame,base,refs,plan,size},h3Image){
+  if(!frame||!validSparkSource(base)||!sameRatio(base.width,base.height,frame.size)||
+     !sameRatio(frame.width,frame.height,frame.size)||!Array.isArray(refs)||
+     !refs.every(ref=>h3AdditionalReference(ref?.width,ref?.height,frame.size))||
+     !h3Capabilities(h3Image)?.[h3Mode(refs.length+1)].includes(frame.size))return false;
+  const [w,h]=frame.size.split('x').map(Number);
+  return plan?size===frame.size&&w===frame.width&&h===frame.height:w>=frame.width&&h>=frame.height;
 }

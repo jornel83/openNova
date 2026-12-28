@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { build } from 'esbuild';
-import {newDraft,invalidDraft,useExample,moveReference,removeReference,effectiveReferences,
+import {newDraft,invalidDraft,nativeSelection,useExample,moveReference,removeReference,effectiveReferences,
   restoredDraft,imageSession,submitImageAction,referencePrompt,insertImageMention,withHistoryImage} from '../web/social-image-draft.mjs';
 
 const root = resolve(import.meta.dirname, '../../..');
@@ -62,6 +62,9 @@ after(()=>{
 
 const projectId='project-a';
 const binding={projectId,revision:91};
+const allSizes=['1536x2048','2048x2048','2048x1536','1152x2048','2048x1152'];
+const config=(overrides={})=>({configured:true,h3Image:{version:1,create:allSizes,edit:[...allSizes,'864x1536'],
+  multi:[...allSizes,'864x1536'],...overrides}});
 const selectProject=async()=>binding;
 const file=n=>({id:'photo-'+n,name:'photo-'+n+'.png',width:888,height:1184});
 const media=id=>({name:id+'.png',url:'data:image/png;base64,AAAA'});
@@ -108,7 +111,7 @@ test('a lost receipt reuses the original upload and action IDs, then reads the r
   let existing=null;
   const service={
     async call(method,request){
-      if(method==='social-image-config')return {configured:true};
+      if(method==='social-image-config')return config();
       if(method==='project-action'){created.push(request);return {result:{id:projectId}};}
       if(method==='projects')return {state:binding};
       if(method==='social-image-state')return {workflow:existing};
@@ -123,7 +126,7 @@ test('a lost receipt reuses the original upload and action IDs, then reads the r
     },
   };
   const task={api:service,session:imageSession(),revision:0,selectProject,progress(){},active:()=>true,
-    draft:{...newDraft(),refs:[{file:{name:'test.jpg'}}]}};
+    draft:{...newDraft(),refs:[{file:{name:'test.jpg'},width:1200,height:1600}]}};
   for(let i=0;i<3;i++)await assert.rejects(submitImageAction(task),/timeout/);
   existing=workflow();
   assert.equal(await submitImageAction(task),existing);
@@ -140,7 +143,7 @@ test('a lost receipt reuses the original upload and action IDs, then reads the r
 
 test('switching projects while submitting prevents a request for a mismatched binding',async()=>{
   const calls=[];
-  await assert.rejects(submitImageAction({api:{call:async method=>calls.push(method)},session:imageSession(projectId),
+  await assert.rejects(submitImageAction({api:{call:async method=>method==='social-image-config'?config():calls.push(method)},session:imageSession(projectId),
     selectProject:async()=>({projectId:'other'}),active:()=>true,progress(){},draft:newDraft('cover'),revision:1}),
     /project_state_changed/);
   assert.deepEqual(calls,['projects']);
@@ -151,8 +154,8 @@ test('new creation switches scenes, builds a prompt with uploads and three look 
   globalThis.Image=class{naturalWidth=1600;naturalHeight=900;async decode(){}};
   t.after(()=>{delete globalThis.Image;});
   t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-config')return config();
     if(method==='projects')return {state:binding};
-    if(method==='social-image-config')return {configured:true};
     if(method==='project-action')return {result:{id:projectId}};
     if(method!=='social-image-action')throw Error('Unexpected API '+method);
     requests.push(body);
@@ -197,9 +200,8 @@ test('new creation switches scenes, builds a prompt with uploads and three look 
   assert.deepEqual([...view.container.querySelectorAll('.si-menu-count button')].map(el=>el.textContent),['1 张','2 张']);
   await click(view,'1 张');
   await click(view,'比例与清晰度');
-  await click(view,'2.35:1');
-  await click(view,'比例与清晰度');
-  await click(view,'2K');
+  assert.equal(view.queryByRole('button',{name:'2.35:1'}),null);
+  await click(view,'16:9');
   await click(view,'画面风格');
   for(const name of ['治愈日漫风','相机','人像特写','配色','暖调','关闭画面风格'])await click(view,name);
   assert.equal(view.container.querySelectorAll('.si-chips img').length,3);
@@ -215,7 +217,7 @@ test('new creation switches scenes, builds a prompt with uploads and three look 
   assert.deepEqual(request.expectedProject,binding);
   assert.equal(request.revision,0);
   assert.equal(request.prompt,'文字为「春天」 @图2 ');
-  assert.deepEqual([request.count,request.ratio,request.quality,request.camera,request.tone,request.style],[1,'2.35:1','2K',1,2,2]);
+  assert.deepEqual([request.count,request.ratio,request.quality,request.camera,request.tone,request.style],[1,'16:9','2K',1,2,2]);
 });
 
 
@@ -234,6 +236,7 @@ function mockProject(t,handler){
   const requests=[],downloads=[],files=[];
   let revoked=false;
   t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-config')return config();
     if(method==='projects')return {state:binding};
     if(method==='social-image-media'){
       files.push(body);
@@ -385,6 +388,7 @@ test('macOS saves through the native picker, handles cancellation, and never nav
   window.webkit={messageHandlers:{openNovaWindow:{}}};
   t.after(()=>{delete window.webkit;});
   t.mock.method(api,'call',async(method,request)=>{
+    if(method==='social-image-config')return config();
     if(method==='social-image-media')return media(request.id);
     if(method!=='social-image-save')throw Error('Unexpected API '+method);
     saves.push(request);
@@ -540,6 +544,7 @@ test('unconfirmed, queued and unsent prompts are distinct from sent prompts and 
 test('project switch during retry cannot select the old project or send an analysis action',async t=>{
   const state=Promise.withResolvers(),actions=[],select=t.mock.fn(selectProject);
   t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-config')return config();
     if(method==='social-image-media')return media(body.id);
     if(method==='projects')return state.promise;
     actions.push(body);throw Error('unexpected action');
@@ -566,7 +571,7 @@ test('only image planning gets the longer web deadline. Lost results do not asse
     throw new DOMException(raw,'TimeoutError');
   });
   const session=imageSession(projectId);
-  const send=()=>submitImageAction({session,api:{call:(method,body)=>method==='projects'?{state:binding}:client.call(method,body)},
+  const send=()=>submitImageAction({session,api:{call:(method,body)=>method==='projects'?{state:binding}:method==='social-image-config'?config():client.call(method,body)},
     selectProject,revision:0,draft:newDraft('cover'),active:()=>true,progress(){}});
   const safe=error=>{
     assert.equal(error.code,'social_image_wait_timeout');
@@ -581,7 +586,7 @@ test('only image planning gets the longer web deadline. Lost results do not asse
   await assert.rejects(client.call('social-image-action',{action:'reanalyze'}),safe);
   await assert.rejects(client.call('social-image-action',{action:'confirmPlan'}),{code:'network'});
   await assert.rejects(client.call('social-image-state',{projectId}),{code:'network'});
-  assert.deepEqual(timeouts,[165000,165000,165000,30000,30000]);
+  assert.deepEqual(timeouts,[185000,185000,185000,30000,30000]);
 });
 
 test('analysis timing distinguishes model invocation from entering analysis, with no inferred dispatch for legacy reports',async t=>{
@@ -615,8 +620,8 @@ test('a first text creation polls only its own action, ticks locally and cancels
   t.mock.method(globalThis,'setInterval',(fn,ms)=>{assert.equal(ms,1000);tick=fn;return -1;});
   const requests=[],opened=[];
   t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-config')return config();
     if(method==='projects')return {state:binding};
-    if(method==='social-image-config')return {configured:true};
     if(method==='project-action')return {result:{id:projectId}};
     if(method==='social-image-state'){
       assert.deepEqual(body,{projectId});
@@ -652,6 +657,7 @@ test('reopening a project follows the backend stage, blocks other actions and ig
   t.mock.method(Date,'now',()=>now);
   const pending=Promise.withResolvers(),reload=t.mock.fn(),requests=[],select=t.mock.fn(selectProject);
   t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-config')return config();
     if(method==='social-image-media')return media(body.id);
     requests.push(body);
     return pending.promise;
@@ -774,7 +780,7 @@ test('a lone portrait is attached while editing, but typing a fresh idea or clea
   assert.match(view.container.querySelector('.si-analysis-note').textContent,/当前模型分析/);
   assert.equal(view.container.querySelector('.si-ref img').alt,'photo-0.png');
   assert.equal(view.container.querySelector('.si-count-tool').textContent,'1 张');
-  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/9:16.*2K/);
+  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/3:4.*1536×2048/);
   await typePrompt(view,'');
   assert.equal(view.container.querySelector('.si-ref'),null);
   assert.equal(view.container.querySelector('.si-analysis-note'),null);
@@ -822,15 +828,15 @@ test('an explicit old group and index override the latest selection and preserve
   await click(view,'生成张数');
   await click(view,'2 张');
   await click(view,'比例与清晰度');
-  await click(view,'1:1');
+  assert.equal(view.queryByRole('button',{name:'1:1'}),null);
+  assert.match(view.container.querySelector('.si-menu-ratio').textContent,/匹配原图比例3:4原生尺寸 1536 × 2048 px/);
   await click(view,'比例与清晰度');
-  await click(view,'2K');
   await typePrompt(view,'把第一组图1的文字去掉');
   assert.match(view.getByRole('status').textContent,/自动关联第 1 组 · 图 1/);
   await click(view,'生成图片');
   assert.deepEqual(requests[0].refs,['photo-0']);
   assert.equal(requests[0].allowVision,true);
-  assert.deepEqual([requests[0].ratio,requests[0].quality,requests[0].count],['1:1','2K',2]);
+  assert.deepEqual([requests[0].ratio,requests[0].quality,requests[0].count],['3:4','2K',2]);
 });
 
 test('manual detachment survives typing and project switches until explicit relink, new creations stay independent',async t=>{
@@ -860,7 +866,7 @@ test('manual detachment survives typing and project switches until explicit reli
 
 test('cold start requests an original before an edit and does not create an empty project',async t=>{
   const calls=[];
-  t.mock.method(api,'call',async name=>calls.push(name));
+  t.mock.method(api,'call',async name=>name==='social-image-config'?config():calls.push(name));
   const view=await mount(SocialImageStudio,{mode:'write',selectProject});
   await typePrompt(view,removeText);
   assert.match(view.getByRole('status').textContent,/上传要修改的原图/);
@@ -875,6 +881,7 @@ test('cold start requests an original before an edit and does not create an empt
 for(const count of [1,2])test('planner requests confirmation of '+count+' visible choices before sending an inferred original',async t=>{
   const requests=[],saved=workflow(Array(count).fill('ready'));
   t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-config')return config();
     if(method==='social-image-media')return media(body.id);
     if(method==='projects')return {state:binding};
     assert.equal(method,'social-image-action');
@@ -950,6 +957,7 @@ test('an unresolved @图 reference cannot silently pick a historical image, an e
 for(const method of ['upload','paste','drop','mention'])test('an inferred original survives a new reference via '+method,async t=>{
   const saved=workflow(['ready']);
   Object.assign(saved.rounds[0],{frame:'9:16',ratio:'auto',quality:'2K'});
+  Object.assign(saved.rounds[0].candidates[0].file,{width:864,height:1536});
   const {requests}=mockProject(t,()=>({...saved,revision:4}));
   globalThis.Image=class{naturalWidth=1600;naturalHeight=900;async decode(){}};
   t.after(()=>{delete globalThis.Image;});
@@ -1194,4 +1202,295 @@ for(const selected of [null,0,1])for(const prompt of [
   });
   assert.equal(requests.length,0);
   assert.equal(input.value,prompt);
+});
+
+test('native canvas options use exact ratios and the actual first @ slot, independently for create, edit and multi',()=>{
+  const dimensions=[
+    ['1:1',2048,2048],['3:4',1536,2048],['4:3',2048,1536],['9:16',1152,2048],['16:9',2048,1152],
+  ];
+  for(const [ratio,width,height] of dimensions){
+    const size=width+'x'+height;
+    const first={...file(1),width:width/2,height:height/2};
+    for(const [mode,refs] of [['create',[]],['edit',[first]],['multi',[first,file(2)]]]){
+      const h3={version:1,create:[],edit:[],multi:[],[mode]:[size]};
+      const draft={...newDraft(),refs,prompt:'柚子气泡水'};
+      assert.deepEqual(nativeSelection(draft,h3).size,{frame:ratio,quality:'2K',width,height,size});
+      assert.deepEqual(nativeSelection({...draft,ratio},h3).size,nativeSelection(draft,h3).size);
+      assert.equal(nativeSelection({...draft,ratio:'2.35:1'},h3).size,undefined);
+      assert.equal(nativeSelection(draft,{...h3,[mode]:[]}).size,undefined);
+      if(refs.length)assert.equal(nativeSelection({...draft,refs:[{...first,width:first.width+1},...refs.slice(1)]},h3).size,undefined);
+    }
+  }
+  const other={...file(2),width:1600,height:900};
+  const draft={...newDraft(),prompt:'@图2 @图1',refs:[file(1),other]};
+  assert.equal(nativeSelection(draft,config().h3Image).size.size,'2048x1152');
+  assert.equal(nativeSelection({...draft,prompt:'@图1 @图2'},config().h3Image).size.size,'1536x2048');
+  const editOnly=config({multi:[]}).h3Image;
+  assert.equal(nativeSelection(draft,editOnly).size,undefined);
+  assert.equal(nativeSelection({...draft,prompt:'@图2'},editOnly).size.size,'2048x1152');
+  const invalid={...draft,refs:[{...file(1),width:1504,height:640},other]};
+  assert.equal(nativeSelection(invalid,config().h3Image).size,undefined);
+  assert.equal(nativeSelection({...invalid,prompt:'@图2'},editOnly).size.size,'2048x1152');
+});
+
+test('five native creation choices show the actual smart default; a scene may not silently change ratio',async t=>{
+  let capabilities=config();
+  const requests=[];
+  t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-config')return capabilities;
+    if(method==='projects')return {state:binding};
+    if(method==='social-image-media')return media(body.id);
+    assert.equal(method,'social-image-action');
+    requests.push(body);
+    return {workflow:workflow(['ready'])};
+  });
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
+  await click(view,'试一试创意产品海报');
+  assert.match(view.getByRole('textbox').value,/柚子气泡水/);
+  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/3:4.*1536×2048/);
+  await click(view,'比例与清晰度');
+  const menu=view.container.querySelector('.si-menu-ratio');
+  assert.deepEqual([...menu.querySelectorAll('button')].map(el=>el.textContent),['智能比例','1:1','3:4','4:3','9:16','16:9']);
+  assert.doesNotMatch(menu.textContent,/1K|2K|2\.35:1|864/);
+  await click(view,'智能比例');
+  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/智能.*3:4.*1536×2048/);
+  await click(view,'试一试旅行笔记封面');
+  capabilities=config({create:['2048x2048']});
+  Object.defineProperty(document,'hidden',{value:false,configurable:true});
+  t.after(()=>{delete document.hidden;});
+  await act(async()=>window.dispatchEvent(new window.Event('focus')));
+  assert.equal(view.getByRole('button',{name:'生成图片'}).disabled,true);
+  assert.match(view.getByRole('alert').textContent,/重新选择/);
+  await click(view,'比例与清晰度');
+  assert.deepEqual([...view.container.querySelectorAll('.si-menu-ratio button')].map(el=>el.textContent),['1:1']);
+  await click(view,'1:1');
+  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/1:1.*2048×2048/);
+  assert.equal(requests.length,0);
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  assert.deepEqual([requests[0].ratio,requests[0].quality],['1:1','2K']);
+});
+
+test('9:16 editing offers only its verified pixel sizes, including the original 864×1536 path',async t=>{
+  const saved=workflow(['ready']);
+  Object.assign(saved.rounds[0].candidates[0].file,{width:720,height:1280});
+  const {requests}=mockProject(t,()=>({...saved,revision:4}));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(saved)});
+  await typePrompt(view,'去掉文字');
+  await click(view,'比例与清晰度');
+  const choices=[...view.container.querySelectorAll('.si-menu-ratio button')].map(el=>el.textContent);
+  assert.deepEqual(choices,['1152 × 2048','864 × 1536']);
+  await click(view,'864 × 1536');
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  assert.deepEqual([requests[0].ratio,requests[0].quality],['9:16','1K']);
+  const h3=config({edit:['864x1536']}).h3Image;
+  const draft={...newDraft(),refs:[saved.rounds[0].candidates[0].file]};
+  assert.equal(nativeSelection(draft,h3).size.size,'864x1536');
+  assert.equal(nativeSelection({...draft,ratio:'9:16',chosen:{ratio:'9:16',quality:'2K'}},h3).size,undefined);
+});
+
+test('a saved 1K cover needs a new canvas choice, while using its old file as a new reference follows its pixels',async t=>{
+  const saved=workflow(['ready']);
+  Object.assign(saved.rounds[0],{frame:'3:4',quality:'1K'});
+  const {requests}=mockProject(t,()=>({...saved,revision:4}));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(saved)});
+  await click(view,'再来一组');
+  assert.equal(requests.length,0);
+  assert.match(view.getByRole('alert').textContent,/重新编辑/);
+  await click(view,'重新编辑');
+  assert.match(view.getByRole('alert').textContent,/重新选择/);
+  assert.equal(view.getByRole('button',{name:'生成图片'}).disabled,true);
+  await click(view,'比例与清晰度');
+  await click(view,'3:4');
+  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/1536×2048/);
+  await click(view,'用作参考');
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  assert.deepEqual([requests[0].ratio,requests[0].quality,requests[0].refs],['3:4','2K',['photo-0']]);
+  assert.equal(saved.rounds[0].quality,'1K');
+});
+
+test('an almost 3:4 reference is refused before project creation, upload or analysis, then replaced with oriented 3:4',async t=>{
+  let width=889;
+  globalThis.Image=class{naturalWidth=width;naturalHeight=1184;async decode(){}};
+  t.after(()=>{delete globalThis.Image;});
+  const requests=[],uploads=[];
+  t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-config')return config({edit:['1536x2048']});
+    if(method==='social-image-state')return {workflow:null};
+    requests.push([method,body]);
+    if(method==='project-action')return {result:{id:projectId}};
+    if(method==='projects')return {state:binding};
+    if(method==='social-image-action')return {workflow:workflow(['ready'])};
+    throw Error('unexpected request');
+  });
+  t.mock.method(api,'uploadProjectAsset',async request=>{
+    uploads.push(request);
+    return {reference:{id:'image-id'}};
+  });
+  const view=await mount(SocialImageStudio,{selectProject,onCreated(){}});
+  await typePrompt(view,'给商品添上广告语');
+  const upload=()=>act(async()=>fireEvent.change(view.container.querySelector('input[type=file]'),{
+    target:{files:[new File(['sample'],'oriented.jpg',{type:'image/jpeg'})]}}));
+  await upload();
+  assert.match(view.getByRole('alert').textContent,/原始比例/);
+  assert.equal(view.getByRole('button',{name:'生成图片'}).disabled,true);
+  await click(view,'生成图片');
+  await act(async()=>fireEvent.keyDown(view.getByRole('textbox'),{key:'Enter',metaKey:true}));
+  assert.deepEqual([requests.length,uploads.length],[0,0]);
+  await click(view,'移除参考图 1');
+  width=888;
+  await upload();
+  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/3:4.*1536×2048/);
+  await click(view,'生成图片');
+  assert.deepEqual(requests.map(([name])=>name),['project-action','projects','social-image-action']);
+  assert.equal(uploads.length,1);
+  assert.equal(requests.at(-1)[1].ratio,'3:4');
+});
+
+test('an auxiliary 500×520 blocks every native mode; 19:20 cannot use legacy 864×1536 and no files upload',async t=>{
+  const requests=[],uploads=[];
+  const sizes=[[720,1280],[500,520],[570,600]];
+  globalThis.Image=class{async decode(){[this.naturalWidth,this.naturalHeight]=sizes.shift();}};
+  t.after(()=>{delete globalThis.Image;});
+  let capabilities=config({multi:['864x1536']});
+  t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-config')return capabilities;
+    if(method==='projects')return {state:binding};
+    if(method==='social-image-media')return media(body.id);
+    assert.equal(method,'social-image-action');
+    requests.push(body);
+    return {workflow:workflow(['ready'])};
+  });
+  t.mock.method(api,'uploadProjectAsset',async({file})=>{
+    uploads.push(file.name);
+    return {reference:{id:file.name}};
+  });
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
+  const input=view.container.querySelector('input[type=file]');
+  const upload=(...names)=>act(async()=>fireEvent.change(input,{target:{
+    files:names.map(name=>new File(['sample'],name,{type:'image/jpeg'}))}}));
+  await upload('base.jpg','unsupported.jpg');
+  assert.equal(view.getByRole('button',{name:'生成图片'}).disabled,true);
+  await click(view,'生成图片');
+  assert.equal(uploads.length+requests.length,0);
+  await click(view,'移除参考图 2');
+  await upload('supported.jpg');
+  assert.equal(view.getByRole('button',{name:'生成图片'}).disabled,true);
+  await act(async()=>fireEvent.keyDown(view.getByRole('textbox'),{key:'Enter',ctrlKey:true}));
+  assert.equal(uploads.length+requests.length,0);
+  capabilities=config();
+  await click(view,'刷新画幅');
+  await click(view,'比例与清晰度');
+  const menu=view.container.querySelector('.si-menu-ratio');
+  assert.match(menu.textContent,/1152 × 2048/);
+  assert.doesNotMatch(menu.textContent,/864 × 1536/);
+  await click(view,'比例与清晰度');
+  await click(view,'生成图片');
+  assert.deepEqual(uploads,['base.jpg','supported.jpg']);
+  assert.equal(requests.length,1);
+  assert.deepEqual([requests[0].ratio,requests[0].quality],['9:16','2K']);
+});
+
+test('an offline or legacy service keeps drafts and original-task recovery accessible but hides all generation options',async t=>{
+  let caps=null;
+  const sent=[];
+  t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-config'){
+      if(!caps)throw Error('offline');
+      return caps;
+    }
+    if(method==='projects')return {state:binding};
+    if(method==='social-image-media')return media(body.id);
+    assert.equal(method,'social-image-action');
+    sent.push(body.action);
+    return {workflow:workflow(['ready','cancelled'],4)};
+  });
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(workflow(['unknown','cancelled']))});
+  await typePrompt(view,'柚子气泡水');
+  await click(view,'取回结果');
+  assert.deepEqual(sent,['recover']);
+  assert.equal(view.getByRole('button',{name:'重试第 2 张'}).disabled,true);
+  assert.equal(view.getByRole('button',{name:'再来一组'}).disabled,true);
+  await click(view,'放大第 1 张');
+  await click(within(view.getByRole('dialog')),'关闭');
+  for(const old of [{configured:true},{configured:true,h3Image:{version:2,create:allSizes}},config({create:[]}),config({create:['2048x2048','864x1536','999x111']})]){
+    caps=old;
+    await click(view,'刷新画幅');
+    assert.equal(view.queryByRole('button',{name:'比例与清晰度'}),null);
+    assert.equal(view.getByRole('button',{name:'生成图片'}).disabled,true);
+    assert.equal(view.getByRole('textbox').value,'柚子气泡水');
+    await click(view,'生成图片');
+  }
+  assert.deepEqual(sent,['recover']);
+  caps=config();
+  await click(view,'刷新画幅');
+  assert.equal(view.getByRole('button',{name:'生成图片'}).disabled,false);
+  assert.equal(view.getByRole('textbox').value,'柚子气泡水');
+  assert.deepEqual(sent,['recover']);
+});
+
+test('a capability change between display and click cannot silently move an auto request to another size',async t=>{
+  let caps=config();
+  const requests=[];
+  t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-config')return caps;
+    if(method==='projects')return {state:binding};
+    if(method==='social-image-media')return media(body.id);
+    assert.equal(method,'social-image-action');
+    requests.push(body);
+    return {workflow:workflow(['ready'])};
+  });
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
+  await typePrompt(view,'柚子气泡水');
+  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/3:4/);
+  caps=config({create:['2048x2048']});
+  await click(view,'生成图片');
+  assert.equal(requests.length,0);
+  assert.equal(view.getByRole('textbox').value,'柚子气泡水');
+  assert.match(view.getByRole('alert').textContent,/重新编辑/);
+  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/1:1/);
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].ratio,'1:1');
+});
+
+test('preflight refuses unsupported or stale requests before project creation and file upload',async()=>{
+  for(const value of [null,{configured:false},config({edit:[]}),config({edit:['2048x2048']})]){
+    const calls=[];
+    const service={async call(name){calls.push(name);return value;},
+      async uploadProjectAsset(){calls.push('upload');}};
+    const task={api:service,session:imageSession(),revision:0,selectProject,progress(){},active:()=>true,
+      draft:{...newDraft(),refs:[{file:{name:'source.jpg'},width:888,height:1184}]}};
+    await assert.rejects(submitImageAction(task),/spark_image_capabilities_unavailable|unsupported_spark_image_size|spark_api_disconnected/);
+    assert.deepEqual(calls,['social-image-config']);
+  }
+  const deferred=Promise.withResolvers(),calls=[];
+  let active=true;
+  const api={call(name){calls.push(name);return deferred.promise;}};
+  const pending=submitImageAction({api,session:imageSession(),revision:0,selectProject,progress(){},active:()=>active,
+    draft:newDraft('cover')});
+  active=false;
+  deferred.resolve(config());
+  await pending;
+  assert.deepEqual(calls,['social-image-config']);
+});
+
+test('a lost receipt cannot become another generation when new capabilities change the auto size',async()=>{
+  let caps=config();
+  const calls=[];
+  const service={async call(method,body){
+    if(method==='social-image-config')return caps;
+    if(method==='projects')return {state:binding};
+    calls.push(body);
+    throw Error('timeout');
+  }};
+  const task={api:service,session:imageSession(projectId),revision:1,selectProject,progress(){},active:()=>true,
+    draft:{...newDraft(),prompt:'一杯苏打水'}};
+  await assert.rejects(submitImageAction(task),/timeout/);
+  caps=config({create:['2048x2048']});
+  await assert.rejects(submitImageAction(task),/social_image_recheck/);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].ratio,'3:4');
 });

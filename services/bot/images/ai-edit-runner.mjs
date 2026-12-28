@@ -6,6 +6,9 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {complete as completeImage,projectPath} from './generator.mjs';
 import {runImageGenerator} from './runner.mjs';
 import {hasSparkImageJob,sparkImageModel,sparkApiPaused} from './providers.mjs';
+import {canSubmitSparkFrame} from './ai-edit-spec.mjs';
+import {h3ReceiptMatches} from './h3-native.mjs';
+import {sparkH3Image} from './spark-api.mjs';
 import {sparkErrors} from '../spark-messages.mjs';
 import {publishJpeg,recoverCloudBytes,readArtifact} from './ai-edit-files.mjs';
 import {assertImageDirectory} from './image-directory.mjs';
@@ -14,6 +17,8 @@ import {beautyJpeg} from './beauty-size.mjs';
 
 const reasons={
   ...sparkErrors,
+  ai_edit_spark_unsupported:'当前 Spark 无法按原图比例处理本轮图片。请核对图片和服务支持的尺寸。',
+  ai_edit_spark_result:'返回尺寸或采样画布不符。已保留原任务，请核对回执。',
   beauty_output_invalid:'返回的图片格式或尺寸与本轮要求不符，未保存为美化结果。',
   minimax_auth_failed:'请检查 MiniMax API Key 和账户权限。',
   minimax_quota_exceeded:'MiniMax 额度不足，请检查账户后再试。',
@@ -34,7 +39,7 @@ export function failCandidate(c,definitive,code) {
     definitive?'本张生成失败，可以单独重试。':'提交状态未确认，未自动重发。重新生成可能重复计费。');
 }
 
-export function createAiEditRunner({home,ops,projects,getRuntime,runner=runImageGenerator,
+export function createAiEditRunner({home,ops,projects,getRuntime,runner=runImageGenerator,readH3Image=sparkH3Image,
   cloud=runMinimaxEdit,download=downloadMinimaxImage,pollMs=3000}) {
   const stateDir=join(realpathSync(home),'image-generations');
 
@@ -43,7 +48,7 @@ export function createAiEditRunner({home,ops,projects,getRuntime,runner=runImage
     const row={id:c.operationId,operationId:c.operationId,requestId:c.requestId,kind:'tool',tool:'image_generate',
       operation:'image_generate',imageEdit:true,workspace:w.directory,projectId:w.projectId,
       description:(round.plan?'角色美化 · AI 演绎':'AI 改图')+' · 第 '+round.version+' 版 · 图 '+(c.index+1),
-      targetPath:projectPath(w.directory,c.target),createdAt:c.createdAt,skillVersion:round.skillVersion};
+      targetPath:projectPath(w.directory,c.target),createdAt:c.createdAt,skillVersion:c.skillVersion??round.skillVersion};
     const receipt=completeImage(row,result);
     if(c.sparkSeries){
       const {seriesIndex,seriesCount,seed}=result.generation;
@@ -106,7 +111,7 @@ export function createAiEditRunner({home,ops,projects,getRuntime,runner=runImage
     const expectedReferenceHashes=Object.fromEntries(references.map((path,i)=>[path,inputs[i].sha256]));
     // Keep Spark's native receipt and PNG intact. The delivered JPEG has the original dimensions.
     const target=projectPath(w.directory,r.plan?'inputs/.beauty-'+c.operationId+'.png':c.target);
-    const snapshot=getRuntime?.(r.skillVersion);
+    const snapshot=getRuntime?.(c.skillVersion??r.skillVersion);
     // Legacy edits and beauty plans without a frame retain their original envelopes.
     // A resumed task is bound to the exact arguments of its first dispatch.
     const frame=r.sparkFrame,series=c.sparkSeries,sparkSeed=c.sparkSeed??r.sparkSeed;
@@ -121,7 +126,12 @@ export function createAiEditRunner({home,ops,projects,getRuntime,runner=runImage
         ...(series&&{sparkSeries:{...series}}),
         expectedReferenceHashes}};
     // Recovery (including series followers) is bound to the leader's snapshots.
-    if(!recovery)for(const file of inputs)readArtifact(w,file);
+    if(!recovery){
+      if(!canSubmitSparkFrame(r,await readH3Image(home,{signal})))throw Error('ai_edit_spark_unsupported');
+      signal.throwIfAborted();
+      assertImageDirectory(projects,w);
+      for(const file of inputs)readArtifact(w,file);
+    }
     // Followers stay visibly queued, but the worker may already own all of
     // them even if the host stops before receiving the leader's first reply.
     if(series&&!recovery)for(const item of r.candidates)item.spark=true;
@@ -149,6 +159,7 @@ export function createAiEditRunner({home,ops,projects,getRuntime,runner=runImage
       if(hasSparkImageJob(result.generation))c.taskId=result.generation.taskId;
       if(result.status==='completed'){
         if(!c.taskId)throw Error('invalid_image_executor_receipt');
+        if(c.nativeH3&&!h3ReceiptMatches(result,frame?.size))throw Error('ai_edit_spark_result');
         if(frame&&(result.artifact?.width!==frame.width||result.artifact?.height!==frame.height))
           throw Error('invalid_image_executor_receipt');
         if(r.plan){

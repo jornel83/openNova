@@ -43,7 +43,7 @@ after(() => {
 });
 
 const input = (name, digest) => ({
-  name:name+'.png', path:'images/'+name+'.png', sha256:digest.repeat(64), width:640, height:960,
+  name:name+'.png', path:'images/'+name+'.png', sha256:digest.repeat(64), width:720, height:960,
 });
 
 const plan = (note, count = 1) => ({
@@ -70,7 +70,7 @@ async function fixture(t, initial, mutate) {
   let editor, current = initial;
   const calls = [], transfers = [], reads = [];
   t.mock.method(api, 'call', async (route, body) => {
-    if (route === 'ai-edit-config') return {cloud:true};
+    if (route === 'ai-edit-config') return {cloud:true,h3Image:{version:1,create:[],multi:[],edit:['1536x2048']}};
     if (route === 'beauty-state') return {workflow:current};
     if (route === 'projects') return {state:{projectId:current.projectId,revision:4}};
     if (route === 'project-media-preview') {
@@ -185,7 +185,7 @@ test('the splitter is keyboard accessible, zoom and pan are shared, cancel retur
   const frame = modal.getByAltText('原照 · 前状态').closest('.bcmp-frame');
   const canvas = modal.getByAltText('美化 · 后状态').closest('.bcmp-canvas');
   assert.equal(canvas,frame.closest('.bcmp-canvas'));
-  assert.equal(canvas.style.getPropertyValue('--bcmp-ratio'),String(640/960));
+  assert.equal(canvas.style.getPropertyValue('--bcmp-ratio'),String(720/960));
   frame.getBoundingClientRect = () => ({left:0,top:0,width:100,height:150});
   frame.setPointerCapture = () => {};
   dom.window.PointerEvent = dom.window.MouseEvent;

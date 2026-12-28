@@ -58,7 +58,8 @@ class SparkApiTest(unittest.TestCase):
         self.extra = {}
         self.config = CONFIG.copy()
         self.capabilities = dict(instanceId=CONFIG['instanceId'], userId=CONFIG['userId'], version=1,
-                                 models=['minimax-h3-image'], queued=0, running=0)
+                                 models=['minimax-h3-image'], queued=0, running=0,
+                                 h3Image=dict(version=1, create=['2048x2048'], edit=['2048x2048'], multi=['2048x2048']))
         self.requests, self.jobs, self.parts, self.ranges = [], [], {}, []
         self.lose_upload = self.lose_submit = self.lose_download = self.missing = False
         self.enterContext(patch.dict(os.environ, OPENNOVA_SPARK_API_FD='3', HTTPS_PROXY='http://unused.invalid'))
@@ -113,7 +114,7 @@ class SparkApiTest(unittest.TestCase):
                                 referenceSha256=refs[0] if refs else None)
             if len(refs) > 1:
                 self.receipt['additionalReferenceSha256'] = refs[1:]
-            for field in ('seed', 'count'):
+            for field in ('seed', 'count', 'size'):
                 if field in job:
                     self.receipt[field] = job[field]
             if self.lose_submit:
@@ -158,7 +159,7 @@ class SparkApiTest(unittest.TestCase):
             self.client().check(self.client().binding, self.input['model'])
         self.capabilities['role'] = 'guest'
         self.assertEqual(self.call()['generation']['transport'], 'api')
-        self.receipt.update(status='succeeded', **self.output)
+        self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
         self.assertEqual(self.call(recover_only=True)['status'], 'completed')
         self.assertEqual(len(self.jobs), 1)
 
@@ -185,7 +186,7 @@ class SparkApiTest(unittest.TestCase):
         first = self.call()
         self.assertEqual(first['error']['code'], 'spark_image_submit_unconfirmed')
         self.assertEqual(first['generation']['transport'], 'api')
-        self.assertEqual(self.jobs, [{**self.input, 'references': []}])
+        self.assertEqual(self.jobs, [{**self.input, 'references': [], 'size': '2048x2048'}])
         raw = (self.state / 'job-0/operation.json').read_text()
         self.assertNotIn(CONFIG['token'], raw + json.dumps(first))
         self.assertNotIn('sparkHost', json.loads(raw))
@@ -193,7 +194,7 @@ class SparkApiTest(unittest.TestCase):
         self.assertEqual(self.call(recover_only=True)['status'], 'unknown')
         self.assertEqual(self.call()['status'], 'unknown')
         self.missing = False
-        self.receipt.update(status='succeeded', **self.output)
+        self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
         self.lose_download = True
         self.assertEqual(self.call(recover_only=True)['generation']['status'], 'downloading')
         self.assertFalse((self.workspace / 'out-0.png').exists())
@@ -212,7 +213,7 @@ class SparkApiTest(unittest.TestCase):
         Image.frombytes('RGB', (1024, 1024), os.urandom(1024 * 1024 * 3)).save(source)
         Image.new('RGB', (80, 60), 'green').save(other)
         refs = [source, other, other]
-        self.input.update(mode='edit', size='2048x2048', references=list(map(str, refs)), width=320, height=240)
+        self.input.update(mode='edit', size='2048x2048', references=list(map(str, refs)), width=320, height=320)
         self.extra.update(spark_series=dict(taskId='h3-image-' + '7'*32, count=4, leaderOperationId='job-0'),
                           spark_seed=29, spark_edit_frame=True,
                           expected_reference_hashes={str(p): digest(p.read_bytes()) for p in refs})
@@ -228,13 +229,17 @@ class SparkApiTest(unittest.TestCase):
         self.assertEqual(self.jobs[0]['references'], [base, extra, extra])
         self.assertEqual((self.jobs[0]['count'], self.jobs[0]['seed']), (4, 29))
         self.assertEqual(self.requests.count(('PUT', f'/v1/uploads/{base}/parts/0')), 1)
-        self.receipt.update(status='failed', reason='spark_image_memory_pressure',
-                            outputs=[dict(index=i, seed=29+i, **self.output) for i in range(2)])
+        self.receipt.update(status='running', outputs=[dict(index=i, seed=29+i, **self.output) for i in range(2)])
+        missing = self.call(1, recover_only=True)
+        self.assertEqual(missing['error']['code'], 'spark_image_receipt_mismatch')
+        self.assertFalse(self.ranges)
+        self.receipt.update(status='failed', reason='spark_image_memory_pressure', samplingSize='2048x2048')
         for i in range(2):
             result = self.call(i, recover_only=True)
             self.assertEqual(result['status'], 'completed', result)
             self.assertEqual(result['generation']['remoteCalls'], int(i == 0))
-            self.assertEqual((result['artifact']['width'], result['artifact']['height']), (320, 240))
+            self.assertEqual(result['generation']['samplingSize'], '2048x2048')
+            self.assertEqual((result['artifact']['width'], result['artifact']['height']), (320, 320))
         self.assertEqual(self.call(2, recover_only=True)['error']['code'], 'spark_image_memory_pressure')
         self.assertEqual(self.ranges, [(0, 0), (1, 0)])
         self.assertEqual(len(self.jobs), 1)
@@ -270,7 +275,7 @@ class SparkApiTest(unittest.TestCase):
 
     def test_corrupt_partial_download_restarts_without_overwriting_or_resubmitting(self):
         self.call()
-        self.receipt.update(status='succeeded', **self.output)
+        self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
         staging = self.state / 'job-0/spark-download.tmp'
         staging.write_bytes(b'bad')
         self.assertEqual(self.call(recover_only=True)['error']['code'], 'spark_image_output_mismatch')
@@ -307,6 +312,235 @@ class SparkApiTest(unittest.TestCase):
         with patch.object(self, 'dispatch', side_effect=ssl.SSLCertVerificationError(CONFIG['token'])):
             with self.assertRaisesRegex(spark_api.ApiError, '^spark_api_certificate_error$'):
                 self.client().status('job')
+
+    def test_native_canvases_preserve_every_edge_and_original_in_each_mode(self):
+        sizes = {'1536x2048': (768, 1024), '2048x2048': (1024, 1024), '2048x1536': (1024, 768),
+                 '1152x2048': (576, 1024), '2048x1152': (1024, 576), '864x1536': (720, 1280)}
+        self.capabilities['h3Image'] = dict(version=1, create=list(sizes)[:-1], edit=list(sizes), multi=list(sizes))
+
+        def marked(size):
+            w, h = size
+            img = Image.new('RGB', size, 'white')
+            img.paste('red', (0, 0, w // 2, 10))
+            img.paste('blue', (w // 2, 0, w, 10))
+            img.paste('green', (0, h-10, w // 2, h))
+            img.paste('black', (w // 2, h-10, w, h))
+            img.paste('yellow', (0, 10, 10, h-10))
+            img.paste('cyan', (w-10, 10, w, h-10))
+            out = BytesIO()
+            img.save(out, 'PNG')
+            return out.getvalue()
+
+        def edges(data, size):
+            with Image.open(BytesIO(data)) as image:
+                self.assertEqual(image.size, size)
+                rgb = image.convert('RGB')
+                w, h = size
+                for corner, expected in [((0, 0), (255, 0, 0)), ((w-1, 0), (0, 0, 255)),
+                                         ((0, h-1), (0, 128, 0)), ((w-1, h-1), (0, 0, 0)),
+                                         ((0, h//2), (255, 255, 0)), ((w-1, h//2), (0, 255, 255))]:
+                    self.assertLessEqual(max(abs(a-b) for a, b in zip(rgb.getpixel(corner), expected)), 2)
+
+        auxiliary = self.workspace / 'aux.png'
+        auxiliary.write_bytes(marked((1600, 1200)))
+        for size, base in sizes.items():
+            w, h = map(int, size.split('x'))
+            delivery = (888, 1184) if size == '1536x2048' else (w//2, h//2)
+            self.png = marked((w, h))
+            source = self.workspace / 'source.png'
+            source.write_bytes(marked(delivery))
+            for mode in ('create', 'edit', 'multi'):
+                if size not in self.capabilities['h3Image'][mode]:
+                    continue
+                with self.subTest(size=size, mode=mode):
+                    index = len(self.jobs)
+                    refs = [source, auxiliary][:('create', 'edit', 'multi').index(mode)]
+                    self.input.update(mode='edit' if refs else 'create', size=size,
+                                      width=delivery[0], height=delivery[1], references=list(map(str, refs)))
+                    self.extra = dict(spark_edit_frame=bool(refs),
+                                      expected_reference_hashes={str(p): digest(p.read_bytes()) for p in refs})
+                    pending = self.call(index)
+                    self.assertEqual(pending['generation']['status'], 'queued', pending)
+                    spec = self.jobs[-1]
+                    self.assertEqual(spec['size'], size)
+                    self.assertEqual(len(spec['references']), len(refs))
+                    if refs:
+                        edges(self.parts[spec['references'][0]], base)
+                    if mode == 'multi':
+                        edges(self.parts[spec['references'][1]], (1024, 768))
+                    self.receipt.update(status='succeeded', samplingSize=size, bytes=len(self.png), sha256=digest(self.png))
+                    final = self.call(index, recover_only=True)
+                    self.assertEqual(final['status'], 'completed', final)
+                    self.assertEqual(final['generation']['samplingSize'], size)
+                    raw = Path(final['generation']['sourceArtifact']['path'])
+                    self.assertEqual(raw.read_bytes(), self.png)
+                    edges(Path(final['artifact']['path']).read_bytes(), delivery)
+                    self.assertEqual(self.call(index, recover_only=True), final)
+        self.assertEqual(len(self.jobs), 17)
+
+    def test_only_verified_sizes_for_the_exact_mode_before_upload(self):
+        source = self.workspace / 'source.png'
+        Image.new('RGB', (888, 1184), 'green').save(source)
+        size = '1536x2048'
+        self.input.update(mode='edit', size=size, references=[str(source)])
+        disabled = dict(version=1, create=[size], edit=[], multi=[size])
+        for i, value in enumerate((None, {}, disabled, dict(disabled, edit=[size], version=True),
+                                   dict(disabled, edit=[size], version=2), dict(disabled, edit=size),
+                                   dict(disabled, edit=[size, size]), dict(disabled, edit=[size], multi=[{}]),
+                                   dict(disabled, edit=[size], create=['864x1536']))):
+            with self.subTest(value=value):
+                self.capabilities['h3Image'] = value
+                result = self.call(i)
+                self.assertEqual(result['error']['code'], 'unsupported_spark_image_size')
+                self.assertEqual(result['generation']['status'], 'not_submitted')
+                self.assertEqual(result['generation']['remoteCalls'], 0)
+                self.assertEqual(result, self.call(i, recover_only=True))
+        self.assertEqual(self.requests, [('GET','/v1/capabilities')] * 9)
+        self.assertFalse(self.parts)
+        self.assertFalse(self.jobs)
+
+    def test_unverified_modes_and_wrong_input_or_delivery_stop_without_upload(self):
+        source = self.workspace / 'source.png'
+        Image.new('RGB', (888, 1184), 'green').save(source)
+        self.input.update(mode='create', size='1536x2048', width=768, height=1025)
+        self.assertEqual(self.call()['error']['code'], 'unsupported_spark_image_size')
+        self.input.update(mode='edit', size='2048x2048', width=1024, height=1024, references=[str(source)])
+        self.assertEqual(self.call(1)['error']['code'], 'spark_reference_size_mismatch')
+        Image.new('RGB', (1024, 1023), 'green').save(source)
+        self.assertEqual(self.call(2)['error']['code'], 'spark_reference_size_mismatch')
+        self.assertFalse(self.requests)
+        self.input.update(mode='create', references=[], width=1024, height=1024)
+        self.capabilities['h3Image'].update(create=[], multi=[])
+        self.assertEqual(self.call(3)['error']['code'], 'unsupported_spark_image_size')
+        Image.new('RGB', (1024, 1024), 'green').save(source)
+        self.input.update(mode='edit', references=[str(source), str(source)])
+        self.extra = dict(spark_edit_frame=True, expected_reference_hashes={str(source): digest(source.read_bytes())})
+        self.assertEqual(self.call(4)['error']['code'], 'unsupported_spark_image_size')
+        self.assertFalse(self.parts)
+        self.assertFalse(self.jobs)
+
+    def test_capability_revocation_during_upload_stops_before_charging(self):
+        source = self.workspace / 'source.png'
+        Image.new('RGB', (888, 1184), 'green').save(source)
+        self.input.update(mode='edit', references=[str(source)], size='1536x2048')
+        self.capabilities['h3Image'].update(edit=['1536x2048'])
+        first = self.dispatch
+
+        def revoke(method, path, body, headers):
+            reply = first(method, path, body, headers)
+            if method == 'PUT' and path.startswith('/v1/uploads/'):
+                self.capabilities['h3Image'].update(edit=[])
+            return reply
+        self.dispatch = revoke
+        result = self.call()
+        self.assertEqual(result['error']['code'], 'unsupported_spark_image_size')
+        self.assertEqual(result['generation']['remoteCalls'], 0)
+        self.assertEqual(len(self.parts), 1)
+        self.assertEqual(self.requests.count(('GET','/v1/capabilities')), 2)
+        self.assertFalse(self.jobs)
+
+    def test_cancellation_during_upload_stops_before_job_put_and_cannot_resubmit(self):
+        source = self.workspace / 'source.png'
+        Image.new('RGB', (888, 1184), 'blue').save(source)
+        self.input.update(mode='edit', references=[str(source)], size='1536x2048')
+        self.capabilities['h3Image'].update(edit=['1536x2048'])
+        result = self.call(cancel_check=lambda: bool(self.parts))
+        self.assertEqual(result['status'], 'cancelled')
+        self.assertEqual(result['generation']['remoteCalls'], 0)
+        self.assertEqual(len(self.parts), 1)
+        self.assertFalse(self.jobs)
+        self.assertEqual(result, self.call(recover_only=True))
+        self.assertFalse(self.jobs)
+
+    def test_native_size_and_sampling_evidence_are_required_before_downloading(self):
+        self.call()
+        valid = dict(self.receipt, status='succeeded', samplingSize='2048x2048', **self.output)
+        for key in ('size', 'samplingSize'):
+            for value in (None, '1536x2048'):
+                self.receipt = valid.copy()
+                if value is None:
+                    self.receipt.pop(key)
+                else:
+                    self.receipt[key] = value
+                result = self.call(recover_only=True)
+                self.assertEqual(result['error']['code'], 'spark_image_receipt_mismatch')
+                self.assertFalse(self.ranges)
+        self.receipt = valid
+        self.capabilities.pop('h3Image')
+        self.assertEqual(self.call(recover_only=True)['status'], 'completed')
+        self.assertEqual(len(self.jobs), 1)
+        self.assertEqual(len(self.ranges), 1)
+
+    def test_wrong_png_dimensions_keep_raw_and_receipt_without_reposting_or_fitting(self):
+        self.input.update(size='1536x2048')
+        self.capabilities['h3Image'].update(create=['1536x2048'])
+        first = self.call()
+        self.receipt.update(status='succeeded', samplingSize='1536x2048', **self.output)
+        for _ in range(2):
+            refused = self.call(recover_only=True)
+            self.assertEqual(refused['generation']['taskId'], first['generation']['taskId'])
+            self.assertEqual(refused['error']['code'], 'invalid_generated_image')
+            self.assertEqual((self.state / 'job-0/provider.png').read_bytes(), self.png)
+            self.assertFalse((self.workspace / 'out-0.png').exists())
+        self.assertEqual(len(self.jobs), 1)
+        self.assertEqual(len(self.ranges), 1)
+
+    def test_pre_upgrade_receipt_recovers_without_native_metadata_or_new_put(self):
+        self.call()
+        path = self.state / 'job-0/operation.json'
+        old = json.loads(path.read_text())
+        old.pop('sparkImageVersion')
+        old['runtime']['generationRevision'] = '0'*64
+        path.write_text(json.dumps(old))
+        self.capabilities.pop('h3Image')
+        self.receipt.pop('size')
+        self.receipt.update(status='succeeded', **self.output)
+        self.requests.clear()
+        result = self.call(recover_only=True)
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertNotIn('samplingSize', result['generation'])
+        self.assertTrue(all(method == 'GET' for method, _ in self.requests))
+
+    def test_pre_upgrade_cross_ratio_result_is_recovered_but_never_cropped(self):
+        self.call()
+        path = self.state / 'job-0/operation.json'
+        old = json.loads(path.read_text())
+        old.pop('sparkImageVersion')
+        old['runtime']['generationRevision'] = '0'*64
+        self.input.update(width=888, height=1184)
+        old['request'].update(width=888, height=1184)
+        signature = [old['request'], str(self.workspace), old['binding']]
+        old['fingerprint'] = digest(json.dumps(signature, sort_keys=True).encode())
+        path.write_text(json.dumps(old))
+        self.capabilities.pop('h3Image')
+        self.receipt.pop('size')
+        self.receipt.update(status='succeeded', **self.output)
+        self.requests.clear()
+        for _ in range(2):
+            refused = self.call(recover_only=True)
+            self.assertEqual(refused['error']['code'], 'unsupported_spark_image_size')
+            self.assertEqual(refused['generation']['taskId'], self.receipt['id'])
+            self.assertEqual(Path(refused['generation']['sourceArtifact']['path']).read_bytes(), self.png)
+            self.assertFalse((self.workspace / 'out-0.png').exists())
+        self.assertTrue(all(method == 'GET' for method, _ in self.requests))
+        self.assertEqual(self.ranges, [(0, 0)])
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_only_a_definite_native_refusal_can_clear_submission(self):
+        original = self.dispatch
+        for i, code in enumerate(('unsupported_h3_size', 'invalid_reference_size')):
+            self.dispatch = lambda method, *args: (Reply({'error': code}, 422) if method == 'PUT'
+                                                     else original(method, *args))
+            result = self.call(i)
+            self.assertEqual(result['generation']['status'], 'not_submitted')
+            self.assertEqual(result['generation']['remoteCalls'], 0)
+            self.assertEqual(result['error']['code'], ('unsupported_spark_image_size', 'spark_reference_size_mismatch')[i])
+        self.dispatch = original
+        self.call(2)
+        self.dispatch = lambda method, path, *args: (Reply({'error': 'unsupported_h3_size'}, 422)
+                                                     if path.startswith('/v1/jobs/') else original(method, path, *args))
+        self.assertEqual(self.call(2, recover_only=True)['generation']['remoteCalls'], 1)
+        self.assertEqual(len(self.jobs), 1)
 
 
 class CredentialPipeTest(unittest.TestCase):

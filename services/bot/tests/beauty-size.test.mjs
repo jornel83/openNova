@@ -30,41 +30,34 @@ test('cloud requests exact full-size pixels or the smallest whole-number multipl
   assert.equal(beautySize(dimensions(500, 500), 'unconfigured'), null);
 });
 
-test('Spark selects the closest canvas independently of the original pixel count', () => {
-  for (const [width, height, expected] of [
-    [15,15,'2048x2048'], [2048,2048,'2048x2048'], [864,1536,'864x1536'], [18,32,'864x1536'],
-    [2049,2049,'2048x2048'], [873,1552,'864x1536'], [863,1536,'864x1536'], [864,865,'2048x2048'],
-    [1280,854,'2048x2048'], [1536,864,'2048x2048'], [3000,4000,'2048x2048'], [2000,3000,'864x1536'],
-    [8000,4000,'2048x2048'], [16384,1024,'2048x2048'], [8193,1000,'2048x2048'],
-    [14,14,null], [9,16,null], [8001,4000,null], [16385,1200,null], [1601,100,null], [256,200.2,null],
-  ]) assert.equal(beautySize(dimensions(width, height), 'spark'), expected, width + 'x' + height);
-  assert.equal(beautySize(null,'spark'),null);
-  assert.deepEqual(beautyCapabilities(dimensions(1280,854)),{canSpark:true,canCloud:true,sparkUpscale:false});
-  assert.deepEqual(beautyCapabilities(dimensions(900,1400)),{canSpark:true,canCloud:true,sparkUpscale:true});
-  assert.deepEqual(beautyCapabilities(dimensions(6000,4000)),{canSpark:true,canCloud:false,sparkUpscale:true});
+const nativeSizes=['1536x2048','2048x2048','2048x1536','1152x2048','2048x1152','864x1536'];
+const h3Image={version:1,edit:nativeSizes,multi:nativeSizes,create:nativeSizes.slice(0,5)};
+
+test('Spark accepts only exact upright ratios and an explicitly advertised edit size',()=>{
+  for(const [w,h,size] of [[15,15,'2048x2048'],[864,1536,'1152x2048'],[3072,4096,'1536x2048'],
+    [1600,1200,'2048x1536'],[1536,864,'2048x1152'],[1280,854,null],[640,1024,null],[1023,1024,null],
+    [14,14,null],[16384,16384,null],[240.5,280,null]]){
+    assert.equal(beautySize(dimensions(w,h),'spark',h3Image),size);
+  }
+  assert.equal(beautySize(dimensions(900,1600),'spark',{...h3Image,edit:['864x1536']}),'864x1536');
+  assert.equal(beautySize(dimensions(900,1600),'spark'),null);
+  assert.deepEqual(beautyCapabilities(dimensions(1280,854)),{canSpark:false,canCloud:true,sparkUpscale:false});
+  assert.deepEqual(beautyCapabilities(dimensions(1800,2400)),{canSpark:true,canCloud:true,sparkUpscale:true});
   assert.deepEqual(beautyCapabilities(null),{canSpark:false,canCloud:false,sparkUpscale:false});
 });
 
-test('beauty removes centered padding, preserving aspect, odd dimensions and originals beyond the tool export edge', local, async () => {
-  for (const [width,height,w,h] of [[1280,854,2048,2048],[1001,1501,864,1536],[4201,2357,2048,2048]]) {
-    const source = execFileSync(python,['-I','-B','-c',`
-from PIL import Image, ImageOps
-import sys
-frame = ImageOps.pad(Image.new("RGB", (${width},${height}), "blue"), (${w},${h}), color="red")
-frame.save(sys.stdout.buffer,"PNG")
-`], {env:imageRuntimeEnv({credentials:false})});
-    const after = await beautyJpeg(source,dimensions(width,height),w+'x'+h,'spark');
-    assert.deepEqual(await inspectStill(after),{width,height,mime:'image/jpeg'});
-    execFileSync(python,['-I','-B','-c',`
+test('Spark beauty refuses cross-ratio output and keeps all four corners during an exact reduction',local,async()=>{
+  const source=fixture(1536,2048,'PNG');
+  await assert.rejects(beautyJpeg(source,dimensions(888,1185),'1536x2048','spark'),/beauty_output_invalid/);
+  const after=await beautyJpeg(source,dimensions(888,1184),'1536x2048','spark');
+  assert.deepEqual(await inspectStill(after),{width:888,height:1184,mime:'image/jpeg'});
+  execFileSync(python,['-I','-B','-c',`
 from PIL import Image
 import sys
 im=Image.open(sys.stdin.buffer)
-for x in [6,im.width//2,im.width-7]:
-    for y in [6,im.height//2,im.height-7]:
-        r,g,b=im.getpixel((x,y))
-        assert b > 230 and r < 25
-`], {input:after,env:imageRuntimeEnv({credentials:false})});
-  }
+for y in [0,im.height-1]:
+    assert im.getpixel((0,y))[0]>240 and im.getpixel((im.width-1,y))[2]>240
+`],{input:after,env:imageRuntimeEnv({credentials:false})});
 });
 
 test('a verified upright JPEG passes through unchanged, a scaled JPEG returns to original dimensions', local, async () => {

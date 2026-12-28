@@ -28,14 +28,16 @@ _LIMIT_CODES = frozenset(('quota_daily', 'quota_video_daily', 'duration_limit', 
 
 def _http_error(response):
     default = 'spark_api_unavailable' if response.status >= 500 else 'spark_api_invalid_response'
-    if response.status == 429:
-        # Only translate known quota codes. Never forward a server's free-form
+    if response.status in (422, 429):
+        # Only translate known refusal codes. Never forward a server's free-form
         # error, URL or text to the workbench or a saved execution receipt.
         try:
             raw = response.read(257)
             body = json.loads(raw) if len(raw) <= 256 else None
             reason = body.get('error') if isinstance(body, dict) else None
-            if isinstance(reason, str) and reason in _LIMIT_CODES:
+            if response.status == 429 and isinstance(reason, str) and reason in _LIMIT_CODES:
+                return 'spark_api_' + reason
+            if response.status == 422 and reason in ('unsupported_h3_size', 'invalid_reference_size'):
                 return 'spark_api_' + reason
         except (OSError, http.client.HTTPException, ValueError, RecursionError):
             pass
@@ -51,6 +53,22 @@ class ApiError(OSError):
 
 def configured():
     return 'OPENNOVA_SPARK_API_FD' in os.environ
+
+
+def check_h3_size(info, mode, size, allowed):
+    """Only an explicit, well-formed v1 rollout can authorize a new job."""
+    spec = info.get('h3Image') if isinstance(info, dict) else None
+    if (not isinstance(spec, dict) or set(spec) != {'version', *allowed}
+            or type(spec['version']) is not int or spec['version'] != 1):
+        raise ApiError('spark_api_unsupported_h3_size')
+    for name, sizes in allowed.items():
+        enabled = spec[name]
+        if (not isinstance(enabled, list) or len(enabled) > len(sizes)
+                or not all(isinstance(v, str) and v in sizes for v in enabled)
+                or len(set(enabled)) != len(enabled)):
+            raise ApiError('spark_api_unsupported_h3_size')
+    if size not in spec[mode]:
+        raise ApiError('spark_api_unsupported_h3_size')
 
 
 class Client:

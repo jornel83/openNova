@@ -1,6 +1,7 @@
-import {sensitiveBrief, socialConfig, socialMentions, socialScenes, socialFrame} from '../images/social-image-spec.mjs';
+import {sensitiveBrief,socialConfig,socialMentions,socialScenes,socialSceneRatio,socialOptions,socialFrame} from '../images/social-image-spec.mjs';
+import {h3Capabilities} from '../images/h3-native.mjs';
 import {ambiguousSocialSources,excludedSocialSource,missingSocialSlot,socialEditRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
-export const {maxRefs,maxPrompt,ratios,looks}=socialConfig;
+export const {maxRefs,maxPrompt,looks}=socialConfig;
 
 // The scene and look indices are part of the persisted request format.
 export const scenes=[
@@ -11,7 +12,7 @@ export const scenes=[
  ['以夜色山水做背景，用醒目的文字标出直播主题。','做一张周五晚八点的直播预告，静谧月光和层叠山水，主题是「山野夜谈」。','#274464'],
  ['把小物件放进真实的生活场景，用自然光突出材质。','为 OpenNova 智能挂件拍一组生活方式配图。柔和的侧光，暖木色桌面、咖啡和书，突出金属质感。','#7a573d']
 ].map(([caption,prompt,color],scene)=>({title:socialScenes[scene],caption,prompt,color,
-  ratio:socialFrame({scene,ratio:'auto',quality:'1K'}).frame}));
+  ratio:socialSceneRatio(scene)}));
 export const lookTitles={camera:'相机',tone:'配色',style:'风格'};
 export const ratioLabel=value=>value==='auto'?'智能比例':value;
 export const promptHint='上传参考图、输入文字或 @ 主体，描述你想生成的图片。';
@@ -22,7 +23,7 @@ export const selectedLooks=draft=>lookKeys.filter(key=>draft[key] && looks[key][
 export const running=({status})=>status==='pending'||status==='running';
 
 export function newDraft(mode){
-  const draft={scene:-1,prompt:'',refs:[],ratio:'auto',quality:'1K',count:2,camera:0,tone:0,style:0};
+  const draft={scene:-1,prompt:'',refs:[],ratio:'auto',quality:'2K',count:2,camera:0,tone:0,style:0};
   return mode==='cover'?useExample(draft,2):draft;
 }
 
@@ -30,14 +31,15 @@ export function useExample(draft,scene){
   const item=scenes[scene];
   const custom=draft.prompt.trim() && draft.prompt!==referencePrompt && !scenes.some(s=>s.prompt===draft.prompt);
   if(!item || (draft.scene===scene && draft.prompt===item.prompt)){
-    return {...draft,scene:-1,ratio:'auto',prompt:custom?draft.prompt:''};
+    return {...draft,scene:-1,ratio:'auto',quality:'2K',prompt:custom?draft.prompt:''};
   }
-  return {...draft,scene,ratio:item.ratio,prompt:custom?draft.prompt:item.prompt};
+  return {...draft,scene,ratio:item.ratio,quality:'2K',prompt:custom?draft.prompt:item.prompt};
 }
 
 export function restoredDraft(round){
   const {scene,prompt,refs,ratio,quality,count,camera,tone,style}=round;
-  return {scene,prompt,refs:[...refs],ratio,quality,count:count===1?1:2,camera,tone,style,detached:!refs.length};
+  return {scene,prompt,refs:[...refs],ratio:round.frame||ratio,quality,count:count===1?1:2,camera,tone,style,
+    chosen:{ratio:round.frame||ratio,quality},detached:!refs.length};
 }
 
 // Keep inferred references out of the user's draft while typing. A different
@@ -53,11 +55,11 @@ export function historySuggestion(draft,rounds,choices){
   return socialEditRequest(draft.prompt)?{choices:[]}:null;
 }
 
-export function withHistoryImage(draft,file,round){
+export function withHistoryImage(draft,file){
   const {chosen={}}=draft;
+  // New edits follow the referenced file's oriented pixels. Existing
+  // explicit selections belong to this draft, not its source round.
   return {...draft,refs:[file],originalId:file.id,detached:false,
-    ratio:chosen.ratio?draft.ratio:round?.frame||round?.ratio||'auto',
-    quality:chosen.quality?draft.quality:round?.quality||draft.quality,
     count:chosen.count?draft.count:1};
 }
 
@@ -92,8 +94,31 @@ export function removeReference(draft,index){
 
 // Preserve the original numbers for editing. The service resolves the same
 // first-mention order when constructing the request to the image provider.
-export function effectiveReferences({prompt,refs}){
-  return socialMentions(prompt,refs).order.map(i=>refs[i]);
+export function effectiveReferences({prompt,refs},rounds){
+  return socialMentions(prompt,refs,rounds).order.map(i=>refs[i]);
+}
+
+// An explicit selection (including one restored from history) must never
+// silently move to another canvas. Auto uses only the service's verified list.
+export function nativeSelection(draft,h3Image,rounds){
+  let refs;
+  try{refs=effectiveReferences(draft,rounds);}
+  catch{return {options:[],issue:'请先核对图片编号。'};}
+  const options=socialOptions(h3Image,refs);
+  if(!options.length){
+    const issue=refs.length?'当前服务不支持这组参考图的原始比例，请更换图片或移除参考图。':
+      '当前服务没有已验证的文生图尺寸。';
+    return {options,issue};
+  }
+  const match=socialFrame(draft,refs[0],h3Image,refs.length);
+  let size=options.find(item=>item.size===match?.size&&item.quality===draft.quality);
+  if(!size&&refs.length&&draft.ratio==='auto'&&draft.quality==='2K'&&!draft.chosen?.quality)size=options[0];
+  const issue=size?'':'当前尺寸不可用，请重新选择原生画幅。';
+  return {options,size,issue};
+}
+
+export function nativeConfig(config){
+  return config?.configured===true?h3Capabilities(config.h3Image):null;
 }
 
 export function referenceOrder({prompt,refs,order}){
@@ -124,13 +149,28 @@ export function imageSession(projectId){
 
 // The create, each individual file and the generation have distinct replay
 // keys. A second click after a lost response may only replay the same payload.
-export async function submitImageAction({api,session,selectProject,revision,fields,draft,progress,planning,active,rounds}){
+export async function submitImageAction({api,session,selectProject,revision,fields,draft,progress,planning,active,rounds,requested}){
   if(draft && invalidDraft(draft,rounds))throw Error('social_image_invalid');
-  if(!session.projectId){
-    progress('正在检查 Spark 连接…');
-    const config=await api.call('social-image-config',{});
+  const resumes=fields&&['retry','direct','confirmPlan','reanalyze'].includes(fields.action);
+  let canvas;
+  if(draft||resumes){
+    progress('正在核对 Spark 原生画幅…');
+    let config;
+    try{config=await api.call('social-image-config',{});}
+    catch{throw Error('spark_image_capabilities_unavailable');}
     if(!active())return;
-    if(config.configured===false)throw Error('spark_api_disconnected');
+    if(config?.configured===false)throw Error('spark_api_disconnected');
+    const caps=nativeConfig(config);
+    if(!caps)throw Error('spark_image_capabilities_unavailable');
+    if(draft){
+      // Pin the pixels displayed before the await. Even an auto selection
+      // must not silently follow a service change during the click.
+      const pinned=requested?{...draft,ratio:requested.frame,quality:requested.quality}:draft;
+      canvas=nativeSelection(pinned,caps,rounds).size;
+      if(!canvas||requested&&requested.size!==canvas.size)throw Error('unsupported_spark_image_size');
+    }
+  }
+  if(!session.projectId){
     const idea=draft.prompt.trim()||draft.refs[0]?.name||'参考图';
     session.creation??={action:'create',sceneId:'social',socialImage:true,actionId:crypto.randomUUID(),
       name:'图片创作 · '+Array.from(idea.split(/\r?\n/)[0]).slice(0,24).join(''),
@@ -147,7 +187,8 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
   }
   let payload=fields;
   if(draft){
-    const {scene,prompt,refs,ratio,quality,count,camera,tone,style}=draft;
+    const {scene,prompt,refs,count,camera,tone,style}=draft;
+    const {frame:ratio,quality}=canvas;
     const ids=[];
     for(const ref of refs){
       if(!ref.file){ids.push(ref.id);continue;}
@@ -166,8 +207,10 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
   }
   // When polling advanced after a lost receipt, never convert a repeated click
   // into a fresh paid request. Leave the draft intact for manual confirmation.
-  const key=JSON.stringify(payload),prior=session.pending.get(key);
-  if(prior&&revision!==prior.revision){
+  // A lost reply followed by a capabilities refresh can make “auto” resolve
+  // to a different size. Require a review instead of creating a second job.
+  const key=JSON.stringify(draft?{...payload,ratio:draft.ratio,quality:draft.quality}:payload),prior=session.pending.get(key);
+  if(prior&&(revision!==prior.revision||canvas?.size!==prior.size)){
     session.pending.delete(key);
     throw Error('social_image_recheck');
   }
@@ -178,7 +221,7 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
   if(!active())return;
   if(expectedProject?.projectId!==id)throw Error('project_state_changed');
   const actionId=prior?.actionId||crypto.randomUUID();
-  session.pending.set(key,{actionId,revision});
+  session.pending.set(key,{actionId,revision,size:canvas?.size});
   session.submitted=true;
   if(draft||payload.action==='reanalyze')planning?.({projectId:id,id:actionId,startedAt:Date.now(),
     ...payload.action==='reanalyze'&&{retryRoundId:payload.roundId},
