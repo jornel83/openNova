@@ -1,0 +1,362 @@
+/** Foreground project image proposals. Tool calls may only propose a job.
+ * The separate trusted workbench action is the only dispatch authority.
+ */
+import {createHash,randomInt} from 'node:crypto';
+import {lstatSync,realpathSync} from 'node:fs';
+import {basename,dirname,extname,join,relative} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import {isFixedRecast} from '../fixed-recast-policy.mjs';
+import {referenceIdentity} from '../desktop/file-reader.mjs';
+import {captureImageSources,directoryProof,stageChatImages,verifyImageSources} from './chat-image-sources.mjs';
+import {checkedMediaFile,complete,projectPath} from './generator.mjs';
+import {hasSparkImageJob} from './providers.mjs';
+import {h3ReceiptMatches} from './h3-native.mjs';
+import {repairText} from './static-image-spec.mjs';
+import {uncertainReview} from './static-image-review.mjs';
+
+const hash=data=>createHash('sha256').update(JSON.stringify(data)).digest('hex');
+const check=(ok,message='image_action_invalid')=>{if(!ok)throw Error(message);};
+const changed='project_state_changed',invalid='invalid_image_executor_receipt';
+const fields=new Set(['operationId','actionId','expectedProject','action','allowGeneration','allowReview','allowVision','modelRevision']);
+const safeError=error=>/^(?:project_|image_|edit_reference_|invalid_image_|invalid_project_media_|unsupported_|spark_|social_image_)[a-z0-9_]{1,88}$/.test(error?.message)?
+  error.message:'image_generation_failed';
+const get=(ops,id)=>{try{return ops.get(id);}catch(error){if(error.message!=='unknown_id')throw error;}};
+function publicPlan(slot){
+  const {route,sourceId,text,refs,allowVision,allowReview,report}=slot;
+  const {provider,model,modelRevision,frame,size,width,height,analysisModel}=route;
+  return {version:1,text,provider,model,modelRevision,frame,size,width,height,analysisModel,
+    allowVision:!!allowVision,allowReview:!!allowReview,canRepair:false,...(sourceId&&{sourceId}),
+    refs:refs.map((f,i)=>({name:f.name,sha256:f.sha256,width:f.width,height:f.height,
+      role:i?'参考图':'修改目标',...(f.attachment?{id:f.id}:{path:relative(slot.workspace,f.path)})})),
+    ...(report&&{prompts:report.prompts,reason:report.reason,summary:report.summary})};
+}
+function validateTarget(workspace,path){
+  check(projectPath(workspace,path)===path&&realpathSync(dirname(path))===dirname(path)&&
+    !relative(workspace,path).split('/').some(p=>p.startsWith('.')||p.includes('\\')),'invalid_project_media_path');
+  check(['.png','.jpg','.jpeg','.webp'].includes(extname(path).toLowerCase()),'invalid_image_output_type');
+  check(!lstatSync(path,{throwIfNoEntry:false}),'image_output_exists');
+}
+function proposal(record){
+  // Never return the private route identity, filenames of unselected files,
+  // staged chat attachments, or another model's analysis to the tool loop.
+  return {id:record.id,operationId:record.id,requestId:record.requestId,projectId:record.projectId,
+    status:record.status,phase:record.phase,error:record.error,
+    ...(record.status==='awaiting_confirmation'&&{message:'已创建待确认卡。尚未分析或生成，请用户在项目对话确认，不要重试工具。'})};
+}
+
+export function createChatImages({home,ops,context,projects,getRequest,getRuntime,runner,retryDelayMs,pipeline,
+  signal,stateDir,journal,cleanGeneration,schema}){
+  const active=new Map();
+  const slotId=id=>'chat-image-plan-'+id;
+  const load=id=>get(ops,slotId(id));
+  function save(slot,row){
+    ops.put(slot);
+    return ops.put(row);
+  }
+  function commit(fn){
+    if(projects.store?.transaction)return projects.store.transaction(fn);
+    return fn();
+  }
+  function verifyOwner(slot,expected){
+    signal.throwIfAborted();
+    const state=projects.state(),project=projects.store.get(slot.projectId);
+    check(state.focus==='work'&&state.projectId===slot.projectId&&state.revision===expected.revision&&
+      expected.projectId===slot.projectId&&(!expected.focus||expected.focus==='work')&&
+      project.status==='active'&&project.workspace===slot.workspace&&!isFixedRecast(projects,state)&&
+      hash(directoryProof(slot.workspace))===hash(slot.directoryProof),changed);
+    const turn=ops.request(slot.requestId);
+    check(turn.projectId===slot.projectId&&turn.input===slot.original&&!turn.shortVideoRef&&!turn.computerOnly&&
+      !['cancelled','failed','interrupted'].includes(turn.status),changed);
+  }
+  function verify(slot,expected){
+    verifyOwner(slot,expected);
+    pipeline.assert(slot.route);
+    verifyImageSources(ops,projects,slot);
+  }
+  function makeRow(slot){
+    return {kind:'tool',tool:'image_generate',operation:'image_generate',imageEdit:true,
+      id:slot.operationId,operationId:slot.operationId,projectId:slot.projectId,requestId:slot.requestId,workspace:slot.workspace,
+      targetPath:slot.targetPath,description:slot.sourceId?'按审阅意见返工':'生成图片',createdAt:Date.now(),
+      imagePlan:publicPlan(slot),generation:{provider:slot.route.provider,model:slot.route.model,size:slot.route.size}};
+  }
+  async function prepare(input,{request,binding,live,callId,signal:turnSignal}){
+    const turn=ops.request(request.id),projectId=binding.projectId;
+    check(['web','voice','text'].includes(turn.source)&&turn.projectId===projectId&&turn.input===request.inputText&&
+      !turn.shortVideoRef&&!turn.computerOnly&&!request.computerOnly&&!request.videoDiscussion&&
+      !request.networkResume&&!request.detached,'project_work_request_required');
+    const operationId='image-'+hash(['project-image',projectId,request.id]).slice(0,40);
+    const existing=ops.list('tool').find(r=>r.operation==='image_generate'&&r.requestId===request.id&&r.projectId===projectId);
+    if(existing)return proposal(existing);
+    if(active.has(operationId))return active.get(operationId);
+    const slot={id:slotId(operationId),kind:'chat_image_plan',operationId,projectId,requestId:request.id,
+      workspace:binding.cwd,directoryProof:directoryProof(binding.cwd),original:turn.input};
+    const checkLive=()=>{check(live(),'project_request_mismatch');verifyOwner(slot,binding);};
+    const job=Promise.resolve().then(async()=>{
+      checkLive();
+      check(input&&typeof input==='object'&&!Array.isArray(input)&&Object.keys(input).every(k=>Object.hasOwn(schema.properties,k))&&
+        ['edit','create'].includes(input.mode)&&typeof input.prompt==='string'&&!!input.prompt.trim()&&
+        (input.references===undefined||Array.isArray(input.references)&&input.references.length<=4),'invalid_image_arguments');
+      slot.targetPath=projectPath(slot.workspace,input.outputPath);
+      validateTarget(slot.workspace,slot.targetPath);
+      Object.assign(slot,await captureImageSources({ops,projects,turn,request,input,signal:turnSignal,live:checkLive}));
+      checkLive();
+      slot.route=await pipeline.resolve({text:slot.text,refs:slot.refs,size:input.size,width:input.width,height:input.height,signal:turnSignal});
+      checkLive();
+      verify(slot,binding);
+      const row={...makeRow(slot),callId,status:'awaiting_confirmation',phase:'confirmation'};
+      return proposal(commit(()=>save(slot,row)));
+    }).catch(error=>{
+      if(!live())throw error;
+      const row={kind:'tool',operation:'image_generate',tool:'image_generate',imageEdit:true,id:operationId,operationId,callId,
+        projectId,requestId:request.id,workspace:slot.workspace,description:'生成图片',status:'failed',phase:'preparing',
+        error:safeError(error),createdAt:Date.now(),finishedAt:Date.now()};
+      return proposal(ops.put(row));
+    }).finally(()=>active.delete(operationId));
+    active.set(operationId,job);
+    return job;
+  }
+
+  function resultFile(row){
+    check(row.status==='completed'&&row.artifact?.path===row.targetPath&&
+      checkedMediaFile(row.targetPath,64*1024*1024).sha256===row.artifact.sha256,'image_review_changed');
+    return {path:row.targetPath,sha256:row.artifact.sha256,width:row.artifact.width,height:row.artifact.height};
+  }
+  function finishReview(row,review){
+    row.status='completed';row.phase='committed';
+    row.visualReview=review;
+    row.imagePlan.canRepair=['failed','uncertain'].includes(review.status)&&!row.imagePlan.repairId;
+    row.finishedAt=Date.now();
+    ops.put(row);
+  }
+  async function publish(slot,row,result,recovery){
+    const {route}=slot;
+    const artifact=result.artifact;
+    const sources=result.inputs;
+    // Legacy adapters omitted the input echo. If present it must prove the
+    // exact count, hashes and input order, not just a matching first image.
+    if(sources!==undefined)check(Array.isArray(sources)&&sources.length===slot.refs.length&&
+      slot.refs.every((ref,i)=>sources[i]?.originalPath===ref.path&&sources[i].sha256===ref.sha256),invalid);
+    check(result.generation?.frameIntegrity!=='empty',invalid);
+    check(artifact?.width===route.width&&artifact.height===route.height&&result.generation?.model===route.model&&
+      result.generation?.provider===route.provider&&result.generation.size===route.size&&
+      (route.provider==='spark'?hasSparkImageJob(result.generation)&&h3ReceiptMatches(result,route.size):
+        result.generation.sourceArtifact?.width===route.width&&result.generation.sourceArtifact.height===route.height),invalid);
+    const patch=complete(row,result);
+    Object.assign(row,patch,{phase:'reviewing',visualReview:{status:'pending'}});
+    delete row.error;delete row.imagePlan.canRecover;delete row.imagePlan.canRetry;
+    commit(()=>{
+      ops.put({...patch.file,kind:'file',requestId:row.requestId,createdAt:row.createdAt});
+      ops.put(row);
+    });
+    if(recovery)return finishReview(row,uncertainReview('已恢复成图，未自动发送审阅，请人工核对。'));
+    try{
+      const guard=()=>{verify(slot,slot.expected);resultFile(row);};
+      guard();
+      if(referenceIdentity(context.capture())===slot.contextId&&(!getRequest()||getRequest().id===row.requestId)){
+        context.selectFile(row.file);projects.saveContext();row.contextSelected=true;
+      }
+      if(!slot.allowReview)return finishReview(row,uncertainReview('本轮未授权发送审阅预览，已保留成图，请人工核对。'));
+      const visual=await pipeline.review({text:slot.text,route,refs:slot.refs,result:resultFile(row),allowVision:slot.allowVision,
+        allowReview:slot.allowReview,copy:slot.report.copy,keep:slot.report.keep,verify:guard,signal});
+      guard();
+      check(['passed','failed','uncertain'].includes(visual?.status));
+      finishReview(row,visual);
+    }catch{finishReview(row,uncertainReview());}
+  }
+  function verifyLookup(slot,row){
+    const {route,envelope,workspace,projectId,requestId,refs}=slot;
+    const project=projects.store.get(projectId);
+    check(project.workspace===workspace&&project.status==='active'&&hash(directoryProof(workspace))===hash(slot.directoryProof)&&
+      row.projectId===projectId&&row.requestId===requestId&&row.id===slot.operationId&&row.workspace===workspace&&
+      envelope?.context?.operationId===row.id&&envelope.context.workspace===workspace&&envelope.context.stateDir===stateDir&&
+      envelope.context.binding?.projectId===projectId&&envelope.context.binding.requestId===requestId&&
+      envelope.arguments.outputPath===row.targetPath&&envelope.arguments.provider===route.provider&&
+      envelope.arguments.model===route.model&&envelope.arguments.size===route.size&&envelope.arguments.references.length===refs.length&&
+      refs.every((ref,i)=>envelope.arguments.references[i]===ref.path&&envelope.context.expectedReferenceHashes?.[ref.path]===ref.sha256),invalid);
+    // A changed default must not redirect a receipt. Only its original
+    // provider and account may poll it, even on automatic restart.
+    if(pipeline.identity)check(pipeline.identity(route.provider)===route.identity,'image_model_changed');
+    else pipeline.assert(route);
+  }
+  async function execute(slot,row,recovery=false){
+    const {route}=slot;
+    const snapshot=slot.skillVersion?getRuntime(slot.skillVersion):undefined;
+    let lookup=recovery;
+    for(;;){
+      signal.throwIfAborted();
+      if(lookup)verifyLookup(slot,row);
+      else{
+        verify(slot,slot.expected);
+        validateTarget(slot.workspace,slot.targetPath);
+      }
+      const result=await runner(structuredClone(slot.envelope),{home,snapshot,signal,recoverOnly:lookup});
+      check(result?.tool==='image_generate'&&result.operationId===row.id&&result.binding?.requestId===row.requestId&&
+        result.binding?.projectId===row.projectId,invalid);
+      const g=result.generation,spark=route.provider==='spark',sent=slot.envelope;
+      check(g&&g.provider===route.provider&&g.model===route.model&&
+        (g.size===undefined||g.size===route.size)&&(g.mode===undefined||g.mode===sent.arguments.mode)&&
+        (g.seed===undefined||g.seed===sent.context.sparkSeed)&&g.seriesIndex===undefined&&g.seriesCount===undefined,invalid);
+      if(spark&&(row.generation?.taskId||g.taskId||['completed','pending'].includes(result.status))){
+        check(hasSparkImageJob(g)&&(!row.generation?.taskId||g.taskId===row.generation.taskId),invalid);
+        row.generation=cleanGeneration(g);
+      }
+      if(!spark)row.generation=cleanGeneration(g);
+      if(['failed','cancelled'].includes(result.status)){
+        const definitive=g.status==='not_submitted'&&g.remoteCalls===0||
+          !spark&&g.remoteCalls===1&&(g.status==='rejected'||
+            result.status==='failed'&&['responded','succeeded'].includes(g.status))||
+          hasSparkImageJob(g)&&['failed','cancelled'].includes(g.status)&&g.remoteCalls===1;
+        check(definitive,'image_completion_unknown');
+        delete row.imagePlan.canRecover;
+        row.status=result.status;row.error=result.error?.code??'image_generation_failed';
+        row.generation=cleanGeneration(g);
+        row.finishedAt=Date.now();ops.put(row);return;
+      }
+      check(g.remoteCalls===undefined||g.remoteCalls===1,invalid);
+      if(result.status==='completed')return publish(slot,row,result,recovery);
+      check(result.status==='pending'&&route.provider==='spark'&&hasSparkImageJob(result.generation),invalid);
+      row.generation=cleanGeneration(result.generation);
+      row.status='pending';row.error=result.error?.code;
+      row.imagePlan.canRecover=!!row.error;
+      ops.put(row);
+      if(row.error)return;
+      lookup=true;
+      await delay(retryDelayMs,undefined,{signal});
+    }
+  }
+  async function run(slot,row,recovery=false){
+    try{
+      if(!recovery){
+        const guard=()=>verify(slot,slot.expected);
+        guard();validateTarget(slot.workspace,slot.targetPath);
+        await pipeline.verify(slot.route,slot.refs,signal);
+        guard();
+        stageChatImages(ops,slot);
+        save(slot,row);
+        guard();
+        const report=await pipeline.plan({text:slot.text,refs:slot.refs,history:slot.history,allowVision:slot.allowVision,
+          route:slot.route,signal,repair:!!slot.sourceId,verify:guard});
+        guard();
+        if(report?.state!=='planned'||!Array.isArray(report.prompts)||report.prompts.length!==1||typeof report.prompts[0]!=='string'||!report.prompts[0].trim()){
+          row.imagePlan.reason=report?.reason;
+          throw Error('image_analysis_failed');
+        }
+        const {prompts,summary,copy,keep}=report;
+        slot.report={prompts,summary,copy:slot.originalCopy||copy,keep};
+        const {provider,model,size,width,height}=slot.route;
+        const references=slot.refs.map(f=>f.path);
+        const spark=provider==='spark',edit=references.length>0;
+        const args={provider,model,size,width,height,prompt:prompts[0],mode:edit?'edit':'create',references,outputPath:slot.targetPath};
+        const expectedReferenceHashes=Object.fromEntries(slot.refs.map(f=>[f.path,f.sha256]));
+        slot.envelope={tool:'image_generate',arguments:args,context:{operationId:row.id,workspace:slot.workspace,stateDir,
+          binding:{projectId:row.projectId,requestId:row.requestId},...(edit&&{expectedReferenceHashes}),
+          ...(spark&&edit&&{sparkEditFrame:true,sparkSeed:randomInt(1,2147483645)}),...(!spark&&{staticImage:true})}};
+        slot.skillVersion=getRuntime?.()?.version;
+        await pipeline.verify(slot.route,slot.refs,signal);
+        guard();
+        validateTarget(slot.workspace,slot.targetPath);
+        Object.assign(row,{phase:'generating',imagePlan:publicPlan(slot),skillVersion:slot.skillVersion});
+        commit(()=>save(slot,row));
+      }
+      await execute(slot,row,recovery);
+    }catch(error){
+      if(row.artifact){finishReview(row,uncertainReview());return;}
+      const saved=journal(row);
+      if(saved?.generation&&hasSparkImageJob(saved.generation)&&
+        (!row.generation?.taskId||saved.generation.taskId===row.generation.taskId))row.generation=cleanGeneration(saved.generation);
+      const dispatched=row.phase==='generating';
+      row.status=dispatched?'unknown':'failed';
+      row.imagePlan.canRetry=!dispatched&&!saved;
+      row.imagePlan.canRecover=dispatched&&!!slot.envelope&&!!(saved||hasSparkImageJob(row.generation));
+      row.error=safeError(error);row.finishedAt=Date.now();ops.put(row);
+    }
+  }
+  function schedule(slot,row,recovery){
+    const promise=Promise.resolve().then(()=>run(slot,row,recovery)).finally(()=>active.delete(row.id));
+    active.set(row.id,promise);
+  }
+  function action(body){
+    check(body&&typeof body==='object'&&!Array.isArray(body)&&Object.keys(body).every(k=>fields.has(k)));
+    const {action,actionId,operationId,expectedProject,allowGeneration,allowReview,allowVision,modelRevision}=body;
+    check(['confirm','repair','recover'].includes(action)&&/^image-[a-f0-9]{40}$/.test(operationId)&&
+      typeof actionId==='string'&&/^[\w-]{1,120}$/.test(actionId)&&expectedProject&&Number.isInteger(expectedProject.revision));
+    const saved=load(operationId);
+    check(saved?.kind==='chat_image_plan'&&saved.route&&saved.operationId===operationId);
+    verifyOwner(saved,expectedProject);
+    const repair=action==='repair',lookup=action==='recover';
+    if(!lookup){
+      check(modelRevision===saved.route.modelRevision,'image_model_changed');
+      check(allowGeneration===true&&typeof allowReview==='boolean'&&(allowVision===true||!repair&&!saved.refs.length),
+        'image_authorization_required');
+    }
+    const actionKey='chat-image-action-'+hash(actionId);
+    const signature=hash([action,operationId,expectedProject.projectId,allowReview,allowVision,modelRevision]);
+    const prior=get(ops,actionKey);
+    if(prior){
+      check(prior.signature===signature,'command_id_conflict');
+      return {ok:true,operationId:prior.operationId};
+    }
+    const source=ops.get(operationId);
+    check(!active.has(operationId)&&source.projectId===saved.projectId&&source.requestId===saved.requestId,'image_plan_changed');
+    const expected={focus:'work',projectId:saved.projectId,revision:expectedProject.revision};
+    let slot=saved,row=source;
+    if(lookup){
+      check(source.imagePlan.canRecover&&saved.envelope&&['unknown','pending','interrupted'].includes(source.status),
+        'image_plan_changed');
+      verifyLookup(slot,row);
+      row.imagePlan.canRecover=false;
+      row.status='running';
+      commit(()=>{
+        ops.put({id:actionKey,kind:'chat_image_action',signature,operationId,projectId:slot.projectId});
+        ops.put(row);
+      });
+      schedule(slot,row,true);
+      return {ok:true,operationId};
+    }
+    if(repair){
+      check(source.status==='completed'&&source.imagePlan.canRepair&&!source.imagePlan.repairId&&
+        ['failed','uncertain'].includes(source.visualReview?.status),'image_repair_unavailable');
+      const result=resultFile(source);
+      const id='image-'+hash(['repair',operationId]).slice(0,40);
+      check(!get(ops,id),'image_repair_unavailable');
+      slot={id:slotId(id),operationId:id,kind:'chat_image_plan',sourceId:operationId,projectId:saved.projectId,workspace:saved.workspace,
+        directoryProof:saved.directoryProof,requestId:saved.requestId,original:saved.original,route:saved.route,
+        originalCopy:saved.originalCopy||saved.report?.copy,originalBrief:saved.originalBrief||saved.text,
+        refs:[{...result,name:basename(result.path),operationId}],text:repairText(saved.originalBrief||saved.text,source.visualReview)+
+          (saved.report?.copy?'\n原方案指定文案：'+saved.report.copy:''),
+        targetPath:join(saved.workspace,'返工-'+id+'.png')};
+      row=makeRow(slot);
+      source.imagePlan.repairId=id;
+      source.imagePlan.canRepair=false;
+    }else{
+      check(source.status==='awaiting_confirmation'&&source.phase==='confirmation'||
+        source.status==='failed'&&source.phase==='planning'&&source.imagePlan.canRetry&&!slot.envelope&&!journal(source),
+        'image_plan_changed');
+      delete row.error;delete row.finishedAt;delete slot.report;
+    }
+    verify(slot,expected);
+    validateTarget(slot.workspace,slot.targetPath);
+    Object.assign(slot,{expected,allowVision:allowVision===true,allowReview,contextId:referenceIdentity(context.capture())});
+    Object.assign(row,{imagePlan:publicPlan(slot),status:'running',phase:'planning'});
+    commit(()=>{
+      if(repair)ops.put(source);
+      ops.put({id:actionKey,kind:'chat_image_action',signature,operationId:row.id,projectId:slot.projectId});
+      save(slot,row);
+    });
+    schedule(slot,row,false);
+    return {ok:true,operationId:row.id};
+  }
+  function recover(row){
+    if(!row.imagePlan||active.has(row.id))return;
+    if(row.status==='completed'&&row.phase==='reviewing')return finishReview(row,uncertainReview());
+    if(!['running','unknown','interrupted','pending'].includes(row.status))return;
+    const slot=load(row.id),saved=journal(row);
+    if(row.phase==='generating'&&slot?.envelope&&(saved||hasSparkImageJob(row.generation))){
+      schedule(slot,row,true);return;
+    }
+    row.imagePlan.canRetry=row.phase==='planning'&&!slot?.envelope&&!saved;
+    ops.put({...row,status:row.phase==='planning'?'failed':'unknown',error:'image_recovery_requires_review',finishedAt:Date.now()});
+  }
+  async function idle(){await Promise.allSettled([...active.values()]);}
+  return {prepare,action,recover,idle};
+}

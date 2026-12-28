@@ -11,6 +11,7 @@ import { FilmReviewContext, FilmReviewCard } from './film-review-card.jsx';
 import { FilmPlayback, FilmExportActions } from './film-playback.jsx';
 import { DeliveryContext, DeliveryGroupView, DeliveryLink, DeliveryPreview } from './workbench-deliveries.jsx';
 import { ImagePreviewButton } from './image-preview-button.jsx';
+import { ProjectImagePlan } from './project-image-plan.jsx';
 import { ArkCredentialNotice } from './ark-credential-notice.jsx';
 import { api } from './workbench-data.mjs';
 import { errorText } from './api.mjs';
@@ -106,7 +107,24 @@ function CardVisibilityButton({ restoring = false, kind, title, onClick }) {
   );
 }
 
-export function ImageGenerationCardView({ props, dismissButton }) {
+function PlanReference({projectId,file}) {
+  return file.id?<ImageThumbnail projectId={projectId} imageId={file.id} name={file.name}/>:
+    <WorkspaceMediaPreview projectId={projectId} path={file.path} revision={file.sha256} alt={file.name} kind="image"/>;
+}
+
+// Look up the trusted operation directly. Keep user text, visual observations
+// and action bindings out of the declarative card renderer.
+function renderImagePlan(record,controls){
+  if(record?.operation!=='image_generate'||record.imagePlan?.version!==1||
+      !controls?.projectId||record.projectId!==controls.projectId)return null;
+  return <ProjectImagePlan key={JSON.stringify([record.projectId,record.id,record.status,record.finishedAt,record.imagePlan.modelRevision,
+    record.imagePlan.repairId,record.imagePlan.canRecover,record.imagePlan.canRetry,record.visualReview])}
+    record={record} Reference={PlanReference} {...controls}/>;
+}
+
+export function ImageGenerationCardView({ props, dismissButton, record, controls }) {
+  const context=useContext(DeliveryContext);
+  const source=record??context.records?.get(props.operationId);
   return (
     <section className="wb-gen-card jr-image-generation" aria-label={props.title} data-operation-id={props.operationId}>
       <div className="wb-gen-head">
@@ -119,6 +137,7 @@ export function ImageGenerationCardView({ props, dismissButton }) {
           <ImageThumbnail key={JSON.stringify([props.projectId, props.operationId])}
             projectId={props.projectId} imageId={props.operationId} name={props.path.split('/').pop()} generated />
         )}
+        {source?.id===props.operationId&&renderImagePlan(source,controls??context.imageControls)}
         {props.path && <p>{props.saved ? '已保存' : '目标文件'}　<code>{props.path}</code></p>}
         {props.notice && <p>{props.notice}</p>}
         <details className="jr-status-details"><summary>查看生成记录</summary><pre>{props.diagnostics}</pre></details>
@@ -1385,7 +1404,8 @@ export function ProjectConversationStream({
         refreshProgress={filmReview?.onUpdate} openTask={onOpenTask} analyzeTemplate={busy ? undefined : filmReview?.onAnalyzeTemplate}
         Preview={WorkspaceMediaPreview}>
       <FilmReviewContext.Provider value={{...filmReview,busy,online}}>
-        <DeliveryContext.Provider value={{byId,records,proposalIds,feedback:onDeliveryFeedback,focus:onFocusDelivery,onOpenTask,feedbackVersions}}>
+        <DeliveryContext.Provider value={{byId,records,proposalIds,feedback:onDeliveryFeedback,focus:onFocusDelivery,onOpenTask,feedbackVersions,
+          renderImagePlan,imageControls:{projectId:project?.id,drafts:cardDrafts,onRefresh,disabled:busy||stopping||loading||online===false||messageLocked}}}>
         <ShortVideoContext.Provider value={shortVideoReview}>
         <ReportContext.Provider value={{messages,tasks,onOpenTask,onRefresh}}>
         <CardSubmissionContext.Provider value={{onSendPrompt,drafts:cardDrafts,messages,onRefresh}}>

@@ -71,6 +71,7 @@ test('media settings can open directly, save a masked Ark key and show only its 
   const calls = [];
   t.mock.method(api, 'call', async (name, body) => {
     if (name === 'app-version') return {};
+    if (name === 'media-image-model') return {provider:'spark',revision:'first',available:{spark:false,ark:status==='configured'}};
     if (['spark','bailian'].includes(body?.provider)) return {status:'missing', configured:false, managed:false};
     calls.push(name);
     if (name === 'media-credential-save') {
@@ -1078,4 +1079,43 @@ test('Spark quick creation loads the original receipt and requires explicit refr
   assert.deepEqual(calls.at(-1),['spark-quick',{action:'download',id:job.id}]);
   assert.ok(card.getByText('/Downloads/example.mp4'));
   assert.equal(calls.filter(([,body]) => body.action === 'start').length,1);
+});
+
+test('default image model remains explicit across unavailable services, pending saves and stale revisions',async t=>{
+  const calls=[];
+  let current={provider:'spark',revision:'first',available:{spark:false,ark:true}};
+  const delayed=Promise.withResolvers();
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='media-credentials')return {status:'missing',configured:false};
+    assert.equal(name,'media-image-model');
+    if(body.provider){
+      calls.push(body);
+      if(body.revision==='second')throw Object.assign(Error('changed'),{code:'image_model_changed'});
+      await delayed.promise;
+      current={provider:body.provider,revision:'second',available:{spark:true,ark:true}};
+    }
+    return current;
+  });
+  const view=render(React.createElement(WorkbenchSettings,{initialSection:'media',onClose(){}}));
+  const area=within(view.getByRole('article',{name:'默认图片模型'}));
+  const spark=await area.findByRole('radio',{name:/MiniMax H3/});
+  const ark=area.getByRole('radio',{name:/Seedream 5.5/});
+  assert.equal(spark.checked,true);
+  assert.equal(spark.disabled,true);
+  assert.equal(ark.checked,false);
+  assert.ok(area.getByText(/提示词与所选图片发往火山方舟云端/));
+  fireEvent.click(ark);
+  const save=area.getByRole('button',{name:'保存默认模型'});
+  fireEvent.click(save);
+  fireEvent.click(save);
+  assert.deepEqual(calls,[{provider:'ark',revision:'first'}]);
+  await act(async()=>delayed.resolve());
+  assert.ok(area.getByText(/已保存.*Seedream/));
+  fireEvent.click(spark);
+  await act(async()=>fireEvent.click(save));
+  assert.match(area.getByRole('alert').textContent,/设置已更改/);
+  assert.ok(save.disabled);
+  await act(async()=>fireEvent.click(area.getByRole('button',{name:'刷新模型状态'})));
+  assert.equal(ark.checked,true);
+  assert.equal(calls.length,2);
 });

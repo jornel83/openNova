@@ -7,6 +7,7 @@ import {join} from 'node:path';
 import {ROOT} from '../../runtime/sources.mjs';
 import {installedImagePython} from '../images/runtime.mjs';
 import {lifecycleHost} from './fixtures/lifecycle-host.mjs';
+import {attachLegacyImage} from './fixtures/offline-image-receipt.mjs';
 
 const digest=path=>createHash('sha256').update(readFileSync(path)).digest('hex');
 const quote=value=>"'"+value.replaceAll("'","'\\''")+"'";
@@ -20,6 +21,7 @@ test('chief voice delegation archives exact background GIF artifacts after a sam
   writeFileSync(key,'test-only-offline-key\n',{mode:0o600});
   writeFileSync(shim,'#!/bin/sh\nif [ -n "${OPENNOVA_IMAGE_ARK_KEY_FILE-}" ]; then\ncase "$3" in */tools/image/tool.py) exec '+quote(python)+' -I -B '+quote(stub)+' "$@";; esac\nfi\nexec '+quote(python)+' "$@"\n',{mode:0o700});
   Object.assign(hostEnv,{OPENNOVA_IMAGE_PYTHON:shim,OPENNOVA_IMAGE_ARK_KEY_FILE:key});
+  attachLegacyImage(f,hostEnv,shim);
   const video=join(f.home,'video-fixture.mp4');
   const encode=spawnSync('ffmpeg',['-v','error','-f','lavfi','-i','testsrc2=size=96x48:rate=24:duration=4','-c:v','libx264','-pix_fmt','yuv420p',video],{encoding:'utf8',timeout:15000});
   assert.equal(encode.status,0,encode.stderr);
@@ -31,7 +33,7 @@ test('chief voice delegation archives exact background GIF artifacts after a sam
   const a=await make(A,'alpha'),b=await make(B,'beta');
   const select=async projectId=>f.api('/project-action',{action:'select',actionId:'select-'+projectId,projectId,focus:'work',revision:(await f.api('/projects')).state.revision});
   await select(a.id);
-  await f.foreground('create-signed-fixture','image_generate',{mode:'create',prompt:'元气满满',outputPath:'reference.png'});
+  await f.legacyImage('create-signed-fixture',{mode:'create',prompt:'元气满满',outputPath:'reference.png'});
   const reference=join(A,'reference.png'),sourceSha=digest(reference);
   mkdirSync(join(A,'.opennova'));
   writeFileSync(join(A,'.opennova/image-characters.json'),JSON.stringify({schemaVersion:1,characters:[
@@ -62,7 +64,7 @@ test('chief voice delegation archives exact background GIF artifacts after a sam
   await f.api('/background-task-start',{id:'independent-job',title:'独立验证',command:'node -e "console.log(7)"'});
   await f.until(async()=>(await f.api('/background-task',{id:'independent-job'})).task.status==='completed');
   await select(b.id);
-  await f.foreground('pin-beta-static','image_generate',{mode:'create',prompt:'元气满满',outputPath:'selected.png'});
+  await f.legacyImage('pin-beta-static',{mode:'create',prompt:'元气满满',outputPath:'selected.png'});
   const beta=(await f.api('/snapshot')).workContext.file;
   await f.stop();await f.start();
   assert.equal((await detail()).task.status,'waiting_event');

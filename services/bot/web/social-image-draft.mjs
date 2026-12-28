@@ -1,5 +1,6 @@
 import {sensitiveBrief,socialConfig,socialMentions,socialScenes,socialSceneRatio,socialOptions,socialFrame} from '../images/social-image-spec.mjs';
 import {h3Capabilities} from '../images/h3-native.mjs';
+import {arkCanvases,requestedProvider} from '../images/static-image-spec.mjs';
 import {ambiguousSocialSources,excludedSocialSource,missingSocialSlot,socialEditRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
 export const {maxRefs,maxPrompt,looks}=socialConfig;
 
@@ -17,10 +18,11 @@ export const lookTitles={camera:'相机',tone:'配色',style:'风格'};
 export const ratioLabel=value=>value==='auto'?'智能比例':value;
 export const promptHint='上传参考图、输入文字或 @ 主体，描述你想生成的图片。';
 export const referencePrompt='保留参考图主体与主要构图，优化画面细节和光影。';
-export const imageAnalysisNote='会将所选图片的预览发给当前模型分析，可能使用云端服务。';
+export const imageAnalysisNote='会将所选图片的预览发给当前模型分析，用于规划画面，可能使用云端服务。预览会压缩并移除元数据。';
 export const lookKeys=Object.keys(looks);
 export const selectedLooks=draft=>lookKeys.filter(key=>draft[key] && looks[key][draft[key]]);
-export const running=({status})=>status==='pending'||status==='running';
+export const reviewing=item=>item.visualReview?.status==='pending';
+export const running=item=>item.status==='pending'||item.status==='running'||reviewing(item);
 
 export function newDraft(mode){
   const draft={scene:-1,prompt:'',refs:[],ratio:'auto',quality:'2K',count:2,camera:0,tone:0,style:0};
@@ -39,7 +41,7 @@ export function useExample(draft,scene){
 export function restoredDraft(round){
   const {scene,prompt,refs,ratio,quality,count,camera,tone,style}=round;
   return {scene,prompt,refs:[...refs],ratio:round.frame||ratio,quality,count:count===1?1:2,camera,tone,style,
-    chosen:{ratio:round.frame||ratio,quality},detached:!refs.length};
+    chosen:{ratio:round.frame||ratio,quality},detached:!refs.length,allowReview:round.allowReview===true};
 }
 
 // Keep inferred references out of the user's draft while typing. A different
@@ -117,8 +119,19 @@ export function nativeSelection(draft,h3Image,rounds){
   return {options,size,issue};
 }
 
-export function nativeConfig(config){
-  return config?.configured===true?h3Capabilities(config.h3Image):null;
+export function imageRoute(config,prompt,frozen){
+  const provider=frozen||requestedProvider(prompt)||config?.provider||'spark';
+  const modelRevision=config?.revision;
+  const route={provider,modelRevision};
+  if(config?.provider&&(!modelRevision||typeof modelRevision!=='string'))return {...route,error:'image_model_invalid'};
+  if(provider==='ambiguous')return {...route,error:'image_model_ambiguous'};
+  if(!['ark','spark'].includes(provider))return {...route,error:'image_model_invalid'};
+  if(config?.available?config.available[provider]!==true:provider==='ark')
+    return {...route,error:'image_model_unavailable'};
+  if(provider==='ark')return {...route,caps:arkCanvases};
+  if(!config?.available&&config?.configured===false)return {...route,error:'spark_api_disconnected'};
+  const caps=config?.available||config?.configured===true?h3Capabilities(config.h3Image):null;
+  return caps?{...route,caps}:{...route,error:'spark_image_capabilities_unavailable'};
 }
 
 export function referenceOrder({prompt,refs,order}){
@@ -149,25 +162,32 @@ export function imageSession(projectId){
 
 // The create, each individual file and the generation have distinct replay
 // keys. A second click after a lost response may only replay the same payload.
-export async function submitImageAction({api,session,selectProject,revision,fields,draft,progress,planning,active,rounds,requested}){
+export async function submitImageAction({api,session,selectProject,revision,fields,draft,progress,planning,active,rounds,requested,route}){
   if(draft && invalidDraft(draft,rounds))throw Error('social_image_invalid');
-  const resumes=fields&&['retry','direct','confirmPlan','reanalyze'].includes(fields.action);
-  let canvas;
+  const resumes=fields&&['retry','direct','confirmPlan','reanalyze','repair'].includes(fields.action);
+  let canvas,authorization;
   if(draft||resumes){
-    progress('正在核对 Spark 原生画幅…');
+    progress('正在核对图片模型和原生画幅…');
     let config;
     try{config=await api.call('social-image-config',{});}
     catch{throw Error('spark_image_capabilities_unavailable');}
     if(!active())return;
-    if(config?.configured===false)throw Error('spark_api_disconnected');
-    const caps=nativeConfig(config);
-    if(!caps)throw Error('spark_image_capabilities_unavailable');
+    const round=resumes&&rounds?.find(item=>item.id===fields.roundId);
+    const {provider,modelRevision,caps,error}=imageRoute(config,draft?.prompt,resumes&&(round?.provider||'spark'));
+    if(route&&(route.provider!==provider||route.modelRevision!==modelRevision))throw Error('image_model_changed');
+    if(error)throw Error(error);
+    authorization={provider,modelRevision,allowReview:draft?draft.allowReview!==false:(fields.allowReview??round?.allowReview)===true};
     if(draft){
       // Pin the pixels displayed before the await. Even an auto selection
       // must not silently follow a service change during the click.
       const pinned=requested?{...draft,ratio:requested.frame,quality:requested.quality}:draft;
       canvas=nativeSelection(pinned,caps,rounds).size;
-      if(!canvas||requested&&requested.size!==canvas.size)throw Error('unsupported_spark_image_size');
+      if(!canvas||requested&&requested.size!==canvas.size)throw Error(provider==='ark'?'unsupported_seedream_size':'unsupported_spark_image_size');
+    }else if(fields.action==='repair'){
+      const item=round?.candidates?.find(c=>c.index===fields.index);
+      if(!item?.file||item.canRepair===false||!['failed','uncertain'].includes(item.visualReview?.status)||fields.confirmed!==true||fields.allowVision!==true)
+        throw Error('image_repair_unavailable');
+      if(!socialOptions(caps,[item.file]).length)throw Error(provider==='ark'?'unsupported_seedream_size':'unsupported_spark_image_size');
     }
   }
   if(!session.projectId){
@@ -209,8 +229,9 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
   // into a fresh paid request. Leave the draft intact for manual confirmation.
   // A lost reply followed by a capabilities refresh can make “auto” resolve
   // to a different size. Require a review instead of creating a second job.
-  const key=JSON.stringify(draft?{...payload,ratio:draft.ratio,quality:draft.quality}:payload),prior=session.pending.get(key);
-  if(prior&&(revision!==prior.revision||canvas?.size!==prior.size)){
+  const key=JSON.stringify(draft?{...payload,ratio:draft.ratio,quality:draft.quality}:{...payload,allowReview:undefined});
+  const prior=session.pending.get(key),modelKey=JSON.stringify(authorization);
+  if(prior&&(revision!==prior.revision||canvas?.size!==prior.size||prior.modelKey!==modelKey)){
     session.pending.delete(key);
     throw Error('social_image_recheck');
   }
@@ -221,12 +242,12 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
   if(!active())return;
   if(expectedProject?.projectId!==id)throw Error('project_state_changed');
   const actionId=prior?.actionId||crypto.randomUUID();
-  session.pending.set(key,{actionId,revision,size:canvas?.size});
+  session.pending.set(key,{actionId,revision,size:canvas?.size,modelKey});
   session.submitted=true;
-  if(draft||payload.action==='reanalyze')planning?.({projectId:id,id:actionId,startedAt:Date.now(),
+  if(draft||['reanalyze','repair'].includes(payload.action))planning?.({projectId:id,id:actionId,startedAt:Date.now(),
     ...payload.action==='reanalyze'&&{retryRoundId:payload.roundId},
     stage:payload.action==='reanalyze'?'等待重新分析，暂不生成图片':'等待分析进度'});
-  const response=await api.call('social-image-action',{...payload,actionId,expectedProject,revision});
+  const response=await api.call('social-image-action',{...payload,...authorization,actionId,expectedProject,revision});
   if((draft||payload.action==='reanalyze')&&response?.needsReference===true){
     if(response.workflow&&response.workflow.projectId!==id)throw Error('social_image_changed');
     // The planner requested clarification and has not started a generation.

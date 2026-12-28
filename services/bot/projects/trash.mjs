@@ -38,6 +38,12 @@ function assertIdle(store,tasks,projectId){
   }
   if(store.hasTable('records')&&db.prepare(`SELECT 1 FROM records WHERE kind IN ('music_job','short_video','social_image')
     AND json_extract(body,'$.projectId')=? AND json_extract(body,'$.status') IN ('queued','running')`).get(projectId))busy();
+  // A chat turn can finish before its separate confirmation starts work.
+  // Keep the project directory in place until that writer has settled.
+  if(store.hasTable('records')&&db.prepare(`SELECT 1 FROM records WHERE kind='tool'
+    AND json_extract(body,'$.operation')='image_generate' AND json_extract(body,'$.projectId')=?
+    AND json_extract(body,'$.imagePlan.version')=1 AND (json_extract(body,'$.status') IN ('running','pending')
+      OR json_extract(body,'$.phase')='reviewing')`).get(projectId))busy();
   for(const row of rows('records',"kind='request' AND COALESCE(json_extract(body,'$.status'),'') NOT IN ('completed','failed','cancelled','interrupted')")){
     const request=JSON.parse(row.body);
     if([request.projectId,request.entryProject?.projectId,request.binding?.projectId].includes(projectId))busy();

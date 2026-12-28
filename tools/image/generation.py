@@ -4,6 +4,7 @@ import binascii
 from contextlib import closing
 import fcntl
 import hashlib
+from io import BytesIO
 import json
 import math
 import os
@@ -11,6 +12,8 @@ from pathlib import Path
 import re
 import time
 import uuid
+
+from PIL import Image, ImageOps
 
 from tools import spark_api
 from tools import spark_transport as transport
@@ -81,6 +84,18 @@ def _request(arguments, workspace, *, spark_edit_frame=False):
         req['size'] = _size(req)
         req.setdefault('watermark', True)
     return req
+
+
+def _static_size(req):
+    """Workbench Seedream uses an explicit native canvas and proportional delivery only."""
+    size = req['size']
+    if not re.fullmatch(r'[1-9][0-9]{2,4}x[1-9][0-9]{2,4}', size):
+        raise OperationError('unsupported_seedream_size')
+    w, h = map(int, size.split('x'))
+    if (('width' in req and w * req['height'] != h * req['width']) or
+            ('width' not in req and max(w, h) > export.MAX_OUTPUT_EDGE)):
+        raise OperationError('unsupported_seedream_size')
+    return w, h
 
 
 def _project_path(path, workspace, state_dir):
@@ -210,7 +225,14 @@ def _prepare(record, directory, workspace, state_dir):
             raise OperationError('reference_version_changed', {'index': i})
         if sum(source['bytes'] for source in inputs) + item['bytes'] > MAX_TOTAL_BYTES:
             raise OperationError('inputs_too_large')
-        metadata = export.inspect_media(snap)
+        if record.get('staticImage'):
+            metadata = export._read(snap, upright_photo=True, pixel_budget=36_000_000).metadata
+            if i == 0:
+                width, height = _static_size(req)
+                if metadata['width'] * height != metadata['height'] * width:
+                    raise OperationError('seedream_reference_size_mismatch')
+        else:
+            metadata = export.inspect_media(snap)
         w, h = metadata['width'], metadata['height']
         if (metadata['frames'] != 1 or min(w, h) <= 14 or
                 w*h > 36_000_000 or not 1/16 <= w/h <= 16):
@@ -220,17 +242,42 @@ def _prepare(record, directory, workspace, state_dir):
     record.update(stage='prepared', inputs=inputs, parentIdentity=identity(target.parent))
 
 
+def _upright_reference(data, format_name):
+    """Encode EXIF rotation without cropping or relying on the provider to apply it."""
+    with Image.open(BytesIO(data)) as source:
+        if source.getexif().get(274, 1) == 1:
+            return data, format_name
+        image = ImageOps.exif_transpose(source)
+        image = image.convert('RGBA' if 'A' in image.getbands() or 'transparency' in image.info else 'RGB')
+        image.info.clear()
+        output = BytesIO()
+        image.save(output, 'PNG')
+        return output.getvalue(), 'png'
+
+
 def _payload(record):
     req = record['request']
     body = {k: req[k] for k in ('model', 'prompt', 'size', 'watermark')}
     body.update(output_format='png', response_format='url', background='opaque')
     refs = []
     validate_snapshot(record)
+    static = record.get('staticImage')
+    if static and [ref['originalPath'] for ref in record['inputs']] != req['references']:
+        raise OperationError('input_snapshot_changed')
+    total = 0
     for ref in record['inputs']:
         data = Path(ref['snapshotPath']).read_bytes()
         if hashlib.sha256(data).hexdigest() != ref['sha256']:
             raise OperationError('input_snapshot_changed')
-        refs.append(f"data:image/{ref['format']};base64," + base64.b64encode(data).decode('ascii'))
+        format_name = ref['format']
+        if static:
+            if ref['sha256'] != record['expectedReferenceHashes'][ref['originalPath']]:
+                raise OperationError('input_snapshot_changed')
+            data, format_name = _upright_reference(data, format_name)
+            total += len(data)
+            if len(data) > MAX_INPUT_BYTES or total > MAX_TOTAL_BYTES:
+                raise OperationError('inputs_too_large')
+        refs.append(f"data:image/{format_name};base64," + base64.b64encode(data).decode('ascii'))
     if refs:
         body['image'] = refs[0] if len(refs) == 1 else refs
     return body
@@ -507,7 +554,7 @@ def _spark_step(record, path, *, submit, hook=None, cancel_check=None):
         hook('after_response')
 
 
-def _decode(body, client):
+def _decode(body, client, *, static_image=False):
     data = body.get('data')
     if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
         raise OperationError('invalid_generated_image')
@@ -526,8 +573,11 @@ def _decode(body, client):
             raise OperationError('invalid_generated_image') from None
         if len(raw) > MAX_INPUT_BYTES:
             raise OperationError('invalid_generated_image')
-    meta = export._decode(raw, suffix='.png', pixel_budget=MAX_PIXELS).metadata
-    if meta['frames'] != 1 or meta['width'] * meta['height'] < MIN_PIXELS:
+    if static_image and (not isinstance(raw, bytes) or len(raw) > MAX_INPUT_BYTES):
+        raise OperationError('invalid_generated_image')
+    meta = export._decode(raw, suffix=None if static_image else '.png', pixel_budget=MAX_PIXELS).metadata
+    if (meta['frames'] != 1 or meta['format'] not in ('png', 'jpeg')
+            or not static_image and meta['width'] * meta['height'] < MIN_PIXELS):
         raise OperationError('invalid_generated_image')
     return raw, meta
 
@@ -600,23 +650,31 @@ def _receive(record, path, credential, client_factory, hook, cancel_check):
         # Persist what the model acknowledged before fetching its ephemeral URL.
         record['stage'] = 'response_received'
         atomic_json(path, record)
-        raw, info = _decode(response.body, client)
-    raw_path = path.parent / 'provider.png'
-    gen.update(status='succeeded', sourceArtifact={**info, 'path': str(raw_path)})
-    record['stage'] = 'receiving'
+        static = record.get('staticImage', False)
+        raw, info = _decode(response.body, client, static_image=static)
+    raw_path = path.parent / ('provider.jpg' if info['format'] == 'jpeg' else 'provider.png')
+    gen['sourceArtifact'] = {**info, 'path': str(raw_path)}
+    # Retain a real (but incorrectly sized) reply for review. Never publish or
+    # resubmit it, even if another process restarts while writing the source.
+    mismatch = static and (info['width'], info['height']) != _static_size(record['request'])
+    if not mismatch:
+        gen['status'] = 'succeeded'
+        record['stage'] = 'receiving'
     atomic_json(path, record)
     with raw_path.open('xb') as out:
         out.write(raw)
         out.flush()
         os.fsync(out.fileno())
     fsync_directory(path.parent)
+    if mismatch:
+        raise OperationError('seedream_image_size_mismatch')
     if hook:
         hook('after_response')
 
 
 def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, cancel_check=None,
               hook=None, client_factory=None, expected_reference_hashes=None, recover_only=False,
-              spark_edit_frame=False, spark_series=None, spark_seed=...):
+              spark_edit_frame=False, spark_series=None, spark_seed=..., static_image=False):
     if not isinstance(operation_id, str) or not _OPERATION_ID.fullmatch(operation_id):
         raise OperationError('invalid_operation_id')
     workspace = Path(base_dir).resolve(strict=True)
@@ -629,6 +687,15 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
     # Framing is a workbench-only instruction. Keep public arguments replayable
     # and the original fingerprint intact for all pre-existing operations.
     signature = [req, str(workspace), binding]
+    if static_image is not False:
+        if (static_image is not True or req['provider'] != 'ark' or spark_edit_frame is not False
+                or not binding.get('projectId') or not binding.get('requestId')
+                or set(req['references']) != set(expected)):
+            raise OperationError('invalid_host_context')
+        if arguments.get('size') != req['size']:
+            raise OperationError('unsupported_seedream_size')
+        _static_size(req)
+        signature.append({'staticImage': True})
     if spark_edit_frame is not False:
         if (spark_edit_frame is not True or req['provider'] != 'spark' or req['mode'] != 'edit'
                 or arguments.get('size') not in spark.NATIVE_SIZES or 'width' not in req):
@@ -689,6 +756,8 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
                           visualReview={'status':'not_checked'},
                           generation={'provider':req['provider'],'model':req['model'],'mode':req['mode'],
                                       'size':req.get('size'),'status':'not_submitted','remoteCalls':0})
+            if static_image:
+                record['staticImage'] = True
             if spark_edit_frame:
                 record['sparkEditFrame'] = True
             if spark_series:
@@ -704,6 +773,9 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
                 raise OperationError('image_operation_state_missing')
             record = json.loads(path.read_text())
             if (record.get('tool') != 'image_generate' or record.get('fingerprint') != fingerprint
+                    or record.get('staticImage', False) is not static_image
+                    or (static_image and (record.get('request') != req or record.get('binding') != binding
+                        or any(record['generation'].get(k) != req[k] for k in ('provider', 'model', 'size', 'mode'))))
                     or ('sparkApi' in record and record.get('request') != req)
                     or ('sparkImageVersion' in record and
                         (type(record['sparkImageVersion']) is not int or record['sparkImageVersion'] != 1
@@ -769,6 +841,12 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
             record['stage'] = 'delivering'
             atomic_json(path, record)
             spec = {'action':'convert_image','sourcePath':source['path'],'outputPath':str(target)}
+            if static_image:
+                info = export.inspect_media(source['path'])
+                if ((info['width'], info['height']) != _static_size(req) or
+                        info['format'] not in ('png', 'jpeg') or info['frames'] != 1 or
+                        any(info[k] != source.get(k) for k in ('width','height','format','sha256'))):
+                    raise OperationError('seedream_image_size_mismatch')
             if req['provider'] == 'spark':
                 gen = record['generation']
                 spark.require_delivery_size(req, gen['size'])
@@ -784,7 +862,7 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
                                binding=binding, cancel_check=cancel_check, hook=hook,
                                expected_parent_identity=record['parentIdentity'],
                                expected_reference_hashes={source['path']: source['sha256']}
-                               if 'publishAttempt' in record else None)
+                               if static_image or 'publishAttempt' in record else None)
             for name in ('status','artifact','fileValidation','animationValidation','error'):
                 if name in child:
                     record[name] = child[name]

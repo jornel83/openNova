@@ -1494,3 +1494,115 @@ test('a lost receipt cannot become another generation when new capabilities chan
   assert.equal(calls.length,1);
   assert.equal(calls[0].ratio,'3:4');
 });
+
+function modelService(t,{provider='spark',history=workflow(['ready']),available={spark:true,ark:true}}={}){
+  const requests=[];
+  const settings={...config(),provider,revision:'r1',available};
+  t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-config')return structuredClone(settings);
+    if(method==='social-image-media')return media(body.id);
+    if(method==='projects')return {state:binding};
+    assert.equal(method,'social-image-action');
+    requests.push(body);
+    return {workflow:{...history,revision:body.revision+1}};
+  });
+  return {requests,settings};
+}
+
+test('an 888 × 1184 historical grapefruit poster uses the Spark 3:4 canvas and review can be declined',async t=>{
+  const {requests}=modelService(t);
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(workflow(['ready']))});
+  await click(view,'用作参考');
+  await typePrompt(view,'给柚子气泡水加一句广告语');
+  const composer=within(view.container.querySelector('.si-composer'));
+  assert.match(view.container.querySelector('.si-model').textContent,/MiniMax H3.*引用图发往已连接的 Spark.*压缩预览/);
+  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/3:4.*1536×2048/);
+  fireEvent.click(composer.getByRole('checkbox',{name:'成图审阅'}));
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  const {provider,modelRevision,ratio,quality,allowVision,allowReview,refs}=requests[0];
+  assert.deepEqual({provider,modelRevision,ratio,quality,allowVision,allowReview,refs},
+    {provider:'spark',modelRevision:'r1',ratio:'3:4',quality:'2K',allowVision:true,allowReview:false,refs:['photo-0']});
+});
+
+test('explicit model overrides are visible before sending and never replace an unavailable default on their own',async t=>{
+  const {requests,settings}=modelService(t,{available:{spark:false,ark:true}});
+  settings.configured=false;
+  settings.h3Image=null;
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
+  const generate=()=>view.getByRole('button',{name:'生成图片'});
+  await typePrompt(view,'画一张柚子海报');
+  assert.ok(generate().disabled);
+  assert.match(view.container.textContent,/暂不可用/);
+  await typePrompt(view,'使用 Seedream 5.5 画一张柚子海报');
+  assert.equal(generate().disabled,false);
+  assert.match(view.container.textContent,/Seedream 5.5.*发往火山方舟云端/);
+  await click(view,'比例与清晰度');
+  assert.doesNotMatch(view.container.querySelector('.si-menu').textContent,/864/);
+  await click(view,'比例与清晰度');
+  await typePrompt(view,'用 Seedream 5.5 画一张柚子海报，使用 Spark');
+  assert.ok(generate().disabled);
+  assert.equal(requests.length,0);
+  await typePrompt(view,'用方舟画一张柚子海报');
+  await click(view,'生成图片');
+  assert.deepEqual(requests.map(r=>[r.provider,r.modelRevision,r.allowReview,r.allowVision]),[['ark','r1',true,undefined]]);
+});
+
+test('a changed default cancels the previous click and requires a fresh decision',async t=>{
+  const {requests,settings}=modelService(t);
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
+  await typePrompt(view,'画一张柚子海报');
+  Object.assign(settings,{provider:'ark',revision:'r2'});
+  await click(view,'生成图片');
+  assert.equal(requests.length,0);
+  assert.match(view.container.textContent,/设置已更改/);
+  assert.match(view.container.textContent,/Seedream 5.5/);
+  await click(view,'生成图片');
+  assert.deepEqual(requests.map(r=>[r.provider,r.modelRevision]),[['ark','r2']]);
+});
+
+for(const status of ['failed','uncertain','passed','not_checked','pending']){
+  test('visual review '+status+' leaves the source intact and only offers an explicit eligible repair',async t=>{
+    const history=workflow(['ready']);
+    const round=history.rounds[0];
+    Object.assign(round,{provider:'ark',allowReview:true});
+    round.candidates[0].visualReview={status,issues:['缺少柚子切片'],suggestion:'补上果肉细节',model:'vision-demo'};
+    const {requests}=modelService(t,{history});
+    const view=await mount(SocialImageProject,{projectId,selectProject,read:read(history)});
+    const review=within(view.container.querySelector('.wb-image-review'));
+    assert.equal(requests.length,0);
+    if(!['failed','uncertain'].includes(status)){
+      assert.equal(review.queryByRole('button',{name:'按建议再改一版'}),null);
+      return;
+    }
+    assert.ok(review.getByText('缺少柚子切片'));
+    assert.ok(review.getByText(/补上果肉细节/));
+    await click(review,'按建议再改一版');
+    assert.equal(requests.length,0);
+    assert.match(review.getByRole('group',{name:'确认修改本图'}).textContent,/保留原图.*1 张.*火山方舟云端/);
+    await click(review,'取消');
+    assert.equal(requests.length,0);
+    await click(review,'按建议再改一版');
+    fireEvent.click(review.getByRole('checkbox',{name:'成图审阅'}));
+    await click(review,'确认修改并生成');
+    assert.equal(requests.length,1);
+    const {action,index,roundId,provider,modelRevision,allowVision,allowReview,confirmed}=requests[0];
+    assert.deepEqual({action,index,roundId,provider,modelRevision,allowVision,allowReview,confirmed},
+      {action:'repair',index:0,roundId:round.id,provider:'ark',modelRevision:'r1',allowVision:true,allowReview:false,confirmed:true});
+    assert.ok(view.getByRole('button',{name:'放大第 1 张'}));
+  });
+}
+
+test('review stop preserves the ready picture and cancels the remaining queue without authorizing generation',async t=>{
+  const history=workflow(['ready','pending']);
+  history.rounds[0].candidates[0].visualReview={status:'pending'};
+  const {requests}=mockProject(t,body=>workflow(['ready','cancelled'],body.revision+1));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(history)});
+  assert.match(view.container.textContent,/停止审阅会取消本轮未提交的图片/);
+  await click(view,'停止审阅');
+  assert.equal(requests.length,1);
+  const {action,roundId,allowReview,provider}=requests[0];
+  assert.deepEqual({action,roundId,allowReview,provider},{action:'stop',roundId:'round-a',allowReview:undefined,provider:undefined});
+  assert.ok(view.getByRole('button',{name:'放大第 1 张'}));
+  assert.ok(view.getByRole('button',{name:'重试第 2 张'}));
+});

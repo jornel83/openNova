@@ -222,7 +222,7 @@ export function filmReviewKey({taskId, shotId, sha256}) {
 
 export function imageGenerationCard(record, { repeated = false } = {}) {
   const { generation, status } = record;
-  const spark = generation?.provider === 'spark';
+  const spark = (generation?.provider??record.imagePlan?.provider) === 'spark';
   const savedPath = status === 'completed' && record.artifact?.path;
   const path = savedPath || record.targetPath;
   const code = record.error?.code || record.error;
@@ -240,7 +240,9 @@ export function imageGenerationCard(record, { repeated = false } = {}) {
       ...(repeated ? { repeated: true } : {}),
       title: spark ? 'Spark 图片生成' : '图片生成',
       status,
-      statusLabel: operationStatus(record),
+      statusLabel: record.imagePlan?.version===1&&status==='awaiting_confirmation'?'待确认生成':
+        record.imagePlan?.version===1&&status==='running'&&record.phase==='planning'?'正在分析图片':
+        record.imagePlan?.version===1&&record.phase==='reviewing'?'正在审图':operationStatus(record),
       ...(savedPath && record.projectId ? { projectId: record.projectId } : {}),
       ...(path ? { path, saved: Boolean(savedPath) } : {}),
       ...(code ? { notice: errorText({ message: code }) } : {}),
@@ -908,7 +910,9 @@ export function buildConversationSpec({
     const currentHasImage = images.some(record => record.requestId === currentId);
     for (const record of images) {
       if (deliveredOperations.has(record.id) || record.requestId === lastMessage.id) continue;
-      const active = ['running', 'pending'].includes(record.status);
+      // One actionable host card per image, even when a follow-up arrived.
+      if(record.imagePlan&&elements['image-'+record.id])continue;
+      const active = ['running', 'pending','awaiting_confirmation'].includes(record.status);
       if (!active && (!previousId || record.requestId !== previousId || currentHasImage)) continue;
       const nodeId = `recent-image-${record.id}`;
       elements[nodeId] = imageGenerationCard(record, { repeated: true });

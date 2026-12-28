@@ -19,7 +19,7 @@ export const labels={
   social_image_input_size:'参考图短边需至少 15 像素，最长边不超过 16384 像素，总像素不超过 3600 万，长宽比不超过 16 倍。',
   social_image_file_changed:'这张图片已被移动或修改，请恢复原文件后再试。',
   social_image_unconfirmed:'暂时无法确认结果，请取回原任务，避免重复生成。',
-  social_image_wait_stopped:'已停止等待，Spark 可能仍在运行。可稍后取回原任务的结果。',
+  social_image_wait_stopped:'已停止等待，图片任务可能仍在运行。可稍后取回原任务的结果。',
   social_image_save_failed:'图片未另存，请检查所选目录和剩余空间后重试。项目里的原图已保留。',
   social_image_save_pending:'请先确认上一次另存结果。',
   social_image_invalid_receipt:'无法核对这张图的生成记录，请取回原任务的结果。',
@@ -84,6 +84,19 @@ Object.assign(labels,{
 Object.assign(labels,{image_artifact_changed:'这版文件已被移动或修改。请重新选择项目文件。',image_preview_unavailable:'找不到这版生成文件。',project_state_changed:'当前项目已切换，请刷新后再试。'});
 Object.assign(labels,{
   edit_reference_required:'请先选择要修改的图片。',image_reference_changed:'参考图已更新，请重新选择版本。',
+  image_model_unavailable:'所选图片模型暂不可用，请在「设置 → 媒体生成」检查连接和凭据。',
+  image_model_changed:'图片模型设置已更改，请刷新后核对本轮模型，再决定是否生成。',
+  image_model_ambiguous:'无法确定本轮使用的图片模型，请明确指定一个可用模型。',
+  image_model_consent:'请先核对本轮图片模型和发送范围，再确认生成。',
+  image_model_invalid:'图片模型设置无效，请重新选择并保存。',
+  image_review_changed:'审图结果已更新，请刷新后重新核对修改建议。',
+  image_authorization_required:'请在图片卡片上核对引用图片和模型，确认后再生成。',
+  image_plan_changed:'图片方案已更新，请刷新后重新确认。',
+  image_action_invalid:'本次图片操作不可用，请刷新后核对图片记录。',
+  image_repair_unavailable:'当前图片无法再次修改，请检查原图和审阅记录。',
+  seedream_image_size_mismatch:'方舟返回的图片尺寸与请求不符，请核对原任务，避免重复提交。',
+  seedream_reference_size_mismatch:'参考图与目标比例不符，请按首图比例生成。',
+  unsupported_seedream_size:'Seedream 暂不支持此画幅，请选择可用的原生尺寸。',
   image_credential_missing:'尚未配置图片生成所需的方舟凭据。',image_credential_invalid:'本机方舟生图凭证无法读取或格式有误。',media_target_exists:'同名文件已经存在，请使用新版本文件名。',
   bailian_credentials_unavailable:'请在「设置 → 媒体生成 → 阿里云百炼」中配置北京地域的 API Key，再使用 HappyWan。',
   ark_request_rejected:'方舟拒绝了这次生成请求。',generation_completion_unknown:'图片生成请求的结果待核对，请先查看生成记录。',
@@ -353,9 +366,9 @@ export class WebApi {
     if(!this.csrf)await this.session();
     let response;
     if(name==='computer-use'&&body.action==='status'&&globalThis.document?.hidden)return null;
-    const imagePlanning=name==='social-image-action'&&['generate','reanalyze'].includes(body.action);
+    const imagePlanning=name==='social-image-action'&&['generate','reanalyze','repair'].includes(body.action);
     const timeout=name==='computer-use'&&['status','stop'].includes(body.action)?3000:['recast-storyboard-prepare','recast-storyboard-confirm','background-task-feature-upgrade'].includes(name)?330000:
-      imagePlanning?185000:
+      imagePlanning||name==='project-image-action'?185000:
       name==='project-action'&&body.action==='delete'?60000:
       name==='project-directory-pick'||name==='social-image-save'||(name==='music-action'&&body.action==='save')?125000:['recast-storyboard-regenerate','recast-edition-discard','recast-edition-options'].includes(name)?120000:name==='computer-summary'?60000:30000;
     const signal=AbortSignal.timeout(timeout);

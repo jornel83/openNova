@@ -338,8 +338,8 @@ export class ProjectStore {
     if(!this.hasTable('records'))return [];
     return this.db.prepare(`SELECT body FROM records WHERE kind='tool' AND json_extract(body,'$.operation')='image_generate'
       AND json_extract(body,'$.projectId')=? ORDER BY rowid DESC LIMIT ?`).all(projectId,limit).map(({body})=>{
-      const {id,requestId,status,generation,targetPath,artifact,error,createdAt,finishedAt}=JSON.parse(body);
-      return {id,requestId,status,provider:generation?.provider,model:generation?.model,providerTaskId:generation?.taskId,providerStatus:generation?.status,
+      const {id,requestId,status,generation,targetPath,artifact,error,createdAt,finishedAt,phase,imagePlan,visualReview}=JSON.parse(body);
+      return {id,requestId,status,...(imagePlan&&{phase,imagePlan,visualReview,projectId}),provider:generation?.provider,model:generation?.model,providerTaskId:generation?.taskId,providerStatus:generation?.status,
         targetPath,artifactPath:status==='completed'?artifact?.path:undefined,error,createdAt,finishedAt};
     });
   }

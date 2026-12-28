@@ -7,6 +7,8 @@ import './workbench-settings.css';
 import { SparkAccess, SparkUsage, sparkMessage } from './spark-access.jsx';
 import { SparkInvite } from './spark-invite.jsx';
 import { SparkQuick } from './spark-quick.jsx';
+import { imageModelName } from '../images/static-image-spec.mjs';
+import { imageDestination } from './image-review.jsx';
 
 const authNames = { chatgpt: 'ChatGPT Auth', google: 'Google OAuth' };
 const descriptions = { chatgpt: 'ChatGPT 账号授权', antigravity: 'Gemini 4 Neon · Medium · 个人订阅配额', google: 'Vertex AI · Google Cloud 按量计费', deepseek: 'DeepSeek 官方 API', openai: 'OpenAI 官方 API', compatible: '自定义 API 地址' };
@@ -432,7 +434,7 @@ function ModelSettings() {
   </section>;
 }
 
-function MediaCredential({ provider, title, label, description }) {
+function MediaCredential({ provider, title, label, description, onUpdated }) {
   const bailian = provider === 'bailian';
   const request = bailian ? { provider } : {};
   const [credential, setCredential] = useState(null);
@@ -461,6 +463,7 @@ function MediaCredential({ provider, title, label, description }) {
     try {
       const result = await api.call('media-credential-save', { ...request, apiKey: apiKey.trim() });
       setCredential(result);
+      onUpdated?.();
       setApiKey('');
       setNotice(bailian ? '百炼密钥已保存到本机。' : '凭据已保存到本机。回到原对话后可重试生成。');
     } catch (cause) {
@@ -502,7 +505,7 @@ function MediaCredential({ provider, title, label, description }) {
   </article>;
 }
 
-function SparkConnection() {
+function SparkConnection({ onUpdated }) {
   const [profile, setProfile] = useState(null);
   const [advanced, setAdvanced] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
@@ -550,6 +553,7 @@ function SparkConnection() {
         setAdvanced(false);
         setDisconnecting(false);
         setProfile(state);
+        if (action !== 'read') onUpdated?.();
         setEndpoint(state.endpoint || '');
         setToken('');
       }
@@ -561,6 +565,7 @@ function SparkConnection() {
         const saved = await api.call('media-credentials', {provider:'spark'}).catch(() => null);
         if (saved) {
           setProfile(saved);
+          onUpdated?.();
           setEndpoint(saved.endpoint || '');
           setAdvanced(false);
         }
@@ -648,12 +653,73 @@ function SparkConnection() {
   </article>;
 }
 
+function ImageModelSettings({credentialsVersion}) {
+  const [model,setModel]=useState(null), [choice,setChoice]=useState('');
+  const [pending,setPending]=useState('read'), [error,setError]=useState(''), [saved,setSaved]=useState(false);
+  const sequence=useRef(0), saving=useRef(false);
+  async function request(save=false) {
+    if (save && (saving.current || !model || choice===model.provider)) return;
+    const id=++sequence.current;
+    saving.current=save;
+    setPending(save?'save':'read');
+    setSaved(false);
+    setError('');
+    try {
+      const result=await api.call('media-image-model',save?{provider:choice,revision:model.revision}:{});
+      if (id!==sequence.current) return;
+      if (!['spark','ark'].includes(result?.provider) || !result.revision || !result.available) throw Error();
+      setModel(result);
+      setChoice(result.provider);
+      setSaved(save);
+      if(save)window.dispatchEvent(new window.Event('opennova.image-settings.changed'));
+    } catch (cause) {
+      if (id!==sequence.current) return;
+      setError(cause?.code?errorText(cause):'无法确认默认图片模型，请重新读取。');
+    } finally {
+      if (id===sequence.current) { saving.current=false; setPending(''); }
+    }
+  }
+  useEffect(()=>{
+    void request();
+    return ()=>{sequence.current++;};
+  },[credentialsVersion]);
+  return <article className="ws-provider" aria-label="默认图片模型">
+    <div className="ws-provider-row">
+      <div className="ws-provider-title"><strong>默认图片模型</strong></div>
+      <button type="button" className="ws-link" disabled={!!pending} onClick={()=>request()}>刷新模型状态</button>
+    </div>
+    <p className="ws-hint">用于图片创作和项目对话。可以在描述中指定模型，不可用时不会自动切换。</p>
+    {model&&<div className="ws-image-models">
+      {['spark','ark'].map(provider=><label key={provider}>
+        <input type="radio" name="default-image-model" checked={choice===provider} disabled={!!pending||!!error||!model.available[provider]}
+          onChange={()=>{setChoice(provider);setSaved(false);}}/>
+        <span>{imageModelName(provider)} · {model.available[provider]?'已配置':'暂不可用'}
+          <small>提示词与所选图片发往{imageDestination(provider)}</small>
+        </span>
+      </label>)}
+    </div>}
+    {error&&<p className="ws-error" role="alert">{error}</p>}
+    <div className="ws-editor-footer">
+      <span className="ws-meta" role="status">{pending==='read'?'正在读取模型…':model?
+        (saved?'已保存 · ':'当前默认 · ')+imageModelName(model.provider):''}</span>
+      <button type="button" className="ws-button ws-primary" disabled={!!pending||!!error||!model||choice===model?.provider}
+        onClick={()=>request(true)}>{pending==='save'?'正在保存…':'保存默认模型'}</button>
+    </div>
+  </article>;
+}
+
 function MediaSettings() {
+  const [credentialsVersion,refresh]=useState(0);
+  const onUpdated=()=>{
+    refresh(v=>v+1);
+    window.dispatchEvent(new window.Event('opennova.image-settings.changed'));
+  };
   return <section aria-labelledby="ws-media-heading">
     <h2 id="ws-media-heading">媒体生成</h2>
     <div className="ws-providers ws-media-providers">
-      <SparkConnection />
-      <MediaCredential provider="ark" title="火山方舟 Ark" label="方舟" description="Seedream 生图和 Seedance 视频生成共用方舟密钥。" />
+      <ImageModelSettings credentialsVersion={credentialsVersion}/>
+      <SparkConnection onUpdated={onUpdated}/>
+      <MediaCredential provider="ark" title="火山方舟 Ark" label="方舟" onUpdated={onUpdated} description="Seedream 生图和 Seedance 视频生成共用方舟密钥。" />
       <MediaCredential provider="bailian" title="阿里云百炼" label="百炼" description="HappyWan 标准版和优速版（Prime）使用北京地域的百炼密钥。" />
     </div>
   </section>;

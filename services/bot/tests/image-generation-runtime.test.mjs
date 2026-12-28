@@ -5,6 +5,7 @@ import {spawnSync} from 'node:child_process';
 import {existsSync,mkdirSync,readFileSync,realpathSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {ROOT} from '../../runtime/sources.mjs';
+import {attachLegacyImage} from './fixtures/offline-image-receipt.mjs';
 import {installedImagePython} from '../images/runtime.mjs';
 import {lifecycleHost} from './fixtures/lifecycle-host.mjs';
 import {INPUT} from './fixtures/project-runtime-provider.mjs';
@@ -21,10 +22,11 @@ async function offlineMediaHost(t,options={}){
   writeFileSync(shim,'#!/bin/sh\ncase "$3" in */tools/image/tool.py) exec '+quote(python)+' -I -B '+quote(fixture)+' "$@";; esac\nexec '+quote(python)+' "$@"\n',{mode:0o700});
   const keyFile=join(f.home,'offline.key');writeFileSync(keyFile,'test-only-offline-key\n',{mode:0o600});
   Object.assign(hostEnv,{OPENNOVA_IMAGE_PYTHON:shim,OPENNOVA_IMAGE_ARK_KEY_FILE:keyFile});
+  attachLegacyImage(f,hostEnv,shim);
   return f;
 }
 
-test('a plain-text project-scoped /ask executes S02 with Spark even when classification is unavailable',{timeout:60000},async t=>{
+test('a plain-text scoped /ask reaches image routing but cannot fall back to legacy SSH or bypass interactive authorization',{timeout:60000},async t=>{
   const host=await offlineMediaHost(t,{foregroundProvider:'project-runtime-provider.mjs'});
   await host.start();
   const cwd=join(realpathSync(host.home),'medical');mkdirSync(cwd);
@@ -48,14 +50,21 @@ test('a plain-text project-scoped /ask executes S02 with Spark even when classif
   const images=(await host.api('/operations')).filter(op=>op.operation==='image_generate');
   assert.equal(images.length,1);
   const [image]=images;
-  assert.equal(image.status,'completed',image.error);
-  assert.deepEqual([image.requestId,image.projectId,image.generation.provider],[scoped.id,project.id,'spark']);
-  assert.deepEqual(image.inputs.map(ref=>ref.path),[join(cwd,'before-clean.png')]);
-  assert.deepEqual([image.artifact.path,image.artifact.width,image.artifact.height],[join(cwd,'s02-blue-v2.png'),720,1280]);
-  assert.equal(image.artifact.sha256,hash(image.artifact.path));
+  assert.equal(image.status,'failed');
+  assert.equal(image.error,'image_model_unavailable');
+  assert.deepEqual([image.requestId,image.projectId],[scoped.id,project.id]);
+  assert.equal(existsSync(join(cwd,'s02-blue-v2.png')),false);
+  assert.equal(existsSync(join(host.home,'image-events.jsonl')),false);
+  // The original pre-API Spark envelope remains readable through the legacy executor.
+  const old=await host.legacyImage('old-s02',{mode:'edit',provider:'spark',model:'minimax-h3-image',
+    references:['before-clean.png'],prompt:'保留五官和景别',outputPath:'s02-blue-v2.png',width:720,height:1280});
+  assert.equal(old.generation.provider,'spark');
+  assert.deepEqual(old.inputs.map(ref=>ref.path),[join(cwd,'before-clean.png')]);
+  assert.deepEqual([old.artifact.path,old.artifact.width,old.artifact.height],[join(cwd,'s02-blue-v2.png'),720,1280]);
+  assert.equal(old.artifact.sha256,hash(old.artifact.path));
 });
 
-test('foreground /ask creates and edits a project image through the real Python worker, then reopens both versions after restart',{timeout:120000},async t=>{
+test('pre-upgrade project creates and edits static images through the real offline Python worker, then reopens both versions after restart',{timeout:120000},async t=>{
   const f=await offlineMediaHost(t);
   const run=await f.start();
   const cwd=join(realpathSync(f.home),'言昕 素材');mkdirSync(cwd);
@@ -65,14 +74,14 @@ test('foreground /ask creates and edits a project image through the real Python 
   const getRows=async()=>(await f.api('/operations')).filter(r=>r.operation==='image_generate');
   const row=async id=>(await getRows()).find(r=>r.requestId===id);
   const firstText={mode:'create',prompt:'元气满满',outputPath:'元气_v1.png'};
-  await f.foreground('first-image','image_generate',firstText);
+  await f.legacyImage('first-image',firstText);
   const first=await row('first-image');assert.equal(first?.status,'completed',JSON.stringify(first));
   assert.equal(first.artifact.projectId,project.id);assert.equal(first.artifact.path,join(cwd,firstText.outputPath));
   assert.equal(first.generation.requestId,'offline-create');
   assert.equal(first.file.sha256,hash(first.file.path));
   assert.equal((await f.api('/snapshot')).workContext.file.imageOperationId,first.id);
   const followup={mode:'edit',prompt:'换白色圆领无帽卫衣',width:1024,height:512,outputPath:'元气_v2.png'};
-  await f.foreground('edited-image','image_generate',followup);
+  await f.legacyImage('edited-image',followup);
   const second=await row('edited-image');assert.equal(second?.status,'completed',JSON.stringify(second));
   assert.equal(second.artifact.projectId,project.id);
   assert.equal(second.generation.requestId,'offline-edit');assert.equal(second.artifact.width,1024);assert.equal(second.artifact.height,512);
@@ -107,7 +116,7 @@ test('foreground /ask animates the selected image, resumes the same Seedance tas
   const project=(await f.api('/project-action',{action:'create',actionId:'create-gif-project',name:'言昕动图',directory:cwd})).result;
   const state=(await f.api('/projects')).state;
   await f.api('/project-action',{action:'select',actionId:'select-gif-project',projectId:project.id,focus:'work',revision:state.revision});
-  await f.foreground('gif-source','image_generate',{mode:'create',prompt:'元气满满',outputPath:'元气.png'});
+  await f.legacyImage('gif-source',{mode:'create',prompt:'元气满满',outputPath:'元气.png'});
   const selected=(await f.api('/snapshot')).workContext.file;
   assert.equal(selected.path,join(cwd,'元气.png'));
   const sourceDigest=hash(selected.path);
@@ -171,6 +180,7 @@ test('foreground /ask animates the selected image, resumes the same Seedance tas
   await f.api('/project-action',{action:'select',actionId:'select-other-role-test',projectId:outsider.id,focus:'work',revision:before.revision});
   await f.foreground('wrong-project-image','image_generate',{characterId:'approved',mode:'edit',prompt:'沿用此角色',outputPath:'不应生成.png'});
   const wrong=(await f.api('/operations')).find(r=>r.requestId==='wrong-project-image'&&r.operation==='image_generate');
-  assert.equal(wrong?.error,'character_not_in_project');
+  assert.equal(wrong?.error,'invalid_image_arguments');
+  assert.equal(existsSync(join(other,'不应生成.png')),false);
   assert.equal(events().filter(([type])=>type==='post').length,1);
 });

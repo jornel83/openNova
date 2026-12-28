@@ -133,6 +133,7 @@ test('bound references reject missing, excluded and explicitly batched sources',
 test('explicitly denied transfer or reference blocks both input orders, including renumbered @ slots',()=>{
   for(const prompt of [
     '不要把图2发给模型，只修改图1','不要将图2上传，只修改图1','只改图1，图2不要上传',
+    '仅使用图1，图2不参与发送','请修改图1，第二张不参与上传','图2不参与引用，只改图1',
     '不要把图2作为参考，给图1加字','只修改图2，请勿把图1发给模型','别将第一张上传，修改第二张',
     '请勿引用 @图2，只改 @图1','只改 @图2，@图1 请勿上传','别把 @图2 作为参考，给 @图1 加字',
     '不要将 @图1 发给模型，参考 @图2','只改图2，图1不作为参考','只改图2，别发送图1',

@@ -1,6 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {api} from './workbench-data.mjs';
 import {imageAnalysisNote,referenceOrder} from './social-image-draft.mjs';
+import {imageModelName} from '../images/static-image-spec.mjs';
 
 const dispatchNames={submitted:'已发送',unconfirmed:'发送待核对',pending:'排队中，尚未发送',not_sent:'未发送'};
 const localTime=ms=>Number.isFinite(ms)?new Date(ms).toLocaleString('zh-CN',{hour12:false}):'';
@@ -84,7 +85,8 @@ function PlanDetails({report,items,order}){
 
 export function ImageAnalysis({round,items,context,latest}){
   const {report,refs,id:roundId}=round;
-  const {busy,live,uncertain,run}=context;
+  const {busy,live,uncertain,allowReview,provider}=context;
+  const run=fields=>context.run({...fields,allowReview});
   const [confirming,confirm]=useState(false);
   if(!report)return <details className="si-plan si-plan-history">
     <summary>本轮分析与提示词</summary>
@@ -106,7 +108,7 @@ export function ImageAnalysis({round,items,context,latest}){
       {legacyCheck?'上次分析未通过旧版校验。':retrying&&'上次结果 · '}{report.reason}
     </div>}
     {confirmDirect?<div className="si-plan-check" role="group" aria-label="核对直接生成">
-      <div>将以下提示词{refs.length?'和引用图片':''}直接提交给 Spark 生成 {round.count} 张图片，可能产生费用。跳过分析后，画面和文字可能与预期不符。</div>
+      <div>将以下提示词{refs.length?'和引用图片':''}直接提交给 {imageModelName(provider)} 生成 {round.count} 张图片，可能产生费用。跳过分析后，画面和文字可能与预期不符。</div>
       {order&&<div className="si-plan-note">本轮按顺序引用{order}。</div>}
       <Prompts {...{report,items}}/>
       <div className="si-plan-actions">

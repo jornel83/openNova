@@ -46,6 +46,7 @@ import {createMediaExportTool} from './images/export.mjs';
 import {createAiEditService} from './projects/ai-edit.mjs';
 import {observeVideo} from './projects/short-video-browser.mjs';
 import {createShortVideoService} from './projects/short-video.mjs';
+import {createStaticImagePipeline} from './images/static-image-pipeline.mjs';
 import {createSocialImageService} from './projects/social-image.mjs';
 import {imageModelTimeoutMs} from './projects/social-image-timing.mjs';
 import {createMusicService} from './projects/music.mjs';
@@ -252,7 +253,9 @@ export async function apply(ctx,config) {
   const aiEdit=createAiEditService({...mediaOptions,events,imageEdit,readNative,providerRef:modelProviders.activeRef,getRuntime:cropRuntime});
   resources.add(()=>aiEdit.close());
   aiEdit.recover();
-  const socialImage=createSocialImageService({...mediaOptions,events,getRuntime:cropRuntime,readNative:readSocialImage,
+  const imagePipeline=createStaticImagePipeline({...mediaOptions,models:modelProviders,readNative:readSocialImage,
+    clientFactory:config.chatGPTClientFactory});
+  const socialImage=createSocialImageService({...mediaOptions,events,pipeline:imagePipeline,getRuntime:cropRuntime,readNative:readSocialImage,
     models:modelProviders,clientFactory:config.chatGPTClientFactory});
   resources.add(()=>socialImage.close());
   socialImage.recover();
@@ -266,7 +269,7 @@ export async function apply(ctx,config) {
       webConfig:config.research,search:(request,signal)=>ctx.get('web').search(request,signal),harnessRoot:config.harnessRoot}});
   resources.add(()=>shortVideo.close());
   shortVideo.recover();
-  const images=createImageGenerator({...mediaOptions,context});
+  const images=createImageGenerator({...mediaOptions,context,pipeline:imagePipeline,getChatRuntime:cropRuntime});
   resources.add(()=>images.close());
   await images.recover();resources.assertOpen();
   const gifs=createGifGenerator(mediaOptions);
@@ -638,7 +641,7 @@ export async function apply(ctx,config) {
       resolve({directory:raw.length>1&&raw.endsWith('/')?raw.slice(0,-1):raw});
     });
   }):undefined;
-  const handle=createControls({home:config.home,ops,requests,tasks,team,skills,notifications,memory,projects,context,documentGenerator,imageEdit,aiEdit,music,socialImage,shortVideo,
+  const handle=createControls({home:config.home,ops,requests,tasks,team,skills,notifications,memory,projects,context,documentGenerator,imageEdit,aiEdit,music,socialImage,images,imagePipeline,shortVideo,
     activeModelProvider:()=>modelProviders.active(),validateChatImage:input=>ctx.get('attachments').validateImage(input),
     documents:{...documents,open:(...args)=>taskHostTools.foreground(()=>documents.open(...args))},events,voice,voiceDevices,research,replyStream,modelSettings,pickDirectory,browserState:()=>desktop?.status()??{connected:false},
     desktopOpen:options=>desktop?taskHostTools.foreground(()=>desktop.handle('/desktop/open',{...options,activate:true,workbench:true})):Promise.reject(Error('browser_not_enabled')),

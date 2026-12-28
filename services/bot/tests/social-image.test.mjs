@@ -14,6 +14,10 @@ import {createControls} from '../controls.mjs';
 import {listProjectDeliveries} from '../projects/deliveries.mjs';
 import {createSocialImageService} from '../projects/social-image.mjs';
 import {analyzeImageRound} from '../projects/social-image-analysis.mjs';
+import {createWorkContext} from '../desktop/context.mjs';
+import {createImageGenerator} from '../images/generator.mjs';
+import {createStaticImagePipeline} from '../images/static-image-pipeline.mjs';
+import {staticModels} from '../images/static-image-spec.mjs';
 import {createSocialImageRunner} from '../images/social-image-runner.mjs';
 import {socialFrame,socialSizes,socialOptions} from '../images/social-image-spec.mjs';
 import {legacyImagePython} from '../images/runtime.mjs';
@@ -57,12 +61,15 @@ async function fixture(t,plan,{models,readNative,analyze,clientFactory}={}){
     const generation=tool==='image_generate';
     const taskId='h3-image-'+sha(operationId).slice(0,32);
     if(generation){
-      calls.push({operationId,args,seed,recoverOnly:options.recoverOnly,taskId});
+      calls.push({operationId,args,seed,recoverOnly:options.recoverOnly,taskId,staticImage:context.staticImage});
       await settings.before?.({taskId,operationId,options});
     }
     const failed=generation&&settings.fail?.(calls.length);
-    const g=generation?{provider:'spark',status:failed?'failed':'succeeded',model:args.model,mode:args.mode,
+    const g=args.provider==='ark'?{provider:'ark',status:failed?'rejected':'succeeded',model:args.model,mode:args.mode,
+      size:args.size,requestId:id(),remoteCalls:1,sourceArtifact:{width:args.width,height:args.height}}:generation?{provider:'spark',status:failed?'failed':'succeeded',model:args.model,mode:args.mode,
       size:args.size,samplingSize:args.size,taskId,remoteCalls:1,seed}:{remoteCalls:0};
+    if(failed&&args.provider==='ark')return {operationId,tool,binding,status:failed==='unknown'?'unknown':'failed',
+      generation:{...g,status:failed,requestId:'test-only-receipt'},error:{code:failed==='rejected'?'ark_request_rejected':'seedream_image_size_mismatch'}};
     if(failed)return {operationId,tool,binding,status:'failed',generation:g,error:{code:'spark_image_generation_failed'}};
     const path=args.outputPath,bytes=settings.image?.(calls.length)??Buffer.from('mock-'+operationId);
     writeFileSync(path,bytes);
@@ -70,12 +77,14 @@ async function fixture(t,plan,{models,readNative,analyze,clientFactory}={}){
     return {operationId,tool,binding,inputs,status:'completed',generation:g,fileValidation:{status:'passed'},
       artifact:{path,format:'png',width:args.width??2048,height:args.height??2048,bytes:bytes.length,sha256:sha(bytes)}};
   }
-  const f={ops,projects,store,home,projectId,create,select,calls,settings};
+  const f={ops,projects,store,home,projectId,create,select,calls,settings,runner,getRuntime};
   f.restart=async()=>{
     await f.service?.close();
     const execute=createSocialImageRunner({home,projects,getRuntime,runner,pollMs:1});
-    f.service=createSocialImageService({home,projects,ops,getRuntime,identity:()=>settings.identity,readH3Image:signal=>settings.probe?.(signal)??settings.caps,execute,plan,models,readNative,analyze,clientFactory});
-    f.handle=createControls({home,ops,requests,projects,socialImage:f.service,pickDirectory:prompt=>settings.pick(prompt)});
+    f.pipeline=createStaticImagePipeline({home,ops,models,clientFactory,plan,readNative,analyze,
+      sparkIdentity:()=>settings.identity,arkIdentity:()=>settings.ark,readH3Image:signal=>settings.probe?.(signal)??settings.caps});
+    f.service=createSocialImageService({home,projects,ops,getRuntime,pipeline:f.pipeline,execute,models});
+    f.handle=createControls({home,ops,requests,projects,socialImage:f.service,imagePipeline:f.pipeline,pickDirectory:prompt=>settings.pick(prompt)});
     f.service.recover();
   };
   await f.restart();
@@ -903,6 +912,7 @@ test('an explicit history selection survives @ upload through the composer, host
   const {imageSession,newDraft,insertImageMention,submitImageAction,withHistoryImage}=await import('../web/social-image-draft.mjs');
   const plans=[],prompts=['图1背景换为蓝天，沿用图2的云。','把图2的人物置于图1的天空下。'];
   const f=await fixture(t,async()=>portraitPlan,{models:analysisModels,readNative:async input=>{
+    if(input.filename==='result.jpg')return reading({status:'passed',reason:'构图与所选两图一致。',issues:[],suggestion:''});
     plans.push(input);
     return reading({intent:'edit',textMode:'preserve',roles:['图1','图2'],prompts:[prompts[plans.length-1]]});
   }}),projectId=f.projectId;
@@ -1766,6 +1776,7 @@ test('a saved .99 conflict remains dormant until analysis retry and a separate g
   const stored=f.ops.list('social_image')[0],r=stored.rounds.at(-1);
   Object.assign(r.report,{code:'conflict',stage:'核对方案',reason:'方案中的文案、引用或修改范围与本轮要求冲突。'});
   r.promptGuide.revision=2;
+  for(const key of ['model','modelRevision','analysisModel','analysisBinding','allowVision','allowReview'])delete r[key];
   r.proposal=sha(JSON.stringify([r.id,r.prompt,r.refs,r.order,r.frame,r.width,r.height,r.size,r.identity,r.count,r.hint,
     r.skillVersion,r.report,r.promptGuide]));
   f.ops.put(stored);
@@ -1854,7 +1865,7 @@ test('excluding a selected image blocks previews, planning and generation even w
   });
   const a=await f.upload(png()),b=await f.upload(png(80,80));
   const fields={refs:[a.reference.id,b.reference.id],allowVision:true};
-  for(const text of ['不要把图2发给模型，只修改图1','不要将图2上传，只修改图1',
+  for(const text of ['仅使用图1，图2不参与发送','不要把图2发给模型，只修改图1','不要将图2上传，只修改图1',
     '只改图1，图2不要上传','不要把图2作为参考，给图1加字']){
     for(const prompt of [text,text.replace('图2','@图2'),text.replaceAll('图','@图')]){
       await f.submit('generate',nextIdea(prompt,fields));
@@ -1992,4 +2003,283 @@ test('a switch while reading dimensions invalidates the analysis before any imag
   await assert.rejects(request,/project_state_changed/);
   assert.equal(plans,0);
   assert.equal(f.calls.length,0);
+});
+
+const enabled={provider:'spark',modelRevision:'initial',allowReview:true};
+const reviewFailure={status:'failed',reason:'左上方标题有字被截掉。',issues:['标题左侧缺字'],suggestion:'在原图上将标题向右移动，确保整行可见。'};
+const reviewSuccess={status:'passed',reason:'标题完整且瓶身和柚子切片都保留。',issues:[],suggestion:''};
+const configFor=(f,changes={},trusted=true)=>f.handle('/media-image-model',changes,trusted);
+const grantFor=({provider,revision})=>({provider,modelRevision:revision,allowReview:true});
+
+test('unified static routes use saved defaults and a fresh explicit grant, with no tool/CLI settings override',local,async t=>{
+  const f=await visualFixture(t,data=>reading(data.filename==='result.jpg'?reviewSuccess:adPlan));
+  f.settings.image=()=>png(1536,2048);
+  await assert.rejects(configFor(f,{},false),/image_model_consent/);
+  await assert.rejects(f.handle('/project-image-action',{action:'confirm'},false),/image_model_consent/);
+  const original=await configFor(f);
+  assert.deepEqual(original,{provider:'spark',revision:'initial',available:{spark:true,ark:false}});
+  await assert.rejects(configFor(f,{provider:'ark',revision:original.revision}),/image_model_unavailable/);
+  await assert.rejects(configFor(f,{provider:'ark',revision:'initial',key:'sensitive'}),/image_model_invalid/);
+  f.settings.ark='account-private';
+  const ark=await configFor(f,{provider:'ark',revision:original.revision});
+  assert.doesNotMatch(JSON.stringify(ark),/private/);
+  await assert.rejects(configFor(f,{provider:'spark',revision:original.revision}),/image_model_changed/);
+  await f.restart();
+  assert.deepEqual(await configFor(f),ark);
+  const grant=grantFor(ark);
+  await assert.rejects(f.submit('generate',{...enabled,count:1}),/image_model_changed/);
+  await assert.rejects(f.submit('generate',{count:1}),/image_model_consent/);
+  await assert.rejects(f.submit('generate',{...grant,provider:'spark',count:1}),/image_model_changed/);
+  await assert.rejects(f.submit('generate',{...grant,prompt:'用 H3 也用方舟生成海报',count:1}),/image_model_ambiguous/);
+  assert.equal(f.plans.length,0);
+  assert.equal(f.calls.length,0);
+  await f.submit('generate',{...grant,count:1});
+  const first=await f.wait(),one=f.calls[0];
+  assert.equal(first.provider,'ark');
+  assert.equal(first.report.executionModel,staticModels.ark);
+  assert.match(f.plans[0].instructions,/Seedream/);
+  assert.equal(one.args.provider,'ark');
+  assert.equal(one.args.model,staticModels.ark);
+  assert.equal(one.staticImage,true);
+  assert.equal(one.args.size,'1536x2048');
+  assert.equal(f.ops.get(one.operationId).generation.provider,'ark');
+  assert.equal(first.candidates[0].visualReview.status,'passed');
+  const file=first.candidates[0].file;
+  await f.submit('generate',{...editFrom(file,adRequest),...grant});
+  const edited=await f.wait();
+  assert.equal(edited.candidates[0].visualReview.status,'passed');
+  assert.equal(f.calls[1].args.prompt,adPlan.prompts[0]);
+  assert.equal(f.calls[1].seed,undefined);
+  assert.deepEqual(f.calls[1].args.references,[join(f.projects.project().workspace,file.name)]);
+  assert.match(f.seen[1].question,/Seedream/);
+  assert.match(f.seen[2].question,/一口清爽，好心情/);
+  assert.equal(f.seen[2].referenceImages.length,1);
+  f.settings.ark=null;
+  await assert.rejects(f.submit('generate',{...grant,count:1}),/image_model_unavailable/);
+  await f.submit('generate',{...grant,provider:'spark',count:1,prompt:'请用本地 MiniMax H3 画一张海报'});
+  assert.equal((await f.wait()).provider,'spark');
+  assert.equal(f.calls.length,3);
+  assert.equal(f.calls[2].args.provider,'spark');
+  assert.equal((await configFor(f)).provider,'ark');
+  const back=await configFor(f,{provider:'spark',revision:ark.revision});
+  assert.equal(back.provider,'spark');
+  await assert.rejects(f.submit('generate',{...enabled,count:1}),/image_model_changed/);
+});
+
+test('unified image review is persisted before repair, confirmed once, retains originals and does not replay on reopen',local,async t=>{
+  let count=0;
+  const f=await visualFixture(t,data=>reading(data.filename==='result.jpg'?(++count===1?reviewFailure:reviewSuccess):adPlan));
+  const original=png(1536,2048);
+  f.settings.image=()=>original;
+  await f.submit('generate',{...enabled,count:1});
+  const first=await f.wait(),item=first.candidates[0],file=item.file;
+  assert.equal(item.visualReview.status,'failed');
+  assert.equal(item.canRepair,true);
+  assert.equal(f.calls.length,1);
+  assert.deepEqual(f.ops.get(f.calls[0].operationId).visualReview,item.visualReview);
+  const args={...enabled,allowVision:true,confirmed:true,roundId:first.id,index:0,actionId:id(),revision:f.state().revision};
+  await assert.rejects(f.submit('repair',{...args,confirmed:false}),/image_repair_unavailable/);
+  await assert.rejects(f.submit('repair',{...args,allowVision:undefined}),/social_image_invalid/);
+  await f.restart();
+  assert.equal(f.calls.length,1);
+  await Promise.all([f.submit('repair',args),f.submit('repair',args)]);
+  const second=await f.wait();
+  assert.equal(second.candidates[0].visualReview.status,'passed');
+  assert.equal(second.candidates[0].canRepair,false);
+  assert.notEqual(second.id,first.id);
+  assert.equal(f.state().rounds[0].candidates[0].canRepair,false);
+  assert.deepEqual(f.calls[1].args.references,[join(f.projects.project().workspace,file.name)]);
+  assert.match(f.seen[1].question,/标题左侧缺字/);
+  assert.equal(f.seen[2].referenceImages.length,1);
+  assert.equal(f.calls.length,2);
+  await f.restart();
+  await f.submit('repair',args);
+  await assert.rejects(f.submit('repair',{...args,actionId:id(),revision:f.state().revision}),/image_repair_unavailable/);
+  assert.equal(f.seen.length,3);
+  assert.equal(f.calls.length,2);
+  assert.deepEqual(readFileSync(join(f.projects.project().workspace,file.name)),original);
+});
+
+test('unified review failure or missing consent cannot erase a receipt or mark it passed',local,async t=>{
+  const f=await visualFixture(t,()=>{throw Error('sensitive transport detail');});
+  const image=png(1536,2048);
+  f.settings.image=()=>image;
+  for(const allowReview of [false,true]){
+    await f.submit('generate',{...enabled,allowReview,count:1});
+    const r=await f.wait();
+    assert.equal(r.candidates[0].status,'ready');
+    assert.equal(r.candidates[0].visualReview.status,'uncertain');
+    assert.doesNotMatch(JSON.stringify(r),/sensitive transport/);
+    assert.equal(r.candidates[0].canRepair,true);
+    assert.equal(f.seen.length,Number(allowReview));
+  }
+  await f.restart();
+  assert.equal(f.calls.length,2);
+  assert.equal(f.seen.length,1);
+});
+
+for(const cause of ['stop','restart','project','model']){
+  test('unified review keeps the first receipt and blocks the next candidate on '+cause,local,async t=>{
+    const start=Promise.withResolvers(),end=Promise.withResolvers();
+    const f=await fixture(t,async()=>portraitPlan,{models:analysisModels,readNative:async()=>{start.resolve();return end.promise;}});
+    const image=png(1536,2048);
+    f.settings.image=()=>image;
+    try{
+      await f.submit('generate',{...portrait,...enabled});
+      await start.promise;
+      const pending=f.state().rounds[0];
+      assert.equal(pending.candidates[0].visualReview.status,'pending');
+      assert.equal(f.ops.get(f.calls[0].operationId).status,'completed');
+      if(cause==='stop')await f.submit('stop',{roundId:pending.id});
+      if(cause==='restart')await f.restart();
+      if(cause==='project')await f.select(await f.create());
+      if(cause==='model'){
+        f.settings.ark='private';
+        await configFor(f,{provider:'ark',revision:'initial'});
+      }
+      end.resolve(reading(reviewSuccess));
+      const [first,last]=(await f.wait()).candidates;
+      assert.equal(f.calls.length,1);
+      assert.equal(first.status,'ready');
+      assert.equal(first.visualReview.status,'uncertain');
+      assert.ok(['failed','cancelled'].includes(last.status));
+      await f.restart();
+      assert.equal(f.calls.length,1);
+      assert.equal(f.state().status,'ready');
+    }finally{end.resolve(reading(reviewSuccess));}
+  });
+}
+
+
+test('unified real social record to ordinary project card reuses only selected file and survives repair plus restart',local,async t=>{
+  let verdict=0;
+  const f=await fixture(t,async()=>coverPlan,{models:analysisModels,readNative:async data=>
+    reading(data.filename==='result.jpg'?(++verdict===1?reviewFailure:reviewSuccess):adPlan)});
+  const {ops,projects,projectId,runner,getRuntime,home,pipeline}=f;
+  const pic=png(1536,2048);
+  f.settings.image=()=>pic;
+  await f.submit('generate');
+  const first=await f.wait(),selected=first.candidates[1].file;
+  await f.submit('select',{roundId:first.id,index:1});
+  const context=createWorkContext({}),expectedProject=projects.state(),cwd=projects.project().workspace;
+  const binding={...expectedProject,cwd,context:context.capture()};
+  const inputText='帮我文字重新生成一下，上面这个截取了';
+  const request={id:id(),inputText,projectId,interactiveWeb:true,signal:new AbortController().signal,binding};
+  ops.submit(request.id,inputText,'web',binding.context,{entryProject:expectedProject,projectId,binding});
+  ops.finish(request.id,{status:'completed'});
+  const make=()=>createImageGenerator({home,ops,projects,context,runner,getRuntime,pipeline,getRequest:()=>request});
+  let images=make();
+  const submit=body=>createControls({home,ops,projects,images})('/project-image-action',body,true);
+  try{
+    const params={mode:'edit',width:888,height:1184,prompt:'工具不应擅自换图或改模型',outputPath:'气泡水.png'};
+    const proposal=await images.generate(params,{callId:'first'});
+    assert.equal(proposal.status,'awaiting_confirmation',proposal.error);
+    const {id:operationId}=proposal;
+    const card=ops.get(operationId).imagePlan;
+    assert.equal(card.refs[0].path,selected.name);
+    assert.equal(card.size,'1536x2048');
+    assert.equal(f.calls.length,2);
+    const approve={operationId,expectedProject,action:'confirm',modelRevision:card.modelRevision,
+      actionId:id(),allowGeneration:true,allowVision:true,allowReview:true};
+    await submit(approve);
+    await images.idle();
+    const current=ops.get(operationId);
+    assert.equal(current.status,'completed',current.error);
+    assert.equal(current.visualReview.status,'failed');
+    assert.equal(current.imagePlan.canRepair,true);
+    assert.deepEqual(f.calls[2].args.references,[join(cwd,selected.name)]);
+    assert.equal(f.calls[2].args.model,staticModels.spark);
+    assert.equal(f.calls[2].args.size,'1536x2048');
+    assert.equal(f.calls[2].args.prompt,adPlan.prompts[0]);
+    await images.generate({...params,provider:'ark',outputPath:'另一张.png'},{callId:'changed'});
+    assert.equal(f.calls.length,3);
+    const fix={...approve,action:'repair',actionId:id()};
+    const updated=await submit(fix);
+    await images.idle();
+    assert.equal(f.calls.length,4);
+    assert.deepEqual(f.calls[3].args.references,[current.artifact.path]);
+    assert.equal(ops.get(updated.operationId).visualReview.status,'passed');
+    await images.close();
+    images=make();
+    await images.recover();
+    await submit(fix);
+    await images.idle();
+    assert.equal(f.calls.length,4);
+    assert.deepEqual(readFileSync(join(cwd,selected.name)),pic);
+    assert.equal(f.state().rounds[0].selected,1);
+  }finally{await images.close();}
+});
+
+
+for(const status of ['responded','rejected','unknown']){
+  test('unified Ark receipt '+status+' blocks automatic candidate 2 and keeps the true dispatch state',async t=>{
+    const f=await fixture(t,async()=>coverPlan,{models:analysisModels});
+    f.settings.ark='private-only';
+    const grant=grantFor(await configFor(f,{provider:'ark',revision:'initial'}));
+    f.settings.fail=()=>status;
+    await f.submit('generate',grant);
+    const round=await f.wait(),[first,next]=round.candidates;
+    assert.equal(f.calls.length,1);
+    assert.equal(next.status,'cancelled');
+    assert.equal(next.dispatch,'not_sent');
+    assert.equal(first.dispatch,status==='unknown'?'unconfirmed':'submitted');
+    assert.equal(first.status,status==='unknown'?'unknown':'failed');
+    assert.doesNotMatch(JSON.stringify(round),/test-only-receipt/);
+    await f.restart();
+    assert.equal(f.calls.length,1);
+    if(status==='unknown'){
+      await assert.rejects(f.submit('retry',{roundId:round.id,index:0,...grant}),/social_image_invalid/);
+      await assert.rejects(f.submit('generate',grant),/social_image_unconfirmed/);
+      assert.equal(f.calls.length,1);
+    }else{
+      const original=f.ops.list('social_image')[0].rounds[0].candidates[0];
+      assert.equal(original.remoteReceipt.requestId,'test-only-receipt');
+      await f.submit('generate',grant);
+      await f.wait();
+      assert.equal(f.calls.length,2);
+      assert.notEqual(f.calls[0].operationId,f.calls[1].operationId);
+    }
+  });
+}
+
+test('unified routing honors explicit user model and aspect, quoted titles cannot redirect the request',async t=>{
+  const f=await fixture(t);
+  f.settings.ark='private-only';
+  const {resolve}=f.pipeline;
+  const source={width:888,height:1184};
+  for(const text of ['请用火山方舟画一张 16:9 海报','指定模型为 Seedream，横版 2048×1152','使用 Ark，横版 16：9']){
+    const route=await resolve({text});
+    assert.equal(route.provider,'ark');
+    assert.equal(route.size,'2048x1152');
+    await assert.rejects(resolve({text,refs:[source]}),/unsupported_seedream_size/);
+  }
+  assert.equal((await resolve({text:'海报',size:'2048x1152'})).size,'2048x1152');
+  assert.equal((await resolve({text:'请加上标题「请用方舟，16:9」',refs:[source]})).provider,'spark');
+  assert.equal((await resolve({text:'请用本地的 H3 修改上图',refs:[source]})).size,'1536x2048');
+  await assert.rejects(resolve({text:'用 Spark 或方舟生成'}),/image_model_ambiguous/);
+  await assert.rejects(resolve({text:'画一幅2:3海报'}),/unsupported_spark_image_size/);
+  await assert.rejects(resolve({text:'海报',size:'1350x1370'}),/unsupported_spark_image_size/);
+  await assert.rejects(resolve({text:'不要用方舟生成'}),/image_model_ambiguous/);
+  assert.equal(f.calls.length,0);
+});
+
+test('unified multi-reference repair binds only the result and treats historical image numbers as history',local,async t=>{
+  let reads=0;
+  const f=await visualFixture(t,data=>reading(data.filename==='result.jpg'?
+    (++reads===1?reviewFailure:reviewSuccess):data.referenceImages.length?
+      {...adPlan,roles:['修改目标','用色参考'],prompts:['把图2的配色用在图1，标题「清爽」']} : adPlan));
+  const image=png(1536,2048);
+  f.settings.image=()=>image;
+  const a=await f.upload(image),b=await f.upload(png(320,240));
+  await f.submit('generate',{...enabled,...nextIdea('把@图2配色用在@图1',{refs:[b.reference.id,a.reference.id],allowVision:true})});
+  const first=await f.wait();
+  assert.deepEqual(f.calls[0].args.references,[a.path,b.path]);
+  assert.equal(f.seen[1].referenceImages.length,2);
+  assert.match(f.seen[1].question,/把图1配色用在图2/);
+  await f.submit('repair',{...enabled,allowVision:true,confirmed:true,roundId:first.id,index:0});
+  const second=await f.wait();
+  assert.equal(second.candidates[0].visualReview.status,'passed');
+  assert.equal(f.seen[2].referenceImages.length,0);
+  assert.equal(f.seen[3].referenceImages.length,1);
+  assert.deepEqual(f.calls[1].args.references,[join(f.projects.project().workspace,first.candidates[0].file.name)]);
 });

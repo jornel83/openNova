@@ -4504,3 +4504,190 @@ test('an ordinary project draft stays ordinary, and unresolved sends cannot sile
   await click('发送');
   assert.deepEqual(asks[2].shortVideoRef,{revision:9,version:1});
 });
+
+const imageOperationId='image-'+'5'.repeat(40);
+function proposedImage(overrides={}){
+  const imagePlan={version:1,provider:'spark',model:'minimax-h3-image',modelRevision:'m1',frame:'3:4',
+    size:'1536x2048',width:1536,height:2048,analysisModel:'vision-demo',text:'调整柚子气泡水的背景',
+    refs:[{name:'图一.png',path:'inputs/图一.png',sha256:'3'.repeat(64),role:'修改目标'},
+      {name:'图二.png',id:'attachment-b',role:'参考图'}]};
+  return {id:imageOperationId,projectId:'design-test',requestId:'request',kind:'tool',operation:'image_generate',
+    phase:'confirmation',status:'awaiting_confirmation',...overrides,imagePlan:{...imagePlan,...overrides.imagePlan}};
+}
+function imageConversation(record,extra={}){
+  const project={id:'design-test'};
+  return React.createElement(ProjectConversationStream,{project,approvals:[record],online:true,filmReview:{state:{
+    focus:'work',projectId:project.id,revision:12}},messages:[{id:'request',input:'画一张海报',text:'请确认',status:'completed',createdAt:1}],...extra});
+}
+
+test('project image confirmation previews the selected sources locally and sends exactly one explicitly authorized action',async t=>{
+  const requests=[],previews=[],deferred=Promise.withResolvers();
+  const state={focus:'work',projectId:'design-test',revision:12};
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='project-media-preview'||name==='project-chat-image-preview'){
+      previews.push([name,body]);
+      return new Blob(['synthetic'],{type:'image/png'});
+    }
+    if(name==='projects')return deferred.promise;
+    assert.equal(name,'project-image-action');
+    requests.push(body);
+    return {ok:true,operationId:imageOperationId};
+  });
+  const drafts=new Map(),screen=()=>imageConversation(proposedImage(),{cardDrafts:drafts});
+  const view=render(screen());
+  const card=await view.findByRole('region',{name:'Spark 图片生成'});
+  assert.match(card.textContent,/待确认生成.*MiniMax H3.*1536 × 2048.*柚子气泡水.*修改目标.*参考图.*vision-demo/);
+  await waitFor(()=>assert.equal(previews.length,2));
+  assert.deepEqual(previews[0][1],{projectId:state.projectId,path:'inputs/图一.png',expectedSha256:'3'.repeat(64)});
+  assert.deepEqual(previews[1][1],{projectId:state.projectId,id:'attachment-b'});
+  assert.equal(requests.length,0);
+  fireEvent.click(view.getByRole('checkbox',{name:'成图审阅'}));
+  const submit=view.getByRole('button',{name:'确认分析并生成'});
+  fireEvent.click(submit);
+  fireEvent.click(submit);
+  assert.equal(requests.length,0);
+  await act(async()=>deferred.resolve({state}));
+  assert.equal(requests.length,1);
+  const {actionId,...rest}=requests[0];
+  assert.ok(actionId);
+  assert.deepEqual(rest,{action:'confirm',operationId:imageOperationId,modelRevision:'m1',expectedProject:state,
+    allowVision:true,allowReview:false,allowGeneration:true});
+  assert.ok(submit.disabled);
+  view.unmount();
+  const again=render(screen());
+  assert.ok(again.getByRole('button',{name:'确认分析并生成'}).disabled);
+  assert.equal(requests.length,1);
+});
+
+test('a project switch during image preflight cannot select the old project or submit a job',async t=>{
+  const deferred=Promise.withResolvers(),calls=[];
+  t.mock.method(api,'call',async name=>{calls.push(name);return deferred.promise;});
+  const record=proposedImage({imagePlan:{refs:[],provider:'ark'}});
+  const view=render(imageConversation(record));
+  assert.match(view.container.textContent,/Seedream 5.5.*火山方舟云端/);
+  fireEvent.click(view.getByText('确认分析并生成'));
+  view.rerender(imageConversation(record,{project:{id:'other'}}));
+  await act(async()=>deferred.resolve({state:{focus:'work',projectId:record.projectId,revision:12}}));
+  assert.deepEqual(calls,['projects']);
+  assert.equal(view.queryByText('确认分析并生成'),null);
+});
+
+test('project text-only retries after a lost answer reuse the same action and do not authorize image analysis',async t=>{
+  const requests=[],state={focus:'work',projectId:'design-test',revision:12};
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='projects')return {state};
+    assert.equal(name,'project-image-action');
+    requests.push(body);
+    if(requests.length===1)throw Error('network');
+    return {ok:true,operationId:imageOperationId};
+  });
+  const view=render(imageConversation(proposedImage({imagePlan:{refs:[],provider:'ark'}}),{cardDrafts:new Map()}));
+  await act(async()=>fireEvent.click(view.getByText('确认分析并生成')));
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].allowVision,false);
+  assert.equal(requests[0].allowReview,true);
+  await act(async()=>fireEvent.click(view.getByText('确认分析并生成')));
+  assert.deepEqual(requests[0],requests[1]);
+});
+
+for(const delivered of [true,false]){
+  test('reviewed image '+(delivered?'delivery':'operation')+' offers one two-stage repair and keeps the prior version',async t=>{
+    const requests=[],state={focus:'work',projectId:'design-test',revision:12};
+    const record=proposedImage({status:'completed',phase:'committed',
+      imagePlan:{refs:[],provider:'ark',allowReview:true,canRepair:true,prompts:['柚子与绿叶']},
+      visualReview:{status:'uncertain',model:'vision-test',issues:['无法辨认品牌字样'],suggestion:'加大字号'}});
+    const deliveries=delivered?[{id:'asset',projectId:state.projectId,title:'成图.png',kind:'image',status:'ready',
+      version:'abc',source:{type:'operation',operationId:record.id},capabilities:{},createdAt:10}]:[];
+    t.mock.method(api,'call',async(name,body)=>{
+      if(name==='projects')return {state};
+      assert.equal(name,'project-image-action');
+      requests.push(body);
+      return {ok:true,operationId:'image-repair'};
+    });
+    const view=render(imageConversation(record,{deliveries}));
+    assert.match(view.container.textContent,/Seedream 5.5.*柚子与绿叶.*无法判断.*无法辨认品牌字样.*加大字号/);
+    assert.equal(view.getAllByText('按建议再改一版').length,1);
+    fireEvent.click(view.getByText('按建议再改一版'));
+    assert.equal(requests.length,0);
+    const group=within(view.getByRole('group',{name:'确认修改本图'}));
+    fireEvent.click(group.getByRole('checkbox',{name:'成图审阅'}));
+    await act(async()=>fireEvent.click(group.getByText('确认修改并生成')));
+    assert.equal(requests.length,1);
+    assert.equal(requests[0].action,'repair');
+    assert.equal(requests[0].operationId,record.id);
+    assert.equal(requests[0].allowReview,false);
+    assert.equal(requests[0].allowVision,true);
+    assert.equal(requests[0].allowGeneration,true);
+    view.rerender(imageConversation({...record,imagePlan:{...record.imagePlan,canRepair:false,repairId:'image-repair'}},{deliveries}));
+    assert.ok(view.getByText('已提交修改，原图保留。'));
+    assert.equal(view.queryByText('按建议再改一版'),null);
+  });
+}
+
+test('project image recovery cannot grant fresh generation, and only a retryable failed plan can be reconfirmed',async t=>{
+  const requests=[],state={focus:'work',projectId:'design-test',revision:12};
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='projects')return {state};
+    assert.equal(name,'project-image-action');
+    requests.push(body);
+    return {ok:true,operationId:imageOperationId};
+  });
+  const old=proposedImage({status:'unknown',phase:'generating',imagePlan:{canRecover:true,refs:[]}});
+  const view=render(imageConversation(old));
+  assert.equal(view.queryByText('确认分析并生成'),null);
+  await act(async()=>fireEvent.click(view.getByText('仅取回原结果')));
+  assert.equal(requests.length,1);
+  const {actionId,...lookup}=requests[0];
+  assert.deepEqual(lookup,{action:'recover',operationId:old.id,expectedProject:state});
+  const failed=proposedImage({status:'failed',phase:'planning',imagePlan:{refs:[],canRetry:false}});
+  view.rerender(imageConversation(failed));
+  assert.equal(view.queryByText('重新分析并生成'),null);
+  view.rerender(imageConversation({...failed,imagePlan:{...failed.imagePlan,canRetry:true}}));
+  await act(async()=>fireEvent.click(view.getByText('重新分析并生成')));
+  assert.equal(requests.length,2);
+  assert.notEqual(requests[1].actionId,actionId);
+  assert.equal(requests[1].action,'confirm');
+  assert.equal(requests[1].allowGeneration,true);
+  assert.equal(requests[1].allowVision,false);
+});
+
+for(const scenario of ['switch','review-toggle','recover-switch']){
+  test('project image retry after a disconnected request needs another click and rechecks '+scenario,async t=>{
+    const lookup=scenario==='recover-switch',drafts=new Map(),sent=[];
+    const record=proposedImage({status:lookup?'pending':'awaiting_confirmation',
+      phase:lookup?'generating':'confirmation',imagePlan:{refs:[],canRecover:lookup}});
+    let revision=12;
+    t.mock.method(api,'call',async(name,body)=>{
+      if(name==='projects')return {state:{focus:'work',projectId:record.projectId,revision}};
+      assert.equal(name,'project-image-action');
+      sent.push(body);
+      if(sent.length===1)throw Error('network');
+      return {ok:true,operationId:record.id};
+    });
+    const page=()=>imageConversation(record,{cardDrafts:drafts});
+    const view=render(page());
+    const click=()=>act(async()=>fireEvent.click(view.getByText(lookup?'仅取回原结果':'确认分析并生成')));
+    await click();
+    assert.ok(view.getByRole('alert'));
+    if(scenario==='review-toggle'){
+      fireEvent.click(view.getByRole('checkbox',{name:'成图审阅'}));
+    }else{
+      view.rerender(imageConversation(record,{project:{id:'other'},cardDrafts:drafts}));
+      revision+=2;
+      view.rerender(page());
+    }
+    assert.equal(sent.length,1);
+    await click();
+    assert.equal(sent.length,2);
+    const [first,next]=sent;
+    assert.equal(next.expectedProject.revision,revision);
+    assert.equal(next.operationId,first.operationId);
+    assert.equal(next.expectedProject.projectId,record.projectId);
+    if(scenario==='review-toggle'){
+      assert.equal(next.allowReview,false);
+      assert.notEqual(next.actionId,first.actionId);
+    }else assert.equal(next.actionId,first.actionId);
+    if(lookup)assert.deepEqual(Object.keys(next).sort(),['action','actionId','expectedProject','operationId']);
+    assert.equal(view.queryByRole('alert'),null);
+  });
+}

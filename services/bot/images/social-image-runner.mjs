@@ -1,4 +1,5 @@
 /** One persisted social-image candidate. The caller owns ordering, authorizations and project records. */
+import {staticModels} from './static-image-spec.mjs';
 import {h3NativeSizes,h3ReceiptMatches,sameRatio} from './h3-native.mjs';
 import {lstatSync,realpathSync,statSync} from 'node:fs';
 import {dirname,extname,join,relative} from 'node:path';
@@ -73,12 +74,14 @@ function bound(result,tool,{operationId,binding}){
 
 export function createSocialImageRunner({home,projects,getRuntime,runner=runImageGenerator,pollMs=3000,timeoutMs=1800000}){
   const stateDir=join(realpathSync(home),'image-generations');
-  return async function execute({project,directory,operationId,requestId,prompt,refs=[],size='2048x2048',
+  return async function execute({project,directory,operationId,requestId,prompt,refs=[],provider='spark',size='2048x2048',
     width,height,seed,outputPath,recoverOnly=false,nativeVersion=1,taskId,skillVersion,signal,onProgress,assertCurrent}){
     let recovery=recoverOnly||taskId!==undefined;
-    let definitive=!recovery;
+    let definitive=!recovery,remoteReceipt;
     try{
-      const projectId=project.id;
+      const projectId=project.id,ark=provider==='ark';
+      check(ark||provider==='spark','image_model_invalid');
+      if(ark)check(taskId===undefined&&nativeVersion===1);
       check(typeof operationId==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(operationId)&&
         [projectId,requestId].every(v=>typeof v==='string'&&v.length>0&&v.length<=200),'invalid_operation_id');
       check(taskId===undefined||hasSparkImageJob({provider:'spark',model:sparkImageModel,taskId}));
@@ -86,8 +89,10 @@ export function createSocialImageRunner({home,projects,getRuntime,runner=runImag
         [...prompt].length<=32000,'invalid_image_prompt');
       check(Array.isArray(refs)&&refs.length<=4,'invalid_image_references');
       const edit=refs.length>0,mode=edit?'edit':'create';
-      check(edit?Number.isInteger(seed)&&seed>=1&&seed<=2147483644:seed===undefined,'invalid_spark_image_seed');
+      check(edit&&!ark?Number.isInteger(seed)&&seed>=1&&seed<=2147483644:seed===undefined,'invalid_spark_image_seed');
       const legacy=recovery&&nativeVersion===0;
+      const mismatch=ark?'seedream_image_size_mismatch':'spark_image_size_mismatch';
+      if(ark)check(h3NativeSizes.includes(size)&&size!=='864x1536','unsupported_seedream_size');
       check(h3NativeSizes.includes(size)&&(edit||size!=='864x1536'),'unsupported_spark_image_size');
       const [nativeWidth,nativeHeight]=size.split('x').map(Number);
       check(Number.isSafeInteger(width)&&width>0&&width<=nativeWidth&&
@@ -102,8 +107,8 @@ export function createSocialImageRunner({home,projects,getRuntime,runner=runImag
       if(!recovery)check(!entry(target),'media_target_exists');
       const {references,expectedReferenceHashes}=inputs(directory,projectId,refs,recovery);
       const context={workspace:directory,stateDir,operationId,binding:{projectId,requestId},expectedReferenceHashes,
-        ...(edit?{sparkEditFrame:true,sparkSeed:seed}:{})};
-      const envelope={tool:'image_generate',arguments:{mode,provider:'spark',model:sparkImageModel,
+        ...(ark?{staticImage:true}:edit?{sparkEditFrame:true,sparkSeed:seed}:{})};
+      const envelope={tool:'image_generate',arguments:{mode,provider,model:staticModels[provider],
         size,...(original?{}:{width,height}),references,prompt,outputPath:source},context};
       const options={home,signal,snapshot:getRuntime?.(skillVersion)};
       if(skillVersion!==undefined)check(options.snapshot?.version===skillVersion,'invalid_image_executor_snapshot');
@@ -122,26 +127,36 @@ export function createSocialImageRunner({home,projects,getRuntime,runner=runImag
         }
         bound(result,'image_generate',context);
         const g=result.generation,code=result.error?.code;
-        check(g?.provider==='spark'&&g.model===sparkImageModel&&g.mode===mode&&
+        check(g?.provider===provider&&g.model===staticModels[provider]&&g.mode===mode&&
           g.seed===seed&&g.seriesCount===undefined&&g.seriesIndex===undefined);
-        if(taskId||g.taskId!==undefined||['completed','pending'].includes(result.status)){
+        if(ark)check(g.taskId===undefined&&result.status!=='pending');
+        else if(taskId||g.taskId!==undefined||['completed','pending'].includes(result.status)){
           check(hasSparkImageJob(g)&&(!taskId||taskId===g.taskId));
           taskId=g.taskId;
         }
-        check(g.size===size,'spark_image_size_mismatch');
+        check(g.size===size,mismatch);
         current();
         if(['failed','cancelled'].includes(result.status)){
+          // A synchronous rejection or a response that could not be
+          // delivered is terminal. Preserve it separately from no admission
+          // and from genuinely unknown outcomes (lookup only).
+          if(ark&&g.remoteCalls===1&&['rejected','responded','succeeded'].includes(g.status)){
+            remoteReceipt={provider,model:g.model,size,status:g.status,remoteCalls:1,
+              ...typeof g.requestId==='string'&&/^[\w.-]{1,160}$/.test(g.requestId)&&{requestId:g.requestId},
+              ...Number.isSafeInteger(g.httpStatus)&&{httpStatus:g.httpStatus}};
+          }
           definitive=(g.status==='not_submitted'&&g.remoteCalls===0)||
+            !!remoteReceipt||
             (!!taskId&&['failed','cancelled'].includes(g.status)&&g.remoteCalls===1);
           throw Error(errorCode(code));
         }
-        check(taskId&&g.remoteCalls===1);
+        check((ark||taskId)&&g.remoteCalls===1);
         if(result.status==='completed'){
           const submitted=result.inputs??[];
           check(g.status==='succeeded'&&submitted.length===references.length&&
             references.every((path,i)=>submitted[i]?.originalPath===path&&submitted[i].sha256===expectedReferenceHashes[path]));
         }
-        if(phase!==g.status&&onProgress){
+        if(!ark&&phase!==g.status&&onProgress){
           phase=g.status;
           await onProgress({status:'running',taskId,phase});
           current();
@@ -152,13 +167,14 @@ export function createSocialImageRunner({home,projects,getRuntime,runner=runImag
             definitive=true;
             throw Error('spark_image_output_empty');
           }
-          if(!legacy||g.samplingSize!==undefined)
+          if(ark)check(g.sourceArtifact?.width===nativeWidth&&g.sourceArtifact.height===nativeHeight,mismatch);
+          else if(!legacy||g.samplingSize!==undefined)
             check(h3ReceiptMatches(result,size),'spark_image_size_mismatch');
           if(original){width=nativeWidth;height=nativeHeight;}
           const receipt=complete(record,result);
           const {artifact,file,generation}=receipt;
-          check(artifact.width===width&&artifact.height===height,'spark_image_size_mismatch');
-          if(edit)generation.seed=seed;
+          check(artifact.width===width&&artifact.height===height,mismatch);
+          if(edit&&!ark)generation.seed=seed;
           return {...receipt,path:relative(directory,source),name:file.name,sha256:artifact.sha256,bytes:artifact.bytes,
             width,height,format:artifact.format,taskId,operationId,requestId};
         }
@@ -172,7 +188,7 @@ export function createSocialImageRunner({home,projects,getRuntime,runner=runImag
       }
     }catch(error){
       const code=signal?.aborted?'image_executor_interrupted':errorCode(error.message);
-      throw Object.assign(Error(code),{code,taskId,definitive,canRecover:!definitive});
+      throw Object.assign(Error(code),{code,taskId,definitive,canRecover:!definitive,...remoteReceipt&&{remoteReceipt}});
     }
   };
 }

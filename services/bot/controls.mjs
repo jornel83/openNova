@@ -46,7 +46,7 @@ function approvalPreview(record) {
 }
 
 function operationRecords(ops,state,messages){
-  const visible=r=>!(r.proposal||r.operation==='document_proposal_decide'||isProjectResult(r))||(state?.focus==='work'&&r.projectId===state.projectId);
+  const visible=r=>!(r.socialImage||r.proposal||r.operation==='document_proposal_decide'||isProjectResult(r))||(state?.focus==='work'&&r.projectId===state.projectId);
   const selected=messages&&ops.snapshotOperations?.(state,messages);
   if(selected)return selected.filter(visible);
   const records=[...ops.list('approval'),...ops.list('tool')].filter(visible).sort((a,b)=>b.createdAt-a.createdAt);
@@ -69,7 +69,7 @@ function requestConversation(ops,limit,{projectId,unclassified,includeProjectEnt
   return {messages:messages.reverse(),hasMore:false};
 }
 
-export function createControls({home,ops,requests,tasks,team,skills,notifications,memory,projects,health,memoryView,shutdown,desktopOpen,pickDirectory,context,documents,documentGenerator,imageEdit,aiEdit,music,socialImage,shortVideo,events,voice,voiceDevices,research,replyStream,modelSettings,activeModelProvider,validateChatImage,browserState=()=>({connected:false}),voiceState=()=>({connected:false}),trash=new ProjectTrash({projects,tasks})}) {
+export function createControls({home,ops,requests,tasks,team,skills,notifications,memory,projects,health,memoryView,shutdown,desktopOpen,pickDirectory,context,documents,documentGenerator,imageEdit,aiEdit,music,socialImage,images,imagePipeline,shortVideo,events,voice,voiceDevices,research,replyStream,modelSettings,activeModelProvider,validateChatImage,browserState=()=>({connected:false}),voiceState=()=>({connected:false}),trash=new ProjectTrash({projects,tasks})}) {
   let deliveryInbox, teamBoard;
   return async function handle(path,body,interactiveWeb=false){
     if(path==='/spark-quick'){
@@ -86,6 +86,11 @@ export function createControls({home,ops,requests,tasks,team,skills,notification
       if(path==='/short-video-state')return shortVideo.state(body);
       if(path==='/short-video-media')return shortVideo.media(body);
       return trash.writing(body,()=>shortVideo.action(body,documents));
+    }
+    if(path==='/media-image-model'||path==='/project-image-action'){
+      if(interactiveWeb!==true)throw Error('image_model_consent');
+      if(path==='/media-image-model')return imagePipeline.settings(body);
+      return trash.writing(body,()=>images.action(body));
     }
     if(['/social-image-config','/social-image-state','/social-image-action','/social-image-media','/social-image-save'].includes(path)){
       if(interactiveWeb!==true||!socialImage)throw Error('social_image_unavailable');

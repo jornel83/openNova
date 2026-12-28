@@ -29,6 +29,11 @@
 .ws-media-providers .ws-editor { margin-top: 8px; padding: 10px; }
 .ws-media-providers .ws-editor-footer { margin-top: 10px; flex-wrap: wrap; }
 .ws-media-providers .ws-actions { flex-wrap: wrap; }
+.ws-image-models { display:grid; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(205px,100%),1fr)); margin:10px 0; }
+.ws-image-models label { display:flex; align-items:flex-start; gap:7px; border:1px solid var(--line-strong); border-radius:10px; padding:9px; font-size:12.5px; }
+.ws-image-models label:has(:checked) { border-color:var(--accent); background:var(--surface-picked); }
+.ws-image-models input[type=radio] { margin:2px 0; accent-color:var(--accent); }
+.ws-image-models small { display:block; margin-top:3px; font-size:11.5px; color:var(--ink-muted); }
 .ws-provider { border: 1px solid var(--line-strong); background: var(--surface-elevated); border-radius: 13px; padding: 12px 14px; }
 .ws-provider-row, .ws-row-actions, .ws-provider-title, .ws-account-line, .ws-editor-footer, .ws-actions, .ws-general-row { display: flex; align-items: center; }
 .ws-provider-row, .ws-account-line, .ws-editor-footer, .ws-general-row { justify-content: space-between; gap: 12px; }
