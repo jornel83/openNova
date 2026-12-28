@@ -16,6 +16,7 @@ const failures={
   timeout:['等待分析','图片分析超时，请稍后重试或切换模型。'],
   cancelled:['取消分析','分析已取消，未提交图片生成。'],
   login:['模型授权','登录或授权已失效，请在模型设置中重新登录。'],
+  sharing_not_enabled:['模型授权','当前账号的共享授权未开启，请在账号设置中开启共享授权后重试。'],
   permission:['模型授权','当前账号无权使用所选模型，请核对账号和模型权限。'],
   credentials:['请求模型','模型服务未接受当前凭据，请检查模型设置。'],
   quota:['请求模型','模型可用额度不足，请检查用量或切换模型。'],
@@ -41,6 +42,8 @@ function transportCode(error,signal){
   const status=fault?.status;
   if(fault?.name==='TimeoutError'||/timeout|timedout/.test(code)||[408,504].includes(status))return 'timeout';
   if(signal?.aborted||fault?.name==='AbortError'||/^(cancelled|canceled|abort_err)$/.test(code))return 'cancelled';
+  if(code==='sharing_not_enabled')return 'sharing_not_enabled';
+  if(code==='chatpass_v2_invalid_authorization_context')return 'login';
   if(/sign_in_required|authorization_required|refresh_token|token_expired|invalid_grant|refresh_not_ready|google_token_exchange/.test(code))return 'login';
   if(/credential|api_key|invalid_token|unauthorized|invalid_client|secure_storage/.test(code)||[401,407].includes(status))return 'credentials';
   if(status===403||/forbidden|scope_not_authorized|not_eligible/.test(code))return 'permission';

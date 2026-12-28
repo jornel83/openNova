@@ -154,3 +154,30 @@ test('compatible HTTP adapters observe one model call, preserve both content typ
   assert.doesNotMatch(JSON.stringify(requests[0]),/image_url/);
   assert.match(JSON.stringify(requests[1]),/image_url/);
 });
+
+for(const [code,expected,reason] of [
+  ['sharing_not_enabled','sharing_not_enabled',/共享授权未开启/],
+  ['chatpass_v2_invalid_authorization_context','login',/授权已失效.*重新登录/],
+])for(const [brief,channel] of [[poster,'text'],[slogan,'vision']]){
+  test('Astra pre-dispatch '+channel+' authorization failure '+code+' is specific and private',async()=>{
+    let calls=0;
+    const reject=async()=>{
+      calls++;
+      throw Object.assign(Error('PRIVATE_NAME'),{code,details:'PRIVATE_CONTEXT'});
+    };
+    const clientFactory=async()=>({streamResponse:reject,streamItems:reject});
+    const {readSocialImage}=createHostFileReaders({getProvider:r=>r,
+      nativeFileReader:o=>createNativeFileReader({...o,clientFactory})});
+    const result=await analyzeImageRound({...setup(),brief,clientFactory,readNative:readSocialImage});
+    assert.equal(calls,1);
+    assert.equal(result.channel,channel);
+    assert.equal(result.state,'failed');
+    assert.equal(result.code,expected);
+    assert.equal(result.stage,'模型授权');
+    assert.match(result.reason,reason);
+    assert.equal(result.attempted,false);
+    assert.deepEqual(Object.keys(result.timing),['startedAt','elapsedMs']);
+    assert.deepEqual(result.prompts,[]);
+    assert.doesNotMatch(JSON.stringify(result),/PRIVATE_NAME|PRIVATE_CONTEXT|mock-input|柚子|心情气爽/);
+  });
+}
