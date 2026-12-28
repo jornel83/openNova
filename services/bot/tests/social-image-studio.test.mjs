@@ -96,6 +96,7 @@ test('templates keep personal text, validate reference tokens, and cap legacy dr
   assert.equal(removeReference({...draft,prompt:referencePrompt,refs:[file(1)]},0).prompt,'');
   assert.ok(invalidDraft({...draft,prompt:'@图4'}));
   assert.ok(invalidDraft({...draft,prompt:'A'.repeat(1401)}));
+  assert.match(invalidDraft({...draft,prompt:'一张海报 token=example'}),/密钥/);
   assert.ok(invalidDraft({...draft,count:4}));
   assert.equal(restoredDraft({...draft,count:4}).count,2);
   assert.equal(newDraft('cover').scene,2);
@@ -411,6 +412,185 @@ test('macOS saves through the native picker, handles cancellation, and never nav
 
 const removeText='帮我将图片里的文字删掉';
 const typePrompt=(view,value)=>act(async()=>fireEvent.change(view.getByRole('textbox'),{target:{value}}));
+
+function analysisWorkflow(state='failed',revision=10,patch={}){
+  const w=workflow([],revision),r=w.rounds[0];
+  const failed=state==='failed';
+  Object.assign(r,{count:1,prompt:'在图1里加一句表达清爽的广告语',refs:[file(8)],report:{
+    state,attempted:true,model:'Astra 测试模型',executionModel:'minimax-h3-image',
+    stage:failed?'读取参考图':'核对修改范围',reason:failed?'只读取了部分画面。':'',
+    canDirect:failed,direct:false,summary:'给产品图加一句广告语',visible:'蓝色瓶身和天空',
+    roles:['图 1 提供产品'],changes:'在留白处添加手写字',keep:'瓶身标签与构图',
+    creative:'画面上方留白',copy:failed?'':'清爽一夏',prompts:[failed?'添加一行清爽广告语':'在上方写「清爽一夏」'],...patch,
+  }});
+  if(state==='submitted')r.candidates=[{index:0,status:'ready',file:file(9),dispatch:'submitted',prompt:'已发送的最终指令'}];
+  return w;
+}
+
+test('retry analyzes the saved references only; a separate confirmation submits the reviewed plan',async t=>{
+  const service=mockProject(t,body=>analysisWorkflow(body.action==='reanalyze'?'planned':'submitted',body.revision+1));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(analysisWorkflow())});
+  const plan=()=>view.container.querySelector('.si-plan');
+  assert.match(plan().textContent,/分析未通过.*尚未提交生成.*只读取了部分画面/);
+  assert.ok(view.queryByRole('button',{name:'再来一组'})===null);
+  assert.ok(!view.container.querySelector('.si-grid'));
+  assert.match(plan().textContent,/重试只分析本轮要求.*所选图片的预览发给当前模型分析/);
+  await typePrompt(view,'下一轮想做一张贺卡');
+  await click(view,'重试分析');
+  assert.equal(service.requests.length,1);
+  assert.equal(service.requests[0].action,'reanalyze');
+  assert.equal(service.requests[0].roundId,'round-a');
+  assert.equal(service.requests[0].allowVision,true);
+  assert.equal(service.requests[0].prompt,undefined);
+  assert.equal(plan().querySelector('details').open,true);
+  assert.match(plan().textContent,/已发起.*Astra 测试模型.*核对修改范围.*产品图.*蓝色瓶身.*图 1 提供产品.*添加手写字.*标签与构图.*上方留白.*清爽一夏.*minimax-h3-image/);
+  assert.match(plan().textContent,/拟用提示词，未发送.*在上方写「清爽一夏」/);
+  assert.doesNotMatch(plan().textContent,/已发送/);
+  assert.equal(view.queryByRole('button',{name:'直接生成'}),null);
+  assert.equal(view.getByRole('textbox').value,'下一轮想做一张贺卡');
+  await click(view,'确认方案并生成');
+  assert.deepEqual(service.requests.map(r=>[r.action,r.revision]),[['reanalyze',10],['confirmPlan',11]]);
+  assert.match(plan().textContent,/图 1 · 已发送.*已发送的最终指令/);
+  assert.doesNotMatch(plan().textContent,/拟用提示词|在上方写「清爽一夏」/);
+  assert.equal(view.getByRole('textbox').value,'下一轮想做一张贺卡');
+});
+
+test('direct generation displays exact prompts and needs a second confirmation tied to the latest revision',async t=>{
+  const {requests}=mockProject(t,body=>analysisWorkflow('submitted',body.revision+1,{direct:true,reason:'未能读取参考图。'}));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(analysisWorkflow())});
+  await click(view,'直接生成');
+  const check=view.getByRole('group',{name:'核对直接生成'});
+  assert.match(check.textContent,/可能产生费用.*拟用提示词，未发送.*添加一行清爽广告语/);
+  await click(view,'取消');
+  assert.equal(requests.length,0);
+  await click(view,'直接生成');
+  await updateProject(view,{read:read(analysisWorkflow('failed',11))});
+  assert.equal(view.queryByRole('button',{name:'确认直接生成'}),null);
+  await click(view,'直接生成');
+  assert.equal(requests.length,0);
+  await click(view,'确认直接生成');
+  assert.equal(requests.length,1);
+  const [{action,confirmed,roundId,revision,allowVision}]=requests;
+  assert.deepEqual({action,confirmed,roundId,revision,allowVision},{action:'direct',confirmed:true,roundId:'round-a',revision:11,allowVision:undefined});
+  assert.match(view.container.querySelector('.si-plan').textContent,/已确认跳过分析.*未能读取参考图/);
+});
+
+test('no direct bypass for blocked analysis, text-only retry does not authorize images and duplicate clicks share a turn',async t=>{
+  const w=analysisWorkflow('failed',3,{attempted:false,canDirect:false,reason:'没有启用分析模型。',prompts:[]});
+  Object.assign(w.rounds[0],{refs:[],prompt:'低饱和度的远山'});
+  const waiter=Promise.withResolvers();
+  const {requests}=mockProject(t,()=>waiter.promise);
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(w)});
+  assert.match(view.container.querySelector('.si-plan').textContent,/未发起/);
+  assert.equal(view.queryByRole('button',{name:'直接生成'}),null);
+  const retry=view.getByRole('button',{name:'重试分析'});
+  await act(async()=>{fireEvent.click(retry);fireEvent.click(retry);});
+  assert.equal(retry.disabled,true);
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].action,'reanalyze');
+  assert.equal(requests[0].allowVision,undefined);
+  await act(async()=>waiter.resolve({...w,revision:4}));
+});
+
+test('unconfirmed, queued and unsent prompts are distinct from sent prompts and unknown legacy data',async t=>{
+  const {requests}=mockProject(t,()=>{throw Error('unexpected action');});
+  const w=workflow(['ready']);
+  w.rounds[0].analysis='fallback';
+  const prior=analysisWorkflow('failed').rounds[0];
+  w.rounds.push({...prior,id:'earlier'});
+  const submitted=analysisWorkflow('submitted').rounds[0];
+  for(const [index,dispatch] of ['unconfirmed','pending','not_sent'].entries()){
+    w.rounds.push({...submitted,id:'s-'+index,candidates:[{index:0,dispatch,status:['unknown','pending','cancelled'][index],prompt:'指令'+index}]});
+  }
+  w.rounds.push({...prior,id:'latest'});
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(w)});
+  const cards=[...view.container.querySelectorAll('.si-plan')];
+  assert.match(cards[0].textContent,/未保存原因.*发送状态未记录.*未保存提示词/);
+  assert.doesNotMatch(cards[1].textContent,/重试分析|直接生成/);
+  for(const [i,label] of ['发送待核对','排队中，尚未发送','未发送'].entries()){
+    assert.ok(cards[i+2].textContent.includes(label+'指令'+i));
+    assert.doesNotMatch(cards[i+2].textContent,/已发送/);
+  }
+  assert.ok(view.getByRole('button',{name:'直接生成'}).disabled);
+  assert.equal(requests.length,0);
+});
+
+test('project switch during retry cannot select the old project or send an analysis action',async t=>{
+  const state=Promise.withResolvers(),actions=[],select=t.mock.fn(selectProject);
+  t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-media')return media(body.id);
+    if(method==='projects')return state.promise;
+    actions.push(body);throw Error('unexpected action');
+  });
+  const view=await mount(SocialImageProject,{projectId,selectProject:select,read:read(analysisWorkflow())});
+  await click(view,'重试分析');
+  await updateProject(view,{projectId:'other',read:read(null)});
+  await act(async()=>state.resolve({state:binding}));
+  assert.equal(select.mock.callCount(),0);
+  assert.equal(actions.length,0);
+  assert.equal(view.container.querySelector('.si-plan'),null);
+});
+
+test('analysis history reopens without candidates, displays only actual references in order and can be edited',async t=>{
+  const w=analysisWorkflow();
+  const round=w.rounds[0];
+  delete round.candidates;
+  Object.assign(round,{refs:[file(0),file(1),file(2)],order:[1,0],prompt:'把 @图2 的风格用于 @图1'});
+  const {requests,files}=mockProject(t,()=>w);
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(w)});
+  assert.match(view.container.querySelector('.si-plan').textContent,/按顺序引用图2、图1/);
+  assert.match(view.container.querySelector('.si-plan dl').textContent,/引用顺序图2、图1（方案按此顺序重新编号）/);
+  assert.deepEqual(files.map(f=>f.id),['photo-1','photo-0']);
+  assert.equal(view.container.querySelector('.si-grid'),null);
+  await click(view,'重新编辑');
+  assert.equal(view.getByRole('textbox').value,round.prompt);
+  assert.equal(view.container.querySelectorAll('.si-ref').length,3);
+  assert.match(view.container.querySelector('.si-analysis-note').textContent,/按顺序引用图2、图1.*当前模型分析/);
+  assert.equal(requests.length,0);
+});
+
+test('two distinct historical roles bind both images, while a previous version follows its actual upload',async t=>{
+  const w=workflow();
+  w.rounds[0].selected=1;
+  const {requests}=mockProject(t,()=>({...w,revision:4}));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(w)});
+  await typePrompt(view,'用图2的风格改图1');
+  assert.match(view.getByRole('status').textContent,/自动关联第 1 组 · 图 1、第 1 组 · 图 2/);
+  assert.deepEqual([...view.container.querySelectorAll('.si-ref img')].map(img=>img.alt),['photo-0.png','photo-1.png']);
+  await click(view,'生成图片');
+  assert.deepEqual(requests[0].refs,['photo-0','photo-1']);
+  assert.equal(requests[0].allowVision,true);
+  assert.equal(requests[0].prompt,'用图2的风格改图1');
+  const earlier=workflow(['ready'],5);
+  Object.assign(earlier.rounds[0],{refs:[file(8),file(9)],order:[1]});
+  await updateProject(view,{read:read(earlier)});
+  await typePrompt(view,'上一版只改衣服颜色');
+  assert.match(view.getByRole('status').textContent,/上一版所用的上传图/);
+  assert.equal(view.container.querySelector('.si-ref img').alt,'photo-9.png');
+  await click(view,'生成图片');
+  assert.deepEqual(requests[1].refs,['photo-9']);
+});
+
+test('an unavailable bare 图2 cannot send a single upload; a bound historical candidate 2 can',async t=>{
+  const w=workflow(),{requests}=mockProject(t,()=>({...w,revision:4}));
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(w)});
+  globalThis.Image=class{naturalWidth=1600;naturalHeight=900;async decode(){}};
+  t.after(()=>{delete globalThis.Image;});
+  const uploads=t.mock.method(api,'uploadProjectAsset',async()=>({reference:{id:'unused'}}));
+  await act(async()=>fireEvent.change(view.container.querySelector('input[type=file]'),
+    {target:{files:[new File(['mock'],'solo.jpg',{type:'image/jpeg'})]}}));
+  await typePrompt(view,'把图2背景改成白色');
+  assert.match(view.getByRole('alert').textContent,/图号与所选图片不符/);
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  await act(async()=>fireEvent.keyDown(view.getByRole('textbox'),{key:'Enter',metaKey:true}));
+  assert.equal(uploads.mock.callCount(),0);
+  assert.equal(requests.length,0);
+  await click(view,'移除参考图 1');
+  await click(view,'恢复自动关联');
+  await click(view,'生成图片');
+  assert.deepEqual(requests[0].refs,['photo-1']);
+  assert.equal(requests[0].allowVision,true);
+});
 
 test('a lone portrait is attached while editing, but typing a fresh idea or clearing the prompt drops it',async t=>{
   const saved=workflow(['ready']);

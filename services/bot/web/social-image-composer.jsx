@@ -3,7 +3,7 @@ import {Icon} from './icons.jsx';
 import {socialFrame,socialConfig} from '../images/social-image-spec.mjs';
 import {socialEditRequest} from '../images/social-image-target.mjs';
 import {effectiveReferences,imageAnalysisNote,insertImageMention,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
-  ratios,moveReference,removeReference,scenes,selectedLooks} from './social-image-draft.mjs';
+  ratios,moveReference,removeReference,scenes,selectedLooks,referenceOrder} from './social-image-draft.mjs';
 import {Photo} from './social-image-results.jsx';
 
 export function Inspiration({draft,samples,choose,history,count,busy,onBack}){
@@ -74,8 +74,11 @@ function RatioMenu({draft,change,size}){
   </>;
 }
 
-const origin=({group,index})=>'第 '+group+' 组 · 图 '+index;
+const origin=({group,index,uploaded})=>'第 '+group+' 组 · '+(uploaded?'上传图 ':'图 ')+index;
 function HistoryLink({projectId,suggestion,pick,draft,rounds,reconnect}){
+  if(suggestion?.targets?.length)return <div className="si-context" role="status">
+    <strong>自动关联</strong><span>{suggestion.targets.map(origin).join('、')}</span>
+  </div>;
   if(suggestion&&!suggestion.target){
     const {choices}=suggestion;
     if(choices.length)return <div className="si-targets" role="group" aria-label="选择要修改的图片">
@@ -103,7 +106,7 @@ function HistoryLink({projectId,suggestion,pick,draft,rounds,reconnect}){
   const mode=socialEditRequest(draft.prompt)?'修改原图':'参考创作';
   return <div className="si-context" role="status">
     <strong>{mode}</strong>
-    {ref&&<span>{target?'自动关联':'已关联'}{origin(ref)}</span>}
+    {ref&&<span>{target?'自动关联':'已关联'}{ref.uploaded?'上一版所用的上传图':origin(ref)}</span>}
     {target&&suggestion.choices.length>1&&suggestion.choices.map(item=>item.file.id!==ref.file.id&&
       <button key={item.file.id} onClick={()=>pick(item)}>换成图 {item.index}</button>)}
   </div>;
@@ -113,7 +116,7 @@ export function Composer({projectId,draft,resolved,suggestion,rounds,pick,reconn
   const [menu,setMenu]=useState(''),[tab,setTab]=useState('style'),[offset,setOffset]=useState(0);
   const wrap=useRef(null),files=useRef(null),at=useRef(0),addAt=useRef(null);
   const dragging=useRef(null);
-  const selected=selectedLooks(draft),issue=invalidDraft(resolved);
+  const selected=selectedLooks(draft),issue=invalidDraft(resolved,rounds);
   const size=!issue||!draft.prompt.trim()?socialFrame(resolved,effectiveReferences(resolved)[0]):null;
   const close=()=>setMenu('');
   const finish=patch=>{change({...draft,...patch});close();};
@@ -196,7 +199,7 @@ export function Composer({projectId,draft,resolved,suggestion,rounds,pick,reconn
             <span className="si-index">图{i+1}</span>
             <Photo projectId={projectId} item={ref} alt={ref.name}/>
             <button className="si-drop" aria-label={'移除参考图 '+(i+1)} onClick={()=>{
-              close();change(removeReference(suggestion?.target?{...draft,refs:resolved.refs}:draft,i));
+              close();change(removeReference(suggestion?.target||suggestion?.targets?.length?{...draft,refs:resolved.refs}:draft,i));
             }}>
               <Icon name="close" width="13"/>
             </button>
@@ -231,7 +234,9 @@ export function Composer({projectId,draft,resolved,suggestion,rounds,pick,reconn
           </div>
         </div>
       </div>
-      {!!resolved.refs.length&&!issue&&<div className="si-analysis-note">{imageAnalysisNote}</div>}
+      {!!resolved.refs.length&&!issue&&<div className="si-analysis-note">
+        {resolved.refs.length>1&&'本轮按顺序引用'+referenceOrder(resolved)+'。'}{imageAnalysisNote}
+      </div>}
       <div className="si-controls">
         {tool('scene','创作场景','image',scenes[draft.scene]?.title||'图片生成')}
         {tool('ratio','比例与清晰度','layout',<>{ratioLabel(resolved.ratio)}<small> · {resolved.quality}</small></>)}
@@ -270,7 +275,7 @@ export function Composer({projectId,draft,resolved,suggestion,rounds,pick,reconn
         </div>}
     </fieldset>
     <div className="si-request-note">
-      {suggestion&&!suggestion.target?<span>选好原图后再提交修改</span>:issue&&draft.prompt.trim()?<span role="alert">{issue}</span>:<>
+      {suggestion&&!suggestion.target&&!suggestion.targets?.length?<span>选好原图后再提交修改</span>:issue&&draft.prompt.trim()?<span role="alert">{issue}</span>:<>
         {size&&<span>{size.width} × {size.height} px</span>}
         <span>{resolved.count===2?'Spark 分两次生成，结果逐张返回':'由 Spark 生成 1 张图片'}</span>
       </>}
