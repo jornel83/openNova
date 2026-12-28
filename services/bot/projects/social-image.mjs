@@ -2,7 +2,8 @@
 import {createHash,randomInt,randomUUID} from 'node:crypto';
 import {closeSync,constants,copyFileSync,linkSync,openSync,realpathSync,statSync,unlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {analyzeImageRound,directImagePlan} from './social-image-analysis.mjs';
+import {analyzeImageRound,directImagePlan,interruptedAnalysis} from './social-image-analysis.mjs';
+import {imageAnalysisProgress,imageAnalysisTimeoutMs,withinImageBudget} from './social-image-timing.mjs';
 import {imagePreview} from '../images/vision-preview.mjs';
 import {validSparkSource} from '../images/ai-edit-spec.mjs';
 import {checkedMediaFile,projectPath} from '../images/generator.mjs';
@@ -138,7 +139,10 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
   function state(body){
     if(!identifier(body?.projectId)||Object.keys(body).some(k=>k!=='projectId'))invalid();
     if(projects.store.get(body.projectId).sceneId!=='social')unavailable();
-    return view(load(body.projectId));
+    const {projectId}=body,job=planning.get(projectId);
+    const current=view(load(projectId));
+    if(job)current.planning={id:job.id,projectId,...job.retryRoundId&&{retryRoundId:job.retryRoundId},...job.progress.snapshot()};
+    return current;
   }
   function config(){
     let configured=false;
@@ -320,6 +324,12 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       w.rounds.push(r);
     }
     r.direction=brief.direction;
+    // Retain bounded facts about earlier failures, never the previous prompts
+    // or raw provider output in the diagnostics.
+    if(retry&&r.report?.timing){
+      const {code,reason,stage,timing,model}=r.report;
+      report.priorFailures=[...(r.report.priorFailures??[]),{code,reason,stage,timing,model}].slice(-5);
+    }
     r.report=report;
     r.promptGuide={...h3Guide,input:report.state==='planned'?report.channel:'none'};
     if(report.state==='failed'&&report.canDirect){
@@ -424,30 +434,32 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
   function planRound(body,w,receipt,{r,brief}){
     const {projectId}=w,controller=new AbortController();
     const providerRef=activeModel();
-    const guard={receipt,controller,profile:identity(),directory:w.directory,ino:w.ino,birthtimeMs:w.birthtimeMs,
+    const progress=imageAnalysisProgress();
+    const guard={receipt,controller,progress,id:body.actionId,profile:identity(),directory:w.directory,ino:w.ino,birthtimeMs:w.birthtimeMs,
+      retryRoundId:body.action==='reanalyze'?r.id:undefined,
       sources:sourceKey(r,brief),provider:hash(providerRef)};
     const request=structuredClone(body);
     brief.direction??=((w.rounds.at(-1)?.direction??randomInt(socialDirectionCount))+2)%socialDirectionCount;
-    const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(35000)]);
     const verify=()=>{
-      controller.signal.throwIfAborted();
+      if(closed||!guard.cancelled)controller.signal.throwIfAborted();
       projects.validateExpected(request.expectedProject);
       directoryOf(projects,projectId,w);
       inputs(w,r);
       if(identity()!==guard.profile)throw Error('spark_api_identity_changed');
       if(hash(activeModel())!==guard.provider)changed();
     };
-    const previews=async()=>{
+    const previews=async signal=>{
       const images=[];
       for(const i of r.order){
+        signal.throwIfAborted();
         const file=r.refs[i];
         const source=await readProjectMediaPreview({projects,socialImage:true},
           {projectId,path:file.path,expectedSha256:file.sha256});
-        controller.signal.throwIfAborted();
+        signal.throwIfAborted();
         try{
           images.push({bytes:await imagePreview(source,signal),mime:'image/jpeg'});
         }catch{
-          controller.signal.throwIfAborted();
+          signal.throwIfAborted();
           return;
         }
       }
@@ -455,8 +467,16 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     };
     guard.done=Promise.resolve().then(async()=>{
       verify();
-      const report=await analyze({brief,providerRef,readNative,home,models,clientFactory,plan,signal,
-        allowVision:request.allowVision===true,previews,verify,ambiguous:ambiguousSocialSources(brief.text,brief.refCount)});
+      let report;
+      try{
+        report=await withinImageBudget(controller.signal,imageAnalysisTimeoutMs,signal=>
+          analyze({brief,providerRef,readNative,home,models,clientFactory,plan,signal,progress,
+            allowVision:request.allowVision===true,previews,verify,ambiguous:ambiguousSocialSources(brief.text,brief.refCount)}));
+      }catch(error){
+        if(closed||!guard.cancelled&&error?.name!=='TimeoutError')throw error;
+        if(!guard.cancelled)report=interruptedAnalysis(brief,providerRef,'timeout',progress);
+      }
+      if(guard.cancelled)report=interruptedAnalysis(brief,providerRef,'cancelled',progress);
       verify();
       return action(request,{guard,report,direction:brief.direction});
     }).finally(()=>planning.delete(projectId));
@@ -466,6 +486,16 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
   function action(body,planned){
     if(closed)unavailable();
     const {action,actionId,expectedProject,revision,roundId,index}=body??{};
+    if(action==='cancelAnalysis'){
+      const {planningId,projectId}=body;
+      if(!identifier(planningId)||!identifier(projectId)||
+        Object.keys(body).some(k=>!['action','planningId','projectId'].includes(k)))invalid();
+      const job=planning.get(projectId);
+      if(!job||job.id!==planningId)changed();
+      job.cancelled=true;
+      job.controller.abort();
+      return {cancelled:true};
+    }
     if(!Object.hasOwn(actions,action)||!identifier(actionId)||!identifier(expectedProject?.projectId)||
        !Number.isSafeInteger(revision)||revision<0||
        Object.keys(body).some(k=>!(action==='generate'&&k==='detached'&&body.detached===true)&&

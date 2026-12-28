@@ -531,6 +531,155 @@ test('project switch during retry cannot select the old project or send an analy
   assert.equal(view.container.querySelector('.si-plan'),null);
 });
 
+test('only image planning gets the longer web deadline. Lost results do not assert cancellation or change the action id',async t=>{
+  const client=Object.assign(Object.create(api),{csrf:'mock'}),timeouts=[],calls=[];
+  const raw='not-for-display';
+  t.mock.method(AbortSignal,'timeout',ms=>{timeouts.push(ms);return new AbortController().signal;});
+  t.mock.method(globalThis,'fetch',async(url,{body})=>{
+    const request=JSON.parse(body);
+    calls.push(request);
+    if(request.action==='generate'&&calls.length===2)return {ok:true,json:async()=>({workflow:workflow()})};
+    if(request.action==='reanalyze')return {ok:true,json:async()=>{throw new DOMException(raw,'TimeoutError');}};
+    if(request.action==='confirmPlan')throw Error(raw);
+    throw new DOMException(raw,'TimeoutError');
+  });
+  const session=imageSession(projectId);
+  const send=()=>submitImageAction({session,api:{call:(method,body)=>method==='projects'?{state:binding}:client.call(method,body)},
+    selectProject,revision:0,draft:newDraft('cover'),active:()=>true,progress(){}});
+  const safe=error=>{
+    assert.equal(error.code,'social_image_wait_timeout');
+    assert.match(error.message,/超时.*核对/);
+    assert.doesNotMatch(error.message,/已取消|未提交|not-for-display/);
+    return true;
+  };
+  await assert.rejects(send(),safe);
+  await send();
+  assert.ok(calls[0].actionId);
+  assert.equal(calls[0].actionId,calls[1].actionId);
+  await assert.rejects(client.call('social-image-action',{action:'reanalyze'}),safe);
+  await assert.rejects(client.call('social-image-action',{action:'confirmPlan'}),{code:'network'});
+  await assert.rejects(client.call('social-image-state',{projectId}),{code:'network'});
+  assert.deepEqual(timeouts,[165000,165000,165000,30000,30000]);
+});
+
+test('analysis timing distinguishes model invocation from entering analysis, with no inferred dispatch for legacy reports',async t=>{
+  mockProject(t,()=>assert.fail('view only'));
+  const startedAt=Date.now()-120500;
+  const timing={startedAt,elapsedMs:120017,requestStartedAt:startedAt+17,requestElapsedMs:120000};
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(analysisWorkflow('failed',10,
+    {timing,code:'timeout',reason:'等待模型分析超时。'}))});
+  const details=()=>view.container.querySelector('.si-plan dl').textContent;
+  assert.match(details(),/分析开始.*\d+:\d+.*分析耗时120.02 秒.*模型调用.*\d+:\d+.*调用耗时120.00 秒/);
+  assert.doesNotMatch(details(),/已发送|已收到/);
+  await updateProject(view,{read:read(analysisWorkflow('failed',11,
+    {timing:{startedAt,elapsedMs:91},code:'cancelled',reason:'已停止分析。',canDirect:false,attempted:false}))});
+  assert.match(view.container.querySelector('.si-plan').textContent,/分析已取消.*尚未提交生成/);
+  assert.match(details(),/模型调用未确认调用/);
+  assert.doesNotMatch(details(),/调用耗时|120.00/);
+  assert.equal(view.queryByRole('button',{name:'直接生成'}),null);
+  await updateProject(view,{read:read(analysisWorkflow('failed',12))});
+  assert.match(details(),/旧版未记录调用时间/);
+  assert.doesNotMatch(details(),/分析耗时|调用耗时|已发送/);
+});
+
+test('a first text creation polls only its own action, ticks locally and cancels once without restarting generation',async t=>{
+  const originalWidth=window.innerWidth;
+  window.innerWidth=390;
+  document.documentElement.dataset.theme='dark';
+  t.after(()=>{window.innerWidth=originalWidth;delete document.documentElement.dataset.theme;});
+  const startedAt=Date.now()-38000,job=Promise.withResolvers(),cancel=Promise.withResolvers();
+  let tick,now=startedAt+38000;
+  t.mock.method(Date,'now',()=>now);
+  t.mock.method(globalThis,'setInterval',(fn,ms)=>{assert.equal(ms,1000);tick=fn;return -1;});
+  const requests=[],opened=[];
+  t.mock.method(api,'call',async(method,body)=>{
+    if(method==='projects')return {state:binding};
+    if(method==='social-image-config')return {configured:true};
+    if(method==='project-action')return {result:{id:projectId}};
+    if(method==='social-image-state'){
+      assert.deepEqual(body,{projectId});
+      return {workflow:null,planning:{id:requests[0].actionId,projectId,startedAt,stage:'正在等待模型返回方案',elapsedMs:38000}};
+    }
+    assert.equal(method,'social-image-action');
+    requests.push(body);
+    return body.action==='cancelAnalysis'?cancel.promise:job.promise;
+  });
+  const view=await mount(SocialImageStudio,{mode:'write',selectProject,onCreated:id=>opened.push(id)});
+  const prompt='给柚子气泡水做一张夏日海报。易拉罐悬在空中，周围是新鲜柚子切片、绿叶和透明气泡，清爽明亮。';
+  await typePrompt(view,prompt);
+  await click(view,'生成图片');
+  const status=view.getByRole('group',{name:'图片分析进度'});
+  assert.match(status.textContent,/正在等待模型返回方案.*已用 38 秒/);
+  await act(async()=>{now+=2000;tick();});
+  assert.equal(within(status).getByRole('timer').textContent,'已用 40 秒');
+  assert.equal(requests[0].prompt,prompt);
+  const stop=within(status).getByRole('button',{name:'取消分析'});
+  await act(async()=>{fireEvent.click(stop);fireEvent.click(stop);});
+  assert.ok(stop.disabled);
+  assert.deepEqual(requests[1],{action:'cancelAnalysis',projectId,planningId:requests[0].actionId});
+  assert.equal(requests.length,2);
+  await act(async()=>cancel.resolve({}));
+  assert.match(status.textContent,/正在取消分析/);
+  await act(async()=>job.resolve({workflow:analysisWorkflow('failed',1,{code:'cancelled',canDirect:false})}));
+  assert.deepEqual(opened,[projectId]);
+  assert.equal(view.queryByRole('timer'),null);
+});
+
+test('reopening a project follows the backend stage, blocks other actions and ignores cancellation updates after switching',async t=>{
+  const now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const pending=Promise.withResolvers(),reload=t.mock.fn(),requests=[],select=t.mock.fn(selectProject);
+  t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-media')return media(body.id);
+    requests.push(body);
+    return pending.promise;
+  });
+  const planning={id:'old-plan',projectId,startedAt:Date.now()-45000,elapsedMs:45500,stage:'正在核对图片'};
+  const readStage=stage=>({value:{workflow:analysisWorkflow(),planning:{...planning,stage}},reload});
+  const view=await mount(SocialImageProject,{projectId,selectProject:select,read:readStage(planning.stage)});
+  assert.match(view.container.querySelector('.si-progress').textContent,/正在核对图片.*已用 45 秒/);
+  assert.ok(view.getByRole('button',{name:'重试分析'}).disabled);
+  assert.ok(view.getByRole('button',{name:'直接生成'}).disabled);
+  assert.ok(view.getByRole('textbox').closest('fieldset').disabled);
+  await updateProject(view,{read:readStage('正在检查方案'),selectProject:select});
+  assert.match(view.container.querySelector('.si-progress').textContent,/正在检查方案/);
+  await click(view,'取消分析');
+  await updateProject(view,{projectId:'project-b',read:{value:{workflow:null,planning},reload},selectProject:select});
+  await act(async()=>pending.reject(Error('private-not-to-display')));
+  assert.equal(view.queryByRole('button',{name:'取消分析'}),null);
+  assert.doesNotMatch(view.container.textContent,/private|取消尚未确认/);
+  assert.equal(select.mock.callCount(),0);
+  assert.equal(reload.mock.callCount(),0);
+  assert.deepEqual(requests,[{action:'cancelAnalysis',projectId,planningId:'old-plan'}]);
+});
+
+test('a slow visual retry retains both the source and current draft, late progress cannot revive the finished analysis',async t=>{
+  const now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const job=Promise.withResolvers();
+  const {requests}=mockProject(t,()=>job.promise);
+  const old=analysisWorkflow(),r=old.rounds[0];
+  r.prompt='帮我在图1里加一句广告语，类似心情气爽的意思';
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(old)});
+  await typePrompt(view,'下一张做成蓝色');
+  await click(view,'重试分析');
+  const planning={projectId,id:requests[0].actionId,stage:'正在等待模型返回方案',startedAt:Date.now()-95000};
+  await updateProject(view,{read:{value:{workflow:old,planning},reload(){}}});
+  assert.match(view.container.querySelector('.si-progress').textContent,/已用 95 秒/);
+  assert.match(view.container.querySelector('.si-plan').textContent,/正在重新分析.*上次结果.*上次分析与提示词/);
+  assert.deepEqual(requests.map(r=>[r.action,r.allowVision,r.roundId]),[['reanalyze',true,r.id]]);
+  assert.equal(view.getByRole('textbox').value,'下一张做成蓝色');
+  const reviewed=analysisWorkflow('planned',11);
+  reviewed.rounds[0].prompt=r.prompt;
+  reviewed.rounds[0].report.priorFailures=[{timing:{startedAt:now-100000,elapsedMs:100000},reason:'上次读取失败。'}];
+  await act(async()=>job.resolve(reviewed));
+  assert.equal(view.queryByRole('timer'),null);
+  assert.ok(!view.getByRole('button',{name:'确认方案并生成'}).disabled);
+  assert.match(view.container.querySelector('.si-plan dl').textContent,/此前分析.*100.00 秒.*上次读取失败/);
+  assert.equal(requests.length,1);
+  assert.equal(view.getByRole('textbox').value,'下一张做成蓝色');
+});
+
 test('analysis history reopens without candidates, displays only actual references in order and can be edited',async t=>{
   const w=analysisWorkflow();
   const round=w.rounds[0];

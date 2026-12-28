@@ -1,6 +1,18 @@
 import {safeError} from './errors.mjs';
 import {networkUnavailable} from './network-outage.mjs';
 
+// Both transports emit this after credential lookup. The hook only marks
+// entry into a model request, never acknowledgement or delivery.
+export function observeModelRequest(onModelRequest,signal) {
+  if (typeof onModelRequest !== 'function') return;
+  let started = false;
+  return event => {
+    if (started || signal?.aborted || event?.type !== 'request-dispatched') return;
+    started = true;
+    try { Promise.resolve(onModelRequest()).catch(()=>{}); } catch { /* Observation is optional. */ }
+  };
+}
+
 // Track only this SDK attempt. A new dispatch (including a refreshed connection)
 // must not inherit evidence from an earlier stream. Keep this independent of UI previews.
 export function createResponseMonitor(observe) {

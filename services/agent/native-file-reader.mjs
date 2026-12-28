@@ -2,6 +2,7 @@
 import {NOVA_MODEL,NOVA_REASONING} from './model.mjs';
 import {createClient} from './chatgpt.mjs';
 import {safeError} from './errors.mjs';
+import {observeModelRequest} from './model-response-error.mjs';
 import {checkFileReadTimeout,fileImageTypes,fileReadInstructions,maxFileReadingJSON,parseFileReading,snapshotReferences,timedFileRead,validateFileInput} from './file-reading.mjs';
 
 export const NATIVE_FILE_READER_MODEL=NOVA_MODEL;
@@ -46,14 +47,15 @@ export function createNativeFileReader({clientFactory=createClient,timeoutMs=900
     return clientPromise;
   }
 
-  return async function read({bytes,filename,mime,question,referenceImages,requireVision,signal,onTiming,model=NATIVE_FILE_READER_MODEL}={}){
+  return async function read({bytes,filename,mime,question,referenceImages,requireVision,signal,onTiming,onModelRequest,model=NATIVE_FILE_READER_MODEL}={}){
     return timedFileRead({signal,onTiming,timeoutMs},async context=>{
       const input=requestContent({bytes,filename,mime,question,referenceImages,requireVision});
       context.nextStage('client');
       const native=await client();
       context.nextStage('model');
+      const onTransport=observeModelRequest(onModelRequest,context.signal);
       const result=await native.streamItems({model,...(model===NOVA_MODEL?{reasoning:NOVA_REASONING}:{}),
-        input,instructions:fileReadInstructions,signal:context.signal});
+        input,instructions:fileReadInstructions,signal:context.signal,...onTransport&&{onTransport}});
       context.nextStage('decode');
       return readingFrom(result);
     });

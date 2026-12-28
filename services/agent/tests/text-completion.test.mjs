@@ -104,3 +104,45 @@ test('cancellation reaches an in-flight request',async()=>{
   await assert.rejects(result,{code:'cancelled'});
   assert.equal(signal.aborted,true);
 });
+
+test('text timing starts at dispatch only, without exposing credentials, inputs or stream details',async()=>{
+  const log=[];
+  const onModelRequest=(...args)=>log.push(args);
+  const complete=createTextCompletion({getProvider:()=>selected('google'),transportOptions:{
+    googleAccess:async()=>{log.push('auth');return {baseUrl:'https://example.invalid',accessToken:'private'};},
+    fetchImpl:async()=>{log.push('fetch');return stream({content:'ok'});},
+  }});
+  assert.equal(await complete({...input,onModelRequest}),'ok');
+  assert.deepEqual(log,['auth',[],'fetch']);
+  const native=createTextCompletion({getProvider:()=>selected('chatgpt'),clientFactory:async()=>({
+    async streamResponse({onTransport,onDelta}){
+      onTransport({type:'request-dispatched',private:'fixture'});
+      onTransport({type:'request-dispatched'});
+      onDelta('ok');
+      return {text:'ok'};
+    },
+  })});
+  assert.equal(await native({...input,onModelRequest}),'ok');
+  assert.deepEqual(log,['auth',[],'fetch',[]]);
+  assert.equal(await native({...input,onModelRequest:async()=>{throw Error('observer failed');}}),'ok');
+});
+
+test('validation, login failure and late OAuth after cancellation do not count as a text request',async()=>{
+  let reported=0,sent=0;
+  const onModelRequest=()=>{reported++;};
+  const auth=Promise.withResolvers(),controller=new AbortController();
+  const complete=createTextCompletion({getProvider:()=>selected('google'),transportOptions:{
+    googleAccess:()=>auth.promise,fetchImpl:async()=>{sent++;return stream({content:'late'});},
+  }});
+  await assert.rejects(complete({...input,text:'',onModelRequest}),{code:'invalid_request'});
+  const pending=complete({...input,onModelRequest,signal:controller.signal});
+  controller.abort();
+  auth.resolve({accessToken:'late',baseUrl:'https://fixture.invalid'});
+  await assert.rejects(pending,{code:'cancelled'});
+  const locked=createTextCompletion({getProvider:()=>selected('chatgpt'),clientFactory:async()=>({
+    async streamResponse(){throw Error('sign_in_required');},
+  })});
+  await assert.rejects(locked({...input,onModelRequest}),{code:'sign_in_required'});
+  assert.equal(reported,0);
+  assert.equal(sent,0);
+});

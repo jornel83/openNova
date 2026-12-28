@@ -62,7 +62,7 @@ const codes = new Set([
   'gpt_6_1_sol_unavailable', NOVA_MODEL_UNAVAILABLE, 'invalid_agent_configuration', 'invalid_token', 'invalid_api_key',
   'subscription_sharing_usage_limit_exceeded', 'subscription_sharing_usage_unavailable',
   'subscription_sharing_user_not_eligible', 'subscription_sharing_unsupported_capability',
-  'chatpass_v2_scope_not_authorized', 'chatpass_v2_invalid_authorization_context',
+  'sharing_not_enabled', 'chatpass_v2_scope_not_authorized', 'chatpass_v2_invalid_authorization_context',
   'invalid_client', 'model_not_found', 'stream_interrupted', 'incomplete_agent_turn',
   'routing_timeout','invalid_route_response','response_incomplete','invalid_stream',
   'harness_connection_closed','harness_dependency_missing',

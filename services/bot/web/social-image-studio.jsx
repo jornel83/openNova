@@ -1,5 +1,5 @@
 import React,{useEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react';
-import {api} from './workbench-data.mjs';
+import {api,useWorkbenchRead} from './workbench-data.mjs';
 import {Icon} from './icons.jsx';
 import {formStore} from './ai-edit-studio.jsx';
 import {validSparkSource} from '../images/ai-edit-spec.mjs';
@@ -7,9 +7,10 @@ import {localAsset} from './ai-edit-draft.mjs';
 import {historySuggestion,imageSession,insertImageMention,invalidDraft,maxRefs,newDraft,referencePrompt,restoredDraft,running,
   submitImageAction,useExample,withHistoryImage} from './social-image-draft.mjs';
 import {Composer,Inspiration} from './social-image-composer.jsx';
+import {AnalysisProgress} from './social-image-analysis.jsx';
 import {ImagePreview,ImageRound,message} from './social-image-results.jsx';
 
-const initial=(mode,projectId)=>({form:newDraft(mode),session:imageSession(projectId),status:'',error:'',notice:'',screen:null,choices:null});
+const initial=(mode,projectId)=>({form:newDraft(mode),session:imageSession(projectId),status:'',error:'',notice:'',screen:null,choices:null,planning:null,settled:null});
 const homes={write:formStore(initial('write')),cover:formStore(initial('cover'))};
 
 export function SocialImageStudio({mode='write',selectProject,onCreated}){
@@ -31,10 +32,17 @@ export function SocialImageProject({projectId,drafts,read,selectProject,onChange
 
 function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBack}){
   const {update,get}=store;
-  const {form:draft,session,status,error,notice,screen,choices}=useSyncExternalStore(store.subscribe,get);
+  const {form:draft,session,status,error,notice,screen,choices,planning:pending,settled}=useSyncExternalStore(store.subscribe,get);
   const [receipt,setReceipt]=useState(null),[preview,setPreview]=useState(null),[drag,setDrag]=useState(false);
   const [samples,setSamples]=useState(null),[sampleFailure,setSampleFailure]=useState(false),[retrySamples,reloadSamples]=useState(0);
   const mounted=useRef(false),idea=useRef(null),flow=useRef(null);
+  // Existing projects already poll the workbench. A new creation has no
+  // project page until its first request finishes, so follow it here.
+  const creation=useWorkbenchRead(!projectId&&pending?'social-image-state':null,{projectId:pending?.projectId},2000);
+  const progress=read||creation;
+  const remote=progress.value?.planning;
+  const planning=remote?.id&&remote.projectId===session.projectId&&remote.id!==settled&&(!pending||pending.id===remote.id)
+    ?remote:pending;
   const polled=read?.value?.workflow;
   const workflow=receipt&&(!polled||receipt.revision>polled.revision)?receipt:polled;
   const rounds=(workflow?.rounds||[]).map(round=>round.candidates?round:{...round,candidates:[]});
@@ -46,7 +54,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   const needsReference=!!suggestion&&!target;
   const live=rounds.find(r=>r.candidates.some(running));
   const uncertain=rounds.some(r=>r.candidates.some(c=>c.status==='unknown'));
-  const busy=!!status;
+  const busy=!!status||!!planning;
   const intro=screen==='intro'||!rounds.length;
   const enlarged=preview&&rounds.find(r=>r.id===preview.id);
   const active=()=>mounted.current;
@@ -76,7 +84,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   },[intro,rounds.length]);
 
   async function addFiles(files,at=null){
-    if(!files.length||get().status)return;
+    if(!files.length||get().status||planning)return;
     if(files.length+resolved.refs.length>maxRefs){update({error:'最多可添加 4 张参考图，请减少图片后再试。'});return;}
     update({status:'正在读取参考图…',error:'',notice:''});
     try{
@@ -104,7 +112,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   }
 
   async function run(fields=null,repeat=null){
-    if(get().status||read?.error)return;
+    if(get().status||planning||read?.error)return;
     if(!fields&&!repeat&&needsReference)return;
     const generation=fields?null:repeat?restoredDraft(repeat):resolved;
     if(generation&&(invalidDraft(generation,rounds)||live||uncertain))return;
@@ -118,8 +126,10 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     update({status:'正在核对项目…',error:'',notice:''});
     try{
       const next=await submitImageAction({api,session,revision,draft:generation,fields,active,rounds,
+        planning:planning=>update({planning}),
         selectProject:(id,state)=>selectProject(id,state,onChange),progress:status=>update({status})});
       if(!next)return;
+      if(get().planning)update({settled:get().planning.id});
       if(next.needsReference){
         if(fields?.action==='reanalyze')update({notice:'需要明确图片来源。请重新编辑本轮要求并添加图片。'});
         else if(repeat)update({notice:'请先用这组图片中的一张作为参考，再提交修改要求。'});
@@ -148,10 +158,11 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
       update({error:code==='social_image_recheck'?'上次操作后记录已更新，本次未重复提交。请先核对结果。':changed?'项目已更新，请刷新后核对当前结果，再决定是否继续。':
         message(e,'操作未收到确认，请核对项目记录。再次提交相同请求会沿用原操作编号。')});
       if(active())read?.reload();
-    }finally{update({status:''});}
+    }finally{update({status:'',planning:null});}
   }
 
   const context={projectId,revision,busy:busy||!!read?.error,live,uncertain,open,run,useReference,
+    retryRoundId:planning?.retryRoundId??pending?.retryRoundId,
     edit:round=>{change(restoredDraft(round));focus();}};
   const hasFiles=e=>Array.from(e.dataTransfer.types).includes('Files');
   return <section className={'si-studio'+(drag?' si-drag':'')} aria-label="图片创作"
@@ -177,13 +188,14 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     </div>
     {sampleFailure&&<div className="si-info" role="alert">示例图读取失败。
       <button onClick={()=>reloadSamples(n=>n+1)}>重新载入</button></div>}
+    {planning&&<AnalysisProgress key={planning.id} planning={planning} reload={progress.reload} offline={!!progress.error}/>}
     {read?.error?<div role="alert" className="si-info si-error">记录未同步，暂时显示上次读取的内容。
       <button onClick={read.reload}>刷新</button></div>:
       error?<div role="alert" className="si-info si-error">{error}
         {read&&<button onClick={()=>{update({error:''});read.reload();}}>刷新</button>}
         {!projectId&&session.projectId&&<button onClick={()=>onCreated(session.projectId)}>查看项目</button>}
       </div>:
-      (status||notice||uncertain)&&<div className="si-info" role="status">
+      !planning&&(status||notice||uncertain)&&<div className="si-info" role="status">
         {status||notice||'有图片尚未收到确认，请先取回原任务结果。'}
         {!status&&intro&&rounds.length>0&&<button onClick={history}>查看结果</button>}
         {!status&&notice&&<button aria-label="关闭提示" onClick={()=>update({notice:''})}><Icon name="close"/></button>}

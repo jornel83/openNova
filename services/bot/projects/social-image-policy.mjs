@@ -187,6 +187,42 @@ function checkScope(text,prompt,mode){
   if(property.test(text)&&preserve.test(text)&&(actual.has(5)||/无(?:标识|标签|字样|商标)/u.test(prompt)))fail();
 }
 
+const quoteEnd={'「':'」','『':'』','“':'”','‘':'’','"':'"'};
+function displayCopy(value){
+  // Remove only one matching wrapper. Never normalize punctuation or spaces.
+  if(!Object.hasOwn(quoteEnd,value[0]))return value;
+  const [whole]=value.matchAll(quotes);
+  if(whole?.[0]!==value||quoteEnd[value[0]]!==value.at(-1)||!whole[1].trim())fail();
+  return whole[1];
+}
+
+const lineNumber=s=>Number(s)||'零一二三四五六七八九'.indexOf(s==='两'?'二':s);
+const firstLine=/^\s*[，,。；;：:]\s*(?:((?:分[为成]?|排成|共)?\s*([两二三四五六七八九2-9])\s*行(?:横排|竖排|排版|排列|显示)?)\s*[，,：:、]?\s*)?第\s*[一1]\s*行(?:为|是|写)?\s*[:：]?\s*$/u;
+const nextLine=/^\s*[，,。；;、]\s*第\s*([二三四五六七八九2-9])\s*行(?:为|是|写)?\s*[:：]?\s*$/u;
+const removeBrand=/(?:删除|删掉|删去|移除|去掉|去除|清除|抹去|擦除|清空).{0,16}品牌|品牌.{0,6}(?:删除|删掉|删去|移除|去掉|去除|清除|抹去|擦除|清空)/u;
+function singleInscription(prompt,copy){
+  const [whole,...lines]=prompt.matchAll(quotes);
+  if(!whole||whole[1]!==copy||lines.length<2)return prompt;
+  // Accept only an adjacent, ordered layout of the same complete inscription.
+  // Replace its redundant fragments with lengths, keeping the single exact
+  // inscription, layout direction and every surrounding instruction intact.
+  const end=m=>m.index+m[0].length;
+  const header=prompt.slice(end(whole),lines[0].index).match(firstLine);
+  if(!header)return prompt;
+  if(header[2]&&lineNumber(header[2])!==lines.length)fail();
+  if([whole,...lines].some(([word])=>quoteEnd[word[0]]!==word.at(-1)))fail();
+  for(let i=1;i<lines.length;i++){
+    const label=prompt.slice(end(lines[i-1]),lines[i].index).match(nextLine);
+    if(!label||lineNumber(label[1])!==i+1)fail();
+  }
+  const parts=lines.map(m=>m[1]);
+  if(parts.some(s=>!s.trim())||parts.join('')!==copy)fail();
+  const suffix=prompt.slice(end(lines.at(-1)));
+  if(!/^\s*(?:$|[，,。；;！!])/u.test(suffix))fail();
+  const counts=parts.map(s=>Array.from(s).length).join('、');
+  return prompt.slice(0,end(whole))+'。'+(header[1]||'分'+parts.length+'行')+'，各行依次为'+counts+'个字符（含标点）'+suffix;
+}
+
 function checkCopy(prompt,text,policy,requested){
   const words=quoted(prompt);
   const {mode,exact}=policy;
@@ -195,17 +231,29 @@ function checkCopy(prompt,text,policy,requested){
   if(mode==='add'){
     const copy=requested||exact[0]||words[0];
     if(!copy||!copy.trim()||!prompt.includes(copy)||!writing.test(plain)||!position.test(plain))fail();
+    if([...prompt.matchAll(quotes)].some(([s])=>Object.hasOwn(quoteEnd,s[0])&&quoteEnd[s[0]]!==s.at(-1)))fail();
     if(exact.length&&(!exact.includes(copy)||exact.some(s=>!prompt.includes(s))))fail();
     if(words.some(s=>s!==copy&&!exact.includes(s)))fail();
-    for(const part of clauses(prompt.replaceAll(copy,'「」').normalize('NFKC'))){
+    const inscriptions=words.filter(s=>s===copy).length;
+    if(inscriptions>1)fail();
+    // Mask only the intended inscription. A word can also describe a subject
+    // or style. Its presence alone does not ask the renderer to draw it twice.
+    const checked=inscriptions?plain:prompt.replace(copy,'「」').normalize('NFKC');
+    const literal=copy.normalize('NFKC');
+    for(let i=checked.indexOf(literal);i>=0;i=checked.indexOf(literal,i+literal.length)){
+      if(/(?:写[上出入下]?|题上|印上|标出|刻上|添加|加入|加上|叠加|放上|显示|标注|放置|排印|追加)\s*(?:一[行句]|广告语|标题|文字|文案)?\s*[:：]?\s*$/u.test(checked.slice(0,i)))fail();
+    }
+    for(const part of clauses(checked)){
+      if(/^(?:仅|只)(?:添加|显示|写入)(?:上述|以上)(?:文字|文案|广告语)$/u.test(part))continue;
+      if(!deny.test(part)&&removeBrand.test(part)&&!removeBrand.test(unquote(text)))fail();
+      if(!noNew.test(part)&&/(?:重复|再(?:次)?)(?:展示|绘制|显示|写|排印|印|放|一遍)|第[一二三四五六七八九\d]+行\s*(?:[:：]|[a-z]{2,})/iu.test(part))fail();
       if(ban.test(part)||/不再(?:添加|写|加|放|题|补)/u.test(part)){
         if(!excludesExtra.test(part)||part.includes('「」'))fail();
         continue;
       }
-      if(!part.includes('「」')&&(extra.test(part)||/(?:另|再|又|还)(?:写|加|放|题|补)/u.test(part)))fail();
+      if(!part.includes('「」')&&(extra.test(part)||/(?:另|再|又|还|追)(?:写|加|放|题|补)/u.test(part)))fail();
     }
     if(!policy.replace&&eraseCopy.test(plain))fail();
-    if(quoted(prompt).filter(s=>s===copy).length>1)fail();
     return copy;
   }
   if(requested||words.some(s=>!quoted(text).includes(s)))fail();
@@ -256,12 +304,13 @@ export function compileImagePlan(brief,data){
   if(plan.textMode!==textMode&&!(textMode==='add'&&plan.textMode==='preserve')&&
     !(intent==='reference'&&textMode==='none'&&plan.textMode==='preserve'))fail();
   const styles=['camera','tone','style'].flatMap(k=>brief[k]?[socialLooks[k][brief[k]]]:[]);
-  let copy=plan.copy;
+  let copy=textMode==='add'?displayCopy(plan.copy):plan.copy;
   const prompts=plan.prompts.map((visual,index)=>{
     if(normalize(visual)===normalize(text))fail('unchanged');
     const plain=unquote(visual);
     checkSources(unquote(text),plain,roles,refCount);
     checkScope(unquote(text),plain,intent==='edit'?textMode:undefined);
+    if(textMode==='add'&&copy&&policy.exact.length<=1)visual=singleInscription(visual,copy);
     copy=checkCopy(visual,text,policy,copy);
     if(intent==='edit'){
       const keep=/(?:其余|其他|其它|其餘|未指定).{0,12}(?:不变|原样)|all other details unchanged/iu.test(visual)?'':

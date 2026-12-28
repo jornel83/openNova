@@ -11,6 +11,8 @@ export const labels={
   social_image_invalid:'请检查描述、参考图和画面设置，每轮可以生成 1～2 张图片。',
   social_image_changed:'创作记录已更新，请刷新后核对结果。',
   social_image_planning:'正在理解图片要求，请稍候再试。',
+  social_image_wait_timeout:'等待分析结果超时，请先核对项目进度，避免重复提交。',
+  social_image_wait_lost:'与工作台的连接已中断，请恢复连接后核对本轮分析结果。',
   social_image_busy:'正在生成图片，请等待本轮完成或停止等待。',
   social_image_missing_ref:'提示词引用的图片不存在，请重新选择 @ 主体。',
   social_image_input_size:'参考图短边需至少 15 像素，最长边不超过 16384 像素，总像素不超过 3600 万，长宽比不超过 16 倍。',
@@ -353,14 +355,26 @@ export class WebApi {
     if(!this.csrf)await this.session();
     let response;
     if(name==='computer-use'&&body.action==='status'&&globalThis.document?.hidden)return null;
+    const imagePlanning=name==='social-image-action'&&['generate','reanalyze'].includes(body.action);
     const timeout=name==='computer-use'&&['status','stop'].includes(body.action)?3000:['recast-storyboard-prepare','recast-storyboard-confirm','background-task-feature-upgrade'].includes(name)?330000:
-      name==='social-image-action'&&['generate','reanalyze'].includes(body.action)?60000:
+      imagePlanning?165000:
       name==='project-action'&&body.action==='delete'?60000:
       name==='project-directory-pick'||name==='social-image-save'||(name==='music-action'&&body.action==='save')?125000:['recast-storyboard-regenerate','recast-edition-discard','recast-edition-options'].includes(name)?120000:name==='computer-summary'?60000:30000;
-    try{response=await fetch(this.base+'/web/api/'+name,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-OpenNova-Web':'1','X-OpenNova-CSRF':this.csrf},body:JSON.stringify(body),signal:AbortSignal.timeout(timeout)});}
-    catch{throw Object.assign(Error('连接中断，请检查 Bot 服务；重新连接后可以继续查看结果。'),{code:'network'});}
+    const signal=AbortSignal.timeout(timeout);
+    let planningResult;
+    try{
+      response=await fetch(this.base+'/web/api/'+name,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-OpenNova-Web':'1','X-OpenNova-CSRF':this.csrf},body:JSON.stringify(body),signal});
+      if(imagePlanning)planningResult=await response.json();
+    }
+    catch(error){
+      if(imagePlanning){
+        const code=signal.aborted||error?.name==='TimeoutError'?'social_image_wait_timeout':'social_image_wait_lost';
+        throw Object.assign(Error(labels[code]),{code});
+      }
+      throw Object.assign(Error('连接中断，请检查 Bot 服务；重新连接后可以继续查看结果。'),{code:'network'});
+    }
     if(response.ok&&['delivery-preview','background-video-preview','background-film-production-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview','project-chat-image-preview'].includes(name))return response.blob();
-    const value=await response.json();
+    const value=imagePlanning?planningResult:await response.json();
     if(retry&&sessionExpired(response,value)){await this.session();return this.call(name,body,false);}
     if(!response.ok){
       const error=Object.assign(Error(value.error||'请求失败'),{code:value.error||'request_failed'});

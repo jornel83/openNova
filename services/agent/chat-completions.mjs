@@ -191,6 +191,8 @@ export async function* chatCompletionChunks(selected, options, config, onPreview
     if (tools.length) body.tools = tools;
     if (options.maxTokens) body[provider.id === 'openai' ? 'max_completion_tokens' : 'max_tokens'] = options.maxTokens;
     if (provider.id === 'deepseek') body.thinking = {type:'disabled'};
+    // In particular, a cancelled OAuth refresh must not start a late request.
+    signal.throwIfAborted();
     try {
       preview?.({type:'request-dispatched'});
       timer = setTimeout(() => idle.abort(), FIRST_RESPONSE_MS);

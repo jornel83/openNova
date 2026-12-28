@@ -48,6 +48,10 @@ html[data-theme="dark"] .si-studio {
 }
 .si-info { justify-content:center; flex-wrap:wrap; padding:5px 16px; color:var(--si-hint); font-size:13px; overflow-wrap:anywhere; }
 .si-info button,.si-scene-tool { color:var(--accent-ink); }
+.si-progress { gap:4px 9px; flex-shrink:0; }
+.si-progress [role=timer] { color:var(--si-sub); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.si-progress .si-loader { width:14px; height:14px; }
+.si-progress button { white-space:nowrap; border:1px solid var(--line-soft); }
 .si-error,.si-request-note [role=alert] { color:var(--danger-ink); }
 
 /* Prompt, references and controls */

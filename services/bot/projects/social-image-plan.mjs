@@ -4,6 +4,7 @@ import {socialLooks,socialScenes} from '../images/social-image-spec.mjs';
 import {compositionFor} from './social-image-composition.mjs';
 import {eraseOverlays} from './social-image-removal.mjs';
 import {h3Task,validH3Rewrite} from './social-image-h3.mjs';
+import {imageModelTimeoutMs} from './social-image-timing.mjs';
 
 const directions=['主体轮廓清晰','前后景分层自然','明暗对比细腻','线条流畅',
   '材质细节丰富','疏密有致','光影层次丰富','主体与背景色彩分明'];
@@ -37,9 +38,9 @@ export async function planSocialImage(options){
     const input={...imageBrief(options),
       history:hint==='create'?[]:history.slice(-6).map(({group,prompt,indices,selected})=>
         ({group,prompt:prompt.slice(0,360).toWellFormed(),indices,selected}))};
-    const timeout=AbortSignal.timeout(25000);
     const system=options.instructions??'根据输入需求输出一个图像创作方案 JSON，字段为 intent、textMode、visual。';
-    const raw=await complete({system,text:JSON.stringify(input),signal:signal?AbortSignal.any([signal,timeout]):timeout});
+    const raw=await complete({system,text:JSON.stringify(input),signal:signal??AbortSignal.timeout(imageModelTimeoutMs),
+      onModelRequest:options.onModelRequest});
     signal?.throwIfAborted();
     if(options.instructions)return raw;
     if(raw.length>6000)return null;
