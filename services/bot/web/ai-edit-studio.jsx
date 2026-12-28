@@ -188,18 +188,18 @@ function assetFrame(item) {
   };
 }
 
-export function useProvider(enabled = true) {
+export function useProvider(cloud,enabled=true) {
   const [config, setConfig] = useState(null);
   const [attempt,setAttempt] = useState(0);
   useEffect(() => {
     let active = true;
     setConfig(null);
     if (!enabled) return;
-    api.call('ai-edit-config', {}).then(result => {
+    api.call('ai-edit-config',cloud?{}:{action:'h3'}).then(result => {
       if (active) setConfig(result);
     }).catch(() => { if (active) setConfig({error:true}); });
     return () => { active = false; };
-  }, [enabled,attempt]);
+  }, [enabled,cloud,attempt]);
   return {config, setConfig, reload:() => setAttempt(x => x+1)};
 }
 
@@ -227,11 +227,12 @@ function inputIssue({base, refs, quality}, cloud) {
 
 function ProviderNotice({config, cloud, frame, draft, reload, onSetup, onSwitch}) {
   const {refs,count} = draft;
-  const cropped = frame && frame.width/frame.height !== (frame.size === '864x1536' ? 9/16 : 1);
   if (!cloud) return <span className="ie-soft">
     本地 Spark · MiniMax H3 Image
     {refs.length > 0 && ' · 1 张底图 + '+refs.length+' 张参考图'}
-    {cropped && ' · 按比例居中裁切'}
+    {frame && ' · 原生 '+frame.size.replace('x',' × ')}
+    {!config && ' · 正在读取可用尺寸…'}
+    {config&&!frame&&<> · <button className="ie-link" onClick={reload}>刷新服务能力</button></>}
     {count > 1 && ' · 依次生成 '+count+' 张'}
     {' · 将把底图、参考图和修改要求发送到 Spark。'}
     {' '}<button className="ie-link" onClick={onSwitch}>切换到云端</button>
@@ -298,9 +299,16 @@ export function AiEditForm({draft:initial, projectId, directory, revision = 0, s
   const needed = restart && parent?.historyRefs
     ? parent.historyRefs.filter(previous => !refs.some(ref => ref.sha256 === previous.sha256)) : [];
   const title = parent && `第 ${source.version} 版 · 图 ${source.index+1}`;
-  const output = !cloud && sparkSpec(draft);
+  const output = !cloud && sparkSpec(draft,config?.h3Image);
+  const options = cloud ? aiRatios : aiRatios.filter(value=>value==='auto'||base&&
+    sparkSpec({...draft,ratio:value,quality:'1K'},config?.h3Image));
+  const qualities = cloud ? aiQualities : aiQualities.filter(value=>value!=='4K'&&
+    (!base||sparkSpec({...draft,quality:value,ratio:'auto'},config?.h3Image)));
   const size = cloud ? sizes[quality][ratio] : output && output.width+' × '+output.height;
-  const issue = inputIssue(draft,cloud);
+  const issue = inputIssue(draft,cloud)||(!cloud&&config&&(
+    !config.h3Image?'暂时无法核对 Spark 画幅，请刷新服务能力。':
+    base&&!output?'本地 Spark 仅支持与底图精确同幅的生成尺寸。请核对底图、参考图和清晰度。':''
+  ));
   const canGenerate = base && brief.trim() && !missing.length && !needed.length && !pending && !issue &&
     (!home || draft.directory.trim()) && (cloud ? config?.cloud && !config.error : output);
 
@@ -373,7 +381,7 @@ export function AiEditForm({draft:initial, projectId, directory, revision = 0, s
       if (mounted.current) onComplete(home ? result.id : result.workflow);
     } catch(e) {
       update({status:'',error:errorText(e)});
-      if (['ai_edit_key_required','ai_edit_changed'].includes(e.code || e.message)) provider.reload();
+      if (['ai_edit_key_required','ai_edit_changed','ai_edit_spark_unsupported'].includes(e.code || e.message)) provider.reload();
     }
   }
 
@@ -473,13 +481,13 @@ export function AiEditForm({draft:initial, projectId, directory, revision = 0, s
           </div>}
         </section>
       </div>
-      <Options kind="ratio" title="生成比例" disabled={pending} values={aiRatios} selected={ratio}
+      <Options kind="ratio" title="生成比例" disabled={pending} values={options} selected={ratio}
         hint={ratio === 'auto' ? cloud ? '由模型根据图片和描述决定' : '沿用底图比例' : ''}
         onSelect={ratio => update({ratio,error:''})}>
         {value => <><RatioIcon ratio={value}/>{value === 'auto' ? '智能' : value}</>}
       </Options>
       <div className="ai-output">
-        <Options kind="quality" title="清晰度" disabled={pending} values={aiQualities} selected={quality}
+        <Options kind="quality" title="清晰度" disabled={pending} values={qualities} selected={quality}
           hint={size ? (cloud ? '参考尺寸 ' : '输出 ')+size+' 像素' : ''} onSelect={quality => update({quality,error:''})}>
           {value => <>{value}{value !== '1K' && <svg aria-hidden="true" viewBox="0 0 12 12">
             <path d="M6 0Q7 5 12 6Q7 7 6 12Q5 7 0 6Q5 5 6 0Z"/></svg>}</>}

@@ -27,6 +27,9 @@ import sys
 im = Image.new("RGB", (${w},${h}), (${color},44,122))
 im.save(sys.stdout.buffer,"${format}")`]);
 
+const nativeSizes=['1536x2048','2048x2048','2048x1536','1152x2048','2048x1152','864x1536'];
+const h3Image={version:1,edit:nativeSizes,multi:nativeSizes,create:nativeSizes.slice(0,5)};
+
 async function fixture(t,adapters={}){
   const home=realpathSync(mkdtempSync(join(tmpdir(),'nova-ai-')));
   const workspace=join(home,'default'),directory=join(home,'独立改图');
@@ -42,7 +45,8 @@ async function fixture(t,adapters={}){
     content:JSON.stringify({intent:'split',axis:'y',first:'before',thenEdit:true,editTarget:'after',editBrief:'换上白色上衣',
       regions:[{left:0,right:10000,top:0,bottom:5000},{left:0,right:10000,top:5000,bottom:10000}]})})});
   const credentials=minimaxCredentials(home,{});
-  const deps={home,ops,projects,imageEdit,credentials,pollMs:1,
+  const deps={home,ops,projects,imageEdit,credentials,pollMs:1,getRuntime:adapters.getRuntime,
+    readH3Image:adapters.readH3Image??(async()=>h3Image),
     readNative:adapters.readNative,providerRef:()=>({id:'mock-vision'}),
     cloud:async args=>{
       posted.push(args);
@@ -249,11 +253,11 @@ function seriesReceipt({sparkSeries:{taskId,index,count},sparkSeed=42}){
     seriesIndex:index,seriesCount:count,seed:sparkSeed+index,remoteCalls:index===0?1:0};
 }
 
-function sparkOutput({tool,context,arguments:{outputPath}},taskId,width,height,color=90){
+function sparkOutput({tool,context,arguments:{outputPath,size}},taskId,width,height,color=90){
   const png=pixels(color,'PNG',width,height);
   writeFileSync(outputPath,png,{flag:'wx'});
   return {tool,operationId:context.operationId,binding:context.binding,status:'completed',
-    generation:{provider:'spark',model:'minimax-h3-image',taskId,status:'succeeded',
+    generation:{provider:'spark',model:'minimax-h3-image',taskId,status:'succeeded',size,samplingSize:size,
       ...(context.sparkSeed!==undefined&&{seed:context.sparkSeed}),
       ...(context.sparkSeries&&seriesReceipt(context))},
     artifact:{sha256:sha(png),path:outputPath,width,height,format:'png',bytes:png.length},
@@ -348,7 +352,7 @@ test('Spark keeps the selected candidate as picture 1 and applies the outfit ref
   assert.match(args.prompt,/图 1 是唯一的底图/);
   assert.match(args.prompt,/服装改成图 2里的角色服装/);
   assert.doesNotMatch(args.prompt,/灰色补边/);
-  assert.match(args.prompt,/自然铺满画面四边/);
+  assert.match(args.prompt,/完整构图/);
   assert.equal(next.rounds[1].brief,change.brief);
   assert.equal(next.rounds[1].candidates[0].status,'ready');
   assert.equal(next.rounds[1].original.sha256,f.base.sha256);
@@ -470,7 +474,7 @@ test('Spark accepts all 15 additional pictures in order and keeps the same input
   assert.match(envelope.arguments.prompt,/参考图 16的构图/);
 });
 
-test('landscape to two 1K squares defaults to Spark even with a key and resumes only the interrupted candidate',local,async t=>{
+test('native square to two 1K squares defaults to Spark even with a key and resumes only the interrupted candidate',local,async t=>{
   const calls=[],interrupted=Promise.withResolvers();
   const f=await fixture(t,{runner:async (envelope,{recoverOnly,signal})=>{
     calls.push({envelope:structuredClone(envelope),recoverOnly});
@@ -484,7 +488,7 @@ test('landscape to two 1K squares defaults to Spark even with a key and resumes 
     }
     return sparkOutput(envelope,sparkSeries.taskId,1024,1024,calls.length*20);
   }});
-  const base=await f.upload(pixels(42,'PNG',1280,854),'ai-base','.png');
+  const base=await f.upload(pixels(42,'PNG',1280,1280),'ai-base','.png');
   const params={...f.start,base,brief:'换个长发，半身照，背景换成酒店大堂',ratio:'1:1',quality:'1K',count:2};
   delete params.provider;
   const ref={...await f.upload(pixels(24,'JPEG',400,20),'ai-ref'),number:2};
@@ -504,7 +508,7 @@ test('landscape to two 1K squares defaults to Spark even with a key and resumes 
   assert.equal(workflow.rounds.length,1);
   const [round]=workflow.rounds;
   assert.equal(round.provider,'spark');
-  assert.deepEqual([round.base.width,round.base.height],[1280,854]);
+  assert.deepEqual([round.base.width,round.base.height],[1280,1280]);
   assert.deepEqual(round.candidates.map(c=>[c.status,c.width,c.height]),[['ready',1024,1024],['ready',1024,1024]]);
   assert.deepEqual(calls.map(c=>c.recoverOnly),[false,true,true,true,true]);
   const [first,firstPoll,second,secondPoll,resumed]=calls.map(c=>c.envelope);
@@ -529,7 +533,7 @@ test('landscape to two 1K squares defaults to Spark even with a key and resumes 
     assert.deepEqual(args.references,[path]);
     assert.deepEqual(context.expectedReferenceHashes,{[path]:base.sha256});
     assert.ok(args.prompt.includes(params.brief));
-    assert.deepEqual(f.ops.get(context.operationId).generation,{...seriesReceipt(context),status:'succeeded'});
+    assert.deepEqual(f.ops.get(context.operationId).generation,{...seriesReceipt(context),size:args.size,samplingSize:args.size,status:'succeeded'});
   }
 });
 
@@ -550,7 +554,8 @@ test('a four-image Spark series with references survives restart and retries jus
     return sparkOutput(envelope,s.taskId,864,1536,30+s.index*20);
   }});
   const refs=[{...await f.upload(pixels(55),'ai-ref'),number:2},{...await f.upload(pixels(125),'ai-ref'),number:4}];
-  const request={...f.start,provider:'spark',quality:'1K',ratio:'9:16',count:4,refs,brief:'用图2的服装和图4的背景'};
+  const base=await f.upload(pixels(42,'JPEG',450,800));
+  const request={...f.start,base,provider:'spark',quality:'1K',ratio:'9:16',count:4,refs,brief:'用图2的服装和图4的背景'};
   await f.action(request);
   await Promise.race([interrupted.promise,f.aiEdit.idle().then(()=>assert.fail('first candidate did not start'))]);
   const stored=JSON.parse(f.ops.db.prepare('SELECT body FROM opennova_ai_edit WHERE project_id=?').get(f.projectId).body);
@@ -572,8 +577,8 @@ test('a four-image Spark series with references survives restart and retries jus
   const state=()=>restored.state({projectId:f.projectId}).workflow;
   const first=state();
   assert.deepEqual(savedEdit(f).parent,stored.parent);
-  const paths=[f.base,...refs].map(a=>join(f.directory,a.path));
-  const hashes=Object.fromEntries([f.base,...refs].map((a,i)=>[paths[i],a.sha256]));
+  const paths=[base,...refs].map(a=>join(f.directory,a.path));
+  const hashes=Object.fromEntries([base,...refs].map((a,i)=>[paths[i],a.sha256]));
   for(const {envelope} of calls){
     assert.equal(envelope.context.sparkSeed,batch.sparkSeed);
     assert.deepEqual(envelope.arguments.references,paths);
@@ -620,7 +625,7 @@ test('a Spark leader that definitively did not submit leaves every slot retryabl
     return {tool,operationId:context.operationId,binding:context.binding,status:'failed',
       generation:{...seriesReceipt(context),status:'not_submitted',remoteCalls:0}};
   }});
-  await f.action({...f.start,provider:'spark',quality:'2K',ratio:'4:3',count:3});
+  await f.action({...f.start,provider:'spark',quality:'2K',ratio:'1:1',count:3});
   const [round]=(await f.state()).rounds;
   assert.equal(calls.length,1);
   assert.equal(calls[0].sparkSeries.count,3);
@@ -635,7 +640,7 @@ test('a mismatched Spark series receipt cannot bind another job, slot, count or 
     const mismatch=[{taskId:'h3-image-'+'b'.repeat(32)},{seriesIndex:0},{seriesCount:3},{seed:42}][s.index];
     return {tool,operationId,binding,status:'failed',generation:{...seriesReceipt(envelope.context),status:'failed',...mismatch}};
   }});
-  await f.action({...f.start,provider:'spark',quality:'1K',ratio:'4:3',count:4});
+  await f.action({...f.start,provider:'spark',quality:'1K',ratio:'1:1',count:4});
   const [round]=(await f.state()).rounds;
   assert.deepEqual(calls.map(c=>c.recoverOnly),[false,true,true,true]);
   assert.ok(round.candidates.every(c=>c.status==='unknown'&&c.canRecover));
@@ -720,7 +725,7 @@ test('existing Spark receipt is polled after acceptance or failed publication, n
     assert.equal(args.provider,'spark');
     assert.equal(args.size,'2048x2048');
     assert.equal(args.references.length,1);
-    const generation={provider:'spark',model:'minimax-h3-image',taskId:'h3-image-'+'1'.repeat(32),status:'succeeded',seed:context.sparkSeed};
+    const generation={size:args.size,samplingSize:args.size,provider:'spark',model:'minimax-h3-image',taskId:'h3-image-'+'1'.repeat(32),status:'succeeded',seed:context.sparkSeed};
     const result={tool,operationId:context.operationId,binding:context.binding,generation};
     if(calls.length===1)return {...result,status:'pending',generation:{...generation,status:'submitted'}};
     if(calls.length===2)return {...result,status:'failed',error:{code:'spark_image_download_pending'}};
@@ -922,7 +927,7 @@ test('beauty uses Spark native output once, keeps its job and publishes a separa
   const runs=[];
   const f=await portrait(t,{unconfigured:true,runner:async({tool,arguments:args,context},{recoverOnly})=>{
     runs.push({args,recoverOnly});
-    const generation={provider:'spark',model:'minimax-h3-image',taskId:'h3-image-'+'2'.repeat(32),status:'succeeded'};
+    const generation={size:args.size,samplingSize:args.size,provider:'spark',model:'minimax-h3-image',taskId:'h3-image-'+'2'.repeat(32),status:'succeeded'};
     const result={tool,operationId:context.operationId,binding:context.binding,generation};
     if(!recoverOnly)return {...result,status:'pending',generation:{...generation,status:'submitted'}};
     const png=pixels(40,'PNG',2048,2048);
@@ -944,12 +949,12 @@ test('beauty uses Spark native output once, keeps its job and publishes a separa
 
 test('a previously analyzed landscape defaults to Spark with a cloud key and recovers only the unfinished beauty candidate',local,async t=>{
   const calls=[];
-  const f=await portrait(t,{bytes:pixels(42,'JPEG',1280,854),runner:async (envelope,{recoverOnly})=>{
+  const f=await portrait(t,{bytes:pixels(42,'JPEG',1280,960),runner:async (envelope,{recoverOnly})=>{
     calls.push({envelope:structuredClone(envelope),recoverOnly});
     const {tool,context:{binding,operationId,sparkSeries}}=envelope;
     if(calls.length===2)return {tool,binding,operationId,status:'failed',error:{code:'spark_image_download_pending'},
       generation:{...seriesReceipt(envelope.context),status:'succeeded'}};
-    return sparkOutput(envelope,sparkSeries.taskId,2048,2048,calls.length*20);
+    return sparkOutput(envelope,sparkSeries.taskId,2048,1536,calls.length*20);
   }});
   const w=await f.analyze();
   // Older releases persisted the shape restriction alongside the suggestions.
@@ -985,17 +990,17 @@ test('a previously analyzed landscape defaults to Spark with a cloud key and rec
     assert.deepEqual(args.references,[path]);
     assert.deepEqual(context.expectedReferenceHashes,{[path]:w.base.sha256});
     assert.deepEqual([args.provider,args.model,args.mode],['spark','minimax-h3-image','edit']);
-    assert.deepEqual([args.size,args.width,args.height],['2048x2048',2048,2048]);
+    assert.deepEqual([args.size,args.width,args.height],['2048x1536',2048,1536]);
     assert.match(args.prompt,/淡化眼下暗部/);
     assert.match(args.prompt,/保留自然光线/);
     assert.doesNotMatch(args.prompt,/未确认的修改/);
-    assert.deepEqual(await inspectStill(readFileSync(args.outputPath)),{width:2048,height:2048,mime:'image/png'});
-    assert.deepEqual([c.status,c.width,c.height],['ready',1280,854]);
+    assert.deepEqual(await inspectStill(readFileSync(args.outputPath)),{width:2048,height:1536,mime:'image/png'});
+    assert.deepEqual([c.status,c.width,c.height],['ready',1280,960]);
     const bytes=readFileSync(join(f.directory,c.path));
     assert.equal(sha(bytes),c.sha256);
-    assert.deepEqual(await inspectStill(bytes),{width:1280,height:854,mime:'image/jpeg'});
+    assert.deepEqual(await inspectStill(bytes),{width:1280,height:960,mime:'image/jpeg'});
     assert.deepEqual(context.sparkSeries,{...calls[0].envelope.context.sparkSeries,index:c.index,count:2});
-    assert.deepEqual(f.ops.get(context.operationId).generation,{...seriesReceipt(context),status:'succeeded'});
+    assert.deepEqual(f.ops.get(context.operationId).generation,{...seriesReceipt(context),size:args.size,samplingSize:args.size,status:'succeeded'});
   }
 });
 
@@ -1003,7 +1008,7 @@ test('Spark beauty restores odd upright dimensions from a larger EXIF-rotated or
   const bytes=execFileSync(python,['-I','-B','-c',`
 import sys
 from PIL import Image
-im = Image.new("RGB", (2101,1281), "blue")
+im = Image.new("RGB", (2404,1803), "blue")
 exif = im.getexif()
 exif[274] = 6
 im.save(sys.stdout.buffer, "JPEG", exif=exif)
@@ -1011,17 +1016,17 @@ im.save(sys.stdout.buffer, "JPEG", exif=exif)
   const calls=[];
   const f=await portrait(t,{bytes,unconfigured:true,runner:async envelope=>{
     calls.push(envelope);
-    return sparkOutput(envelope,'h3-image-'+'3'.repeat(32),864,1536);
+    return sparkOutput(envelope,'h3-image-'+'3'.repeat(32),1536,2048);
   }});
   const w=await f.analyze();
-  assert.deepEqual([w.base.width,w.base.height,w.canSpark,w.sparkUpscale],[1281,2101,true,true]);
+  assert.deepEqual([w.base.width,w.base.height,w.canSpark,w.sparkUpscale],[1803,2404,true,true]);
   await f.generate(w,{provider:'spark'});
   const [c]=(await f.view()).rounds[0].candidates;
   assert.equal(calls.length,1);
   assert.equal(calls[0].context.sparkEditFrame,true);
-  assert.equal(calls[0].arguments.size,'864x1536');
-  assert.deepEqual([c.status,c.width,c.height],['ready',1281,2101]);
-  assert.deepEqual(await inspectStill(readFileSync(join(f.directory,c.path))),{width:1281,height:2101,mime:'image/jpeg'});
+  assert.equal(calls[0].arguments.size,'1536x2048');
+  assert.deepEqual([c.status,c.width,c.height],['ready',1803,2404]);
+  assert.deepEqual(await inspectStill(readFileSync(join(f.directory,c.path))),{width:1803,height:2404,mime:'image/jpeg'});
   assert.equal(f.posted.length,0);
 });
 
@@ -1050,4 +1055,80 @@ test('a pre-framing beauty receipt keeps its original Spark envelope and native 
   assert.equal(f.ops.get(candidate.operationId).generation.taskId,taskId);
   assert.deepEqual([c.status,c.width,c.height],['ready',450,800]);
   assert.equal(f.posted.length,0);
+});
+
+test('H3 uses the verified 3:4 canvas and preserves all edges; unsupported bases never submit',local,async t=>{
+  const runs=[];
+  const f=await fixture(t,{runner:async(env,opt)=>{
+    runs.push({env,opt});
+    return sparkOutput(env,'h3-image-'+'6'.repeat(32),1536,2048);
+  }});
+  const base=await f.upload(pixels(45,'PNG',888,1184),'ai-base','.png');
+  const start={...f.start,provider:'spark',base,quality:'2K'};
+  const odd=await f.upload(pixels(41,'PNG',1280,854),'ai-base','.png');
+  const ref={...await f.upload(pixels(40,'PNG',500,520),'ai-ref','.png'),number:2};
+  for(const variant of [{ratio:'1:1'},{base:odd},{refs:[ref]}]){
+    await assert.rejects(f.action({...start,...variant}),/ai_edit_spark_unsupported/);
+  }
+  assert.equal(runs.length,0);
+  await f.action(start);
+  assert.equal((await f.state()).rounds[0].candidates[0].status,'ready');
+  assert.equal(runs.length,1);
+  const {env:{arguments:args,context},opt}=runs[0];
+  assert.equal(opt.recoverOnly,false);
+  assert.equal(args.size,'1536x2048');
+  assert.deepEqual([args.width,args.height],[1536,2048]);
+  assert.equal(context.expectedReferenceHashes[args.references[0]],base.sha256);
+  assert.doesNotMatch(args.prompt,/灰色补边|居中裁切|扩图/);
+});
+test('H3 loss of multi capability before submission fails every unstarted candidate without a remote request',local,async t=>{
+  let checks=0,runs=0;
+  const f=await fixture(t,{readH3Image:async()=>++checks===1?h3Image:{...h3Image,multi:[]},runner:()=>{runs++;}});
+  const refs=[{...await f.upload(pixels(16),'ai-ref'),number:2}];
+  await f.action({...f.start,provider:'spark',count:2,quality:'2K',refs});
+  const candidates=(await f.state()).rounds[0].candidates;
+  assert.equal(checks,2);
+  assert.equal(runs,0);
+  assert.ok(candidates.every(c=>c.status==='failed'&&!c.canRecover));
+});
+test('sampling proof mismatch keeps the existing job for lookup only and cannot be retried as new',local,async t=>{
+  const calls=[];
+  let checks=0,receipt;
+  const f=await fixture(t,{readH3Image:async()=>++checks<=2?h3Image:null,runner:async(env,{recoverOnly})=>{
+    calls.push({recoverOnly,id:env.context.operationId});
+    receipt??=sparkOutput(env,'h3-image-'+'8'.repeat(32),2048,2048);
+    return recoverOnly?receipt:{...receipt,generation:{...receipt.generation,samplingSize:'1536x2048'}};
+  }});
+  await f.action({...f.start,provider:'spark',quality:'2K'});
+  const first=await f.state(),candidate=first.rounds[0].candidates[0];
+  assert.equal(candidate.status,'unknown');
+  assert.equal(candidate.canRecover,true);
+  assert.match(candidate.reason,/采样画布/);
+  await assert.rejects(f.action({action:'retry',actionId:'bad',allowGeneration:true,revision:first.revision,index:0,version:1}),/ai_edit_invalid/);
+  await f.action({action:'recover',actionId:'recover',version:1,index:0,revision:first.revision});
+  assert.equal((await f.state()).rounds[0].candidates[0].status,'ready');
+  assert.equal(checks,2);
+  assert.deepEqual(calls.map(c=>c.recoverOnly),[false,true]);
+  assert.equal(calls[0].id,calls[1].id);
+});
+
+test('an explicit retry pins the upgraded executor to its own slot, leaving the old round unchanged',local,async t=>{
+  const calls=[];
+  let release='old';
+  const f=await fixture(t,{getRuntime:(version=release)=>({version}),runner:async(env,{snapshot})=>{
+    calls.push(snapshot.version);
+    if(calls.length===1)return {tool:env.tool,operationId:env.context.operationId,binding:env.context.binding,
+      status:'failed',generation:{provider:'spark',model:'minimax-h3-image',status:'failed',seed:env.context.sparkSeed}};
+    return sparkOutput(env,'h3-image-'+'d'.repeat(32),2048,2048);
+  }});
+  await f.action({...f.start,provider:'spark',quality:'2K'});
+  const first=await f.state();
+  assert.equal(first.rounds[0].candidates[0].status,'failed');
+  release='native';
+  await f.action({action:'retry',actionId:'retry',allowGeneration:true,revision:first.revision,index:0,version:1});
+  assert.equal((await f.state()).rounds[0].candidates[0].status,'ready');
+  const saved=savedEdit(f).rounds[0];
+  assert.equal(saved.skillVersion,'old');
+  assert.equal(saved.candidates[0].skillVersion,'native');
+  assert.deepEqual(calls,['old','native']);
 });

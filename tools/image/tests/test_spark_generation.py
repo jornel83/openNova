@@ -118,21 +118,29 @@ class SparkImageTest(unittest.TestCase):
         self.assertEqual([final["artifact"][k] for k in ("format", "width", "height")], ["jpeg", 432, 768])
         self.assertEqual([final["generation"]["sourceArtifact"][k] for k in ("width", "height")], [864, 1536])
 
-    def test_workbench_frames_full_landscape_and_recovers_one_native_job_for_square_1k(self):
+    def test_workbench_rejects_landscape_instead_of_padding_and_recovers_square_job(self):
         ref = self.workspace / "photo.png"
         image = Image.new("RGB", (1280, 854), "white")
         image.paste("red", (0, 0, 20, 854))
         image.paste("blue", (1260, 0, 1280, 854))
         image.save(ref)
-        original = ref.read_bytes()
         self.args.update(mode="edit", references=[str(ref)], size=spark.SQUARE, width=1024, height=1024)
+        refusal = self.call(spark_edit_frame=True)
+        self.assertEqual(refusal["error"]["code"], "spark_reference_size_mismatch")
+        self.assertEqual(self.submits, 0)
+        self.host["operation_id"] = "square-1k"
+        image = Image.new("RGB", (1280, 1280), "white")
+        image.paste("red", (0, 0, 20, 1280))
+        image.paste("blue", (1260, 0, 1280, 1280))
+        image.save(ref)
+        original = ref.read_bytes()
         first = self.call(spark_edit_frame=True)
         self.assertEqual(first["status"], "pending")
         self.assertEqual(first["generation"]["size"], spark.SQUARE)
         with Image.open(BytesIO(self.reference)) as prepared:
             self.assertEqual(prepared.size, (1024, 1024))
-            self.assertEqual(prepared.getpixel((512, 0)), (128, 128, 128))
-            self.assertEqual(prepared.getpixel((512, 1023)), (128, 128, 128))
+            self.assertEqual(prepared.getpixel((512, 0)), (255, 255, 255))
+            self.assertEqual(prepared.getpixel((512, 1023)), (255, 255, 255))
             self.assertEqual(prepared.getpixel((0, 512)), (255, 0, 0))
             self.assertEqual(prepared.getpixel((1023, 512)), (0, 0, 255))
         self.assertEqual(original, ref.read_bytes())
@@ -154,17 +162,21 @@ class SparkImageTest(unittest.TestCase):
                                          input=json.dumps(envelope), text=True, timeout=5)
         self.assertEqual(json.loads(replay)["result"], final)
 
-    def test_workbench_rotates_reference_and_center_crops_result_without_padding(self):
-        image = Image.new("RGB", (160, 80), "red")
-        image.paste("blue", (0, 40, 160, 80))
+    def test_workbench_rotates_and_resizes_only_if_both_aspects_are_exact(self):
+        image = Image.new("RGB", (160, 90), "red")
+        image.paste("blue", (0, 45, 160, 90))
         exif = image.getexif()
         exif[274] = 6
         image.save(self.workspace / "ref.png", exif=exif)
         self.args.update(mode="edit", references=["ref.png"], size=spark.PORTRAIT, width=768, height=1024)
+        self.assertEqual(self.call(spark_edit_frame=True)["error"]["code"], "spark_reference_size_mismatch")
+        self.assertEqual(self.submits, 0)
+        self.args.update(width=432, height=768)
+        self.host["operation_id"] = "portrait"
         self.call(spark_edit_frame=True)
         with Image.open(BytesIO(self.reference)) as prepared:
             self.assertEqual(prepared.size, (720, 1280))
-            self.assertEqual(prepared.getpixel((0, 640)), (128, 128, 128))
+            self.assertEqual(prepared.getpixel((0, 640)), (0, 0, 255))
             self.assertEqual(prepared.getpixel((180, 640)), (0, 0, 255))
             self.assertEqual(prepared.getpixel((540, 640)), (255, 0, 0))
         generated = Image.new("RGB", (864, 1536), "red")
@@ -175,8 +187,10 @@ class SparkImageTest(unittest.TestCase):
         self.finish_remote()
         final = self.call(spark_edit_frame=True, recover_only=True)
         with Image.open(final["artifact"]["path"]) as result:
-            self.assertEqual(result.size, (768, 1024))
-            self.assertEqual(result.convert("RGBA").getcolors(), [(768 * 1024, (0, 0, 128, 255))])
+            self.assertEqual(result.size, (432, 768))
+            self.assertEqual(result.convert("RGB").getpixel((0, 0)), (255, 0, 0))
+            self.assertEqual(result.convert("RGB").getpixel((431, 767)), (255, 0, 0))
+            self.assertEqual(result.convert("RGB").getpixel((216, 384)), (0, 0, 128))
 
     def test_workbench_frame_requires_trusted_flag_and_explicit_spark_edit_sizes(self):
         args = dict(self.args, mode="edit", references=["photo.png"], size=spark.SQUARE, width=1024, height=1024)
@@ -203,6 +217,14 @@ class SparkImageTest(unittest.TestCase):
         self.args = dict(create, mode="edit", references=["wide.jpg"])
         Image.new("RGB", (1024, 512)).save(self.workspace / "wide.jpg")
         self.assertEqual(self.call()["error"]["code"], "unsupported_spark_reference_aspect_ratio")
+        self.assertEqual(self.submits, 0)
+
+    def test_new_canvases_cannot_be_sent_to_legacy_ssh(self):
+        for canvas in ("1536x2048", "2048x1536", "1152x2048", "2048x1152"):
+            with self.subTest(canvas=canvas):
+                self.host["operation_id"] = "create-" + canvas
+                self.args.update(size=canvas)
+                self.assertEqual(self.call()["error"]["code"], "unsupported_spark_image_size")
         self.assertEqual(self.submits, 0)
 
     def test_square_edit_resolves_native_size_before_submission(self):

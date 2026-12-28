@@ -247,7 +247,11 @@ def _size(spec: dict[str, Any], original: tuple[int, int]) -> tuple[int, int]:
 
 def _resize(image: Image.Image, size: tuple[int, int], fit: str,
             background: tuple[int, int, int, int] | None) -> Image.Image:
-    if fit == "cover":
+    if not _needs_padding(image.size, size):
+        fitted = image.resize(size, Image.Resampling.LANCZOS)
+        if background is None:
+            return fitted
+    elif fit == "cover":
         fitted = ImageOps.fit(image, size, method=Image.Resampling.LANCZOS)
     else:
         fitted = ImageOps.contain(image, size, method=Image.Resampling.LANCZOS)

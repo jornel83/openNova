@@ -133,7 +133,10 @@ test('each recast frame reads the current scene and edits only the original port
   const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
   const selection={root,projectId:'P',key:'template-a',providerRef:{id:'visual'}};
   const calls=[],reads=[],questions=[];
-  const opts={home,pollMs:1,getRuntime:()=>({version:'frozen'}),async script({key},args){
+  const opts={home,pollMs:1,getRuntime:()=>({version:'frozen'}),
+    readGeometry:()=>({size:'864x1536',checkFrames(){}}),
+    readH3Image:()=>({version:1,create:[],edit:['864x1536'],multi:[]}),
+    async script({key},args){
     const directory=args[3],frameIndex=Number(args[1]),portrait=args[5];
     assert.equal(args[4],'--portrait');
     mkdirSync(join(root,directory),{recursive:true});
@@ -165,7 +168,7 @@ test('each recast frame reads the current scene and edits only the original port
     assert.deepEqual(context.expectedReferenceHashes,{[args.references[0]]:hash(reference)});
     const {binding,operationId}=context;
     calls.push({operationId,prompt:args.prompt,reference});
-    const generation={provider:'spark',model:args.model,taskId:'h3-image-'+'a'.repeat(32)};
+    const generation={provider:'spark',model:args.model,taskId:'h3-image-'+'a'.repeat(32),size:args.size,samplingSize:args.size};
     if(calls.length===1)return {tool,operationId,binding,status:'pending',generation};
     const path=join(root,args.outputPath);
     writeFileSync(path,args.prompt);
@@ -266,7 +269,7 @@ test('each recast frame reads the current scene and edits only the original port
   assert.notEqual(moved.path,first.path);
   assert.equal(moved.motionPrompt,'animate template-a-82');
   assert.equal((await resume(selection,shot,options)).path,first.path);
-  assert.match(questions.at(-1),/灰色补边/);
+  assert.doesNotMatch(questions.at(-1),/补边|裁切/);
   assert.throws(()=>resume(selection,{...shots[3],portrait:'bogus'},options),/invalid_recast_frame/);
   const wrongSource=createRecastFrames({...opts,script:(s,args)=>opts.script(s,[...args.slice(0,5),'before'])});
   await assert.rejects(wrongSource(selection,{...shots[3],shotId:'S10'},options),/recast_preparation_failed/);

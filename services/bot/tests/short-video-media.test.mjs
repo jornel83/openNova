@@ -6,6 +6,20 @@ import {tmpdir} from 'node:os';
 import {digest} from '../skills/bundle.mjs';
 import {generateShortVideoMedia as generate} from '../projects/short-video-media.mjs';
 
+import {execFileSync} from 'node:child_process';
+import {legacyImagePython} from '../images/runtime.mjs';
+import {inspectStill} from '../images/ai-edit-files.mjs';
+
+const nativeSizes=['1536x2048','2048x2048','2048x1536','1152x2048','2048x1152','864x1536'];
+const h3Image={version:1,edit:nativeSizes,multi:nativeSizes,create:nativeSizes.slice(0,5)};
+
+const samples=new Map();
+function pixels(ratio='9:16',format='PNG',seed=0){
+  const [w,h]=ratio.split(':').map(Number),key=ratio+format+seed;
+  if(!samples.has(key))samples.set(key,execFileSync(legacyImagePython(),['-I','-B','-c',
+    'from PIL import Image; import sys; Image.new("RGB", ('+w*16+','+h*16+'), (90,40,'+seed+')).save(sys.stdout.buffer,"'+format+'")']));
+  return samples.get(key);
+}
 const imageId='h3-image-'+'d'.repeat(32),videoId='veda_'+'e'.repeat(32);
 const provider='minimax-h3-veda';
 const image=Buffer.from('fixture image'),clip=Buffer.from('fixture clip');
@@ -14,9 +28,9 @@ function doneImage({tool,arguments:args,context:{operationId,binding}}){
   write(args.outputPath,image);
   return {operationId,binding,tool,status:'completed',fileValidation:{status:'passed'},
     artifact:{path:args.outputPath,bytes:image.length,sha256:digest(image),format:'png',
-      width:args.width??2048,height:args.height??2048},
+      width:args.width??Number(args.size.split('x')[0]),height:args.height??Number(args.size.split('x')[1])},
     generation:tool==='media_export'?{remoteCalls:0,status:'not_applicable'}:
-      {provider:'spark',model:args.model,status:'succeeded',taskId:imageId}};
+      {provider:'spark',model:args.model,size:args.size,samplingSize:args.size,status:'succeeded',taskId:imageId}};
 }
 function doneVideo(args,ratio='9:16',duration=4){
   const path=join(args.output_dir,'video.mp4');
@@ -32,10 +46,10 @@ function fixture(t,kind='video',count=0,ratio='9:16',seconds=3){
   mkdirSync(workspace);
   const output=join(workspace,kind==='image'?'定妆.png':'镜头.mp4');
   const references=Array.from({length:count},(_,i)=>{
-    const path=join(workspace,'图'+(i+1)+'.png');write(path,'source '+i);return path;
+    const path=join(workspace,'图'+(i+1)+'.png');write(path,pixels(ratio,'PNG',i));return path;
   });
   const receipts=[],images=[],videos=[];
-  const options={home,kind,workspace,projectId:'project-demo',requestId:'test-request',output,references,ratio,
+  const options={home,kind,readH3Image:async()=>h3Image,workspace,projectId:'project-demo',requestId:'test-request',output,references,ratio,
     seconds,prompt:'小蓝把锅铲递给阿简，保留发型和精灵耳。',pollMs:0,
     onReceipt:job=>receipts.push(JSON.parse(JSON.stringify(job))),
     runImage:(env,opt)=>{images.push({env,opt});return doneImage(env);},
@@ -49,24 +63,23 @@ function fixture(t,kind='video',count=0,ratio='9:16',seconds=3){
   return {home,workspace,output,options,references,receipts,images,videos,invoke,resume};
 }
 
-test('image creation crops the square locally; changes edit the supplied image without a second create',async t=>{
+test('image creation uses the exact native canvas; changes edit the supplied image without a second create',async t=>{
   const f=fixture(t,'image',0,'16:9');
   const result=await f.invoke();
   assert.equal(result.path,f.output);
-  assert.deepEqual(f.images.map(x=>x.env.tool),['image_generate','media_export']);
-  const [create,crop]=f.images.map(x=>x.env.arguments);
-  assert.equal(create.mode,'create');assert.equal(create.size,'2048x2048');
-  assert.deepEqual([crop.width,crop.height,crop.fit],[1536,864,'cover']);
-  assert.equal(crop.sourcePath,create.outputPath);
+  assert.deepEqual(f.images.map(x=>x.env.tool),['image_generate']);
+  const create=f.images[0].env.arguments;
+  assert.equal(create.mode,'create');assert.equal(create.size,'2048x1152');
+  assert.deepEqual([result.width,result.height],[2048,1152]);
   assert.equal(result.receipt.image.taskId,imageId);
   const g=fixture(t,'image',1);
   await g.invoke({prompt:'只改成齐耳短发，保留其他细节'});
   const {env}=g.images[0];
   assert.equal(g.images.length,1);
-  assert.equal(env.arguments.mode,'edit');assert.equal(env.arguments.size,'864x1536');
+  assert.equal(env.arguments.mode,'edit');assert.equal(env.arguments.size,'1152x2048');
   assert.match(env.arguments.prompt,/只改成齐耳短发/);
   assert.equal(env.context.sparkEditFrame,true);
-  assert.equal(env.context.expectedReferenceHashes[env.arguments.references[0]],digest('source 0'));
+  assert.equal(env.context.expectedReferenceHashes[env.arguments.references[0]],digest(readFileSync(g.references[0])));
 });
 
 test('text only, single PNG and WebP conversion use no image generation; durations cover the cut',async t=>{
@@ -79,15 +92,16 @@ test('text only, single PNG and WebP conversion use no image generation; duratio
     assert.equal(start.config.duration,n?8:4);
     assert.equal(start.config.ratio,'16:9');
     assert.equal(Boolean(start.config.first_frame_path),n===1);
-    if(n)assert.equal(readFileSync(start.config.first_frame_path,'utf8'),'source 0');
+    if(n)assert.deepEqual(readFileSync(start.config.first_frame_path),readFileSync(f.references[0]));
     assert(!poll.config);assert.equal(poll.task_id,videoId);
     assert.equal(result.width,1024);assert.equal(result.height,576);
     assert.deepEqual(readFileSync(result.path),clip);
   }
-  const w=fixture(t),path=join(w.workspace,'已选.webp');write(path,'webp');
+  const w=fixture(t),path=join(w.workspace,'已选.webp');write(path,pixels('9:16','WEBP'));
   await w.invoke({references:[path]});
-  assert.deepEqual(w.images.map(x=>x.env.tool),['media_export']);
-  assert.equal(w.videos[0].config.first_frame_path,w.images[0].env.arguments.outputPath);
+  assert.equal(w.images.length,0);
+  const {width,height}=await inspectStill(readFileSync(w.videos[0].config.first_frame_path));
+  assert.deepEqual([width,height],[144,256]);
 });
 
 test('two characters and scene produce one first frame, persist both receipts and replay locally',async t=>{
@@ -187,7 +201,7 @@ test('only an interrupted pre-dispatch upload can resume by pinned task, config 
     assert.equal(resume.args.config,undefined);
     assert.equal(resume.args.task_id,videoId);
     assert.deepEqual(resume.uploadResume,upload?{taskId:videoId,
-      frameSha256:digest('source 0'),configSha256:digest(JSON.stringify(start.args.config))}:undefined);
+      frameSha256:digest(readFileSync(f.references[0])),configSha256:digest(JSON.stringify(start.args.config))}:undefined);
     assert.equal(records.length,2);
   }
 });
@@ -335,7 +349,7 @@ test('HappyWan uses the requested cloud resolution and framing, with native text
     const sources=cfg.reference_images??(count?[cfg.first_frame_path]:[]);
     for(const [i,path] of sources.entries()){
       assert.notEqual(path,f.references[i]);
-      assert.equal(readFileSync(path,'utf8'),'source '+i);
+      assert.deepEqual(readFileSync(path),readFileSync(f.references[i]));
     }
     assert.equal(poll.args.config,undefined);assert.equal(poll.args.task_id,cloudJob);
     assert.equal(result.receipt.method,'happywan');
@@ -570,4 +584,85 @@ test('H3 implicit first frame, H3 video and HappyWan dispatch the visible action
       assert.doesNotMatch(output,/步骤一|下方加一行字|底部叠加提示|下方显示|少量补入第三份/);
     }
   }
+});
+
+test('Spark frame generation checks mode, exact ratio and auxiliary grid before any submission',async t=>{
+  for(const [mode,n,change,resolution] of [
+    ['create',0],['edit',1],['multi',2],['multi',2,'secondCheck'],
+    ['edit',1,'base','16:9'],['multi',2,'aux','25:26'],['multi',2,'auxLegacy','19:20'],
+  ]){
+    const f=fixture(t,'image',n);
+    let checks=0;
+    const readH3Image=async()=>{
+      checks++;
+      if(!change||change==='secondCheck'&&checks===2)return {...h3Image,[mode]:[]};
+      return change==='auxLegacy'?{...h3Image,multi:['864x1536']}:h3Image;
+    };
+    if(resolution)writeFileSync(f.references[n-1],pixels(resolution));
+    await assert.rejects(f.invoke({readH3Image}),{code:'short_video_media_invalid',reason:'spark_frame_size'});
+    assert.deepEqual([f.images.length,f.videos.length,f.receipts.length],[0,0,0]);
+    if(change==='secondCheck')assert.equal(checks,2);
+  }
+  const f=fixture(t,'video',1);
+  writeFileSync(f.references[0],pixels('50:89'));
+  await assert.rejects(f.invoke(),{code:'short_video_media_invalid',reason:'spark_frame_size'});
+  assert.equal(f.videos.length,0);
+  const g=fixture(t,'image',2);
+  writeFileSync(g.references[1],pixels('19:20'));
+  await g.invoke();
+  assert.equal(g.images[0].env.arguments.size,'1152x2048');
+});
+test('a wrong sampling canvas never starts video or authorizes a second submission',async t=>{
+  const f=fixture(t,'video',2),calls=[];
+  let result;
+  const runImage=(env,opt)=>{
+    calls.push(opt.recoverOnly);
+    result??=doneImage(env);
+    result.generation.samplingSize='2048x2048';
+    return result;
+  };
+  const rejection={code:'short_video_media_changed',reason:'spark_frame_result'};
+  await assert.rejects(f.invoke({runImage}),rejection);
+  assert.equal(f.receipts.at(-1).image.taskId,imageId);
+  await assert.rejects(f.resume({runImage,readH3Image:()=>assert.fail('lookup only')}),rejection);
+  assert.deepEqual(calls,[false,true]);
+  assert.equal(f.videos.length,0);
+});
+test('legacy portrait edit lookup preserves the original operation and does not probe current capabilities',async t=>{
+  const f=fixture(t,'image',1);
+  await assert.rejects(f.invoke({runImage:()=>{throw Error('image_executor_timeout');}}),{code:'short_video_media_unconfirmed'});
+  const receipt=f.receipts.at(-1);
+  delete receipt.image.size;
+  const calls=[];
+  const result=await f.resume({readH3Image:()=>assert.fail('legacy lookup must not call capabilities'),runImage:(env,opt)=>{
+    calls.push([env.context.operationId,env.arguments.size,opt.recoverOnly]);
+    const response=doneImage(env);
+    delete response.generation.samplingSize;
+    return response;
+  }});
+  assert.deepEqual(calls,[[receipt.image.operationId,'864x1536',true]]);
+  assert.deepEqual([result.width,result.height],[864,1536]);
+});
+
+test('legacy square retrieval keeps the remote image and receipt; already published files reopen as-is',async t=>{
+  const f=fixture(t,'image',0);
+  await assert.rejects(f.invoke({runImage:()=>{throw Error('image_executor_timeout');}}),{code:'short_video_media_unconfirmed'});
+  const receipt=f.receipts.at(-1);
+  delete receipt.image.size;
+  let path;
+  await assert.rejects(f.resume({runImage:(env,opt)=>{
+    assert.equal(opt.recoverOnly,true);
+    path=env.arguments.outputPath;
+    assert.equal(env.arguments.size,'2048x2048');
+    return doneImage(env);
+  }}),{code:'short_video_media_changed',reason:'spark_frame_result'});
+  assert.deepEqual(readFileSync(path),image);
+  assert.equal(f.receipts.at(-1).image.taskId,imageId);
+  const g=fixture(t,'image',1);
+  const result=await g.invoke({readH3Image:async()=>({...h3Image,edit:['864x1536']})});
+  const saved=structuredClone(result.receipt);
+  delete saved.image.size;
+  const reopened=await g.resume({receipt:saved,readH3Image:()=>assert.fail('read only'),runImage:()=>assert.fail('read only')});
+  assert.deepEqual([reopened.width,reopened.height],[864,1536]);
+  assert.deepEqual(readFileSync(reopened.path),image);
 });

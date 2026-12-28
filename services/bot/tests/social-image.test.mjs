@@ -15,13 +15,15 @@ import {listProjectDeliveries} from '../projects/deliveries.mjs';
 import {createSocialImageService} from '../projects/social-image.mjs';
 import {analyzeImageRound} from '../projects/social-image-analysis.mjs';
 import {createSocialImageRunner} from '../images/social-image-runner.mjs';
-import {socialFrame,socialSizes} from '../images/social-image-spec.mjs';
+import {socialFrame,socialSizes,socialOptions} from '../images/social-image-spec.mjs';
 import {legacyImagePython} from '../images/runtime.mjs';
 
 const python=legacyImagePython(),local={skip:existsSync(python)?false:'需本地图片运行环境'};
 const png=(w=160,h=120)=>execFileSync(python,['-I','-B','-c',
   'import sys;from PIL import Image;Image.new("RGB",('+w+','+h+'),"red").save(sys.stdout.buffer,"PNG")']);
-const defaults={prompt:'做一张旅行封面，标题写「秋日来信」',ratio:'auto',quality:'1K',count:2,scene:2,
+const native=['1536x2048','2048x2048','2048x1536','1152x2048','2048x1152'];
+const caps={version:1,create:native,edit:[...native,'864x1536'],multi:[...native,'864x1536']};
+const defaults={prompt:'做一张旅行封面，标题写「秋日来信」',ratio:'auto',quality:'2K',count:2,scene:2,
   camera:1,tone:3,style:2,refs:[]};
 const portrait={...defaults,prompt:'画一组国风人像。长发女子身穿月白色衣衫，侧身低头，窗外的阳光洒进书房，安静自然。',
   scene:0,ratio:'3:4',camera:0,tone:0,style:0};
@@ -46,7 +48,7 @@ async function fixture(t,plan,{models,readNative,analyze,clientFactory}={}){
   const select=async projectId=>projects.action({action:'select',actionId:id(),projectId,focus:'work',revision:projects.state().revision});
   const projectId=await create();
   await select(projectId);
-  const calls=[],settings={identity:'user-one'};
+  const calls=[],settings={identity:'user-one',caps};
   const getRuntime=()=>({version:'pin'});
   // Replace only the remote executor. The binding, local asset verification, project
   // database, publication, deliveries and authenticated action handlers are real.
@@ -60,7 +62,7 @@ async function fixture(t,plan,{models,readNative,analyze,clientFactory}={}){
     }
     const failed=generation&&settings.fail?.(calls.length);
     const g=generation?{provider:'spark',status:failed?'failed':'succeeded',model:args.model,mode:args.mode,
-      size:args.size,taskId,remoteCalls:1,seed}:{remoteCalls:0};
+      size:args.size,samplingSize:args.size,taskId,remoteCalls:1,seed}:{remoteCalls:0};
     if(failed)return {operationId,tool,binding,status:'failed',generation:g,error:{code:'spark_image_generation_failed'}};
     const path=args.outputPath,bytes=settings.image?.(calls.length)??Buffer.from('mock-'+operationId);
     writeFileSync(path,bytes);
@@ -72,7 +74,7 @@ async function fixture(t,plan,{models,readNative,analyze,clientFactory}={}){
   f.restart=async()=>{
     await f.service?.close();
     const execute=createSocialImageRunner({home,projects,getRuntime,runner,pollMs:1});
-    f.service=createSocialImageService({home,projects,ops,getRuntime,identity:()=>settings.identity,execute,plan,models,readNative,analyze,clientFactory});
+    f.service=createSocialImageService({home,projects,ops,getRuntime,identity:()=>settings.identity,readH3Image:signal=>settings.probe?.(signal)??settings.caps,execute,plan,models,readNative,analyze,clientFactory});
     f.handle=createControls({home,ops,requests,projects,socialImage:f.service,pickDirectory:prompt=>settings.pick(prompt)});
     f.service.recover();
   };
@@ -122,16 +124,23 @@ test('only an interactive workbench may start social image operations, and all p
   assert.equal(f.calls.length,0);
 });
 
-test('all delivery frames are bounded by the native output, with explicit geometry winning over scene and first input',()=>{
-  for(const ratio of Object.keys(socialSizes))for(const quality of ['1K','2K']){
-    const {width,height,frame,size}=socialFrame({ratio,quality,scene:0},{width:120,height:300});
-    assert.equal(frame,ratio);
-    const [w,h]=size.split('x').map(Number),[a,b]=ratio.split(':').map(Number);
-    assert.ok(width<=w&&height<=h&&Math.abs(width/height-a/b)<0.0001);
+test('native modes expose exact canvases and lock the first source without nearest-ratio fallback',()=>{
+  for(const [ratio,sizes] of Object.entries(socialSizes))for(const [width,height] of sizes){
+    const size=width+'x'+height,quality=width===864?'1K':'2K';
+    const first={width:width/2,height:height/2};
+    const desired={width,height,size,frame:ratio};
+    assert.deepEqual(socialFrame({ratio,quality},first,caps),desired);
+    assert.deepEqual(socialFrame({ratio:'auto',quality},first,caps),desired);
+    assert.deepEqual(socialFrame({ratio,quality},undefined,caps),width===864?null:desired);
+    assert.equal(socialFrame({ratio:'auto',quality},{width:width+1,height},caps),null);
   }
-  assert.equal(socialFrame({...defaults,scene:-1}).frame,'3:4');
-  assert.equal(socialFrame({...defaults,scene:4}).frame,'9:16');
-  assert.equal(socialFrame(defaults,{width:20,height:20}).frame,'1:1');
+  assert.equal(socialFrame({...defaults,scene:-1},null,caps).frame,'3:4');
+  assert.equal(socialFrame({...defaults,scene:4},null,caps).frame,'9:16');
+  assert.equal(socialFrame(defaults,{width:20,height:20},caps).frame,'1:1');
+  assert.equal(socialFrame(defaults,null,null),null);
+  const primary={width:900,height:1600};
+  assert.deepEqual(socialOptions(caps,[primary,{width:500,height:520}]),[]);
+  assert.deepEqual(socialOptions(caps,[primary,{width:190,height:200}]).map(o=>o.size),['1152x2048']);
 });
 
 test('text produces two distinct ordered candidates, with replay, selection, download, reuse, and restart',async t=>{
@@ -907,6 +916,7 @@ test('an explicit history selection survives @ upload through the composer, host
   let uploaded;
   const api={
     async call(name,body){
+      if(name==='social-image-config')return f.service.config();
       if(name==='projects')return {state:f.projects.state()};
       assert.equal(name,'social-image-action');
       return f.handle('/social-image-action',body,true);
@@ -918,7 +928,7 @@ test('an explicit history selection survives @ upload through the composer, host
   };
   await submitImageAction({api,session:imageSession(projectId),revision:f.state().revision,active:()=>true,
     selectProject:()=>f.projects.state(),progress(){},
-    draft:{...draft,prompt,refs:[...draft.refs,{file:new File([sky],'天空.png',{type:'image/png'})}]}});
+    draft:{...draft,prompt,refs:[...draft.refs,{width:320,height:240,file:new File([sky],'天空.png',{type:'image/png'})}]}});
   const edited=await f.wait();
   const {args}=f.calls.at(-1);
   assert.equal(edited.intent,'edit');
@@ -1571,7 +1581,7 @@ test('mixed ordinals and @ use the same source roles for the vision model and ac
   ];
   const f=await visualFixture(t,(_,n)=>reading({intent:'edit',textMode:'preserve',summary:'融合图片',visible:'人物与背景',
     changes:'调整画面',keep:'人物身份',creative:'柔光',copy:'',...results[n-1]}));
-  const a=await f.upload(png()),b=await f.upload(png(240,120));
+  const a=await f.upload(png()),b=await f.upload(png(240,135));
   const {imagePreview}=await import('../images/vision-preview.mjs');
   const images=await Promise.all([a,b].map(file=>imagePreview({contentType:'image/png',bytes:readFileSync(file.path)})));
   for(const [i,prompt] of ['用图2的风格修改第一张','用@图2的风格修改第一张','把图2的人物放到第1张里','用图2的风格修改第一张'].entries()){
@@ -1791,7 +1801,7 @@ test('two authorized sources need no guessed role keywords, and explicit model c
   const prompt='柔和浅灰背景，人物侧面有微弱暖光。';
   const plan={...adPlan,textMode:'preserve',copy:'',roles:['主体及光线','质感色调'],prompts:[prompt]};
   const f=await visualFixture(t,(_,n)=>reading(n===1?plan:{intent:'clarify'}));
-  const a=await f.upload(png()),b=await f.upload(png(240,120));
+  const a=await f.upload(png()),b=await f.upload(png(240,135));
   const body=nextIdea('帮我改一下背景',{refs:[a.reference.id,b.reference.id],allowVision:true});
   await f.submit('generate',body);
   const r=await f.wait();
@@ -1866,4 +1876,120 @@ test('excluding a selected image blocks previews, planning and generation even w
   assert.equal((await f.wait()).report.state,'submitted');
   assert.deepEqual([previews,vision,text,f.calls.length],[1,1,0,1]);
   assert.deepEqual(f.calls[0].args.references,[a.path,b.path]);
+});
+
+test('3:4 soda poster and a 888×1184 edit use the advertised native canvas end to end',local,async t=>{
+  const f=await fixture(t,async()=>summerPlan,{models:analysisModels,readNative:async()=>reading(adPlan)});
+  f.settings.caps={version:1,create:['1536x2048'],edit:['1536x2048'],multi:[]};
+  await f.submit('generate',summerPoster);
+  const poster=await f.wait();
+  assert.ok(poster.candidates.length===2&&poster.candidates.every(c=>c.status==='ready'));
+  const a=await f.upload(png(888,1184));
+  await f.submit('generate',nextIdea('帮我加上广告语，类似清爽怡人的意思',{refs:[a.reference.id],allowVision:true}));
+  const edit=await f.wait();
+  assert.equal(edit.candidates[0].status,'ready');
+  assert.deepEqual(f.calls.map(({args})=>[args.mode,args.size,args.width,args.height,args.references]),[
+    ['create','1536x2048',1536,2048,[]],['create','1536x2048',1536,2048,[]],
+    ['edit','1536x2048',1536,2048,[a.path]],
+  ]);
+  await f.restart();
+  assert.equal(f.calls.length,3);
+  const rows=f.ops.list('tool').filter(r=>r.socialImage);
+  assert.equal(rows.length,3);
+  for(const {artifact,generation} of rows){
+    assert.equal(generation.size,'1536x2048');
+    assert.equal(generation.samplingSize,generation.size);
+    assert.equal(artifact.width+'x'+artifact.height,generation.size);
+  }
+});
+
+test('missing mode, inexact ratio, legacy resolution and unsafe auxiliary grids stop before planning',local,async t=>{
+  let plans=0;
+  const f=await fixture(t,undefined,{analyze:async()=>{plans++;throw Error('unexpected analysis');}});
+  const [a,b,c,d,e]=await Promise.all([[888,1184],[889,1184],[500,520],[190,200],[576,1024]]
+    .map(async dims=>(await f.upload(png(...dims))).reference.id));
+  for(const [grants,fields] of [
+    [{...caps,create:[]},{}],[caps,{quality:'1K'}],[{...caps,edit:[]},{refs:[a]}],
+    [caps,{refs:[b]}],[caps,{refs:[a],ratio:'4:3'}],[{...caps,multi:[]},{refs:[a,e]}],
+    [caps,{refs:[a,c]}],[caps,{refs:[e,d],quality:'1K'}],
+  ]){
+    f.settings.caps=grants;
+    const req=nextIdea('一片树林',fields);
+    await assert.rejects(f.submit('generate',{...req,...(req.refs.length?{allowVision:true}:{})}),/unsupported_spark_image_size/);
+  }
+  f.settings.caps=null;
+  await assert.rejects(f.submit('generate',summerPoster),/spark_image_capabilities_unavailable/);
+  assert.equal(f.state()?.rounds?.length??0,0);
+  assert.equal(plans,0);
+  assert.equal(f.calls.length,0);
+});
+
+test('losing a grant after planning holds the exact proposal through restart until confirmed',async t=>{
+  let plans=0,reads=0;
+  const f=await fixture(t,async()=>{plans++;return summerPlan;},{models:analysisModels});
+  const disabled={...caps,create:['2048x2048']};
+  f.settings.probe=()=>++reads===1?caps:disabled;
+  await f.submit('generate',{...summerPoster,ratio:'auto'});
+  const r=await f.wait();
+  assert.equal(r.report.state,'planned');
+  assert.match(r.report.reason,/画幅/);
+  assert.equal(r.candidates.length,0);
+  assert.equal(f.calls.length,0);
+  await f.restart();
+  const confirm={roundId:r.id,actionId:id(),revision:f.state().revision};
+  await assert.rejects(f.submit('confirmPlan',confirm),/unsupported_spark_image_size/);
+  assert.equal(f.calls.length,0);
+  f.settings.probe=()=>caps;
+  await Promise.all([f.submit('confirmPlan',confirm),f.submit('confirmPlan',confirm)]);
+  await f.wait();
+  assert.equal(plans,1);
+  assert.deepEqual(f.calls.map(c=>c.args.size),['1536x2048','1536x2048']);
+});
+
+test('withdrawal before a second candidate or a retry preserves accepted operations',async t=>{
+  const f=await fixture(t,async()=>summerPlan,{models:analysisModels});
+  f.settings.before=()=>{f.settings.caps={...caps,create:[]};};
+  await f.submit('generate',summerPoster);
+  const r=await f.wait();
+  assert.deepEqual(r.candidates.map(c=>c.status),['ready','failed']);
+  const op=r.candidates[0].operationId;
+  const retry={roundId:r.id,index:1};
+  await assert.rejects(f.submit('retry',retry),/unsupported_spark_image_size/);
+  assert.equal(f.calls.length,1);
+  f.settings.caps=caps;
+  await f.submit('retry',retry);
+  const recovered=await f.wait();
+  assert.equal(recovered.candidates[0].operationId,op);
+  assert.equal(recovered.candidates[1].status,'ready');
+  assert.equal(f.calls.length,2);
+});
+
+test('two explicit slots with identical bytes retain their original order and multi grant',local,async t=>{
+  const f=await visualFixture(t,()=>reading({intent:'edit',textMode:'preserve',roles:['目标','光线参考'],
+    prompts:['把 <Picture 1> 的照明调整为 <Picture 2> 的光线。']}));
+  const bytes=png(888,1184),a=await f.upload(bytes),b=await f.upload(bytes);
+  f.settings.caps={version:1,create:[],edit:[],multi:['1536x2048']};
+  const request=nextIdea('调整 @图2 的照明，参考 @图1，保持 @图2 构图',
+    {refs:[a.reference.id,b.reference.id],allowVision:true});
+  await f.submit('generate',request);
+  const r=await f.wait();
+  assert.deepEqual(r.order,[1,0]);
+  assert.equal(f.seen.length,1);
+  assert.deepEqual(f.calls.map(c=>c.args.references),[[b.path,a.path]]);
+  assert.equal(f.calls[0].args.size,'1536x2048');
+});
+
+test('a switch while reading dimensions invalidates the analysis before any image or prompt is sent',async t=>{
+  let plans=0;
+  const f=await fixture(t,async()=>{plans++;return summerPlan;},{models:analysisModels});
+  const gate=Promise.withResolvers(),entered=Promise.withResolvers();
+  f.settings.probe=()=>{entered.resolve();return gate.promise;};
+  const other=await f.create();
+  const request=f.submit('generate',summerPoster);
+  await entered.promise;
+  await f.select(other);
+  gate.resolve(caps);
+  await assert.rejects(request,/project_state_changed/);
+  assert.equal(plans,0);
+  assert.equal(f.calls.length,0);
 });

@@ -60,22 +60,36 @@ test('reference numbers survive deletion and remap incoming history only', () =>
   assert.equal(refs.length,1);
 });
 
-test('Spark decouples native geometry from delivery and keeps the whole source for edits', () => {
-  const doc = {base:asset('a',720,1280),quality:'1K',ratio:'auto'};
-  const portrait = {size:'864x1536',width:864,height:1536};
-  assert.deepEqual(sparkSpec(doc),portrait);
-  assert.deepEqual(sparkSpec({...doc,quality:'2K'}),{size:'2048x2048',width:1152,height:2048});
-  assert.deepEqual(sparkSpec({...doc,ratio:'1:1'}),{size:'2048x2048',width:1024,height:1024});
+const nativeSizes=['1536x2048','2048x2048','2048x1536','1152x2048','2048x1152','864x1536'];
+const h3Image={version:1,edit:nativeSizes,multi:nativeSizes,create:nativeSizes.slice(0,5)};
+
+test('Spark locks the upright base ratio and validates native sizes per mode',()=>{
+  const doc={base:asset('a',720,1280),quality:'1K',ratio:'auto'};
+  const portrait={size:'864x1536',width:864,height:1536};
+  assert.equal(sparkSpec(doc),null);
+  assert.deepEqual(sparkSpec(doc,h3Image),portrait);
+  assert.deepEqual(sparkSpec({...doc,quality:'2K'},h3Image),{size:'1152x2048',width:1152,height:2048});
+  assert.equal(sparkSpec({...doc,ratio:'1:1'},h3Image),null);
   const refs=Array.from({length:15},(_,i)=>asset('r'+i,700,1050));
-  assert.deepEqual(sparkSpec({...doc,refs}),portrait);
-  assert.equal(sparkSpec({...doc,refs:[...refs,asset('extra')]}),null);
-  assert.equal(sparkSpec({...doc,refs:[asset('bad',1,1)]}),null);
-  assert.deepEqual(sparkSpec({...doc,refs,ratio:'1:1'}),{size:'2048x2048',width:1024,height:1024});
-  assert.equal(sparkSpec({...doc,quality:'4K'}),null);
-  assert.deepEqual(sparkSpec({...doc,base:asset('a',1280,720),ratio:'9:16'}),portrait);
-  assert.deepEqual(sparkSpec({...doc,base:asset('a',1280,720),quality:'2K'}),{size:'2048x2048',width:2048,height:1152});
-  assert.equal(sparkSpec({...doc,base:asset('a',12,72)}),null);
-  assert.equal(sparkSpec({...doc,base:asset('a',1024,25)}),null);
+  assert.deepEqual(sparkSpec({...doc,refs},h3Image),portrait);
+  assert.equal(sparkSpec({...doc,refs},{...h3Image,multi:[]}),null);
+  assert.equal(sparkSpec({...doc,refs:[...refs,asset('extra')]},h3Image),null);
+  assert.equal(sparkSpec({...doc,refs:[asset('bad',1,1)]},h3Image),null);
+  assert.equal(sparkSpec({...doc,refs:[asset('wide',2400,800)]},h3Image),null);
+  const medium={...doc,refs:[asset('grid',380,400)]};
+  assert.equal(sparkSpec(medium,h3Image).size,'1152x2048');
+  assert.equal(sparkSpec(medium,{...h3Image,multi:['864x1536']}),null);
+  assert.equal(sparkSpec({...doc,refs:[asset('grid',500,520)]},h3Image),null);
+  assert.equal(sparkSpec({...doc,quality:'4K'},h3Image),null);
+  assert.equal(sparkSpec({...doc,base:asset('a',1280,720),ratio:'9:16'},h3Image),null);
+  assert.equal(sparkSpec({...doc,base:asset('a',1280,854)},h3Image),null);
+  for(const [w,h] of [[888,1184],[1184,888],[1024,1024],[864,1536],[1536,864]]){
+    const spec=sparkSpec({...doc,base:asset('a',w,h)},h3Image);
+    assert.deepEqual([spec.width,spec.height],[w,h]);
+    const [x,y]=spec.size.split('x').map(Number);
+    assert.equal(x*h,y*w);
+    assert.ok(x>=w&&y>=h);
+  }
 });
 
 test('paste preserves order, rejects excess references and does not lose a valid photo on invalid replacement', async () => {
@@ -95,7 +109,7 @@ test('paste preserves order, rejects excess references and does not lose a valid
 test('AI studio locks preview framing and missing numbers, retries uploads and submissions without duplicating the project',async t=>{
   const creates=[],uploads=[],actions=[],opened=[];
   t.mock.method(api,'call',async(name,body)=>{
-    if (name === 'ai-edit-config') return {cloud:true};
+    if (name === 'ai-edit-config') return {cloud:true,h3Image};
     if (name === 'project-action') { creates.push(body); return {result:{id:'image'}}; }
     if (name === 'projects') return {state};
     if (name === 'project-directory-pick') return {directory:'/mock/output'};
@@ -165,7 +179,7 @@ test('AI studio locks preview framing and missing numbers, retries uploads and s
 test('inline restart and continue use the selected branch, carry earlier refs by choice, and do not reupload project files', async t=>{
   const actions=[],done=[];
   t.mock.method(api,'call',async(name,body)=>{
-    if (name==='ai-edit-config') return {cloud:true};
+    if (name==='ai-edit-config') return {cloud:true,h3Image};
     if (name==='project-media-preview') return new Blob(['original']);
     if (name==='projects') return {state};
     if (name==='ai-edit-action') { actions.push(body); return {workflow:{revision:10,projectId:'image'}}; }
@@ -213,20 +227,21 @@ test('cloud key setup cannot trigger generation or leak a key into the workflow'
     if (name==='project-media-preview') return new Blob(['photo']);
     if (name==='projects') return {state};
     if (name==='ai-edit-config') {
-      if (!body.action) return {cloud:false};
+      if (!body.action) return {cloud:false,h3Image};
+      if(body.action==='h3')return {h3Image};
       writes.push(body);
-      return {cloud:true};
+      return {cloud:true,h3Image};
     }
     if (name==='ai-edit-action') { actions.push(body); return {workflow:{projectId:'image'}}; }
     throw Error(name);
   });
   const draft = {base:asset('d.png'),brief:'换成米色上衣',source:{kind:'split',index:0,piece:1,revision:7}};
   const view=render(React.createElement(AiEditForm,{projectId:'image',directory:'/mock',draft,selectProject,onComplete:()=>{}}));
-  await view.findByText(/本地 Spark ·/);
+  await view.findByText(/原生 2048 × 2048/);
   assert.equal(button(view,'生成').disabled,false);
-  await click(view,'4K');
-  assert.equal(button(view,'生成').disabled,true);
+  assert.equal(view.queryByRole('button',{name:'4K'}),null);
   await click(view,'切换到云端');
+  await click(view,'4K');
   await click(view,'配置云端');
   fireEvent.change(view.getByLabelText('MiniMax API Key'),{target:{value:'fake-local-key'}});
   await click(view,'保存到本机');
@@ -240,38 +255,41 @@ test('cloud key setup cannot trigger generation or leak a key into the workflow'
   assert.ok(!JSON.stringify(actions).includes('fake-local-key'));
 });
 
-test('a landscape split image submits two square 1K edits locally without loading cloud credentials', async t=>{
+test('a landscape split image keeps its 4:3 ratio for two 1K local edits without loading cloud credentials', async t=>{
   const actions=[], routes=[];
   t.mock.method(api,'call',async (name,body)=>{
     routes.push(name);
+    if(name==='ai-edit-config'&&body.action==='h3')return {h3Image};
     if (name==='project-media-preview') return new Blob(['photo']);
     if (name==='projects') return {state};
     if (name==='ai-edit-action') { actions.push(body); return {workflow:{projectId:'image'}}; }
     throw Error(name);
   });
-  const draft={base:asset('后状态.png',1280,854),brief:'换个长发，半身照，背景换成酒店大堂'};
+  const draft={base:asset('后状态.png',1280,960),brief:'换个长发，半身照，背景换成酒店大堂'};
   const view=render(React.createElement(AiEditForm,{projectId:'image',directory:'/mock',draft,selectProject,onComplete:()=>{}}));
   const send=button(view,'生成');
+  await view.findByRole('button',{name:'4:3'});
   assert.equal(send.disabled,false);
   const frame=view.container.querySelector('.ai-framed').getAttribute('style');
-  await click(view,'1:1');
+  assert.equal(view.queryByRole('button',{name:'1:1'}),null);
+  await click(view,'4:3');
   await click(view,'1K');
   await click(view,'2 张');
   assert.equal(view.container.querySelector('.ai-framed').getAttribute('style'),frame);
-  assert.match(view.container.textContent,/输出 1024 × 1024 像素/);
+  assert.match(view.container.textContent,/输出 1184 × 888 像素/);
   assert.match(view.container.textContent,/依次生成 2 张/);
   assert.equal(send.disabled,false);
   await click(view,'生成');
-  assert.ok(!routes.includes('ai-edit-config'));
+  assert.equal(routes.filter(x=>x==='ai-edit-config').length,2);
   assert.equal(actions.length,1);
   const {provider,quality,ratio,count,refs}=actions[0];
-  assert.deepEqual({provider,quality,ratio,count,refs},{provider:'spark',quality:'1K',ratio:'1:1',count:2,refs:[]});
+  assert.deepEqual({provider,quality,ratio,count,refs},{provider:'spark',quality:'1K',ratio:'4:3',count:2,refs:[]});
 });
 
 test('a local follow-up keeps the selected candidate as the base and sends the dress as picture 2',async t=>{
   const actions=[],uploads=[];
   t.mock.method(api,'call',async(name,body)=>{
-    if (name==='ai-edit-config') return {cloud:false};
+    if (name==='ai-edit-config') return {cloud:false,h3Image};
     if (name==='project-media-preview') return new Blob(['original']);
     if (name==='projects') return {state};
     if (name==='ai-edit-action') {actions.push(body);return {workflow:{revision:11,projectId:'image'}};}
@@ -290,9 +308,7 @@ test('a local follow-up keeps the selected candidate as the base and sends the d
   await act(async()=>fireEvent.drop(view.getByRole('region',{name:'参考图'}),{dataTransfer:{files:[file('dress')]}}));
   assert.equal(button(view,'生成').disabled,false);
   assert.match(view.container.textContent,/1024 × 1024/);
-  await click(view,'4K');
-  assert.equal(button(view,'生成').disabled,true);
-  assert.doesNotMatch(view.getByRole('alert').textContent,/移除参考图/);
+  assert.equal(view.queryByRole('button',{name:'4K'}),null);
   await click(view,'1K');
   await click(view,'生成');
   assert.equal(uploads.length,1);
@@ -302,4 +318,24 @@ test('a local follow-up keeps the selected candidate as the base and sends the d
   assert.deepEqual(actions[0].source,draft.source);
   assert.equal(actions[0].base.path,'a.png');
   assert.deepEqual(actions[0].refs.map(x=>[x.number,x.path]),[[2,'inputs/dress.png']]);
+});
+
+test('stale Spark edit capability stops before saving inputs or creating a project',async t=>{
+  let checks=0;
+  const routes=[];
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='ai-edit-config'&&body.action==='h3')return {h3Image:++checks===1?h3Image:{...h3Image,edit:[]}};
+    if(name==='project-media-preview')return new Blob(['photo']);
+    routes.push(name);
+    throw Error(name);
+  });
+  t.mock.method(api,'uploadProjectAsset',()=>routes.push('upload'));
+  const draft={base:asset('人像.png',888,1184),brief:'只换衣服'};
+  const view=render(React.createElement(AiEditForm,{projectId:'image',directory:'/mock',draft,selectProject,onComplete:()=>{}}));
+  await view.findByRole('button',{name:'3:4'});
+  assert.equal(view.queryByRole('button',{name:'9:16'}),null);
+  await click(view,'生成');
+  assert.equal(checks,3); // Initial read, preflight, refresh after failure.
+  assert.ok(button(view,'生成').disabled);
+  assert.deepEqual(routes,[]);
 });

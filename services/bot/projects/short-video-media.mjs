@@ -1,7 +1,7 @@
 /** Private, resumable H3, HappyWan and Seedance jobs. Only the host supplies providers, IDs and directories. */
 import {execFile} from 'node:child_process';
 import {randomInt,randomUUID} from 'node:crypto';
-import {constants,copyFileSync,linkSync,lstatSync,mkdirSync,realpathSync,unlinkSync} from 'node:fs';
+import {constants,copyFileSync,linkSync,lstatSync,mkdirSync,readFileSync,realpathSync,unlinkSync} from 'node:fs';
 import {dirname,extname,isAbsolute,join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {isDeepStrictEqual,promisify} from 'node:util';
@@ -10,6 +10,10 @@ import {bailianCredentials} from '../images/ark-credentials.mjs';
 import {sparkVeda,happywan} from '../aesthetic-video-models.mjs';
 import {checkedMediaFile,complete,projectPath} from '../images/generator.mjs';
 import {hasSparkImageJob,sparkImageModel} from '../images/providers.mjs';
+import {inspectStill} from '../images/ai-edit-files.mjs';
+import {validSparkSource} from '../images/ai-edit-spec.mjs';
+import {h3AdditionalReference,h3Capabilities,h3Mode,h3ReceiptMatches,sameRatio} from '../images/h3-native.mjs';
+import {sparkH3Image} from '../images/spark-api.mjs';
 import {runImageGenerator} from '../images/runner.mjs';
 import {imageRuntimeEnv} from '../images/runtime.mjs';
 import {archiveBundle,captureBundle,digest} from '../skills/bundle.mjs';
@@ -33,6 +37,7 @@ const reasons=new Set(['bailian_credentials_unavailable','happywan_submit_unconf
   'spark_image_submit_unconfirmed','spark_image_status_unavailable','spark_image_download_pending',
   'spark_image_generation_failed','spark_image_output_empty','image_recovery_not_submitted',
   'image_python_unavailable','image_executor_unavailable','image_runtime_incompatible',
+  'spark_frame_size','spark_frame_result','spark_image_capabilities_unavailable',
   'invalid_spark_image_reference_count','invalid_host_context','invalid_image_executor_snapshot',
   'invalid_image_file','invalid_project_media_path','image_file_changed','invalid_veda_memory']);
 const fault=(status,reason)=>{
@@ -100,27 +105,41 @@ function imageContext(ctx,id,paths,hashes){
     binding:{projectId:ctx.projectId,requestId:ctx.job.requestId},
     expectedReferenceHashes:Object.fromEntries(paths.map((p,i)=>[p,hashes[i]]))};
 }
-// Spark creates square images. The local crop has its own operation journal
-// and zero remote calls. This also normalizes a standalone WebP input to PNG.
-async function frameExport(ctx,source,hash,output){
-  const {job,ratio,signal}=ctx,size=imageSize(ratio);
-  const context=imageContext(ctx,job.id+'-crop',[source],[hash]);
-  const result=await imageRunner(ctx)({tool:'media_export',context,arguments:{
-    sourcePath:source,outputPath:output,action:'resize',fit:'cover',...size}},
-    {home:ctx.home,signal,snapshot:imageSnapshot(ctx)});
-  const a=result?.artifact;
-  check(result?.operationId===context.operationId&&result.tool==='media_export'&&
-    result.binding?.projectId===ctx.projectId&&result.binding.requestId===job.requestId&&
-    result.status==='completed'&&result.fileValidation?.status==='passed'&&
-    result.generation?.remoteCalls===0&&a?.path===output&&a.format==='png'&&
-    a.width===size.width&&a.height===size.height);
-  checked(output,a);
-  return {sha256:a.sha256,bytes:a.bytes,...size};
+// A new H3 frame uses one verified native canvas. A frozen request never
+// consults the current deployment and never changes its operation ID.
+async function frameSizes(ctx){
+  try{
+    const capabilities=await (ctx.readH3Image??sparkH3Image)(ctx.home,{signal:ctx.signal});
+    const mode=h3Mode(ctx.files.length),[w,h]=ctx.ratio.split(':').map(Number);
+    const sizes=h3Capabilities(capabilities)?.[mode].filter(size=>sameRatio(w,h,size));
+    if(sizes?.length)return sizes;
+  }catch{
+    ctx.signal.throwIfAborted();
+    throw fault('invalid','spark_image_capabilities_unavailable');
+  }
+  throw fault('invalid','spark_frame_size');
 }
+async function nativeFrame(ctx){
+  let sizes=await frameSizes(ctx);
+  for(const [i,path] of ctx.files.entries()){
+    check(realpathSync(path)===path&&fileHash(path)===ctx.job.hashes[i]);
+    let image;
+    try{
+      image=await inspectStill(readFileSync(path,{flag:constants.O_RDONLY|constants.O_NOFOLLOW}),ctx.signal);
+    }catch{
+      ctx.signal.throwIfAborted();
+      throw fault('invalid','spark_frame_size');
+    }
+    if(!validSparkSource(image))throw fault('invalid','spark_frame_size');
+    sizes=sizes.filter(size=>i?h3AdditionalReference(image.width,image.height,size):sameRatio(image.width,image.height,size));
+    if(!sizes.length)throw fault('invalid','spark_frame_size');
+  }
+  return sizes[0];
+}
+
 async function generateFrame(ctx,frame){
   const {job,files,ratio,kind,prompt,signal,save,home,wait}=ctx;
-  const edit=files.length>0,size=imageSize(ratio);
-  const native=edit?frame:join(ctx.dir,'square.png');
+  const edit=files.length>0;
   if(job.image?.artifact){
     checked(frame,job.image.artifact);
     return job.image.artifact;
@@ -128,20 +147,30 @@ async function generateFrame(ctx,frame){
   const snapshot=imageSnapshot(ctx);
   let recoverOnly=!!job.image;
   if(!job.image){
-    job.image={operationId:job.id+'-image',seed:randomInt(1,2147483645)};
+    const size=await nativeFrame(ctx);
+    if(!(await frameSizes(ctx)).includes(size))throw fault('invalid','spark_frame_size');
+    signal.throwIfAborted();
+    job.image={operationId:job.id+'-image',seed:randomInt(1,2147483645),size};
     save(kind==='video'?'first_frame':'image');
   }
   const operation=job.image;
+  const legacy=operation.size===undefined;
+  const [x,y]=ratio.split(':').map(Number);
+  if(!legacy)check(sameRatio(x,y,operation.size));
+  const native=legacy&&!edit?join(ctx.dir,'square.png'):frame;
+  const [width,height]=(operation.size??'').split('x').map(Number);
+  const size=legacy?imageSize(ratio):{width,height};
   const context=imageContext(ctx,operation.operationId,files,job.hashes);
   if(edit)Object.assign(context,{sparkEditFrame:true,sparkSeed:operation.seed});
-  const framing='最终画幅 '+ratio+'，主体及关键细节放在中心取景范围内，画面自然延伸至边缘，不加边框。';
+  const framing=legacy?'最终画幅 '+ratio+'，主体及关键细节放在中心取景范围内，画面自然延伸至边缘，不加边框。':
+    '最终画幅 '+ratio+'，保留完整构图与画面边缘细节。';
   const guide=kind==='video'?'将以下各张参考图按镜头要求合为一张连续构图的起始画面，保留各角色身份与场景，不做拼贴、字幕或分格。只表现动作开始时的一瞬间。':'';
   const labels=files.map((_,i)=>'图'+(i+1)+' = <Picture '+(i+1)+'>').join('，');
   // Images, including implicit H3 first frames, must never receive the voice script.
   const visual=job.cleanPrompts?productionPrompt(prompt,'image'):prompt;
   const args={mode:edit?'edit':'create',model:sparkImageModel,provider:'spark',references:files,
     prompt:[guide,labels,visual,framing].filter(Boolean).join('\n'),outputPath:native,
-    size:edit&&ratio==='9:16'?'864x1536':'2048x2048',...(edit?size:{})};
+    size:operation.size??(edit&&ratio==='9:16'?'864x1536':'2048x2048'),...(edit?size:{})};
   const envelope={tool:'image_generate',arguments:args,context};
   for(;;){
     signal.throwIfAborted();
@@ -159,8 +188,12 @@ async function generateFrame(ctx,frame){
     if(r.status==='completed'){
       if(g.frameIntegrity==='empty')throw fault('failed','spark_image_output_empty');
       const {artifact:a}=complete({id:operation.operationId,...context.binding,workspace:ctx.dir,targetPath:native},r);
-      if(edit)check(a.width===size.width&&a.height===size.height);
-      operation.artifact=edit?{sha256:a.sha256,bytes:a.bytes,...size}:await frameExport(ctx,native,a.sha256,frame);
+      if(a.width!==size.width||a.height!==size.height||!legacy&&!h3ReceiptMatches(r,operation.size)||native!==frame){
+        // A retrieved legacy square cannot be cropped into a portrait. Keep
+        // the original file and receipt, but do not start a video from it.
+        throw fault('changed','spark_frame_result');
+      }
+      operation.artifact={sha256:a.sha256,bytes:a.bytes,...size};
       save('frame_ready');
       return operation.artifact;
     }
@@ -188,13 +221,13 @@ function recoverVideo({job,dir,prompt,seconds,ratio},frame){
     return {taskId:task.id,configSha256:sha256,frameSha256:video.frameHash};
   }
 }
-// Ark follows its first frame's aspect ratio. Validate the displayed image
-// locally before dispatch. Only WebP and rotated images need a new PNG.
-const prepareArkFrame=String.raw`
+// Validate the upright frame locally. H3 requires an exact ratio. Keep
+// Ark’s existing ratio tolerance. Only WebP and rotated images need a new PNG.
+const frameProgram=String.raw`
 import sys, warnings
 from PIL import Image, ImageOps
 warnings.simplefilter('error', Image.DecompressionBombWarning)
-source, target, ratio = sys.argv[1:]
+source, target, ratio, mode = sys.argv[1:]
 with Image.open(source, formats=['PNG', 'JPEG', 'WEBP']) as im:
     orientation = im.getexif().get(274, 1)
     if getattr(im, 'is_animated', False) or orientation not in range(1, 9):
@@ -202,22 +235,24 @@ with Image.open(source, formats=['PNG', 'JPEG', 'WEBP']) as im:
     im.load()
     upright = ImageOps.exif_transpose(im) if orientation != 1 else im
     w, h = map(int, ratio.split(':'))
+    if mode == 'h3' and upright.width * h != upright.height * w:
+        raise ValueError()
     if abs(upright.width * h / (upright.height * w) - 1) > .01:
         raise ValueError()
     if im.format == 'WEBP' or upright is not im:
         with open(target, 'xb') as out:
             upright.convert('RGB').save(out, format='PNG')
 `;
-async function arkFrame({files,dir,ratio,signal}){
+async function prepareFirstFrame({files,dir,ratio,signal},mode){
   const frame=join(dir,'frame.png');
   try{
     await exec(process.env.OPENNOVA_IMAGE_PYTHON||process.env.OPENNOVA_PYTHON||'python3',
-      ['-I','-B','-c',prepareArkFrame,files[0],frame,ratio],
+      ['-I','-B','-c',frameProgram,files[0],frame,ratio,mode],
       {cwd:dir,env:imageRuntimeEnv({credentials:false}),signal,timeout:20000,maxBuffer:8192});
     return entry(frame)?{frameHash:checkedMediaFile(frame,30*MB).sha256}:{};
   }catch{
     signal.throwIfAborted();
-    throw fault('invalid','seedance_first_frame');
+    throw fault('invalid',mode==='h3'?'spark_frame_size':'seedance_first_frame');
   }
 }
 // Both cloud providers assign IDs remotely. A missing acknowledgement can only be
@@ -316,7 +351,7 @@ async function generateClip(ctx,frame,path){
   if(fresh){
     check(!entry(join(dir,'generate.json'))&&!entry(join(dir,'task.json'))&&!entry(join(dir,'dispatch')),'unconfirmed');
     if(cloud)check(!prompt.includes(credential),'invalid');
-    const prepared=ark&&ctx.firstFrame?await arkFrame(ctx):{};
+    const prepared=ark&&ctx.firstFrame?await prepareFirstFrame(ctx,'ark'):{};
     // No video reservation exists until the exact first frame has passed the
     // host's local check. The frame receipt can still be recovered or retired.
     const first=cloud?(ark?ctx.firstFrame:ctx.files.length===1)?
@@ -328,7 +363,8 @@ async function generateClip(ctx,frame,path){
     }
     signal.throwIfAborted();
     job.video=cloud?{model:ark?seedanceModel:happywan.id,...prepared}:
-      {seed:randomInt(1,2147483645),...(frame?{frameHash:fileHash(frame)}:{})};
+      {seed:randomInt(1,2147483645),...(frame?{frameHash:fileHash(frame)}:{}),
+        ...(!job.image&&frame===join(dir,'frame.png')&&{convertedInput:true})};
     job.video.cleanPrompts=true;
     save('video');
     signal.throwIfAborted();
@@ -464,13 +500,11 @@ async function run(ctx){
       }else if(files.length){
         first=files[0];
         check(realpathSync(first)===first&&fileHash(first)===job.hashes[0]);
-        if(extname(first)==='.webp'){
-          await frameExport(ctx,first,job.hashes[0],frame);
-          first=frame;
-        }
+        const prepared=await prepareFirstFrame(ctx,'h3');
+        if(prepared.frameHash)first=frame;
       }
     }else if(!ctx.cloud&&files.length){
-      first=needsFrame||extname(files[0])==='.webp'?frame:files[0];
+      first=needsFrame||job.video.convertedInput||extname(files[0])==='.webp'?frame:files[0];
     }
     signal.throwIfAborted();
     if(kind==='video'){

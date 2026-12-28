@@ -8,7 +8,7 @@ import {join} from 'node:path';
 import {ROOT} from '../../runtime/sources.mjs';
 import {archiveBundle,captureBundle,SPARK_API_RESOURCE} from '../skills/bundle.mjs';
 import {mediaCredentialControl} from '../images/ark-credentials.mjs';
-import {sparkApiControl,sparkImageConnection} from '../images/spark-api.mjs';
+import {sparkApiControl,sparkImageConnection,sparkH3Image} from '../images/spark-api.mjs';
 import {readSparkImageMemory} from '../images/spark-memory.mjs';
 import {runImageGenerator,pinImageRuntime} from '../images/runner.mjs';
 import {installedImagePython} from '../images/runtime.mjs';
@@ -184,4 +184,27 @@ runpy.run_path(sys.argv[0],run_name='__main__')
   assert.equal(existsSync(join(f.home,'forbidden')),false);
   assert.equal(readFileSync(join(stateDir,'image-test','operation.json'),'utf8').includes(token),false);
   assert.equal(JSON.stringify([first,again,envelope]).includes(token),false);
+});
+
+test('H3 rollout grants are bound to the model and current identity, filtered by mode, and never cached',async t=>{
+  const f=fixture(t);
+  const h3Image={version:1,create:['1536x2048'],edit:['864x1536'],multi:[]};
+  const read=data=>sparkH3Image(f.home,{request:f.reply({...info,h3Image,...data})});
+  await assert.rejects(read({}),/disconnected/);
+  await f.save();
+  assert.deepEqual(await read({}),h3Image);
+  assert.deepEqual((await f.call('-check',{},f.reply({...info,h3Image}))).h3Image,h3Image);
+  for(const invalid of [null,undefined,{...h3Image,version:2},{version:1,create:[]},{...h3Image,edit:'2048x2048'},
+    {...h3Image,multi:[null]},{...h3Image,create:['864x1536']},{...h3Image,create:['888x1184']},
+    {...h3Image,edit:['2048x2048','2048x2048']},{...h3Image,token}]){
+    await assert.rejects(read({h3Image:invalid}),/spark_image_capabilities_unavailable/);
+  }
+  await assert.rejects(read({userId:'other'}),/spark_api_identity_changed/);
+  await assert.rejects(read({models:['ace-music-v1-flash']}),/spark_api_forbidden/);
+  const request=(...args)=>{
+    writeFileSync(f.file,JSON.stringify({...connection,token:'c'.repeat(64)}));
+    return f.reply({...info,h3Image})(...args);
+  };
+  await assert.rejects(sparkH3Image(f.home,{request}),/spark_api_settings_changed/);
+  assert.ok(f.calls.every(c=>c.options.method==='GET'&&c.url===endpoint+'/v1/capabilities'));
 });

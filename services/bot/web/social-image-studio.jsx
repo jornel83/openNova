@@ -4,7 +4,7 @@ import {Icon} from './icons.jsx';
 import {formStore} from './ai-edit-studio.jsx';
 import {validSparkSource} from '../images/ai-edit-spec.mjs';
 import {localAsset} from './ai-edit-draft.mjs';
-import {historySuggestion,imageSession,insertImageMention,invalidDraft,maxRefs,newDraft,referencePrompt,restoredDraft,running,
+import {historySuggestion,imageSession,insertImageMention,invalidDraft,maxRefs,nativeConfig,nativeSelection,newDraft,referencePrompt,restoredDraft,running,
   submitImageAction,useExample,withHistoryImage} from './social-image-draft.mjs';
 import {Composer,Inspiration} from './social-image-composer.jsx';
 import {AnalysisProgress} from './social-image-analysis.jsx';
@@ -36,6 +36,12 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   const [receipt,setReceipt]=useState(null),[preview,setPreview]=useState(null),[drag,setDrag]=useState(false);
   const [samples,setSamples]=useState(null),[sampleFailure,setSampleFailure]=useState(false),[retrySamples,reloadSamples]=useState(0);
   const mounted=useRef(false),idea=useRef(null),flow=useRef(null);
+  const config=useWorkbenchRead('social-image-config',{},30000);
+  const h3Image=config.error?null:nativeConfig(config.value);
+  const unavailable=config.loading?'正在读取 Spark 原生画幅…':
+    config.error?'未能读取可用画幅，请检查 Spark 连接。':
+    config.value?.configured===false?'请重新连接 Spark 后再生成图片。':
+    !h3Image?'暂时无法确认当前服务支持的原生画幅。':'';
   // Existing projects already poll the workbench. A new creation has no
   // project page until its first request finishes, so follow it here.
   const creation=useWorkbenchRead(!projectId&&pending?'social-image-state':null,{projectId:pending?.projectId},2000);
@@ -49,8 +55,9 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   const revision=workflow?.revision||0;
   const suggestion=historySuggestion(draft,rounds,choices);
   const target=suggestion?.target||suggestion?.targets?.[0];
-  const bound=target?withHistoryImage(draft,target.file,rounds[target.group-1]):draft;
+  const bound=target?withHistoryImage(draft,target.file):draft;
   const resolved=suggestion?.targets?.length?{...bound,refs:suggestion.targets.map(item=>item.file),originalId:undefined}:bound;
+  const canvas=h3Image?nativeSelection(resolved,h3Image,rounds):{options:[],issue:unavailable};
   const needsReference=!!suggestion&&!target;
   const live=rounds.find(r=>r.candidates.some(running));
   const uncertain=rounds.some(r=>r.candidates.some(c=>c.status==='unknown'));
@@ -90,7 +97,10 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     try{
       const additions=[];
       for(const file of files){
+        // Use the browser's decoded, EXIF-oriented dimensions, never the
+        // thumbnail's layout box or the JPEG header before rotation.
         const image=await localAsset(file,true);
+        if(!active())return;
         if(!validSparkSource(image))throw Error(message('social_image_input_size'));
         additions.push(image);
       }
@@ -106,7 +116,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   function useReference(round,file){
     setPreview(null);
     const source=suggestion?draft:{...newDraft(),prompt:referencePrompt};
-    change(withHistoryImage(source,file,round));
+    change(withHistoryImage(source,file));
     if(!suggestion)update({notice:'已放入参考图，可直接修改描述。'});
     focus();
   }
@@ -116,6 +126,12 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     if(!fields&&!repeat&&needsReference)return;
     const generation=fields?null:repeat?restoredDraft(repeat):resolved;
     if(generation&&(invalidDraft(generation,rounds)||live||uncertain))return;
+    if(!h3Image&&!['select','stop','recover'].includes(fields?.action))return;
+    const requested=generation&&(repeat?nativeSelection(generation,h3Image,rounds):canvas).size;
+    if(generation&&!requested){
+      if(repeat)update({error:'这组图片的原尺寸当前不可用，请点「重新编辑」选择原生画幅。'});
+      return;
+    }
     if(['reanalyze','confirmPlan','direct'].includes(fields?.action)){
       if(fields.roundId!==rounds.at(-1)?.id||live||uncertain&&fields.action!=='reanalyze')return;
     }
@@ -125,7 +141,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     if(!fields&&!repeat&&target)change(generation);
     update({status:'正在核对项目…',error:'',notice:''});
     try{
-      const next=await submitImageAction({api,session,revision,draft:generation,fields,active,rounds,
+      const next=await submitImageAction({api,session,revision,draft:generation,fields,active,rounds,requested,
         planning:planning=>update({planning}),
         selectProject:(id,state)=>selectProject(id,state,onChange),progress:status=>update({status})});
       if(!next)return;
@@ -154,6 +170,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     }catch(e){
       const code=e.code||e.message;
       const changed=code==='social_image_changed'||code==='project_state_changed';
+      if(active()&&['unsupported_spark_image_size','spark_image_capabilities_unavailable','spark_api_disconnected'].includes(code))config.reload();
       if(code==='social_image_recheck')update({screen:'history'});
       update({error:code==='social_image_recheck'?'上次操作后记录已更新，本次未重复提交。请先核对结果。':changed?'项目已更新，请刷新后核对当前结果，再决定是否继续。':
         message(e,'操作未收到确认，请核对项目记录。再次提交相同请求会沿用原操作编号。')});
@@ -161,7 +178,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     }finally{update({status:'',planning:null});}
   }
 
-  const context={projectId,revision,busy:busy||!!read?.error,live,uncertain,open,run,useReference,
+  const context={projectId,revision,busy:busy||!!read?.error,canGenerate:!!h3Image,live,uncertain,open,run,useReference,
     retryRoundId:planning?.retryRoundId??pending?.retryRoundId,
     edit:round=>{change(restoredDraft(round));focus();}};
   const hasFiles=e=>Array.from(e.dataTransfer.types).includes('Files');
@@ -200,7 +217,8 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
         {!status&&intro&&rounds.length>0&&<button onClick={history}>查看结果</button>}
         {!status&&notice&&<button aria-label="关闭提示" onClick={()=>update({notice:''})}><Icon name="close"/></button>}
       </div>}
-    <Composer {...{projectId,draft,resolved,suggestion,rounds,change,choose,addFiles,samples,idea,busy}} submit={()=>run()}
+    <Composer {...{projectId,draft,resolved,suggestion,rounds,change,choose,addFiles,samples,idea,busy,canvas}}
+      reload={config.loading?null:config.reload} submit={()=>run()}
       pick={({group,file})=>useReference(rounds[group-1],file)}
       reconnect={()=>{update({form:{...draft,detached:false},choices:null});focus();}}
       stop={live&&!read?.error?()=>run({action:'stop',roundId:live.id}):null}

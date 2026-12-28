@@ -117,9 +117,10 @@ test('candidate selection keeps the chosen file and ratio independent from final
   assert.equal(form.getByRole('textbox').value,'');
   assert.equal(calls.length,1);
   fireEvent.change(form.getByRole('textbox'),{target:{value:'去耳饰'}});
-  await click('9:16',form);
+  assert.equal(form.queryByRole('button',{name:'9:16'}),null);
   assert.equal(form.getByRole('button',{name:'生成'}).disabled,true);
   await click('切换到云端',form);
+  await click('9:16',form);
   await click('生成',form);
   assert.deepEqual(calls[1].source,{kind:'continue',version:1,index:1});
   assert.equal(calls[1].base.path,'input/横图2.png');

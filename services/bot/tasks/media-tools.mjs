@@ -52,7 +52,7 @@ export function taskMediaDefinitions(config){
     fields.outputScope={type:'string',enum:['task','project'],description:'默认保存到任务工作区；仅当本任务已获准使用确切项目输出位置时选 project。'};
     if(name==='image_generate'||name==='gif_generate')fields.characterId=stringField('来自本任务冻结名单的角色标识。');
     const spark=name==='image_generate'&&schema.properties.provider?.enum?.includes('spark');
-    const guide=spark?'在 Spark 上使用 Minimax H3 Image 时选 model=minimax-h3-image。支持方形文生图，或用一张方图、9:16 竖图编辑。返回 waitingForMedia 后结束本轮，宿主会跟进原任务。':'';
+    const guide=spark?'在 Spark 上使用 MiniMax H3 Image 时选 model=minimax-h3-image。仅用本任务 size 参数和服务共同支持的原生尺寸，改图时保持首图比例。返回 waitingForMedia 后结束本轮，宿主会跟进原任务。':'';
     tools.push([name,description+guide,fields]);
   }
   return tools.concat(utilityDefinitions.filter(([name])=>allowed.has(name)));

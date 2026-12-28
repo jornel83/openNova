@@ -34,6 +34,9 @@ export function Progress({w,act}){
     seedance_first_frame:'首帧方向或画幅与项目不一致。请返回修改，换用与项目画幅一致的首帧。',
     seedance_reference_rejected:'火山方舟未接受这份参考素材。请返回修改并替换参考图或首帧。',
     seedance_submit_unconfirmed:'无法确认 Seedance 任务是否已提交。请先核对火山方舟的任务记录，避免重复计费。',
+    spark_frame_size:'当前 Spark 不支持该画幅或参考图尺寸。请使用与项目比例相同的首图，并核对参考图。',
+    spark_frame_result:'Spark 返回尺寸或采样画布不符。已保留原任务，未裁切或重新提交。',
+    spark_image_capabilities_unavailable:'无法核对 Spark 图片生成能力，请检查连接和服务版本。',
     spark_veda_oom:'Spark 可用显存不足，请释放显存后重试。',spark_image_output_empty:'本次出图为空，请检查图片模型。',
   }[j.reason];
   const failedModel=j.seedance&&!j.cloud?'Seedance 生成失败，请检查火山方舟配置和服务状态。':

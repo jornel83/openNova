@@ -1,15 +1,16 @@
 /** Project-owned image rounds. Only the interactive workbench can authorize a new operation. */
 import {createHash,randomInt,randomUUID} from 'node:crypto';
 import {closeSync,constants,copyFileSync,linkSync,openSync,realpathSync,statSync,unlinkSync,writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {analyzeImageRound,directImagePlan,interruptedAnalysis} from './social-image-analysis.mjs';
 import {imageAnalysisProgress,imageAnalysisTimeoutMs,withinImageBudget} from './social-image-timing.mjs';
 import {imagePreview} from '../images/vision-preview.mjs';
 import {validSparkSource} from '../images/ai-edit-spec.mjs';
 import {checkedMediaFile,projectPath} from '../images/generator.mjs';
-import {sparkImageConnection} from '../images/spark-api.mjs';
+import {h3Capabilities} from '../images/h3-native.mjs';
+import {sparkH3Image,sparkImageConnection} from '../images/spark-api.mjs';
 import {createSocialImageRunner} from '../images/social-image-runner.mjs';
-import {sensitiveBrief,socialConfig,socialFrame,socialMentions,socialLooks,socialScenes} from '../images/social-image-spec.mjs';
+import {sensitiveBrief,socialConfig,socialFrame,socialOptions,socialMentions,socialLooks,socialScenes} from '../images/social-image-spec.mjs';
 import {ambiguousSocialSources,socialEditRequest,socialFreshRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
 import {socialDirectionCount} from './social-image-plan.mjs';
 import {h3Guide} from './social-image-h3.mjs';
@@ -26,7 +27,7 @@ const actions={
   stop:['roundId'],select:['roundId','index'],retry:['roundId','index'],recover:['roundId','index'],
 };
 const busy=c=>c.status==='pending'||c.status==='running';
-const errorCode=e=>/^(?:social_image_|image_|spark_|project_|ai_edit_)[a-z0-9_]{1,80}$/.test(e?.message)?
+const errorCode=e=>/^(?:unsupported_spark_|social_image_|image_|spark_|project_|ai_edit_)[a-z0-9_]{1,80}$/.test(e?.message)?
   e.message:'social_image_unconfirmed';
 
 function profile(home){
@@ -123,6 +124,7 @@ function allocate(r,index,prompt,taken){
 
 export function createSocialImageService({home,ops,projects,getRuntime,events,models,clientFactory,readNative,
   plan,analyze=analyzeImageRound,identity=()=>profile(home),
+  readH3Image=signal=>sparkH3Image(home,{signal}),
   execute=createSocialImageRunner({home,ops,projects,getRuntime})}){
   const active=new Map(),planning=new Map();
   let closed=false;
@@ -143,10 +145,29 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     if(job)current.planning={id:job.id,projectId,...job.retryRoundId&&{retryRoundId:job.retryRoundId},...job.progress.snapshot()};
     return current;
   }
-  function config(){
-    let configured=false;
-    try{configured=!!identity();}catch{/* The editor and previous results are usable offline. */}
-    return {...socialConfig,configured};
+  async function config(){
+    let configured=false,h3Image=null;
+    try{
+      const before=identity();
+      configured=!!before;
+      if(configured){
+        const caps=await readH3Image();
+        if(before===identity())h3Image=h3Capabilities(caps);
+      }
+    }catch{/* The editor and previous results remain available offline. */}
+    return {...socialConfig,configured,h3Image};
+  }
+  // A fresh grant is scoped to one mode and one exact canvas. Do not
+  // substitute a different "auto" choice between planning and admission.
+  async function checkFrame(r,signal){
+    const refs=r.order.map(i=>r.refs[i]);
+    const caps=h3Capabilities(await readH3Image(signal));
+    if(!caps)throw Error('spark_image_capabilities_unavailable');
+    const frame=r.size?r:socialFrame(r,refs[0],caps,refs.length);
+    if(!frame||!socialOptions(caps,refs).some(o=>o.size===frame.size&&o.width===frame.width&&
+      o.height===frame.height&&o.frame===frame.frame&&o.quality===r.quality))
+      throw Error('unsupported_spark_image_size');
+    return {frame:frame.frame,size:frame.size,width:frame.width,height:frame.height};
   }
   function fileFor(w,id){
     if(!identifier(id))invalid();
@@ -275,8 +296,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     }
     const {order,text}=socialMentions(prompt,ids,w.rounds);
     const refs=ids.map(id=>fileFor(w,id));
-    const r={prompt,scene,ratio,quality,count,camera,tone,style,refs,order,hint,
-      ...socialFrame(body,refs[order[0]])};
+    const r={prompt,scene,ratio,quality,count,camera,tone,style,refs,order,hint};
     inputs(w,r);
     return {r,brief:briefFor(r,text,w.rounds)};
   }
@@ -309,6 +329,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     const seeds=usedSeeds(w);
     r.candidates=report.prompts.map((prompt,i)=>allocate(r,i,prompt,seeds));
     Object.assign(r,{intent:report.intent,textMode:report.textMode});
+    if(report.state==='planned')report.reason='';
     report.state='submitted';
     report.direct=direct;
     report.canDirect=false;
@@ -316,13 +337,17 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     delete r.proposal;
   }
 
-  function recordPlan(w,{r,brief},report,retry){
+  function recordPlan(w,{r,brief},report,retry,waitForApproval){
     if(!retry){
       Object.assign(r,{id:'round-'+randomUUID(),createdAt:Date.now(),lookVersion:2,provider:'spark',
         selected:null,identity:identity(),skillVersion:getRuntime().version,candidates:[]});
       w.rounds.push(r);
     }
+    // A newly analysed draft has no provider receipt. An old executor
+    // that framed by cropping must not start the new plan.
+    if(retry&&!r.nativeVersion)r.skillVersion=getRuntime().version;
     r.direction=brief.direction;
+    r.nativeVersion=1;
     // Retain bounded facts about earlier failures, never the previous prompts
     // or raw provider output in the diagnostics.
     if(retry&&r.report?.timing){
@@ -337,17 +362,20 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       try{Object.assign(report,directImagePlan(brief));}
       catch{report.canDirect=false;}
     }
-    if(report.state==='planned'&&!retry)acceptPlan(w,r);
+    if(report.state==='planned'&&!retry&&!waitForApproval)acceptPlan(w,r);
     else r.proposal=proposalHash(r);
     return r;
   }
 
   function commit(w,r,c,result){
+    const original=!r.nativeVersion&&!r.order.length&&r.width!==r.height&&r.size==='2048x2048';
+    const output=original?join(dirname(c.outputPath),'.social-native-'+c.operationId+'.png'):c.outputPath;
+    const width=original?2048:r.width,height=original?2048:r.height;
     const row={id:c.operationId,operationId:c.operationId,requestId:c.requestId,kind:'tool',tool:'image_generate',
       operation:'image_generate',socialImage:true,workspace:w.directory,projectId:w.projectId,
       description:'图片创作 · 第 '+(w.rounds.indexOf(r)+1)+' 轮 · 图 '+(c.index+1),
-      targetPath:projectPath(w.directory,c.outputPath),createdAt:c.createdAt,skillVersion:r.skillVersion};
-    if(result.operationId!==c.operationId||result.requestId!==c.requestId||result.width!==r.width||result.height!==r.height||
+      targetPath:projectPath(w.directory,output),createdAt:c.createdAt,skillVersion:r.skillVersion};
+    if(result.operationId!==c.operationId||result.requestId!==c.requestId||result.width!==width||result.height!==height||
        c.taskId&&result.taskId!==c.taskId||result.format!=='png')throw Error('social_image_invalid_receipt');
     const {artifact,file,status,phase,generation,inputs,runtime,fileValidation,visualReview,finishedAt}=result;
     if(status!=='completed'||file.path!==row.targetPath||file.projectId!==w.projectId||artifact.requestId!==c.requestId||
@@ -357,7 +385,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     projects.store.transaction(()=>{
       ops.put({...receipt.file,kind:'file',createdAt:c.createdAt,requestId:c.requestId});
       ops.put({...row,...receipt});
-      c.file={id,name,sha256,ino,path:c.outputPath,width:r.width,height:r.height,bytes:result.bytes};
+      c.file={id,name,sha256,ino,path:output,width,height,bytes:result.bytes};
       c.taskId=result.taskId;
       c.status='ready';
       delete c.error;
@@ -378,6 +406,10 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       const recoverOnly=c.status==='running';
       try{
         assertCurrent();
+        if(!recoverOnly&&c!==items[0]){
+          await checkFrame(r,signal);
+          assertCurrent();
+        }
         const refs=inputs(w,r);
         c.status='running';
         delete c.error;
@@ -386,7 +418,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
         const result=await execute({project:projects.store.active(w.projectId),directory:w.directory,
           operationId:c.operationId,requestId:c.requestId,taskId:c.taskId,prompt:c.prompt,refs,
           size:r.size,width:r.width,height:r.height,seed:c.seed,outputPath:c.outputPath,
-          recoverOnly,signal,skillVersion:r.skillVersion,assertCurrent,
+          recoverOnly,signal,nativeVersion:r.nativeVersion??0,skillVersion:r.skillVersion,assertCurrent,
           onProgress:({taskId})=>{
             if(signal.aborted||!taskId||taskId===c.taskId)return;
             if(c.taskId)throw Error('social_image_invalid_receipt');
@@ -431,6 +463,22 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
   function sourceKey(r,brief){
     return hash([r.order.map(i=>r.refs[i]),brief.text,brief.bindings,brief.history]);
   }
+  // Stored proposals or failed candidates may predate a deployment change.
+  // Re-enter the normal revision and identity checks after the capability read.
+  function authorize(body,w,receipt,r){
+    const {projectId}=w,controller=new AbortController(),progress=imageAnalysisProgress();
+    const guard={id:body.actionId,receipt,controller,progress};
+    const request=structuredClone(body);
+    progress.update('正在核对 Spark 原生画幅');
+    guard.done=Promise.resolve().then(async()=>{
+      await checkFrame(r,controller.signal);
+      controller.signal.throwIfAborted();
+      if(!r.nativeVersion)throw Error('social_image_legacy_size');
+      return action(request,{guard});
+    }).finally(()=>planning.delete(projectId));
+    planning.set(projectId,guard);
+    return guard.done;
+  }
   function planRound(body,w,receipt,{r,brief}){
     const {projectId}=w,controller=new AbortController();
     const providerRef=activeModel();
@@ -467,6 +515,10 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     };
     guard.done=Promise.resolve().then(async()=>{
       verify();
+      progress.update('正在核对 Spark 原生画幅');
+      const geometry=await checkFrame(r,controller.signal);
+      verify();
+      brief.frame=geometry.frame;
       let report;
       try{
         report=await withinImageBudget(controller.signal,imageAnalysisTimeoutMs,signal=>
@@ -476,9 +528,19 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
         if(closed||!guard.cancelled&&error?.name!=='TimeoutError')throw error;
         if(!guard.cancelled)report=interruptedAnalysis(brief,providerRef,'timeout',progress);
       }
+      if(!guard.cancelled&&report.state==='planned'&&body.action==='generate'){
+        verify();
+        progress.update('正在复核 Spark 原生画幅');
+        try{await checkFrame({...r,...geometry},controller.signal);}
+        catch{
+          // Never rerun a completed analysis or substitute another canvas.
+          report.reason='当前无法使用已选画幅，尚未生成。请恢复服务后确认方案，或重新编辑并选择其他画幅。';
+          guard.waitForApproval=true;
+        }
+      }
       if(guard.cancelled)report=interruptedAnalysis(brief,providerRef,'cancelled',progress);
       verify();
-      return action(request,{guard,report,direction:brief.direction});
+      return action(request,{guard,report,geometry,direction:brief.direction});
     }).finally(()=>planning.delete(projectId));
     planning.set(projectId,guard);
     return guard.done;
@@ -537,14 +599,18 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
         const choices=suggestSocialTarget(prepared.brief.text,w.rounds,true)?.choices??[];
         return {...view(current),needsReference:true,choices};
       }
+      Object.assign(prepared.r,planned.geometry);
+      prepared.brief.frame=planned.geometry.frame;
       prepared.brief.direction=direction;
-      r=recordPlan(w,prepared,report,retry);
+      r=recordPlan(w,prepared,report,retry,guard.waitForApproval);
       if(r.candidates.length)items=r.candidates;
     }else if(action==='confirmPlan'||action==='direct'){
       const pending=pendingRound(w,body);
       r=pending.r;
       if(action==='direct'&&(body.confirmed!==true||!r.report.canDirect))invalid();
       if(ambiguousSocialSources(pending.brief.text,r.order.length))invalid();
+      if(!planned)return authorize(body,w,receipt,r);
+      if(planned.guard!==waiting)changed();
       acceptPlan(w,r,action==='direct');
       items=r.candidates;
     }else{
@@ -565,6 +631,8 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
         if(r.identity!==identity())throw Error('spark_api_identity_changed');
         inputs(w,r);
         if(action==='retry'){
+          if(!planned)return authorize(body,w,receipt,r);
+          if(planned.guard!==waiting)changed();
           const {attempts=[],...old}=c;
           const next=allocate(r,index,c.prompt,usedSeeds(w));
           next.attempts=[...attempts,old];

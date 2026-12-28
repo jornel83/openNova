@@ -4,6 +4,8 @@ import {spawn} from 'node:child_process';
 import {accessSync,constants,readFileSync,realpathSync,statSync} from 'node:fs';
 import {join,isAbsolute} from 'node:path';
 import {ROOT} from '../../runtime/sources.mjs';
+import {archiveBundle,captureBundle} from '../skills/bundle.mjs';
+import {sameRatio} from './h3-native.mjs';
 import {usesSparkImage} from './providers.mjs';
 import {sparkGuestOnly,sparkImageConnection} from './spark-api.mjs';
 import {imageRuntimeEnv,legacyImagePython,pinImageRuntime} from './runtime.mjs';
@@ -12,15 +14,14 @@ export {pinImageRuntime} from './runtime.mjs';
 
 // A series follower may have no journal of its own yet. Only a previously
 // accepted SSH job can use the legacy channel after switching to the API.
-function legacyReceipt({stateDir,operationId,sparkSeries}){
+function sparkJournal({stateDir,operationId,sparkSeries}={}){
   const id=sparkSeries?.leaderOperationId??operationId;
   if(typeof id!=='string'||!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(id))return false;
   try{
     const file=join(stateDir,id,'operation.json');
     if(realpathSync(file)!==file||statSync(file).size>1024*1024)return false;
     const saved=JSON.parse(readFileSync(file,'utf8'));
-    return saved.operationId===id&&saved.tool==='image_generate'&&saved.generation?.provider==='spark'&&
-      saved.generation.transport!=='api'&&!saved.sparkApi&&!!saved.sparkHost&&!!saved.generation.taskId;
+    return saved.operationId===id&&saved.tool==='image_generate'&&saved.generation?.provider==='spark'?saved:null;
   }catch{return false;}
 }
 
@@ -28,11 +29,28 @@ export function runImageGenerator(envelope,{home,signal,recoverOnly=false,snapsh
   signal?.throwIfAborted();
   const spark=envelope.tool==='image_generate'&&usesSparkImage(envelope.arguments);
   const credentials=envelope.tool!=='media_export'&&!spark;
-  const pin=snapshot?pinImageRuntime(snapshot,{credentials,spark}):undefined;
-  const legacy=spark&&recoverOnly&&legacyReceipt(envelope.context);
+  let pin=snapshot?pinImageRuntime(snapshot,{credentials,spark}):undefined;
+  const saved=spark&&recoverOnly&&sparkJournal(envelope.context);
+  const legacy=saved&&saved.generation.transport!=='api'&&!saved.sparkApi&&!!saved.sparkHost&&!!saved.generation.taskId;
+  if(spark&&!recoverOnly&&pin&&!pin.native)throw Error('spark_api_upgrade_required');
   if(legacy&&sparkGuestOnly(home))throw Error('spark_api_legacy_denied');
   const api=spark&&!legacy&&sparkImageConnection(home);
   if(api&&!pin?.api)throw Error('spark_api_upgrade_required');
+  if(spark&&recoverOnly&&pin&&!pin.native){
+    // Old API executors could finish uploading and perform a first PUT even
+    // in recovery mode. Never authorize that after the protocol change.
+    if(saved?.sparkApi&&saved.stage==='submitting_spark')throw Error('image_recovery_not_submitted');
+    const {width,height,size}=envelope.arguments;
+    if(width&&!sameRatio(width,height,size??saved?.generation?.size)){
+      // A frozen pre-upgrade executor would crop this pending artifact.
+      // Verify the original archive above, then use the bundled read-only
+      // recovery path with the unmodified fingerprint. It keeps the native
+      // PNG and rejects the incompatible delivery. Completed files stay valid.
+      const reader=archiveBundle(home,captureBundle(join(ROOT,'skills/image-production'),{root:ROOT,source:'bundled'}));
+      pin=pinImageRuntime(reader,{credentials:false,spark:true});
+      if(!pin.native)throw Error('spark_api_upgrade_required');
+    }
+  }
   const python=pin?.python??legacyImagePython();
   try{
     if(!isAbsolute(python))throw Error();

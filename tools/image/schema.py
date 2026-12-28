@@ -74,11 +74,11 @@ SCHEMAS = {
         'provider': {'type': 'string', 'enum': ['ark', 'spark'], 'default': 'ark',
                      'description': '默认使用方舟；指定 Minimax H3 Image 时可省略 provider。'},
         'model': {'type': 'string', 'enum': [SEEDREAM_MODEL, SPARK_IMAGE_MODEL], 'default': SEEDREAM_MODEL,
-                  'description': '默认 Seedream 5.5。Spark 上的 minimax-h3-image 支持方形文生图、单张方图或 9:16 竖屏参考图编辑。'},
+                  'description': '默认 Seedream 5.5。Spark 上的 minimax-h3-image 按当前服务开放的原生画幅支持文生图和原比例改图。'},
         'outputFormat': {'type': 'string', 'enum': ['png', 'jpeg', 'webp']},
         'width': DIMENSION, 'height': DIMENSION,
         'size': {'type': 'string', 'pattern': r'^(1K|1\.5K|2K|[0-9]{3,5}x[0-9]{3,5})$',
-                 'description': '模型原始生成尺寸。Spark 文生图和方图编辑为 2048x2048，9:16 参考图编辑为 864x1536。省略时按参考图比例选择。width/height 为本地交付尺寸。'},
+                 'description': '模型原始生成尺寸。Spark 按能力支持 1536x2048、2048x2048、2048x1536、1152x2048、2048x1152，改图另兼容 864x1536。改图须与原图等比，width/height 仅可等比缩放。'},
         'watermark': {'type': 'boolean'},
     }, ['mode', 'prompt', 'outputPath']),
     'gif_generate': obj({

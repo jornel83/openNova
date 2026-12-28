@@ -2,6 +2,7 @@ import React, {useEffect, useId, useRef, useState, useSyncExternalStore} from 'r
 import {api, useWorkbenchRead} from './workbench-data.mjs';
 import {errorText} from './api.mjs';
 import {Icon} from './icons.jsx';
+import {h3NativeSize} from '../images/h3-native.mjs';
 import {validationError, validBeautySource} from '../images/beauty-plan.mjs';
 import {prepareImageProject, localAsset} from './ai-edit-draft.mjs';
 import {Credentials, Dialog, formStore, Picture, ProjectDirectoryField, useProvider} from './ai-edit-studio.jsx';
@@ -40,7 +41,9 @@ export function BeautyStudio({selectProject,onCreated}) {
   const [drag,setDrag] = useState(false);
   const id = useId();
   const pending = !!status;
-  const ready = base && directory.trim() && !pending;
+  const {config,reload} = useProvider(false,!!base);
+  const ready = base && config && directory.trim() && !pending;
+  const local = base && h3NativeSize(base.width,base.height,'edit',config?.h3Image);
 
   useEffect(() => {
     mounted.current = true;
@@ -114,7 +117,13 @@ export function BeautyStudio({selectProject,onCreated}) {
               onChange={e => update({brief:e.target.value,error:''})}
               placeholder="比如，淡化眼下暗沉和法令纹，保留自然笑纹。也可以留空，先看看 Nova 的建议。"/>
             <div className="bt-about"><Icon name="spark" width="16" height="16"/>
-              <div><strong>先确认建议，再生成</strong><p>可逐项增删建议、调整程度。默认用本地 Spark 生成美化版，保留原照尺寸。</p></div>
+              <div><strong>先确认建议，再生成</strong>
+                {!base||local ? <p>可逐项增删建议、调整程度。默认用本地 Spark 生成美化版，保留原照尺寸。</p>
+                  : !config ? <p>正在核对本地 Spark 画幅…</p>
+                  : <p>{config.h3Image?'当前 Spark 不支持原照画幅。':'暂时无法核对 Spark 画幅。'}
+                    可单独分析美化建议。如需本地生成，请更换原照或
+                    <button className="ie-link" type="button" disabled={pending} onClick={reload}>刷新服务能力</button>。</p>}
+              </div>
             </div>
           </div>
         </div>
@@ -171,7 +180,10 @@ function SuggestionEditor({item,onClose,onSave}) {
 }
 
 function BeautyService({config,cloud,workflow,reload,busy,count,onSetup,onSwitch}) {
-  const {base,canSpark,canCloud,sparkUpscale} = workflow;
+  const {base,canCloud} = workflow;
+  const size=workflow.canSpark&&h3NativeSize(base.width,base.height,'edit',config?.h3Image);
+  const canSpark=!!size;
+  const sparkUpscale=canSpark&&base.width>Number(size.split('x')[0]);
   const dimensions = base.width+' × '+base.height;
   if (!cloud) return <span className="ie-soft" aria-live="polite">
     本地 Spark · MiniMax H3 Image
@@ -179,7 +191,9 @@ function BeautyService({config,cloud,workflow,reload,busy,count,onSetup,onSwitch
     {canSpark && count > 1 && ' · 按同一方案依次生成 '+count+' 张'}
     <br/>
     {canSpark ? (sparkUpscale ? '生成后在本机放大至原照尺寸 ' : '保留原照尺寸 ')+dimensions
-      : sizeWarning}
+      : !config?'正在读取可用尺寸…':!config.h3Image?'暂时无法核对 Spark 画幅。':'当前 Spark 不支持原照画幅，请更换原照或切换服务。'}
+    {sparkUpscale&&'，等比放大不会增加真实细节。'}
+    {config&&!canSpark&&<button className="ie-link" disabled={busy} onClick={reload}>刷新服务能力</button>}
     {' '}<button className="ie-link" disabled={busy} onClick={onSwitch}>切换到云端</button>
   </span>;
   return <span className="ie-soft" aria-live="polite">
@@ -207,10 +221,10 @@ export function BeautyPlanCard({workflow,plan:initial,editing,onGenerate,onCance
     scrollToAdded.current = false;
   },[items.length]);
   const [cloud,setCloud] = useState(false);
-  const service = useProvider(cloud && workflow.canCloud);
+  const service = useProvider(cloud,!cloud||workflow.canCloud);
   const {config} = service;
   const provider = cloud ? 'cloud' : 'spark';
-  const available = cloud ? workflow.canCloud && config?.cloud && !config.error : workflow.canSpark;
+  const available = cloud ? workflow.canCloud && config?.cloud && !config.error : workflow.canSpark&&h3NativeSize(workflow.base.width,workflow.base.height,'edit',config?.h3Image);
   const issue = validationError(plan);
   const selected = items.filter(item => item.on).length;
   const full = items.length >= 20;

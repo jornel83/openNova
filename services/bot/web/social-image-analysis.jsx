@@ -96,7 +96,7 @@ export function ImageAnalysis({round,items,context,latest}){
   const retrying=failed&&context.retryRoundId===roundId;
   const waiting=failed||planned;
   const order=round.order?.length&&refs.length>1?referenceOrder(round):'';
-  const blocked=busy||!!live||uncertain;
+  const blocked=busy||!!live||uncertain||!context.canGenerate;
   const canDirect=failed&&report.canDirect&&report.prompts?.length===round.count;
   const confirmDirect=latest&&canDirect&&confirming;
   return <section className={'si-plan'+(waiting?' si-plan-waiting':'')} aria-label="本轮分析">
@@ -123,7 +123,7 @@ export function ImageAnalysis({round,items,context,latest}){
       {waiting&&latest&&<>
         {failed&&<div className="si-plan-note">重试只分析本轮要求，不会自动生成图片。{order&&'本轮按顺序引用'+order+'。'}{refs.length?imageAnalysisNote:''}</div>}
         <div className="si-plan-actions">
-          {failed&&<button className="wb-btn-primary" disabled={busy||!!live}
+          {failed&&<button className="wb-btn-primary" disabled={busy||!!live||!context.canGenerate}
             onClick={()=>run({action:'reanalyze',roundId,...refs.length&&{allowVision:true}})}>重试分析</button>}
           {canDirect&&<button className="wb-btn-secondary" disabled={blocked} onClick={()=>confirm(true)}>直接生成</button>}
           {planned&&<button className="wb-btn-primary" disabled={blocked}

@@ -5,6 +5,7 @@ import {request as httpsRequest} from 'node:https';
 import {join,sep} from 'node:path';
 import {ROOT} from '../../runtime/sources.mjs';
 import {sparkImageModel} from './providers.mjs';
+import {h3Capabilities} from './h3-native.mjs';
 import {sparkVeda} from '../aesthetic-video-models.mjs';
 import {accessProfile,accessRequest,accessResult,ownerBinding} from './spark-access.mjs';
 import {activateGuest,unsealGuest} from './spark-funnel.mjs';
@@ -101,6 +102,7 @@ export function hasSparkApiProfile(home){
 
 const limited=new Set(['quota_daily','quota_video_daily','duration_limit','queue_full','upload_limit','upload_rate']);
 const knownFailures=new Set(['spark_api_unauthorized','spark_api_forbidden','spark_api_rate_limited',
+  'unsupported_spark_image_size',
   ...Array.from(limited,code=>'spark_api_'+code),'spark_api_access_conflict','spark_api_access_invalid',
   'spark_api_invalid_response','spark_api_unavailable','spark_api_certificate_error','spark_api_missing','spark_api_invite_invalid',
   'spark_api_conflict','spark_api_expired','spark_api_storage_full','spark_music_output_invalid']);
@@ -135,6 +137,10 @@ export async function exchangeSpark(connection,path,{signal,request=httpsRequest
     });
     const expected=body&&!managing&&!activating?202:offset?206:200;
     if(activating&&[400,401,403,409,410].includes(response.statusCode))throw Error('spark_api_invite_invalid');
+    if(response.statusCode===422&&payload?.model===sparkImageModel&&payload.size&&path.startsWith('/v1/jobs/h3-image-')){
+      const detail=await readReply(response,1024).catch(()=>null);
+      if(detail?.error==='unsupported_h3_size')throw Error('unsupported_spark_image_size');
+    }
     if(response.statusCode===429){
       // Only locally defined codes qualify. Never include raw provider messages.
       const detail=await readReply(response,1024).catch(()=>null);
@@ -178,11 +184,27 @@ function capabilities(data,connection){
   const models=supported.filter(id=>data.models.includes(id));
   if(!models.length)throw Error('spark_api_forbidden');
   const result={...queue(data),models,...accessProfile(data,connection)};
+  const h3Image=models.includes(sparkImageModel)&&h3Capabilities(data.h3Image);
+  if(h3Image)result.h3Image=h3Image;
   if(models.includes(sparkVeda.id)){
     if(data.vedaMemoryGiB!==64)throw Error('spark_api_invalid_response');
     result.vedaMemoryGiB=data.vedaMemoryGiB;
   }
   return result;
+}
+// Never cache admission across accounts, deployments or separate candidates.
+export async function sparkH3Image(home,{signal,request=httpsRequest,crypt}={}){
+  const connection=sparkConnection(home,crypt);
+  if(!connection)throw Error('spark_api_disconnected');
+  const timeout=AbortSignal.timeout(10000);
+  const data=await readSpark(connection,'/v1/capabilities',signal?AbortSignal.any([signal,timeout]):timeout,request);
+  signal?.throwIfAborted();
+  if(JSON.stringify(sparkConnection(home,crypt))!==JSON.stringify(connection))throw Error('spark_api_settings_changed');
+  if(data?.instanceId!==connection.instanceId||data.userId!==connection.userId)throw Error('spark_api_identity_changed');
+  const profile=capabilities(data,connection);
+  if(!profile.models.includes(sparkImageModel))throw Error('spark_api_forbidden');
+  if(!profile.h3Image)throw Error('spark_image_capabilities_unavailable');
+  return profile.h3Image;
 }
 const activations=new Set();
 async function activateProfile(home,inviteCode,request,crypt){

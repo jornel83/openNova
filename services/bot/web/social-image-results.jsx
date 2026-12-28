@@ -11,6 +11,8 @@ const pixels=file=>file?.width && file?.height ? file.width+' × '+file.height+'
 export const message=(error,fallback='请刷新图片记录后再试。')=>{
   const code=error?.code||error?.message||error;
   if(['project_asset_changed','social_image_file_changed'].includes(code))return '文件不可用，可能已被移动或更改。';
+  if(code==='unsupported_spark_image_size')return '当前服务不支持这个尺寸。请重新编辑并选择可用的原生画幅。';
+  if(code==='spark_image_capabilities_unavailable')return '暂时无法核对原生画幅，请检查 Spark 连接后重试。';
   return Object.hasOwn(labels,code)?labels[code]:fallback;
 };
 
@@ -167,7 +169,7 @@ function CandidateStatus({round,item,context}){
     {item.error&&<small>{message(item.error)}</small>}
     {recover&&<small>仅查询原任务，不会重复生成。</small>}
     {(recover||retry)&&<button className="wb-btn-secondary"
-      disabled={context.busy||!!context.live}
+      disabled={context.busy||!!context.live||(!recover&&!context.canGenerate)}
       onClick={()=>context.run({action:recover?'recover':'retry',roundId:round.id,index:item.index})}>
       {recover?'取回结果':'重试第 '+(item.index+1)+' 张'}
     </button>}
@@ -214,7 +216,7 @@ export function ImageRound({round,group,context,latest}){
     <ImageAnalysis key={items.length?'results':context.revision} {...{round,items,context,latest}}/>
     <div className="si-round-actions">
       <button className="si-small" disabled={busy} onClick={()=>edit(round)}><Icon name="compose"/>重新编辑</button>
-      {!!items.length&&<button className="si-small" disabled={busy||!!live||uncertain} title={refs.length?imageAnalysisNote:undefined} onClick={()=>run(null,round)}>
+      {!!items.length&&<button className="si-small" disabled={busy||!!live||uncertain||!context.canGenerate} title={refs.length?imageAnalysisNote:undefined} onClick={()=>run(null,round)}>
         <Icon name="refresh"/>再来一组
       </button>}
       {items.some(running)&&<button className="si-small" disabled={busy}

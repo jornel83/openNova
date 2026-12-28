@@ -43,12 +43,12 @@ class SparkSeriesTest(unittest.TestCase):
         self.work.mkdir()
         self.state = self.root / 'state'
         self.ref = self.work / 'ref.png'
-        Image.new('RGB', (400, 300), 'gray').save(self.ref)
+        Image.new('RGB', (400, 400), 'gray').save(self.ref)
         self.expected = {str(self.ref): digest(self.ref.read_bytes())}
         self.series = dict(taskId='h3-image-' + '7'*32, count=4, leaderOperationId='edit-0')
         self.binding = dict(projectId='project', requestId='request')
         self.args = dict(provider='spark', mode='edit', size=spark.SQUARE, references=[str(self.ref)],
-                         width=400, height=300, prompt='Keep the composition.')
+                         width=400, height=400, prompt='Keep the composition.')
         self.enterContext(patch.dict(os.environ, OPENNOVA_SPARK_SSH_HOST='fake-gpu'))
         self.enterContext(patch.object(spark_transport, 'run_ssh', side_effect=AssertionError('live SSH')))
         self.submit = self.enterContext(patch.object(spark, 'submit', side_effect=self.start))
@@ -85,7 +85,7 @@ class SparkSeriesTest(unittest.TestCase):
                          (self.series['taskId'], index, self.series['count'], 42+index, int(index == 0)))
         self.assertEqual(gen['sourceArtifact']['sha256'], self.outputs[index]['sha256'])
         self.assertEqual(result['artifact']['path'], str(self.work / f'out-{index}.jpg'))
-        self.assertEqual((result['artifact']['width'], result['artifact']['height']), (400, 300))
+        self.assertEqual((result['artifact']['width'], result['artifact']['height']), (400, 400))
 
     def test_progressive_follow_survives_restart_changed_host_and_removed_source(self):
         self.assertEqual(self.call()['status'], 'pending')

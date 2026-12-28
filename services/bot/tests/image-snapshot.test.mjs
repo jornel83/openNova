@@ -129,3 +129,34 @@ test('old Spark manifests remain self-contained and incomplete or extended execu
   writeFileSync(join(old.archiveRoot,helper),'# Unmanifested helper\n');
   assert.throws(()=>pinImageRuntime(old,{spark:true}),/skill_snapshot_changed/);
 });
+
+test('pre-native API snapshots keep the original four profile files for recovery without new dispatch',async t=>{
+  const {root,home,archive}=fixtures(t);
+  const current=archive();
+  assert.equal(pinImageRuntime(current,{spark:true}).native,true);
+  const bundle=captureBundle(join(root,'skills/image-production'),{root,source:'bundled'});
+  const path='tools/image/generation.py';
+  bundle.files.set(path,Buffer.from('from tools import spark_api, spark_transport\n'));
+  const previous=archiveBundle(home,bundle);
+  assert.equal(previous.resources.filter(item=>item.path.includes('spark_profile/')).length,4);
+  const old=pinImageRuntime(previous,{spark:true});
+  assert.equal(old.api,true);
+  assert.equal(old.native,false);
+  assert.equal(old.runtime.skillVersion,previous.version);
+  assert.throws(()=>runImageGenerator({tool:'image_generate',arguments:{provider:'spark'}},
+    {home,snapshot:previous}),/spark_api_upgrade_required/);
+  const options={home,snapshot:previous,recoverOnly:true};
+  const stateDir=join(home,'journals'),operationId='pre-upgrade';
+  const request={tool:'image_generate',context:{stateDir,operationId,workspace:home},
+    arguments:{provider:'spark',mode:'create',model:'minimax-h3-image',size:'2048x2048',
+      width:888,height:1184,prompt:'旧图',outputPath:join(home,'result.png')}};
+  // The old archive stub cannot run an executor. The bundled reader must
+  // stop on a missing journal before doing any remote work or local crop.
+  await assert.rejects(runImageGenerator(request,options),/image_operation_state_missing/);
+  mkdirSync(join(stateDir,operationId),{recursive:true});
+  writeFileSync(join(stateDir,operationId,'operation.json'),JSON.stringify({
+    operationId,tool:request.tool,sparkApi:{},stage:'submitting_spark',
+    generation:{provider:'spark',status:'uploading',transport:'api'},
+  }));
+  assert.throws(()=>runImageGenerator(request,options),/image_recovery_not_submitted/);
+});

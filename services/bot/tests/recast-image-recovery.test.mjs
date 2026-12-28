@@ -20,6 +20,8 @@ function fixture(t){
   const selection={projectId:'P',key:'abc',root};
   const calls=[],reads=[],responses=[];
   const options={home,pollMs:1,getRuntime:(v='current')=>({version:v}),
+    readGeometry:()=>({size:'864x1536',checkFrames(){}}),
+    readH3Image:()=>({version:1,create:[],edit:['864x1536'],multi:[]}),
     async script(_,args){
       const dir=args[3];
       mkdirSync(join(root,dir),{recursive:true});
@@ -42,7 +44,7 @@ function fixture(t){
       const {operationId,binding}=context;
       calls.push({operationId,recoverOnly,snapshot,args});
       const next=responses.shift()??{};
-      const job={operationId,binding,tool,generation:{...generation,status:'succeeded',...next.generation}};
+      const job={operationId,binding,tool,generation:{...generation,size:args.size,samplingSize:args.size,status:'succeeded',...next.generation}};
       if(next.status)return {...next,...job};
       const path=join(root,args.outputPath);
       writeFileSync(path,operationId);
@@ -296,7 +298,9 @@ test('a failed local delivery never advances the generation attempt and a failed
 });
 
 test('a pre-upgrade publication receipt recovers locally on the current reader, without rewriting the old prompt',async t=>{
-  const {home,root,run,reads,calls}=fixture(t);
+  const {home,root,run,reads,calls,options,responses}=fixture(t);
+  options.readH3Image=options.readGeometry=()=>assert.fail('old jobs need no new size or capability probe');
+  responses.push({generation:{size:undefined,samplingSize:undefined}});
   const id='frame-'+hash(JSON.stringify(['portrait-v2','P','abc','S04'])).slice(0,40);
   const state=join(home,'recast-images'),dir='analysis/recast-images/'+id;
   mkdirSync(join(root,dir),{recursive:true});

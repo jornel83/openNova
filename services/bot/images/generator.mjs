@@ -79,7 +79,7 @@ export function mediaModelParameters(schema){
     ...(s.description?{description:s.description}:{}),...(schema.required.includes(name)?{required:true}:{})
   }]));
 }
-const cleanGeneration=g=>g&&Object.fromEntries(['status','provider','model','transport','mode','size','remoteCalls','taskId','requestId','httpStatus','errorCode','category','reason','responseMetadata','usage'].filter(k=>g[k]!==undefined).map(k=>[k,g[k]]));
+const cleanGeneration=g=>g&&Object.fromEntries(['status','provider','model','transport','mode','size','samplingSize','remoteCalls','taskId','requestId','httpStatus','errorCode','category','reason','responseMetadata','usage'].filter(k=>g[k]!==undefined).map(k=>[k,g[k]]));
 export function complete(record,result){
   const a=result.artifact,path=record.targetPath;
   if(result.tool!=='image_generate'||result.operationId!==record.id||result.binding?.projectId!==record.projectId||
@@ -276,7 +276,7 @@ export function createImageGenerator({home,ops,context,projects,getRequest,getRu
   }
   return {generate,recover,async close(){lifetime.abort();await Promise.allSettled([...running.values(),...followers.values()]);}};
 }
-export const IMAGE_GENERATION_INSTRUCTIONS='用户在工作项目要求生成或修改静态图片时用 image_generate。默认使用 Seedream 5.5；用户指定 Spark 或 Minimax H3 Image 时使用 model=minimax-h3-image。Spark 支持 create 方形文生图。edit 接受一张方图或 9:16 竖图。返回 pending 时告知已提交，成果卡将自动更新。生成须有用户的生图授权。参考定稿形象或上一张图时用 mode=edit；references 填该项目内的参考图，用户说“改这张”可省略以使用本轮绑定的当前图片。生成新图可用 mode=create。选择项目内已存在的目录，每次改稿使用新的文件名；width/height 是最终像素，例如 2:1 可用 1024×512。工具返回 completed 后报告实际图片。若返回 unknown（请求结果不确定），向用户说明状态，等用户明确要求再生成。';
+export const IMAGE_GENERATION_INSTRUCTIONS='用户在工作项目要求生成或修改静态图片时用 image_generate。默认使用 Seedream 5.5；用户指定 Spark 或 Minimax H3 Image 时使用 model=minimax-h3-image。Spark 按当前授权和 create、单图 edit、多图 edit 分别开放原生 size，可选范围为 1536x2048、2048x2048、2048x1536、1152x2048、2048x1152，改图另兼容 864x1536。改图须与第一张参考图比例完全一致，禁止自动裁切、补边或拉伸。返回 pending 时告知已提交，成果卡将自动更新。生成须有用户的生图授权。参考定稿形象或上一张图时用 mode=edit；references 填该项目内的参考图，用户说“改这张”可省略以使用本轮绑定的当前图片。生成新图可用 mode=create。选择项目内已存在的目录，每次改稿使用新的文件名；width/height 是最终像素，使用 Spark 时须与 size 严格等比，例如 3:4 可用 1536×2048。工具返回 completed 后报告实际图片。若返回 unknown（请求结果不确定），向用户说明状态，等用户明确要求再生成。';
 export function createImageGenerateTool(generator){
   return ['image_generate','生成或编辑项目内的静态图片，输出新文件。'+IMAGE_GENERATION_INSTRUCTIONS,{...mediaModelParameters(schema),
     characterId:{type:'string',description:'由当前项目角色配置返回；使用时选择 edit。'}},

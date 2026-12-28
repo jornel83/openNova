@@ -53,6 +53,9 @@ test('beauty accepts one local portrait, then analyzes without generating and de
   const state = {projectId:'p',revision:8};
   t.mock.method(api,'call',async (name,body) => {
     switch (name) {
+      case 'ai-edit-config':
+        assert.deepEqual(body,{action:'h3'});
+        return {h3Image:{version:1,create:[],edit:['1536x2048'],multi:[]}};
       case 'model-settings': return {providers:[{active:true,model:'模拟视觉'}]};
       case 'project-directory-pick': return {directory:'/mock/portraits'};
       case 'project-action': created.push(body); return {result:{id:'p'}};
@@ -81,6 +84,8 @@ test('beauty accepts one local portrait, then analyzes without generating and de
   await paste([{name:'huge.png',size:21*1024**2,type:'image/png'}]);
   assert.match(view.getByRole('alert').textContent,/20 MiB/);
   await paste([file]);
+  assert.match(view.container.textContent,/当前 Spark 不支持原照画幅。可单独分析美化建议/);
+  assert.equal(actions.length+uploads.length,0);
   await click(view,'移除原照');
   await act(async () => fireEvent.drop(view.container.querySelector('.ai-mat'),{dataTransfer:{files:[file]}}));
   await click(view,'选择目录');
@@ -90,6 +95,7 @@ test('beauty accepts one local portrait, then analyzes without generating and de
   view.unmount();
   view = render(React.createElement(BeautyStudio,props));
   assert.ok(view.getByText(base.name));
+  await view.findByText(/可单独分析美化建议/);
   await click(view,'分析美化建议');
   assert.ok(view.getByRole('alert'));
   await click(view,'分析美化建议');
@@ -113,6 +119,7 @@ function renderCard(t,props={},cloud=false) {
   t.mock.method(api,'call',async (name,body) => {
     if (name === 'project-media-preview') return new Blob(['preview']);
     if (name === 'ai-edit-config') {
+      if(body.action==='h3')return {h3Image:{version:1,create:[],multi:[],edit:['1536x2048','2048x2048','2048x1536']}};
       config.push(body.action || 'read');
       return {cloud:body.action ? body.action === 'set' : cloud};
     }
@@ -174,9 +181,9 @@ test('suggestion controls locate, validate and reversibly edit a single shared p
 });
 
 test('landscape photos use Spark without checking a stored cloud key, and switching keeps edits',async t=>{
-  const {view,sent,config} = renderCard(t,{workflow:{...workflow,base:{...base,width:1280,height:854}}},true);
-  await view.findByText(/本地 Spark · MiniMax H3 Image/);
-  assert.match(view.container.textContent,/保留原照尺寸 1280 × 854/);
+  const {view,sent,config} = renderCard(t,{workflow:{...workflow,base:{...base,width:1280,height:960}}},true);
+  await view.findByText(/保留原照尺寸/);
+  assert.match(view.container.textContent,/保留原照尺寸 1280 × 960/);
   assert.doesNotMatch(view.container.textContent,/配置云端|云端设置|放大至原照尺寸/);
   assert.equal(button(view,'生成').disabled,false);
   await click(view,'2 张');
@@ -196,6 +203,7 @@ test('landscape photos use Spark without checking a stored cloud key, and switch
 test('large originals disclose local resizing back to upright dimensions',async t=>{
   const {view,sent,config} = renderCard(t,{workflow:{...workflow,base:{...base,width:3024,height:4032},sparkUpscale:true}});
   await view.findByText(/在本机放大至原照尺寸 3024 × 4032/);
+  assert.match(view.container.textContent,/等比放大不会增加真实细节/);
   assert.doesNotMatch(view.container.textContent,/生成比例|清晰度/);
   await click(view,'生成');
   assert.deepEqual(sent,[{provider:'spark',plan}]);
@@ -207,7 +215,7 @@ test('restored plan keeps the previous amount, shares cloud settings and never s
   const previous = {...plan,items:[second],count:3,note:'保留细纹'};
   const {view,sent,config} = renderCard(t,{editing:true,plan:previous,workflow:{...workflow,canSpark:false},
     onCancel:() => { canceled = true; }});
-  await view.findByText(/3200 万/);
+  await view.findByText(/当前 Spark 不支持/);
   assert.equal(view.getByRole('textbox',{name:'补充要求'}).value,previous.note);
   assert.equal(button(view,'3 张').getAttribute('aria-pressed'),'true');
   await click(view,'恢复初始建议');
@@ -231,6 +239,7 @@ test('restored plan keeps the previous amount, shares cloud settings and never s
 
 test('unsupported cloud sizes stay local until explicitly switched and cannot be submitted to cloud',async t=>{
   const {view,sent} = renderCard(t,{workflow:{...workflow,canCloud:false}},true);
+  await view.findByText(/保留原照尺寸/);
   assert.equal(button(view,'生成').disabled,false);
   await click(view,'切换到云端');
   await view.findByText(/超出生成规格/);

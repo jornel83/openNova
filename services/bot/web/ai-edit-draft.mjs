@@ -1,4 +1,4 @@
-import {mapAiNumbers} from '../images/ai-edit-spec.mjs';
+import {mapAiNumbers,sparkSpec} from '../images/ai-edit-spec.mjs';
 
 export const maxRefs = 15;
 const MiB = 1024 ** 2;
@@ -138,6 +138,11 @@ export async function prepareImageProject(api, draft, patch, {projectId, selectP
 
 export async function generateRound(api, draft, patch, {projectId, revision, selectProject, provider}) {
   const {base, refs, brief, quality, count, ratio, source} = draft;
+  if(provider==='spark'){
+    patch({status:'正在核对生成尺寸…',error:''});
+    const {h3Image}=await api.call('ai-edit-config',{action:'h3'});
+    if(!sparkSpec(draft,h3Image))throw Error('ai_edit_spark_unsupported');
+  }
   const {save,submit} = await prepareImageProject(api, draft, patch, {projectId, selectProject, title:'AI 改图'});
   const saved = await save(base, 'ai-base', 'AI 改图底图', '图 1'), references = [];
   for (const ref of refs) {

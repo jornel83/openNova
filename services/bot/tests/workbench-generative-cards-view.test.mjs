@@ -4089,7 +4089,11 @@ test('social sidebar and home picker use the same six cards, with a separate fre
 
 test('image creation and legacy cover open independent studios without submitting a message',async t=>{
   const calls=[];
-  t.mock.method(api,'call',async name=>{calls.push(name);throw Error(name);});
+  t.mock.method(api,'call',async(name,body)=>{
+    calls.push({name,body});
+    if(name==='social-image-config')return {configured:true,h3Image:{version:1,create:['1536x2048'],edit:[],multi:[]}};
+    throw Error(name);
+  });
   const open=mode=>React.createElement(NewProject,{scene:'social',mode});
   const view=render(open('write'));
   const prompt=()=>view.getByLabelText('图片描述');
@@ -4101,17 +4105,22 @@ test('image creation and legacy cover open independent studios without submittin
   await act(async()=>view.rerender(open('write')));
   assert.equal(prompt().value,'从书架中取下一本蓝色的书');
   fireEvent.change(prompt(),{target:{value:''}});
-  assert.deepEqual(calls,[]);
+  assert.deepEqual(calls,Array.from({length:3},()=>({name:'social-image-config',body:{}})));
 });
 
 test('an empty image project reopens in the studio and can retry a failed read without generation',async t=>{
   const project={id:'empty-image',name:'海风',sceneId:'social',socialImage:true,goal:'更换项目目标'};
-  let reads=0;
+  let reads=0,configs=0;
   const writes=[];
   t.mock.method(api,'call',async(name,body)=>{
     if(name==='model-settings')return {providers:[]};
     if(name==='snapshot')return {messages:[]};
     if(name==='project-detail')return {project};
+    if(name==='social-image-config'){
+      configs++;
+      assert.deepEqual(body,{});
+      return {configured:false,h3Image:null};
+    }
     if(name==='social-image-state'){
       assert.equal(body.projectId,project.id);
       if(!reads++)throw Object.assign(Error('network'),{code:'network'});
@@ -4124,6 +4133,7 @@ test('an empty image project reopens in the studio and can retry a failed read w
   await act(async()=>{});
   await act(async()=>fireEvent.click(view.getByRole('button',{name:/重试|重新读取/})));
   assert.ok(view.getByLabelText('图片描述'));
+  assert.equal(configs,1);
   assert.deepEqual(writes,[]);
 });
 
