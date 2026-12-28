@@ -5,6 +5,7 @@ After=opennova-spark-api.service
 [Service]
 WorkingDirectory=%h/opennova-api/current
 Environment=OPENNOVA_SPARK_DATA=%h/opennova-api/data
+EnvironmentFile=%h/opennova-api/current/h3-image.env
 ExecStart=/usr/bin/python3 -EsB gateway.py
 Restart=on-failure
 RestartSec=5

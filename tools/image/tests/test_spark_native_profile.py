@@ -1,0 +1,260 @@
+"""Native H3 contract. All model, GPU, Docker and deployed-code dependencies are fakes."""
+import json
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace as Obj
+import unittest
+from unittest.mock import Mock, patch
+
+from PIL import Image
+
+import test_spark_series_profile as series
+
+H3 = "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3"
+CANVASES = {
+    (1536, 2048): (768, 1024), (2048, 2048): (1024, 1024), (2048, 1536): (1024, 768),
+    (1152, 2048): (576, 1024), (2048, 1152): (1024, 576), (864, 1536): (720, 1280),
+}
+
+
+def packed(**args):
+    h, w = args["latent_h"], args["latent_w"]
+    rows = h * w // 4 + sum(r["latent_h"] * r["latent_w"] // 4 for r in args["ref_blocks"])
+    return dict(cu_seqlens=Obj(tolist=lambda: [0, args["text_len"] + rows, args["seq_len"]]),
+                img_pos=Obj(numel=lambda: rows), stream_layout={"target_shape": (1, h // 2, w // 2)})
+
+
+class NativeProfile(unittest.TestCase):
+    def setUp(self):
+        self.fake = series.SeriesProfileTest()
+        self.addCleanup(self.fake.doCleanups)
+        self.fake.setUp()
+        self.root, self.probe, self.stage = self.fake.root, self.fake.probe, self.fake.stage
+        self.profile = self.fake.offline_profile()
+        sys.modules["edit_probe"] = self.probe
+        self.probe.read_json = lambda p: json.loads(Path(p).read_text())
+        self.probe.Path = Path
+        self.probe.edit_presentation = self.presentation
+        self.base = self.root / "base.png"
+        self.aux = self.root / "style.png"
+        Image.new("RGB", (450, 600)).save(self.aux)
+        (self.root / "model_index.json").write_text('{"tokenizer":["","fake"]}')
+        (self.root / "transformer").mkdir()
+        config = dict(num_attention_heads=56, attention_head_dim=128, patch_size=[1, 2, 2])
+        (self.root / "transformer/config.json").write_text(json.dumps(config))
+        self.noise = Obj(minimax_h3_image_reference_grid=lambda w, h: (h // 16, w // 16))
+        self.canvas_rule = Mock(side_effect=lambda w, h, a: (w, h))
+        self.pack = Mock(side_effect=packed)
+        self.active = None
+        self.events = []
+        self.bad = None
+
+        def bound(image, *, min_short_edge, max_short_edge):
+            if min(image.size) <= max_short_edge:
+                return image
+            return image.resize(tuple(side * max_short_edge // min(image.size) for side in image.size))
+
+        tokenizer = lambda *a, **kw: {"input_ids": [1, 2, 3]}
+        sys.modules.update({
+            H3: Obj(image_noise=self.noise),
+            H3 + ".image_noise": self.noise,
+            H3 + ".image_canvas": Obj(minimax_h3_image_generation_canvas=self.canvas_rule),
+            H3 + ".reference_encoding": Obj(minimax_h3_bound_image_reference=bound),
+            H3 + ".packed_sequence": Obj(minimax_h3_packed_sequence_ref2va_blocks=self.pack),
+            "transformers": Obj(AutoTokenizer=Obj(from_pretrained=lambda *a, **kw: tokenizer)),
+            "sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image":
+                Obj(MiniMaxH3ImagePipelineConfig=lambda: self.active),
+        })
+
+    @staticmethod
+    def presentation(args, model, tokenizer, prompt, images):
+        grids = [[1, im.height // 16, im.width // 16] for im in images]
+        tokens = [h * w // 4 for _, h, w in grids]
+        return grids, tokens, 2048, sum(tokens) + 3
+
+    def cpu(self, run_id, out, prompt, reference, deadline, *, canvas, native, pipeline_path):
+        settings = json.loads(pipeline_path.read_text())
+        w, h = canvas
+        self.active = Obj(load_from_json=lambda path: None, min_generation_area=settings["min_generation_area"],
+                          edit_reference_short_edge_bounds=lambda c: tuple(
+                              settings[f"edit_reference_{c}_{key}_short_edge"] for key in ("min", "max")))
+        self.assertTrue(native)
+        refs = reference if isinstance(reference, list) else ([] if reference is None else [reference])
+        params = dict(prompt=prompt, width=w, height=h, min_generation_area=w*h)
+        args = Obj(native=native, model_root=self.root, sampling=out / "sampling.json", reference=refs,
+                   output=out / "fa4-geometry.json")
+        args.sampling.write_text(json.dumps(params))
+        self.probe.geometry(args)
+        return args.output
+
+    def gpu(self, mode, run_id, out, prompt, *, cache, **kwargs):
+        if mode == "warm":
+            spec = json.loads(kwargs["geometry"].read_text())
+            self.probe.validate_geometry(spec)
+            obj = cache / "kernel"
+            obj.write_bytes(b"core")
+            proof = dict(geometry=spec, objects={"kernel": dict(bytes=4, sha256=series.digest(obj))})
+            (out / "fa4-warm.json").write_text(json.dumps(proof))
+            return
+        w, h = kwargs["canvas"]
+        self.fake.canvas = (w, h)
+        warmed = json.loads((out / "fa4-warm.json").read_text())["geometry"]
+        self.assertEqual((warmed["width"], warmed["height"]), (w, h))
+        self.assertEqual(warmed["target_rows"], w*h//1024)
+        (out / "container.log").write_text("FA4_CACHE phase=image event=disk-hit object=kernel")
+        seen = set()
+
+        def noise(batch, plan, server_args, *, reference_grids):
+            if plan.seed not in seen:
+                target = [h//16, w//16]
+                if self.bad == "swapped_tensor":
+                    target.reverse()
+                for grid in [target, *reference_grids]:
+                    tensor = Obj(shape=(1, 24, 1, *grid))
+                    self.noise.minimax_h3_patchify_video_latent(tensor, patch_size=[1, 2, 2])
+                seen.add(plan.seed)
+            return Obj(reference_grids=reference_grids, target_rows=Obj(shape=(w*h//1024, 96)))
+
+        self.noise.minimax_h3_image_noise = noise
+        self.noise.minimax_h3_patchify_video_latent = Mock()
+        orig = self.fake.generator.generate
+
+        def draw(generator, sampling_params_kwargs, external_trace_header):
+            shape = dict(width=w, height=h, output_width=None, output_height=None, video_latent_h=h//16,
+                         video_latent_w=w//16, video_latent_t=1, audio_latent_t=0)
+            if self.bad == "resize":
+                shape.update(output_width=w, output_height=h)
+            if self.bad == "swap":
+                shape.update(width=h, height=w)
+            plan = Obj(shape=shape, seed=sampling_params_kwargs["seed"])
+            grids = warmed["vae_reference_grids"]
+            if self.bad != "absent":
+                for _ in range(2):  # the edit path reuses the cached draw
+                    self.noise.minimax_h3_image_noise(None, plan, None, reference_grids=grids)
+            return orig(generator, sampling_params_kwargs, external_trace_header)
+
+        def read_json(path):
+            return json.loads((out / Path(path).name).read_text())
+
+        with patch.object(self.fake, "root", out), patch.object(self.fake.generator, "generate", draw), \
+                patch.object(self.probe, "Path", lambda p: out if p == "/run-output" else Path(p)), \
+                patch.object(self.probe, "read_json", read_json), \
+                patch.dict(os.environ, H3_NATIVE_SIZE=f"{w}x{h}", H3_ONCE_SEED=str(kwargs.get("seed", 42))):
+            self.fake.run_count(kwargs["count"])
+        if self.bad == "tamper":
+            path = out / "sampling-42.json"
+            path.write_text(json.dumps(dict(read_json(path), latent=[1, 1])))
+        return 0
+
+    def native(self, name, canvas, n, count=1):
+        self.profile.prepare_geometry = self.cpu
+        self.stage.run = self.gpu
+        Image.new("RGB", CANVASES[canvas]).save(self.base)
+        reference = [None, self.base, [self.base, self.aux]][n]
+        self.events.clear()
+        return self.profile.run(name, "keep", reference, lambda: None, size="%dx%d" % canvas,
+                                count=count, on_sampling=self.events.append,
+                                on_image=lambda i, path: self.events.append(i))
+
+    def test_native_pipeline_all_17_combinations_including_legacy_portrait_edits(self):
+        for canvas in CANVASES:
+            for n in (0, 1, 2):
+                if not n and canvas == (864, 1536):
+                    continue
+                with self.subTest(canvas=canvas, n=n):
+                    size = "%dx%d" % canvas
+                    path = self.native(size + "-" + str(n), canvas, n)
+                    with Image.open(path) as output:
+                        self.assertEqual(output.size, canvas)
+                    self.assertEqual(self.events, [size])
+                    self.assertTrue((path.parent.parent / "passed").is_file())
+                    inputs = self.pack.call_args.kwargs
+                    self.assertEqual(len(inputs["ref_blocks"]), n)
+                    self.assertEqual((inputs["latent_h"], inputs["latent_w"]), (canvas[1]//16, canvas[0]//16))
+        self.assertEqual(self.fake.loads, 17)
+        self.profile.square.prepare_geometry.assert_not_called()
+        self.profile.square_edit.prepare_geometry.assert_not_called()
+
+    def test_each_candidate_needs_its_own_evidence_before_publication(self):
+        self.assertIsNone(self.native("series", (1536, 2048), 2, count=3))
+        self.assertEqual(self.events, ["1536x2048", 0, "1536x2048", 1, "1536x2048", 2])
+        self.assertEqual(self.fake.loads, 1)
+
+    def test_missing_changed_or_resized_draw_never_publishes(self):
+        for self.bad in ("resize", "swap", "swapped_tensor", "absent", "tamper"):
+            with self.subTest(self.bad), self.assertRaises((RuntimeError, FileNotFoundError)):
+                self.native(self.bad, (1536, 2048), 1)
+            self.assertFalse(self.events)
+            self.assertFalse((self.root / "runs" / self.bad / "passed").exists())
+
+    def test_rejects_wrong_encoder_grid_and_nearest_ratio_before_gpu(self):
+        self.probe.edit_presentation = lambda *args: ([[1, 64, 48]], [768], 800, 790)
+        with self.assertRaisesRegex(ValueError, "encoder"):
+            self.native("transpose", (2048, 1536), 1)
+        self.canvas_rule.side_effect = lambda w, h, area: (2048, 2048)
+        with self.assertRaisesRegex(ValueError, "area"):
+            self.native("wrong", (1536, 2048), 0)
+        self.assertEqual(self.fake.loads, 0)
+
+    def test_exact_auxiliary_grid_preserves_corners_and_rejects_impossible_sizes(self):
+        for dims in ((767, 768), (769, 769), (512, 1600), (768, 1793)):
+            with self.assertRaises(ValueError):
+                self.profile.auxiliary_grid(dims, 768)
+        for dims in ((450, 600), (640, 360), (130, 130), (768, 1792), (32, 32), (768, 1024)):
+            w, h = self.profile.auxiliary_grid(dims, 576)
+            self.assertEqual(w*dims[1], h*dims[0])
+            self.assertEqual((w % 32, h % 32), (0, 0))
+            self.assertLessEqual(min(w, h), 576)
+        Image.new("RGB", (768, 1024)).save(self.base)
+        im = Image.new("RGB", (450, 600), "black")
+        colors = ["red", "green", "blue", "white"]
+        for (x, y), color in zip(((0, 0), (430, 0), (0, 580), (430, 580)), colors):
+            im.paste(color, (x, y, x + 20, y + 20))
+        im.save(self.aux)
+        refs, _ = self.profile.stage_native(self.root, (1536, 2048), [self.base, self.aux])
+        with Image.open(refs[1]) as scaled:
+            self.assertEqual(scaled.size, (768, 1024))
+            for x, y in ((0, 0), (-1, 0), (0, -1), (-1, -1)):
+                self.assertEqual(scaled.getpixel((x, y)), im.getpixel((x, y)))
+
+    def test_native_image_command_preserves_guards_and_axes(self):
+        for canvas in CANVASES:
+            for n in (0, 1, 2):
+                if n == 0 and canvas == (864, 1536):
+                    continue
+                self.base.touch()
+                refs = [None, self.base, [self.base, self.aux]][n]
+                args = self.fake.image_command(canvas=canvas, reference=refs, on_sampling=self.events.append,
+                                               pipeline_path=self.root / "pipeline.json")
+                self.assertEqual("--image-path" in args, bool(n))
+                for key, value in (("--memory", "104g"), ("--memory-swap", "104g"), ("--network", "none"),
+                                   ("--width", str(canvas[0])), ("--height", str(canvas[1]))):
+                    self.assertEqual(args[args.index(key)+1], value)
+                self.assertIn("H3_NATIVE_SIZE=%dx%d" % canvas, args)
+                self.assertIn("CUDA_LAUNCH_BLOCKING=1", args)
+                self.assertIn("--pipeline-config-path", args)
+                spec = json.loads((self.root / "sampling.json").read_text())
+                self.assertEqual(spec["min_generation_area"], canvas[0]*canvas[1])
+
+    def test_cpu_command_uses_only_requested_references_and_native_pipeline(self):
+        model = self.root / "models/MiniMax-H3-Image"
+        for item in ("tokenizer", "processor", "model_index.json", "transformer/config.json"):
+            src = model / item
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.touch()
+        self.base.touch()
+        self.profile.command = Mock(side_effect=RuntimeError("captured CPU command"))
+        for n, refs in enumerate((None, self.base, [self.base, self.aux])):
+            with self.assertRaisesRegex(RuntimeError, "captured CPU"):
+                self.profile.prepare_geometry("cpu", self.root, "test", refs, 0, canvas=(1536, 2048),
+                                              native=True, pipeline_path=self.root / "settings.json")
+            args = self.profile.command.call_args.args
+            self.assertIn("--native", args)
+            self.assertIn("CUDA_VISIBLE_DEVICES=", args)
+            self.assertIn(f"{self.root}/settings.json:/portrait_pipeline.json:ro", args)
+            self.assertEqual("--reference" in args, bool(n))
+            if n:
+                self.assertEqual(args.index("--output") - args.index("--reference") - 1, n)
+            sampling = json.loads((self.root / "sampling.json").read_text())
+            self.assertEqual(sampling, dict(prompt="test", width=1536, height=2048, min_generation_area=3145728))

@@ -45,7 +45,7 @@ def reference_mounts(reference):
     return mounts, paths
 
 
-def series_output(out, index, canvas, *, seed=UNSET_SEED):
+def series_output(out, index, canvas, *, seed=UNSET_SEED, on_sampling=None):
     from PIL import Image
 
     path = out / ("smoke.png" if not index else f"slot-{index+1}.png")
@@ -67,12 +67,28 @@ def series_output(out, index, canvas, *, seed=UNSET_SEED):
         if output.format != "PNG" or output.size != canvas or getattr(output, "is_animated", False):
             raise RuntimeError("unexpected series output geometry")
         output.load()
+    if on_sampling is not None:
+        from edit_probe import sampling_size
+
+        spec = json.loads((out / "fa4-warm.json").read_text())["geometry"]
+        proof = json.loads((out / f"sampling-{meta['seed']}.json").read_text())
+        observed = sampling_size(proof, meta["seed"], spec)
+        if meta.get("sampling") != proof or observed != f"{canvas[0]}x{canvas[1]}":
+            raise RuntimeError("sampling evidence differs from output")
+        on_sampling(observed)
     return path
 
 
 def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None, geometry=None,
-        canvas=(864, 1536), count=1, on_image=None, pipeline_path=None, seed=UNSET_SEED):
-    if (canvas not in ((864, 1536), (2048, 2048)) or count not in (1, 2, 3, 4)
+        canvas=(864, 1536), count=1, on_image=None, pipeline_path=None, seed=UNSET_SEED, on_sampling=None):
+    native = on_sampling is not None
+    if native:
+        from edit_probe import native_layout
+
+        native_layout(canvas, len(reference) if isinstance(reference, list) else int(reference is not None))
+        if not callable(on_sampling) or pipeline_path is None or mode != "image":
+            raise ValueError("missing native pipeline or sampling callback")
+    if ((not native and canvas not in ((864, 1536), (2048, 2048))) or count not in (1, 2, 3, 4)
             or (count > 1 and (mode != "image" or not callable(on_image)))):
         raise ValueError("invalid edit canvas or count")
     initial_seed = first_seed(seed)
@@ -101,21 +117,23 @@ def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None
                  IMAGE, EDIT_PROBE, "warm", "--geometry", "/fa4-geometry.json",
                  "--output", "/run-output/fa4-warm.json"]
     elif mode == "image":
-        mounts, paths = reference_mounts(reference)
+        mounts, paths = ([], []) if native and reference is None else reference_mounts(reference)
         multiple = len(paths) > 1
         if multiple and pipeline_path is None:
             raise ValueError("missing multi-image pipeline configuration")
         width, height = canvas
         sampling = {"prompt": prompt}
         pipeline = []
-        if canvas == (864, 1536) or multiple:
+        if native or canvas == (864, 1536) or multiple:
             pipeline_path = pipeline_path or HERE / "portrait_pipeline.json"
             sampling.update(width=width, height=height, min_generation_area=width*height)
             args += ["-v", f"{pipeline_path}:/portrait_pipeline.json:ro"]
             pipeline = ["--pipeline-config-path", "/portrait_pipeline.json"]
         (out / "sampling.json").write_text(json.dumps(sampling, ensure_ascii=False), encoding="utf-8")
         # Explicitly seeded edits need a checked receipt even for one output.
-        guarded = count > 1 or multiple or seed is not UNSET_SEED
+        guarded = native or count > 1 or multiple or seed is not UNSET_SEED
+        if native:
+            args += ["-e", f"H3_NATIVE_SIZE={width}x{height}"]
         if guarded:
             # Bound the number of simultaneous layer transfers on GB10.
             args += ["-v", f"{HERE}/edit_probe.py:{EDIT_PROBE}:ro", "-e", "CUDA_LAUNCH_BLOCKING=1",
@@ -127,7 +145,7 @@ def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None
                  "series" if guarded else "image", "--",
                  "--model-path", "/models/MiniMax-H3-Image", "--text-encoder-path",
                  "/models/MiniMax-H3/text_encoder", "--config", "/run-output/sampling.json",
-                 "--image-path", *paths, *pipeline,
+                 *(["--image-path", *paths] if paths else []), *pipeline,
                  "--width", str(width), "--height", str(height), "--seed", str(initial_seed), "--num-inference-steps", "6",
                  "--save-output", "--output-path", "/run-output", "--output-file-name", "smoke.png",
                  "--component-residency", "text_encoder=layerwise-offload,transformer=layerwise-offload"]
@@ -221,7 +239,7 @@ def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None
                     raise RuntimeError(f"memory PSI stopped request: {pressure['psi_stop_reason']}")
                 # Only expose complete, verified PNGs. Hold the last for the final cache and cleanup checks.
                 if published < count-1 and not pressure_guard.pending:
-                    ready = series_output(out, published, canvas, seed=seed)
+                    ready = series_output(out, published, canvas, seed=seed, on_sampling=on_sampling)
                     if ready:
                         on_image(published, ready)
                         published += 1

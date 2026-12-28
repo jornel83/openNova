@@ -96,6 +96,31 @@ def configure_funnel(payload):
     print('Invited HTTPS 8443:', 'enabled' if requested else 'disabled')
 
 
+def stage_h3(staging, app, payload):
+    """Keep both HTTP listeners' verified sizes in the atomically replaced release."""
+    previous = app / 'h3-image.env'
+    prefix = "OPENNOVA_H3_IMAGE='"
+    if 'h3Image' in payload:
+        raw = json.dumps(payload['h3Image'])
+    elif os.path.lexists(previous):
+        require(previous.resolve() == previous and previous.is_file() and previous.stat().st_uid == os.getuid()
+                and not previous.stat().st_mode & 0o022 and previous.stat().st_size < 1024,
+                'Unsafe H3 image configuration')
+        line = previous.read_text()
+        require(line.startswith(prefix) and line.endswith("'\n") and line.count('\n') == 1,
+                'Unexpected H3 image configuration')
+        raw = line[len(prefix):-2]
+    else:
+        raw = '{"version":1,"create":[],"edit":[],"multi":[]}'
+    # Revalidate inherited settings against the incoming version before stopping
+    # any service. Never copy untrusted EnvironmentFile directives verbatim.
+    policy = runpy.run_path(str(staging / 'store.py'))['parse_h3_capabilities'](raw)
+    with (staging / previous.name).open('x') as env:
+        os.fchmod(env.fileno(), 0o600)
+        env.write(prefix + json.dumps(policy, separators=(',', ':')) + "'\n")
+    print('Staged H3 Image native sizes:', json.dumps(policy))
+
+
 def preflight_veda(staging, home):
     """Check the pinned image and workflow inputs before stopping either service."""
     video = staging / 'video'
@@ -228,8 +253,12 @@ def deploy(payload):
             path.write_text(contents)
             if path.suffix == '.py':
                 compile(contents, str(path), 'exec')
+        stage_h3(staging, app, payload)
         run('python3','-I','-B','-c',
-            'import sys;sys.path.insert(0,sys.argv[1]);import generate', str(staging / 'image/spark_profile'))
+            'import sys;sys.path[:0]=sys.argv[1:];import generate,edit_probe,spark_worker,store\n'
+            'pairs={f"{w}x{h}":base for (w,h),(base,_) in edit_probe.NATIVE.items()}\n'
+            'if not store.H3_INPUTS == spark_worker.EDIT_INPUTS == pairs: raise RuntimeError("H3 geometry mismatch")',
+            str(staging / 'image/spark_profile'), str(staging / 'image'), str(staging))
         run('python3','-I','-B','-c',
             'import sys;sys.path.insert(0,sys.argv[1]);import access,api,gateway,worker', str(staging))
         preflight_veda(staging, Path.home())

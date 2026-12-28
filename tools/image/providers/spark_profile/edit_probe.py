@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve and warm the pinned H3 Image FA4 shapes for ordered edit inputs."""
+"""Resolve, warm and audit H3 Image FA4 shapes in the task's isolated containers."""
 
 import argparse
 from functools import partial
@@ -13,6 +13,43 @@ from types import SimpleNamespace
 from fa4_2k_probe import cache_root, file_digest, install_cache_trace, read_json, write_json
 
 
+# Upload dimensions and maximum encoder short edge. The old portrait upload
+# is exactly 5/4 of the aligned encoder input. All other pairs are 32px aligned.
+NATIVE = {
+    (1536, 2048): ((768, 1024), 768),
+    (2048, 2048): ((1024, 1024), 768),
+    (2048, 1536): ((1024, 768), 768),
+    (1152, 2048): ((576, 1024), 768),
+    (2048, 1152): ((1024, 576), 768),
+    (864, 1536): ((720, 1280), 576),
+}
+
+
+def native_layout(canvas, count):
+    if (canvas not in NATIVE or not 0 <= count <= 16
+            or (not count and canvas == (864, 1536))):
+        raise ValueError("unexpected native canvas or input count")
+    return NATIVE[canvas]
+
+
+def validate_reference_grids(spec):
+    count = len(spec["references_sha256"])
+    base, limit = native_layout((spec["width"], spec["height"]), count)
+    if (spec["task"] != ("edit" if count else "create")
+            or any(len(spec[key]) != count for key in (
+                "reference_sizes", "vae_reference_grids", "qwen_image_grid_thw", "image_tokens_each"))):
+        raise ValueError("unexpected native reference count")
+    for i, (width, height) in enumerate(spec["reference_sizes"]):
+        short, long = sorted((width, height))
+        grid = [height // 16, width // 16]
+        if (short < 32 or short > limit or width % 32 or height % 32 or 3 * long > 7 * short
+                or (i == 0 and (width * base[1] != height * base[0] or short != min(limit, *base)))
+                or list(spec["vae_reference_grids"][i]) != grid
+                or spec["qwen_image_grid_thw"][i] != [1, *grid]
+                or spec["image_tokens_each"][i] != width * height // 1024):
+            raise ValueError("encoder would change the native reference geometry")
+
+
 def edit_layout(width, height, count):
     if (width, height) == (864, 1536) and 1 <= count <= 16:
         return (720, 1280), 576
@@ -23,20 +60,19 @@ def edit_layout(width, height, count):
 
 def geometry(args):
     from PIL import Image, ImageOps
-    from transformers import AutoProcessor, AutoTokenizer
+    from transformers import AutoTokenizer
 
     from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image import (
         MiniMaxH3ImagePipelineConfig,
     )
-    from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLModel
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.image_noise import (
         minimax_h3_image_reference_grid,
     )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.image_canvas import (
+        minimax_h3_image_generation_canvas,
+    )
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_sequence import (
         minimax_h3_packed_sequence_ref2va_blocks,
-    )
-    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.presentation import (
-        minimax_h3_image_presentation,
     )
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.reference_encoding import (
         minimax_h3_bound_image_reference,
@@ -48,13 +84,17 @@ def geometry(args):
         raise ValueError("expected one nonempty edit prompt")
     references = [Path(name) for name in args.reference]
     width, height = sampling["width"], sampling["height"]
-    base_size, edge = edit_layout(width, height, len(references))
-    if sampling["min_generation_area"] != width * height:
-        raise ValueError("unexpected native edit area")
+    layout = native_layout((width, height), len(references)) if args.native else edit_layout(
+        width, height, len(references))
+    base_size, edge = layout
+    low = 32 if args.native else edge
+    if (sampling["min_generation_area"] != width * height
+            or minimax_h3_image_generation_canvas(width, height, width * height) != (width, height)):
+        raise ValueError("unexpected native generation area")
     pipeline = MiniMaxH3ImagePipelineConfig()
     pipeline.load_from_json("/portrait_pipeline.json")
     if pipeline.min_generation_area != width * height or any(
-        pipeline.edit_reference_short_edge_bounds(c) != (edge, edge) for c in ("qwen", "vae")
+        pipeline.edit_reference_short_edge_bounds(c) != (low, edge) for c in ("qwen", "vae")
     ):
         raise ValueError("unexpected edit pipeline configuration")
 
@@ -64,7 +104,6 @@ def geometry(args):
         model / "tokenizer", padding_side="right",
         use_fast=index["tokenizer"][1] != "Qwen2Tokenizer", local_files_only=True,
     )
-    processor = AutoProcessor.from_pretrained(model / "processor", local_files_only=True)
     config = read_json(model / "transformer/config.json")
     heads = config["num_attention_heads"]
     head_dim = config["attention_head_dim"]
@@ -81,7 +120,71 @@ def geometry(args):
             upright = ImageOps.exif_transpose(source).convert("RGB")
         if not images and upright.size != base_size:
             raise ValueError("unexpected edit base size")
-        images.append(minimax_h3_bound_image_reference(upright, min_short_edge=edge, max_short_edge=edge))
+        bounded = minimax_h3_bound_image_reference(upright, min_short_edge=low, max_short_edge=edge)
+        if args.native and upright.width * bounded.height != upright.height * bounded.width:
+            raise ValueError("reference resize would change aspect ratio")
+        images.append(bounded)
+    if images:
+        vision_grid, tokens, padded_tokens, text_rows = edit_presentation(
+            args, model, tokenizer, prompt, images)
+    else:
+        # Match the pinned prompt-only presentation after Qwen alignment is removed.
+        text_rows = len(tokenizer(prompt, add_special_tokens=False)["input_ids"][:4096])
+        if not text_rows:
+            raise ValueError("empty native token sequence")
+        vision_grid, tokens, padded_tokens = [], [], None
+
+    grids = [minimax_h3_image_reference_grid(*image.size) for image in images]
+    ref_rows = sum(h * w // 4 for h, w in grids)
+    target_h, target_w = height // 16, width // 16
+    target_rows = target_h * target_w // 4
+    used = text_rows + ref_rows + target_rows
+    total = ((used + 15) // 16) * 16 + 16
+    packed = minimax_h3_packed_sequence_ref2va_blocks(
+        text_len=text_rows,
+        latent_t=1, latent_h=target_h, latent_w=target_w, audio_t=0,
+        ref_blocks=[{"kind": "image", "latent_h": h, "latent_w": w} for h, w in grids],
+        seq_len=total,
+    )
+    bounds = packed["cu_seqlens"].tolist()
+    if (bounds != [0, used, total] or packed["img_pos"].numel() != ref_rows + target_rows
+            or tuple(packed["stream_layout"]["target_shape"]) != (1, target_h // 2, target_w // 2)):
+        raise RuntimeError("pinned packed layout disagrees with the expected geometry")
+    value = {
+        "task": "edit" if images else "create", "width": width, "height": height,
+        "dtype": "bfloat16", "heads": heads, "head_dim": head_dim,
+        "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        "references_sha256": [file_digest(reference) for reference in references],
+        "reference_sizes": [list(image.size) for image in images],
+        "qwen_image_grid_thw": vision_grid,
+        "qwen_image_tokens": sum(tokens),
+        "image_tokens_each": tokens,
+        "qwen_padded_tokens": padded_tokens,
+        "vae_reference_grids": grids,
+        "vae_reference_rows": ref_rows,
+        "target_rows": target_rows,
+        "variants": [
+            {"name": "refiner", "bounds": [0, text_rows, text_rows]},
+            {"name": "main", "bounds": bounds},
+        ],
+    }
+    if args.native:
+        value["native"] = True
+        validate_reference_grids(value)
+    if len(images) == 1:
+        value["reference_sha256"] = value["references_sha256"][0]
+    write_json(args.output, value)
+    print("FA4_GEOMETRY " + json.dumps(value, sort_keys=True), flush=True)
+
+
+def edit_presentation(args, model, tokenizer, prompt, images):
+    from transformers import AutoProcessor
+    from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLModel
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.presentation import (
+        minimax_h3_image_presentation,
+    )
+
+    processor = AutoProcessor.from_pretrained(model / "processor", local_files_only=True)
     vision = processor.image_processor(images=images, return_tensors="pt")
     vision_grid = vision["image_grid_thw"]
     merge = int(processor.image_processor.merge_size)
@@ -117,43 +220,40 @@ def geometry(args):
     if text_rows < 1 or ids.numel() % 8 or positions.shape != (3, 1, ids.numel()):
         raise RuntimeError("unexpected native Qwen presentation geometry")
 
-    grids = [minimax_h3_image_reference_grid(*image.size) for image in images]
-    ref_rows = sum(h * w // 4 for h, w in grids)
-    target_h, target_w = height // 16, width // 16
-    target_rows = target_h * target_w // 4
-    used = text_rows + ref_rows + target_rows
-    total = ((used + 15) // 16) * 16 + 16
-    packed = minimax_h3_packed_sequence_ref2va_blocks(
-        text_len=text_rows,
-        latent_t=1, latent_h=target_h, latent_w=target_w, audio_t=0,
-        ref_blocks=[{"kind": "image", "latent_h": h, "latent_w": w} for h, w in grids],
-        seq_len=total,
-    )
-    bounds = packed["cu_seqlens"].tolist()
-    if bounds != [0, used, total] or packed["img_pos"].numel() != ref_rows + target_rows:
-        raise RuntimeError("pinned packed edit layout disagrees with the expected geometry")
-    value = {
-        "task": "edit", "width": width, "height": height,
-        "dtype": "bfloat16", "heads": heads, "head_dim": head_dim,
-        "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
-        "references_sha256": [file_digest(reference) for reference in references],
-        "reference_sizes": [list(image.size) for image in images],
-        "qwen_image_grid_thw": vision_grid.tolist(),
-        "qwen_image_tokens": image_tokens,
-        "image_tokens_each": tokens,
-        "qwen_padded_tokens": ids.numel(),
-        "vae_reference_grids": grids,
-        "vae_reference_rows": ref_rows,
-        "target_rows": target_rows,
-        "variants": [
-            {"name": "refiner", "bounds": [0, text_rows, text_rows]},
-            {"name": "main", "bounds": bounds},
-        ],
-    }
-    if len(images) == 1:
-        value["reference_sha256"] = value["references_sha256"][0]
-    write_json(args.output, value)
-    print("FA4_GEOMETRY " + json.dumps(value, sort_keys=True), flush=True)
+    return vision_grid.tolist(), tokens, ids.numel(), text_rows
+
+
+def validate_geometry(spec):
+    if (spec["dtype"], spec["heads"], spec["head_dim"]) != ("bfloat16", 56, 128):
+        raise ValueError("unexpected warmup geometry")
+    refiner, main = spec["variants"]
+    text_rows = refiner["bounds"][1]
+    width, height = spec["width"], spec["height"]
+    count = len(spec["references_sha256"])
+    grids = spec["vae_reference_grids"]
+    sizes = spec["reference_sizes"]
+    if spec.get("native") is True:
+        validate_reference_grids(spec)
+    else:
+        base, edge = edit_layout(width, height, count)
+        encoded = [side * edge // min(base) for side in base]
+        if (spec["task"] != "edit" or sizes[0] != encoded or any(min(size) != edge for size in sizes)
+                or grids[0] != [side // 16 for side in reversed(encoded)]):
+            raise ValueError("unexpected legacy edit geometry")
+    target_rows = (height // 16) * (width // 16) // 4
+    reference_rows = sum((h // 2) * (w // 2) for h, w in grids)
+    used_rows = text_rows + target_rows + reference_rows
+    if (
+        refiner != {"name": "refiner", "bounds": [0, text_rows, text_rows]}
+        or main != {"name": "main", "bounds": [0, used_rows, ((used_rows + 15) // 16) * 16 + 16]}
+        or spec["target_rows"] != target_rows
+        or not all(len(values) == count for values in (grids, sizes, spec["qwen_image_grid_thw"], spec["image_tokens_each"]))
+        or any(min(h, w) < 2 or (h | w) % 2 for h, w in grids)
+        or sum(spec["image_tokens_each"]) != spec["qwen_image_tokens"]
+        or spec["vae_reference_rows"] != reference_rows
+        or text_rows <= spec["qwen_image_tokens"] or spec["qwen_image_tokens"] < count
+    ):
+        raise ValueError("geometry does not cover the scoped packed variants")
 
 
 def warm(args):
@@ -164,35 +264,11 @@ def warm(args):
     if any(root.iterdir()):
         raise RuntimeError("use a fresh task-owned FA4 warmup cache")
     spec = read_json(args.geometry)
-    if (spec["task"], spec["dtype"], spec["heads"], spec["head_dim"]) != ("edit", "bfloat16", 56, 128):
-        raise ValueError("unexpected edit warmup geometry")
+    validate_geometry(spec)
     if not torch.cuda.get_device_name(0).startswith("NVIDIA GB10"):
         raise RuntimeError("this geometry is scoped to Spark's GB10")
     heads, head_dim = spec["heads"], spec["head_dim"]
     refiner, main = spec["variants"]
-    text_rows = refiner["bounds"][1]
-    width, height = spec["width"], spec["height"]
-    count = len(spec["references_sha256"])
-    _, edge = edit_layout(width, height, count)
-    grids = spec["vae_reference_grids"]
-    sizes = spec["reference_sizes"]
-    target_rows = (height // 16) * (width // 16) // 4
-    reference_rows = sum((h // 2) * (w // 2) for h, w in grids)
-    used_rows = text_rows + target_rows + reference_rows
-    if (
-        refiner != {"name": "refiner", "bounds": [0, text_rows, text_rows]}
-        or main != {"name": "main", "bounds": [0, used_rows, ((used_rows + 15) // 16) * 16 + 16]}
-        or spec["target_rows"] != target_rows
-        or not all(len(values) == count for values in (grids, sizes, spec["qwen_image_grid_thw"], spec["image_tokens_each"]))
-        or sizes[0] != ([576, 1024] if width == 864 else [768, 768])
-        or any(min(size) != edge for size in sizes)
-        or any(min(h, w) < 2 or (h | w) % 2 for h, w in grids)
-        or grids[0] != ([64, 36] if width == 864 else [48, 48])
-        or sum(spec["image_tokens_each"]) != spec["qwen_image_tokens"]
-        or spec["vae_reference_rows"] != reference_rows
-        or text_rows <= spec["qwen_image_tokens"] or spec["qwen_image_tokens"] < 1
-    ):
-        raise ValueError("geometry does not cover the scoped packed edit variants")
     observed = install_cache_trace("warm", root)
     variants = {}
     for variant in (refiner, main):
@@ -233,6 +309,74 @@ def warm(args):
     print("FA4_WARM_PROOF " + json.dumps(proof, sort_keys=True), flush=True)
 
 
+def install_sampling_audit():
+    """Observe the pinned runtime's actual noise draw in its spawned worker."""
+    if "H3_NATIVE_SIZE" not in os.environ:
+        return
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import image_noise
+
+    spec = read_json("/fa4-warm.json")["geometry"]
+    validate_geometry(spec)
+    if not spec.get("native") or os.environ["H3_NATIVE_SIZE"] != f'{spec["width"]}x{spec["height"]}':
+        raise RuntimeError("sampling request differs from warmed canvas")
+    original = image_noise.minimax_h3_image_noise
+    patchify = image_noise.minimax_h3_patchify_video_latent
+
+    # The flattened target has the same row count after a 90-degree swap.
+    # Observe the actual [B,C,T,H,W] tensor before packing, without saving it.
+    draws = []
+
+    def record(latent, *, patch_size):
+        if tuple(latent.shape[:3]) != (1, 24, 1) or tuple(patch_size) != (1, 2, 2):
+            raise RuntimeError("unexpected H3 latent tensor")
+        draws.append(list(latent.shape[3:]))
+        return patchify(latent, patch_size=patch_size)
+
+    def checked(batch, plan, server_args, *, reference_grids):
+        shape = plan.shape
+        width, height = shape["width"], shape["height"]
+        grid = [shape["video_latent_h"], shape["video_latent_w"]]
+        if ((width, height) != (spec["width"], spec["height"])
+                or shape["output_width"] is not None or shape["output_height"] is not None
+                or grid != [height // 16, width // 16] or shape["video_latent_t"] != 1
+                or shape["audio_latent_t"] != 0
+                or [list(g) for g in reference_grids] != spec["vae_reference_grids"]):
+            raise RuntimeError("runtime changed the native H3 sampling geometry")
+        draws.clear()
+        noise = original(batch, plan, server_args, reference_grids=reference_grids)
+        rows, channels = noise.target_rows.shape
+        if (rows, channels) != (spec["target_rows"], 96):
+            raise RuntimeError("unexpected H3 target noise tensor")
+        # Editing asks for the same cached draw twice. Never rewrite a proof.
+        path = Path("/run-output") / f"sampling-{int(plan.seed)}.json"
+        if draws:
+            if draws != [grid, *spec["vae_reference_grids"]]:
+                raise RuntimeError("actual H3 noise grid differs from warmed geometry")
+            h, w = draws[0]
+            write_json(path, dict(seed=int(plan.seed), width=w*16, height=h*16, latent=draws[0],
+                                  rows=rows, references=draws[1:]))
+        observed = sampling_size(read_json(path), int(plan.seed), spec)
+        if (observed != os.environ["H3_NATIVE_SIZE"]
+                or [list(g) for g in noise.reference_grids] != spec["vae_reference_grids"]):
+            raise RuntimeError("inconsistent H3 target noise evidence")
+        return noise
+
+    image_noise.minimax_h3_patchify_video_latent = record
+    image_noise.minimax_h3_image_noise = checked
+
+
+def sampling_size(proof, seed, spec):
+    """Bind each actual draw to its own seed, exact axes and CPU/FA4 reference grids."""
+    width, height = proof["width"], proof["height"]
+    if (not spec.get("native") or proof["seed"] != seed
+            or (width, height) != (spec["width"], spec["height"])
+            or proof["latent"] != [height // 16, width // 16]
+            or proof["rows"] != width * height // 1024
+            or proof["references"] != spec["vae_reference_grids"]):
+        raise RuntimeError("invalid sampling receipt")
+    return f"{width}x{height}"
+
+
 def generate_series(count, seed):
     """Reuse the CLI's generator in this isolated container only."""
     import time
@@ -259,6 +403,12 @@ def generate_series(count, seed):
             receipt = dict(slot=index+1, seed=params["seed"], name=name, start=start, end=end,
                            seconds=round(end-start, 3), pid=os.getpid(), sha256=file_digest(path),
                            bytes=path.stat().st_size)
+            if "H3_NATIVE_SIZE" in os.environ:
+                evidence = read_json(path.parent / f"sampling-{params['seed']}.json")
+                spec = read_json("/fa4-warm.json")["geometry"]
+                if sampling_size(evidence, params["seed"], spec) != os.environ["H3_NATIVE_SIZE"]:
+                    raise RuntimeError("sampling size differs from request")
+                receipt["sampling"] = evidence
             pending = path.with_suffix(".part")
             write_json(pending, receipt)
             pending.rename(path.with_suffix(".json"))
@@ -280,6 +430,7 @@ def run_series():
         raise ValueError("invalid edit series configuration")
     os.environ[IMAGE_AUDIT_ENV] = "1"
     image_audit()
+    install_sampling_audit()
     from sglang.cli.main import main as sglang_main
 
     cls, original, series = generate_series(count, seed)
@@ -295,6 +446,7 @@ def run_series():
 if __name__ == "__mp_main__" and os.environ.get("H3_IMAGE_FA4_AUDIT") == "1":
     from fa4_2k_probe import image_audit
     image_audit()
+    install_sampling_audit()
 
 
 def main():
@@ -306,7 +458,8 @@ def main():
     geometry_cli.add_argument("--model-root", required=True)
     geometry_cli.add_argument("--text-encoder-config", default="/models/MiniMax-H3/text_encoder/config.json")
     geometry_cli.add_argument("--sampling", required=True)
-    geometry_cli.add_argument("--reference", nargs="+", required=True)
+    geometry_cli.add_argument("--reference", nargs="+", default=[])
+    geometry_cli.add_argument("--native", action="store_true")
     geometry_cli.add_argument("--output", required=True)
     warm_cli = commands.add_parser("warm")
     warm_cli.add_argument("--geometry", required=True)

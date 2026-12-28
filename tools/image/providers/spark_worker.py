@@ -6,18 +6,28 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import traceback
+import zlib
 
 
 STATE = Path("state.json")
 # This file is shipped to Spark without the host's tools.image modules.
 MAX_OUTPUT_BYTES = 20 * 1024 * 1024
+EDIT_INPUTS = {
+    "1536x2048": (768, 1024), "2048x2048": (1024, 1024), "2048x1536": (1024, 768),
+    "1152x2048": (576, 1024), "2048x1152": (1024, 576), "864x1536": (720, 1280),
+}
 
 
 class PublicationError(Exception):
+    pass
+
+
+class CanvasMismatch(ValueError):
     pass
 
 
@@ -28,12 +38,15 @@ def is_digest(value):
 def read_job():
     job = json.loads(Path("job.json").read_text())
     fields = {"id", "mode", "promptSha256", "referenceSha256"}
-    if (not isinstance(job, dict) or set(job) - {"count", "additionalReferenceSha256", "seed"} != fields
+    if (not isinstance(job, dict) or set(job) - {"count", "additionalReferenceSha256", "seed", "size"} != fields
             or job["id"] != Path.cwd().name or not re.fullmatch(r"h3-image-[0-9a-f]{32}", job["id"])
             or job["mode"] not in ("edit", "create") or not is_digest(job["promptSha256"])
             or (job["mode"] == "edit" and not is_digest(job["referenceSha256"]))
             or (job["mode"] == "create" and job["referenceSha256"] is not None)):
         raise ValueError("Invalid Spark image job")
+    if "size" in job and (not isinstance(job["size"], str) or job["size"] not in EDIT_INPUTS
+                          or (job["mode"] == "create" and job["size"] == "864x1536")):
+        raise ValueError("Invalid Spark image size")
     if "count" in job and (job["mode"] != "edit" or type(job["count"]) is not int or not 2 <= job["count"] <= 4):
         raise ValueError("Invalid Spark image series")
     if "seed" in job and (job["mode"] != "edit" or type(job["seed"]) is not int
@@ -49,13 +62,18 @@ def read_job():
 
 def read_state(job):
     state = json.loads(STATE.read_text())
-    if (not isinstance(state, dict) or any(k not in state or state[k] != v for k, v in job.items())
+    if (not isinstance(state, dict) or any(k not in state or state[k] != v for k, v in job.items() if k != "size")
             or ("additionalReferenceSha256" in state and "additionalReferenceSha256" not in job)
             or ("seed" in state and ("seed" not in job or type(state["seed"]) is not int))
             or state.get("status") not in ("queued", "running", "succeeded", "failed")
             or ("count" in state and type(state["count"]) is not int)
             or ("count" not in job and ("count" in state or "outputs" in state))):
         raise ValueError("Spark state does not match job")
+    if ("size" in state) != ("size" in job) or state.get("size") != job.get("size"):
+        raise CanvasMismatch("Spark state does not match the requested image size")
+    expected = job.get("size") if state["status"] == "succeeded" or state.get("outputs") else None
+    if ("samplingSize" in state) != (expected is not None) or state.get("samplingSize") != expected:
+        raise CanvasMismatch("Missing or inconsistent Spark sampling evidence")
     if "count" in job:
         outputs = state.get("outputs", [])
         if (not isinstance(outputs, list) or len(outputs) > job["count"]
@@ -106,15 +124,31 @@ def status(job):
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return read_state(job)
-        state = read_state(job)
+        try:
+            state = read_state(job)
+        except CanvasMismatch:
+            # The lease proves the original supervisor has exited. Leave its
+            # evidence intact, report failure and never start a replacement.
+            return dict(job, status="failed", reason="spark_image_output_publish_failed")
         if state["status"] in ("queued", "running"):
             # A dead supervisor cannot invalidate already committed candidates.
-            receipts = {"outputs": state["outputs"]} if "outputs" in state else {}
+            receipts = {k: state[k] for k in ("outputs", "samplingSize") if k in state}
             return write_state(job, "failed", reason="spark_image_worker_interrupted", **receipts)
         return state
 
 
-def publish_image(image, target):
+def png_dimensions(stream):
+    # Recheck the exact bytes being hashed and linked. Full decode is done by
+    # the profile, and the API validates every PNG chunk before its DB commit.
+    header = stream.read(33)
+    stream.seek(0)
+    if (len(header) != 33 or not header.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+            or zlib.crc32(header[12:29]) != int.from_bytes(header[29:33], "big")):
+        raise OSError("Invalid Spark PNG header")
+    return struct.unpack_from(">II", header, 16)
+
+
+def publish_image(image, target, canvas=None):
     # Docker can own the verified PNG. Stage a worker-owned copy alongside the target.
     with image.open("rb") as source, tempfile.NamedTemporaryFile(dir=target.parent) as staging:
         shutil.copyfileobj(source, staging)
@@ -124,6 +158,8 @@ def publish_image(image, target):
         staging.flush()
         os.fsync(staging.fileno())
         staging.seek(0)
+        if canvas is not None and png_dimensions(staging) != canvas:
+            raise OSError("Unexpected Spark output dimensions")
         digest = hashlib.file_digest(staging, "sha256").hexdigest()
         # Linking our own staging file publishes it atomically without replacing a prior result.
         os.link(staging.name, target)
@@ -139,6 +175,13 @@ def checked_references(job):
         if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= MAX_OUTPUT_BYTES:
             raise ValueError("Invalid Spark input")
         with path.open("rb") as stream:
+            if "size" in job:
+                dims = png_dimensions(stream)
+                if number == 1:
+                    if dims != EDIT_INPUTS[job["size"]]:
+                        raise ValueError("Unexpected Spark edit input size")
+                elif (min(dims) < 1 or max(dims) > 1792 or min(dims) > 768 or 3 * max(dims) > 7 * min(dims)):
+                    raise ValueError("Unexpected Spark reference size")
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 raise ValueError("Spark input digest mismatch")
         refs.append(path.resolve())
@@ -147,16 +190,34 @@ def checked_references(job):
 
 def run(job):
     count = job.get("count")
+    canvas = tuple(map(int, job["size"].split("x"))) if "size" in job else None
     receipts = {"outputs": []} if count is not None else {}
+    pending_sampling = None
 
     def running():
         write_state(job, "running", **receipts)
 
+    def on_sampling(size):
+        nonlocal pending_sampling
+        if pending_sampling is not None or not isinstance(size, str) or size != job["size"]:
+            raise PublicationError("Unexpected Spark sampling evidence")
+        pending_sampling = size
+
     def publish(image, name):
+        nonlocal pending_sampling
+        # Consume one verified sampling callback per PNG. A series must never
+        # reuse the first candidate's evidence for its remaining candidates.
+        if canvas is not None and pending_sampling is None:
+            raise PublicationError("Missing Spark sampling evidence")
         try:
-            return publish_image(image, Path(name))
+            receipt = publish_image(image, Path(name), canvas)
         except OSError as exc:
             raise PublicationError from exc
+        if pending_sampling is not None:
+            top_level = receipts if count is not None else receipt
+            top_level["samplingSize"] = pending_sampling
+            pending_sampling = None
+        return receipt
 
     def on_image(index, image):
         outputs = receipts["outputs"]
@@ -174,10 +235,12 @@ def run(job):
         if hashlib.sha256(prompt).hexdigest() != job["promptSha256"]:
             raise ValueError("Spark input digest mismatch")
         args = (job["id"], prompt.decode("utf-8"), ref, running)
-        options = {"seed": job["seed"]} if "seed" in job else {}
+        options = {key: job[key] for key in ("seed", "size") if key in job}
+        if canvas is not None:
+            options["on_sampling"] = on_sampling
         if count is not None:
             profile.run(*args, count=count, on_image=on_image, **options)
-            if len(receipts["outputs"]) != count:
+            if len(receipts["outputs"]) != count or pending_sampling is not None:
                 raise ValueError("Incomplete Spark series")
             return write_state(job, "succeeded", **receipts)
         receipt = publish(profile.run(*args, **options), "output.png")

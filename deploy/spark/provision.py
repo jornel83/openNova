@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import secrets
 import shlex
 import subprocess
@@ -83,8 +84,19 @@ def auth_record(config, login_hash):
     return dict(instanceId=config['instanceId'], tokens={token_hash: config['userId']}, loginSha256=login_hash)
 
 
-def install(config, login_hash):
+def parse_h3(raw):
+    # Reuse the release's exact allowlist even when invoked with python -I.
+    store = runpy.run_path(str(HERE / 'store.py'))
+    try:
+        return store['parse_h3_capabilities'](raw)
+    except (ValueError, RecursionError, store['Error']) as exc:
+        raise ValueError('Invalid H3 image allowlist') from exc
+
+
+def install(config, login_hash, *, h3_image=None):
     payload = dict(files=bundle(), auth=auth_record(config, login_hash), endpoint=config['endpoint'])
+    if h3_image is not None:
+        payload['h3Image'] = h3_image
     remote_action(payload)
 
 
@@ -94,7 +106,8 @@ def remote_action(payload):
     check(proc.returncode == 0, 'Host installation unsuccessful. Check the services before retrying.')
 
 
-def probe(config, *, require_veda=False, require_music=False, require_access=False):
+def probe(config, *, require_veda=False, require_music=False, require_access=False,
+          require_h3=False, expected_h3=None):
     from urllib.parse import urlsplit
     address = urlsplit(config['endpoint'])
     for route, auth, expected in [('capabilities', False, 401), ('capabilities', True, 200), ('readiness', True, 200)]:
@@ -108,6 +121,11 @@ def probe(config, *, require_veda=False, require_music=False, require_access=Fal
                 if route == 'capabilities':
                     check(all(values.get(k) == config[k] for k in ('instanceId', 'userId')) and
                           values['version'] == 1 and 'minimax-h3-image' in values['models'], 'Incorrect pairing')
+                    if require_h3 or expected_h3 is not None or 'h3Image' in values:
+                        check('h3Image' in values, 'Missing H3 image allowlist')
+                        approved = parse_h3(json.dumps(values['h3Image']))
+                        check(expected_h3 is None or approved == expected_h3, 'H3 image allowlist differs from request')
+                        print('H3 Image native sizes:', json.dumps(approved))
                     video = 'minimax-h3-veda' in values['models']
                     check(video or not require_veda, 'Veda is missing from installed capabilities')
                     if video:
@@ -137,7 +155,12 @@ def main():
     args.add_argument('--check', action='store_true', help='Check the active or pending pairing without generating')
     args.add_argument('--funnel-on', action='store_true', help='Expose only the installed guest gateway on 8443')
     args.add_argument('--funnel-off', action='store_true', help='Remove only the OpenNova guest Funnel on 8443')
+    parser.add_argument('--h3-image', type=parse_h3, metavar='JSON',
+                        help='With --stage only, replace the complete verified H3 v1 create/edit/multi allowlist. '
+                             'Omit to preserve the installed list (initially empty).')
     flags = parser.parse_args()
+    if flags.h3_image is not None and not flags.stage:
+        parser.error('--h3-image requires --stage')
     os.umask(0o077)
     endpoint, login_hash = identity()
     if flags.funnel_off:
@@ -145,10 +168,11 @@ def main():
         return
     config = pairing(endpoint, flags.stage)
     if flags.stage:
-        install(config, login_hash)
+        install(config, login_hash, h3_image=flags.h3_image)
     for attempt in range(3):
         try:
-            probe(config, require_veda=flags.stage, require_music=flags.stage, require_access=flags.stage)
+            probe(config, require_veda=flags.stage, require_music=flags.stage, require_access=flags.stage,
+                  require_h3=flags.stage, expected_h3=flags.h3_image)
             break
         except (OSError, http.client.HTTPException):
             if attempt == 2:
