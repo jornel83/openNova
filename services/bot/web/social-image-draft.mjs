@@ -1,5 +1,5 @@
 import {sensitiveBrief, socialConfig, socialMentions, socialScenes, socialFrame} from '../images/social-image-spec.mjs';
-import {missingSocialSlot,socialEditRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
+import {ambiguousSocialSources,excludedSocialSource,missingSocialSlot,socialEditRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
 export const {maxRefs,maxPrompt,ratios,looks}=socialConfig;
 
 // The scene and look indices are part of the persisted request format.
@@ -109,7 +109,9 @@ export function invalidDraft(draft,rounds=[]){
   if(sensitiveBrief.test(draft.prompt))return '请先移除图片描述中的密钥、链接或文件路径。';
   try{
     const {text,order}=socialMentions(draft.prompt,draft.refs,rounds);
+    if(draft.refs.length&&excludedSocialSource(text))return '要求中有不允许发送或引用的图片。请移除不参与的图片，并更新描述中的图号。';
     if(draft.refs.length&&missingSocialSlot(text,order.length))return '图号与所选图片不符，请核对图号或补充图片。';
+    if(draft.refs.length&&ambiguousSocialSources(text,order.length))return '请核对本轮引用的图片和组别。批量修改请分次提交。';
   }
   catch{ return '找不到引用的参考图，请重新输入 @ 选择主体。'; }
   if(!draft.prompt.trim()&&!draft.refs.length)return '请添加描述或参考图。';

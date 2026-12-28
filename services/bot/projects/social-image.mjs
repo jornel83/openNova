@@ -13,7 +13,6 @@ import {sensitiveBrief,socialConfig,socialFrame,socialMentions,socialLooks,socia
 import {ambiguousSocialSources,socialEditRequest,socialFreshRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
 import {socialDirectionCount} from './social-image-plan.mjs';
 import {h3Guide} from './social-image-h3.mjs';
-import {removalSource} from './social-image-removal.mjs';
 import {readProjectMediaPreview,verifySocialImageUpload} from './assets.mjs';
 
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -333,9 +332,10 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     r.report=report;
     r.promptGuide={...h3Guide,input:report.state==='planned'?report.channel:'none'};
     if(report.state==='failed'&&report.canDirect){
-      const source=r.order.length===1?removalSource(w.rounds,r.refs[r.order[0]]):undefined;
-      const local=directImagePlan(brief,source);
-      Object.assign(report,local);
+      // A direct run requires a separate confirmation. If the original
+      // request cannot be submitted safely, retain the analysis diagnostic.
+      try{Object.assign(report,directImagePlan(brief));}
+      catch{report.canDirect=false;}
     }
     if(report.state==='planned'&&!retry)acceptPlan(w,r);
     else r.proposal=proposalHash(r);

@@ -92,6 +92,7 @@ export function ImageAnalysis({round,items,context,latest}){
     <Prompts items={items}/>
   </details>;
   const failed=report.state==='failed',planned=report.state==='planned';
+  const legacyCheck=failed&&['conflict','unchanged'].includes(report.code);
   const retrying=failed&&context.retryRoundId===roundId;
   const waiting=failed||planned;
   const order=round.order?.length&&refs.length>1?referenceOrder(round):'';
@@ -101,7 +102,9 @@ export function ImageAnalysis({round,items,context,latest}){
   return <section className={'si-plan'+(waiting?' si-plan-waiting':'')} aria-label="本轮分析">
     {waiting&&<strong className={failed&&!retrying?'si-error':''}>{retrying?'正在重新分析':report.code==='cancelled'?'分析已取消':failed?'分析未通过':'方案已就绪'} · 尚未提交生成</strong>}
     {report.direct&&<strong>已确认跳过分析，直接生成</strong>}
-    {report.reason&&<div className="si-plan-note">{retrying&&'上次结果 · '}{report.reason}</div>}
+    {(report.reason||legacyCheck)&&<div className="si-plan-note">
+      {legacyCheck?'上次分析未通过旧版校验。':retrying&&'上次结果 · '}{report.reason}
+    </div>}
     {confirmDirect?<div className="si-plan-check" role="group" aria-label="核对直接生成">
       <div>将以下提示词{refs.length?'和引用图片':''}直接提交给 Spark 生成 {round.count} 张图片，可能产生费用。跳过分析后，画面和文字可能与预期不符。</div>
       {order&&<div className="si-plan-note">本轮按顺序引用{order}。</div>}
