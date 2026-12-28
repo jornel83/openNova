@@ -17,9 +17,9 @@ import uuid
 
 import access
 import music
-from store import (Error, JOB, MAX_IMAGE, MAX_VIDEO, PART, SHA, VEDA_MEMORY_GIB, cancel, cleanup, data_root, database,
-                   VEDA_SIZES, digest, encode, frame_name, image_job, initialize, music_job, png_size, read_input,
-                   require, space, veda_job)
+from store import (Error, JOB, MAX_IMAGE, MAX_VIDEO, PART, SHA, VEDA_MEMORY_GIB, VEDA_SIZES, cancel,
+                   check_h3_reference, cleanup, data_root, database, digest, encode, frame_name, image_job,
+                   initialize, music_job, png_size, read_input, require, space, veda_job)
 
 IMAGE = Path(__file__).resolve().parent / 'image'
 TERMINAL = {'succeeded', 'failed'}
@@ -114,9 +114,7 @@ def prepare(root, row, image):
     with database(root) as db:
         for n, key in enumerate(spec['references'], 1):
             data = read_input(db, row['owner'], key)
-            size = png_size(data)
-            if n == 1:
-                require(size in ((1024, 1024), (720, 1280)))
+            check_h3_reference(spec, n - 1, png_size(data))
             target = 'reference.png' if n == 1 else f'reference-{n:02d}.png'
             (folder / target).write_bytes(data)
 
@@ -211,15 +209,24 @@ def publish(root, row, state):
     """Translate an internal worker ID and atomically publish each verified PNG with its receipt."""
     spec = json.loads(row['request'])
     job = image_job(row['internal'], spec)
-    require(isinstance(state, dict) and all(state.get(k) == v for k, v in job.items()))
+    require(isinstance(state, dict) and all(k in state and state[k] == v for k, v in job.items() if k != 'size'))
     status = state['status']
     require(status in {'queued', 'running', *TERMINAL})
+    previous = json.loads(row['receipt'])
+    committed = previous.get('outputs', [])
+    expected = job.get('size') if status == 'succeeded' or state.get('outputs') else None
+    if (('size' in state) != ('size' in job) or state.get('size') != job.get('size')
+            or ('samplingSize' in state) != (expected is not None) or state.get('samplingSize') != expected):
+        # Keep the dispatch fence until the original supervisor has finished.
+        require(status in TERMINAL)
+        status = 'failed'
+        state = dict(reason='spark_image_output_publish_failed')
     result = dict(job, id=row['id'], status=status)
     if status == 'failed':
         reason = state.get('reason')
         result['reason'] = reason if reason in REASONS else 'spark_image_generation_failed'
     if 'count' in job:
-        outputs = state.get('outputs', [])
+        outputs = state.get('outputs', committed if status == 'failed' else [])
         require(isinstance(outputs, list) and len(outputs) <= job['count'])
         require(status != 'succeeded' or len(outputs) == job['count'])
         if outputs:
@@ -229,9 +236,13 @@ def publish(root, row, state):
         outputs = [result]
     else:
         outputs = []
-    previous = json.loads(row['receipt'])
-    committed = previous.get('outputs', [])
     require(outputs[:len(committed)] == committed)
+    evidence = state.get('samplingSize', previous.get('samplingSize'))
+    if outputs and 'size' in job:
+        # A failed recovery can expose only the prefix and evidence already
+        # committed by the original supervisor, never a guessed canvas.
+        require(evidence == job['size'])
+        result['samplingSize'] = evidence
     if result == previous:
         return
     folder = work_dir(root, row['internal'])
@@ -245,8 +256,20 @@ def publish(root, row, state):
         path = folder / filename
         require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= MAX_IMAGE)
         data = path.read_bytes()
-        require(len(data) == item['bytes'] and digest(data) == item['sha256'])
-        png_size(data)
+        try:
+            require(len(data) == item['bytes'] and digest(data) == item['sha256'])
+            width, height = png_size(data)
+            require('size' not in job or job['size'] == f'{width}x{height}')
+        except Error:
+            # A terminal native job cannot repair an invalid deliverable.
+            # Retain any verified prefix and never enqueue a replacement.
+            if status not in TERMINAL or 'size' not in job:
+                raise
+            status = 'failed'
+            result = dict(job, id=row['id'], status=status, reason='spark_image_output_publish_failed')
+            if idx:
+                result.update(outputs=outputs[:idx], samplingSize=evidence)
+            break
         pending.append((row['seq'], idx, item['sha256'], data))
     with database(root, write=True) as db:
         db.executemany('INSERT INTO outputs VALUES(?,?,?,?)', pending)

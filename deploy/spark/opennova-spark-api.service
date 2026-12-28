@@ -4,6 +4,7 @@ Description=OpenNova private Spark image, video and music API (loopback)
 [Service]
 WorkingDirectory=%h/opennova-api/current
 Environment=OPENNOVA_SPARK_DATA=%h/opennova-api/data
+EnvironmentFile=%h/opennova-api/current/h3-image.env
 ExecStart=/usr/bin/python3 -EsB api.py
 Restart=on-failure
 RestartSec=5

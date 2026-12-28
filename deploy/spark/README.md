@@ -144,6 +144,60 @@ python3.11 -I -B deploy/spark/guest_policy.py
 
 首次从旧服务升级时，安装器先停写并检查空闲，将原队列数据库和机主配对文件独立备份到 Spark 的 `~/opennova-api/before-guest-access-*/`。校验完整性、外键与原回执后，再启动带受邀表的版本。该副本含私有数据，仅供机主离线恢复核对。不要用旧副本覆盖后续回执或恢复已撤销授权。服务升级不迁移 Mac 的项目数据库。
 
+## H3 原生画幅与回执
+
+有 H3 权限的身份在 `GET /v1/capabilities` 中读取 `h3Image`。版本 1 的 `create`、`edit`、`multi` 分别对应 0、1、2～16 张参考图。列表只代表该部署已放行的组合。缺失、未知版本或对应列表为空时，客户端应暂停新画幅提交。下表是代码支持范围，实机放行须逐项验收。
+
+| `size` | 单图或多图首张 PNG | 采样潜空间网格（高 × 宽） | 目标位置数 |
+| --- | --- | --- | --- |
+| `1536x2048` | 768×1024 | 128 × 96 | 3072 |
+| `2048x2048` | 1024×1024 | 128 × 128 | 4096 |
+| `2048x1536` | 1024×768 | 96 × 128 | 3072 |
+| `1152x2048` | 576×1024 | 128 × 72 | 2304 |
+| `2048x1152` | 1024×576 | 72 × 128 | 2304 |
+| `864x1536`（仅改图） | 720×1280 | 96 × 54 | 1296 |
+
+1. 在原图片请求中增加小写 `x` 分隔的 `size` 字符串。多图仍用 `mode=edit` 和有序的 `references`。先校正方向并清除旋转标记，上传静态 PNG。首图必须精确等比，辅助图不补边，各自满足短边 ≤768、长边 ≤1792、长边 × 3 ≤ 短边 × 7。将宽高除以最大公约数后的短边须 ≤24，目标为 `864x1536` 时须 ≤18。这样才能等比对齐 Qwen、VAE 的 32 像素网格。不能独立取整两个边长。未放行的组合返回 422 `unsupported_h3_size`，输入尺寸不合规返回 422 `invalid_reference_size`，均不入队。
+2. `size` 参与原请求指纹。沿用原任务号、原请求和原身份恢复。已接收的任务即使配置收紧也能查回，同号换尺寸返回 409。无 `size` 仍走旧协议，文生图为方图，改图沿用原两组输入尺寸。禁止将新请求去掉 `size` 降级重投。旧回执不补字段。
+3. 显式任务回执顶层含 `size`，一旦有可取回 PNG，顶层还有 `samplingSize`。每张核对独立种子、实际采样张量的两个轴、参考网格、目标行数、输出尺寸、长度和 SHA-256。系列中断时只保留已核验的前缀和对应证据。下载后再核对 PNG 宽高、请求尺寸与两字段均一致。出现异常保留回执和原件，禁止裁切、补边、扩图、拉伸或自动重试。
+
+### 独立实机验收
+
+以下步骤由获授权的验收人执行。先核对现役队列、共享 GPU 和维护状态，使用独立测试项目及素材副本。隔离服务只监听 Spark 本机，沿用原 GPU 锁、106 GiB 启动门槛、104 GiB 容器限制、PSI 和超时保护。它仍会实际占用同一块 GPU，应在空闲窗口一次只验证一个任务。
+
+1. 从已核对提交调用 `deploy/spark/provision.py` 的 `bundle()`，按其相对路径把纯代码写到 Spark 用户私有临时目录的 `app/`。不要执行 `--stage`。不复制现役数据库、凭据或任务文件，不启动 systemd 单元、Serve 或 Funnel。选择从未使用的独立数据目录。下例在该临时目录的 `app/` 执行，先只启用 3:4 文生图和单图测试。
+
+```sh
+umask 077
+export OPENNOVA_SPARK_DATA="$(cd .. && pwd -P)/data"
+export OPENNOVA_H3_IMAGE='{"version":1,"create":["1536x2048"],"edit":["1536x2048"],"multi":[]}'
+python3 -EsB - <<'PY'
+import json, secrets, api, store
+root = store.data_root()
+root.mkdir(mode=0o700, exist_ok=False)
+token, instance = secrets.token_hex(32), secrets.token_hex(16)
+(root / "auth.json").write_text(json.dumps(dict(instanceId=instance, tokens={store.digest(token.encode()): "probe"})))
+with api.Server(root, port=0) as server:
+    (root / "probe.json").write_text(json.dumps(dict(port=server.server_port, token=token, instanceId=instance)))
+    print("Loopback test port", server.server_port, flush=True)
+    server.serve_forever()
+PY
+```
+
+2. 在同一目录的第二个终端显式设置同一 `OPENNOVA_SPARK_DATA`，核对指向本次临时目录和 `probe.json` 后，运行 `python3 -EsB worker.py`。测试脚本从受保护的 `probe.json` 读取端口和临时 Bearer 令牌，仅请求该回环 API。此独立身份无管理权限。不要打印令牌或写入正式版配对。先检查未认证 401 与已认证能力列表，然后按原上传、提交、查询、下载协议操作。断线后只查原任务，保留隔离数据目录、内部任务号与工作进程直到结果明确。
+3. 由测试库的 `jobs.internal` 定位 `~/h3-image-deploy/runs/<internal>/`。逐一核对 `geometry/fa4-geometry.json`、`warm/fa4-warm.json`、`image/sampling-<seed>.json`、`image/smoke.json`（后续为 `slot-N.json`）、原始 PNG 和下载回执。检查 `passed`、缓存命中、`samples.jsonl`、退出与清理记录、峰值内存和画质。3:4 预期采样 128 × 96、3072 个位置，单图参考网格 64 × 48，PNG 为 1536×2048。只对实际通过的模式及尺寸放行。确认终态、取回结果、保留必要记录，再停止隔离进程并清理临时凭据。
+
+### 正式放行与回退
+
+正式升级前按上文核对队列空闲、原配对有效，并用 `--check` 记录旧清单。以下仅示例两项均已通过的情况。参数完整替换三组清单，保留其他已验档位时须一并列入。
+
+```sh
+python3.11 -I -B deploy/spark/provision.py --stage --h3-image '{"version":1,"create":["1536x2048"],"edit":["1536x2048"],"multi":[]}'
+python3.11 -I -B deploy/spark/provision.py --check
+```
+
+安装器在 `~/opennova-api/current/h3-image.env` 持久保存 `OPENNOVA_H3_IMAGE`，私网和邀请码入口共用。首次未配置时三组均为空，后续省略参数会沿用当前清单。启动检查失败会恢复原程序及其配置。若切换后客户端检查或验收异常，先停止接单并核对队列，再把上例 JSON 换回记录的原清单并复核。首次回退使用 `{"version":1,"create":[],"edit":[],"multi":[]}`。不改配对、数据库、旧任务和既有网络共享。代码与 SSH 使用原四个 profile 文件，无需新增客户端资源。
+
 ## Veda 接口与回执
 
 私网连接走机主的 HTTPS 9443，携带个人 Bearer 令牌，由 Serve 传递登录身份。P6 连接走 HTTPS 8443，携带专属设备令牌。先查 `GET /v1/capabilities`，核对 `instanceId`、`userId`、`models` 中的 `minimax-h3-veda` 和 `vedaMemoryGiB`。工作台把身份摘要和原任务绑定，令牌通过一次性管道传给工具。

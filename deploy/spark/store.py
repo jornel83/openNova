@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import hashlib
 import json
+from math import gcd
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,11 @@ import uuid
 import zlib
 
 MODEL = 'minimax-h3-image'
+H3_INPUTS = {
+    '1536x2048': (768, 1024), '2048x2048': (1024, 1024), '2048x1536': (1024, 768),
+    '1152x2048': (576, 1024), '2048x1152': (1024, 576), '864x1536': (720, 1280),
+}
+H3_SIZES = tuple(size for size in H3_INPUTS if size != '864x1536')
 VEDA_MODEL = 'minimax-h3-veda'
 MUSIC_MODEL = 'ace-music-v1-flash'
 VEDA_MEMORY_GIB = 64
@@ -100,6 +106,35 @@ def digest(data):
 
 def encode(value):
     return json.dumps(value, separators=(',', ':'), sort_keys=True, ensure_ascii=False)
+
+
+def unique_keys(pairs):
+    require(len(dict(pairs)) == len(pairs))
+    return dict(pairs)
+
+
+def parse_h3_capabilities(raw):
+    settings = json.loads(raw, object_pairs_hook=unique_keys)
+    require(isinstance(settings, dict) and set(settings) == {'version', 'create', 'edit', 'multi'})
+    require(type(settings['version']) is int and settings['version'] == 1)
+    for mode in ('create', 'edit', 'multi'):
+        sizes = settings[mode]
+        allowed = H3_SIZES if mode == 'create' else H3_INPUTS
+        require(isinstance(sizes, list) and len(sizes) <= len(allowed)
+                and all(isinstance(size, str) and size in allowed for size in sizes)
+                and len(set(sizes)) == len(sizes))
+    return settings
+
+
+def h3_capabilities():
+    # Fail closed on a missing or malformed rollout, without blocking legacy jobs.
+    raw = os.environ.get('OPENNOVA_H3_IMAGE')
+    if raw:
+        try:
+            return parse_h3_capabilities(raw)
+        except (ValueError, RecursionError, Error):
+            pass
+    return dict(version=1, create=[], edit=[], multi=[])
 
 
 def data_root():
@@ -235,7 +270,8 @@ def upload_part(db, owner, key, index, data, total, part_digest):
 
 
 def image_job(job_id, spec):
-    require(isinstance(spec, dict) and set(spec) - {'count', 'seed'} == {'model', 'mode', 'prompt', 'references'})
+    require(isinstance(spec, dict) and
+            set(spec) - {'count', 'seed', 'size'} == {'model', 'mode', 'prompt', 'references'})
     require(spec['model'] == MODEL, 403, 'model_not_allowed')
     mode, refs, prompt = spec['mode'], spec['references'], spec['prompt']
     require(isinstance(prompt, str) and prompt.strip() and len(prompt) <= 32000 and '\x00' not in prompt)
@@ -243,6 +279,10 @@ def image_job(job_id, spec):
             all(isinstance(key, str) and re.fullmatch(SHA, key) for key in refs))
     require(mode == ('edit' if refs else 'create'))
     job = dict(id=job_id, mode=mode, promptSha256=digest(prompt.encode()), referenceSha256=refs[0] if refs else None)
+    if 'size' in spec:
+        size = spec['size']
+        require(isinstance(size, str) and size in (H3_INPUTS if refs else H3_SIZES))
+        job['size'] = size
     if len(refs) > 1:
         job['additionalReferenceSha256'] = refs[1:]
     for field, low, high in [('count', 2, 4), ('seed', 1, 2147483644)]:
@@ -251,6 +291,20 @@ def image_job(job_id, spec):
             require(refs and type(value) is int and low <= value <= high)
             job[field] = value
     return job
+
+
+def check_h3_reference(spec, index, size):
+    if 'size' not in spec:
+        valid = index != 0 or size in ((1024, 1024), (720, 1280))
+    elif index == 0:
+        valid = size == H3_INPUTS[spec['size']]
+    else:
+        short, long = sorted(size)
+        # The smallest exact 32-pixel grid uses one block per reduced ratio unit.
+        grid_limit = 576 if spec['size'] == '864x1536' else 768
+        valid = (0 < short <= 768 and long <= 1792 and 3 * long <= 7 * short
+                 and 32 * (short // gcd(short, long)) <= grid_limit)
+    require(valid, 422, 'invalid_reference_size')
 
 
 def veda_job(job_id, spec):
@@ -301,6 +355,11 @@ def submit(db, owner, job_id, spec, root, *, on_admit=None):
     prefix = job_id[:-32]
     validate = {'h3-image-': image_job, 'veda_': veda_job, 'music_': music_job}[prefix]
     receipt = dict(validate(job_id, spec), status='queued')
+    # Only gate new admissions. Replays and the dispatcher must be able to
+    # recover a committed job even when the advertised sizes change.
+    if prefix == 'h3-image-' and 'size' in spec:
+        mode = 'multi' if len(spec['references']) > 1 else spec['mode']
+        require(spec['size'] in h3_capabilities()[mode], 422, 'unsupported_h3_size')
     space(root)
     active = db.execute("SELECT COUNT(*) FROM jobs WHERE owner=? AND status IN ('queued','running')",
                         (owner,)).fetchone()[0]
@@ -316,9 +375,7 @@ def submit(db, owner, job_id, spec, root, *, on_admit=None):
         if prefix == 'veda_':
             frame_name(data)
         else:
-            size = png_size(data)
-            if i == 0:
-                require(size in ((1024, 1024), (720, 1280)), 422, 'invalid_reference_size')
+            check_h3_reference(spec, i, png_size(data))
     internal = prefix + uuid.uuid4().hex
     seq = db.execute("""INSERT INTO jobs(owner,id,internal,fingerprint,request,receipt,status)
                         VALUES(?,?,?,?,?,?,'queued')""",

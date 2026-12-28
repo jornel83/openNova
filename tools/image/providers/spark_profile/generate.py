@@ -3,7 +3,7 @@ from contextlib import ExitStack
 import fcntl
 import hashlib
 import json
-from math import floor
+from math import floor, gcd
 import os
 from pathlib import Path
 import re
@@ -86,12 +86,68 @@ def stage_multi_references(out, sources):
     return refs, canvas, pipeline
 
 
-def prepare_geometry(run_id, out, prompt, reference, deadline, *, canvas=(864, 1536), pipeline_path=None):
+def auxiliary_grid(size, limit):
+    """Preserve the entire frame on the common Qwen/VAE 32px grid."""
+    width, height = size
+    short, long = sorted(size)
+    if short < 1 or short > 768 or long > 1792 or 3 * long > 7 * short:
+        raise ValueError("unexpected auxiliary dimensions")
+    if width % 32 == height % 32 == 0 and short <= limit and width * height >= 65536:
+        return size
+    divisor = gcd(width, height)
+    factor = limit // (32 * (short // divisor))
+    if not factor:
+        raise ValueError("no exact reference grid")
+    return width // divisor * 32 * factor, height // divisor * 32 * factor
+
+
+def stage_native(out, canvas, reference):
+    from edit_probe import native_layout
+
+    sources = reference if isinstance(reference, list) else ([] if reference is None else [reference])
+    if isinstance(reference, list) and len(reference) < 2:
+        raise ValueError("unexpected reference count")
+    base, limit = native_layout(canvas, len(sources))
+    settings = json.loads((HERE / "portrait_pipeline.json").read_text())
+    settings["min_generation_area"] = canvas[0] * canvas[1]
+    for consumer in ("qwen", "vae"):
+        settings[f"edit_reference_{consumer}_min_short_edge"] = 32
+        settings[f"edit_reference_{consumer}_max_short_edge"] = limit
+    pipeline = out / "pipeline.json"
+    pipeline.write_text(json.dumps(settings))
+    if not sources:
+        return None, pipeline
+    folder = out / "refs"
+    folder.mkdir()
+    refs = []
+    for index, source in enumerate(sources):
+        if source.is_symlink() or not source.is_file():
+            raise ValueError("invalid reference")
+        target = folder / f"{index+1:02d}.png"
+        with Image.open(source) as image:
+            if image.format != "PNG" or image.n_frames != 1 or image.getexif().get(274, 1) != 1:
+                raise ValueError("expected a normalized static PNG")
+            if not index and image.size != base:
+                raise ValueError("base does not match native canvas")
+            size = auxiliary_grid(image.size, limit) if index else base
+            if size == image.size:
+                shutil.copyfile(source, target)
+            else:
+                # No crop, padding, or independently rounded dimensions.
+                if size[0] * image.height != size[1] * image.width:
+                    raise ValueError("auxiliary reference ratio mismatch")
+                image.convert("RGB").resize(size, Image.Resampling.LANCZOS).save(target, "PNG")
+        refs.append(target)
+    return (refs if len(refs) > 1 else refs[0]), pipeline
+
+
+def prepare_geometry(run_id, out, prompt, reference, deadline, *, canvas=(864, 1536), pipeline_path=None,
+                     native=False):
     """Read locked model metadata and tokenize a prompt in a bounded CPU container."""
     model_root = ROOT / "models" / "MiniMax-H3-Image"
     width, height = canvas
     pipeline_path = pipeline_path or HERE / "portrait_pipeline.json"
-    mounts, paths = edit_runner.reference_mounts(reference)
+    mounts, paths = ([], []) if native and reference is None else edit_runner.reference_mounts(reference)
     sampling = dict(prompt=prompt, width=width, height=height, min_generation_area=width * height)
     (out / "sampling.json").write_text(json.dumps(sampling, ensure_ascii=False), encoding="utf-8")
     args = [
@@ -112,7 +168,8 @@ def prepare_geometry(run_id, out, prompt, reference, deadline, *, canvas=(864, 1
         args += ["-v", f"{source}:{MODEL}/{entry}:ro"]
     args += [
         "--entrypoint", "python3", IMAGE, EDIT_PROBE, "geometry", "--model-root", MODEL,
-        "--sampling", "/run-output/sampling.json", "--reference", *paths,
+        "--sampling", "/run-output/sampling.json", *(["--native"] if native else []),
+        *(["--reference", *paths] if paths else []),
         "--output", "/run-output/fa4-geometry.json",
     ]
     (out / "request.json").write_text(json.dumps({"args": args}, indent=2))
@@ -144,13 +201,29 @@ def prepare_geometry(run_id, out, prompt, reference, deadline, *, canvas=(864, 1
     payload = json.loads(geometry.read_text())
     if payload["prompt_sha256"] != hashlib.sha256(prompt.encode("utf-8")).hexdigest():
         raise RuntimeError("CPU geometry prompt differs from the generation request")
-    if isinstance(reference, list):
-        if payload["references_sha256"] != [hashlib.sha256(p.read_bytes()).hexdigest() for p in reference]:
+    if native or isinstance(reference, list):
+        refs = reference if isinstance(reference, list) else ([] if reference is None else [reference])
+        if payload["references_sha256"] != [hashlib.sha256(p.read_bytes()).hexdigest() for p in refs]:
             raise RuntimeError("CPU geometry reference order differs from the staged inputs")
+    if native:
+        from edit_probe import validate_geometry
+
+        if payload.get("native") is not True or (payload["width"], payload["height"]) != canvas:
+            raise RuntimeError("CPU geometry differs from requested native canvas")
+        validate_geometry(payload)
     return geometry
 
 
-def run(run_id, prompt, reference_path, on_running, *, count=1, on_image=None, seed=edit_runner.UNSET_SEED):
+def run(run_id, prompt, reference_path, on_running, *, count=1, on_image=None, seed=edit_runner.UNSET_SEED,
+        size=None, on_sampling=None):
+    if size is not None:
+        from edit_probe import NATIVE
+
+        if not callable(on_sampling) or size not in {f"{w}x{h}" for w, h in NATIVE}:
+            raise ValueError("invalid native Spark request")
+        canvas = tuple(map(int, size.split("x")))
+    elif on_sampling is not None:
+        raise ValueError("sampling evidence requires an explicit size")
     seeded = seed is not edit_runner.UNSET_SEED
     if seeded:
         edit_runner.first_seed(seed)
@@ -184,7 +257,15 @@ def run(run_id, prompt, reference_path, on_running, *, count=1, on_image=None, s
         }))
         cpu = out / "geometry"
         cpu.mkdir()
-        if reference_path is None:
+        if size is not None:
+            references, pipeline = stage_native(out, canvas, reference_path)
+            geometry = prepare_geometry(run_id + "-geometry", cpu, prompt, references, deadline,
+                                        canvas=canvas, pipeline_path=pipeline, native=True)
+            warm_stage = final_stage = edit_runner.run
+            warm_mode = "warm"
+            extra = dict(reference=references, canvas=canvas, pipeline_path=pipeline, count=count,
+                         on_image=on_image, on_sampling=on_sampling)
+        elif reference_path is None:
             geometry = square.prepare_geometry(run_id + "-geometry", cpu, prompt, deadline)
             warm_stage = square.warm_runner.run
             warm_mode = "fa4-warm"
@@ -255,11 +336,12 @@ def run(run_id, prompt, reference_path, on_running, *, count=1, on_image=None, s
             raise RuntimeError("generation did not verify all warmed FA4 objects")
         if count > 1:
             for index in range(published, count):
-                path = edit_runner.series_output(result, index, canvas, seed=seed)
+                path = edit_runner.series_output(result, index, canvas, seed=seed, on_sampling=on_sampling)
                 if not path:
                     raise RuntimeError("incomplete edit series")
                 on_image(index, path)
-        elif (seeded or isinstance(reference_path, list)) and not edit_runner.series_output(result, 0, canvas, seed=seed):
+        elif (size is not None or seeded or isinstance(reference_path, list)) and not edit_runner.series_output(
+                result, 0, canvas, seed=seed, on_sampling=on_sampling):
             raise RuntimeError("missing edit receipt")
         (out / "passed").touch(exist_ok=False)
         if count > 1:

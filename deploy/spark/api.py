@@ -11,8 +11,9 @@ import threading
 import time
 
 import access
-from store import (Error, JOB, PART, SHA, VEDA_MODEL, VEDA_MEMORY_GIB, cancel, data_root, database, encode,
-                   VEDA_SIZES, initialize, job_row, require, space, submit, upload_part, upload_status)
+from store import (Error, JOB, MODEL, PART, SHA, VEDA_MODEL, VEDA_MEMORY_GIB, VEDA_SIZES, cancel, data_root,
+                   database, encode, h3_capabilities, initialize, job_row, require, space, submit, unique_keys,
+                   upload_part, upload_status)
 
 
 def memory():
@@ -24,11 +25,6 @@ def memory():
 
     return dict(availableKiB=int(re.search(r'^MemAvailable:\s+(\d+) kB', info, re.M)[1]),
                 someAvg10=pressure('some'), fullAvg10=pressure('full'))
-
-
-def unique_keys(pairs):
-    require(len(dict(pairs)) == len(pairs))
-    return dict(pairs)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -142,6 +138,8 @@ class Handler(BaseHTTPRequestHandler):
                     result.update(role=actor.role)
                 if actor.guest:
                     result.update(access.limits(db, actor.guest, int(time.time())))
+                if MODEL in actor.models:
+                    result.update(h3Image=h3_capabilities())
                 if VEDA_MODEL in actor.models:
                     result.update(vedaMemoryGiB=VEDA_MEMORY_GIB, vedaRatios=list(VEDA_SIZES))
             else:
