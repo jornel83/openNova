@@ -1,7 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {Icon} from './icons.jsx';
 import {socialFrame,socialConfig} from '../images/social-image-spec.mjs';
-import {socialEditRequest} from '../images/social-image-target.mjs';
 import {effectiveReferences,imageAnalysisNote,insertImageMention,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
   ratios,moveReference,removeReference,scenes,selectedLooks,referenceOrder} from './social-image-draft.mjs';
 import {Photo} from './social-image-results.jsx';
@@ -103,9 +102,8 @@ function HistoryLink({projectId,suggestion,pick,draft,rounds,reconnect}){
     }
   }
   if(!ref&&!draft.refs.length)return null;
-  const mode=socialEditRequest(draft.prompt)?'修改原图':'参考创作';
   return <div className="si-context" role="status">
-    <strong>{mode}</strong>
+    <strong>本轮引用</strong>
     {ref&&<span>{target?'自动关联':'已关联'}{ref.uploaded?'上一版所用的上传图':origin(ref)}</span>}
     {target&&suggestion.choices.length>1&&suggestion.choices.map(item=>item.file.id!==ref.file.id&&
       <button key={item.file.id} onClick={()=>pick(item)}>换成图 {item.index}</button>)}

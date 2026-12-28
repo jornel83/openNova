@@ -455,6 +455,28 @@ test('retry analyzes the saved references only; a separate confirmation submits 
   assert.equal(view.getByRole('textbox').value,'下一轮想做一张贺卡');
 });
 
+for(const code of ['conflict','unchanged'])test('a legacy '+code+' result is historical and never resubmits without confirmation',async t=>{
+  const saved=analysisWorkflow('failed',10,{code,reason:'旧记录中的原因。'});
+  const prompt='在左上角添加广告语「清爽怡人」。不重复绘制。保留罐身原有的「柚子」字样。';
+  const {requests}=mockProject(t,body=>{
+    const w=analysisWorkflow(body.action==='reanalyze'?'planned':'submitted',body.revision+1,
+      {copy:'清爽怡人',prompts:[prompt]});
+    if(body.action==='confirmPlan')w.rounds[0].candidates[0].prompt=prompt;
+    return w;
+  });
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(saved)});
+  const details=()=>view.container.querySelector('.si-plan').textContent;
+  assert.match(details(),/上次分析未通过旧版校验。旧记录中的原因/);
+  assert.equal(requests.length,0);
+  await click(view,'重试分析');
+  assert.deepEqual(requests.map(r=>[r.action,r.roundId,r.allowVision]),[['reanalyze','round-a',true]]);
+  assert.doesNotMatch(details(),/旧版校验|已发送/);
+  assert.ok(details().includes('拟用提示词，未发送'+prompt));
+  await click(view,'确认方案并生成');
+  assert.deepEqual(requests.map(r=>r.action),['reanalyze','confirmPlan']);
+  assert.ok(details().includes('已发送'+prompt));
+});
+
 test('direct generation displays exact prompts and needs a second confirmation tied to the latest revision',async t=>{
   const {requests}=mockProject(t,body=>analysisWorkflow('submitted',body.revision+1,{direct:true,reason:'未能读取参考图。'}));
   const view=await mount(SocialImageProject,{projectId,selectProject,read:read(analysisWorkflow())});
@@ -748,7 +770,7 @@ test('a lone portrait is attached while editing, but typing a fresh idea or clea
   const view=await mount(SocialImageProject,{projectId,selectProject,read:read(saved)});
   assert.match(view.container.querySelector('.si-meta').textContent,/第 1 组 · 全新创作.*无文字/);
   await typePrompt(view,'将上面文字去掉');
-  assert.match(view.getByRole('status').textContent,/修改原图.*自动关联第 1 组 · 图 1/);
+  assert.match(view.getByRole('status').textContent,/本轮引用.*自动关联第 1 组 · 图 1/);
   assert.match(view.container.querySelector('.si-analysis-note').textContent,/当前模型分析/);
   assert.equal(view.container.querySelector('.si-ref img').alt,'photo-0.png');
   assert.equal(view.container.querySelector('.si-count-tool').textContent,'1 张');
@@ -996,6 +1018,57 @@ async function originalAndUpload(t,via='choice'){
   return {view,requests,addFile};
 }
 
+test('denied transfer blocks both submission paths before any upload; keeping a source unchanged permits reference',async t=>{
+  const {view,requests,addFile}=await originalAndUpload(t);
+  await addFile('sky.jpg');
+  const submit=view.getByRole('button',{name:'生成图片'});
+  for(const prompt of [
+    '不要把图2发给模型，只修改图1','不要将图2上传，只修改图1','只改图1，图2不要上传',
+    '不要把图2作为参考，给图1加字','请勿将 @图2 上传，只改 @图1','只改 @图2，@图1 别发给模型',
+  ]){
+    await typePrompt(view,prompt);
+    assert.ok(submit.disabled,prompt);
+    assert.match(view.getByRole('alert').textContent,/移除不参与的图片/);
+    await act(async()=>{
+      fireEvent.click(submit);
+      fireEvent.keyDown(view.getByRole('textbox'),{key:'Enter',metaKey:true});
+    });
+    assert.equal(api.uploadProjectAsset.mock.callCount(),0,prompt);
+    assert.equal(requests.length,0,prompt);
+  }
+  const prompt='图2保持原样，参照图2修改图1';
+  await typePrompt(view,prompt);
+  assert.ok(!submit.disabled);
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].prompt,prompt);
+  assert.deepEqual(requests[0].refs,['photo-1','upload-sky.jpg']);
+  assert.equal(requests[0].allowVision,true);
+});
+
+test('two bound sources can reach analysis without selecting roles, while excluded or missing sources block upload',async t=>{
+  const {view,requests,addFile}=await originalAndUpload(t);
+  await addFile('sky.jpg');
+  const submit=view.getByRole('button',{name:'生成图片'});
+  for(const text of ['图1和图2都换背景','参考图1，不要用图2','把图1的天空换成第三张的天空']){
+    await typePrompt(view,text);
+    assert.ok(submit.disabled,text);
+    await act(async()=>fireEvent.keyDown(view.getByRole('textbox'),{key:'Enter',metaKey:true}));
+    assert.equal(api.uploadProjectAsset.mock.callCount(),0);
+    assert.equal(requests.length,0);
+  }
+  const prompt='帮我加上广告语，类似清爽怡人的意思';
+  await typePrompt(view,prompt);
+  assert.equal(view.getByRole('status').textContent,'本轮引用');
+  assert.match(view.container.querySelector('.si-analysis-note').textContent,/本轮按顺序引用图1、图2.*当前模型分析/);
+  assert.ok(!submit.disabled);
+  await click(view,'生成图片');
+  assert.equal(requests.length,1);
+  assert.deepEqual(requests[0].refs,['photo-1','upload-sky.jpg']);
+  assert.equal(requests[0].prompt,prompt);
+  assert.equal(requests[0].allowVision,true);
+});
+
 for(const via of ['choice','preview'])test('a historical image picked via '+via+' stays first when @ uploads a sky',async t=>{
   const {view,requests,addFile}=await originalAndUpload(t,via);
   await typePrompt(view,replaceSky+'，天空参考 @');
@@ -1090,6 +1163,9 @@ test('a plural edit does not silently reuse a selected candidate',async t=>{
   }
   await click(view,'修改第 1 组 · 图 2');
   assert.equal(requests.length,0);
+  assert.match(view.getByRole('alert').textContent,/批量修改请分次提交/);
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  await typePrompt(view,'只将这张图上的文字去掉');
   await click(view,'生成图片');
   assert.deepEqual(requests[0].refs,['photo-1']);
   assert.deepEqual(effectiveReferences(requests[0]),['photo-1']);

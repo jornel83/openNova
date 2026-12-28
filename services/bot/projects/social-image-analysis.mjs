@@ -3,11 +3,13 @@
 import {imageAnalysisProgress,imageModelTimeoutMs,withinImageBudget} from './social-image-timing.mjs';
 import {supportsChatImages} from '../../agent/chat-vision.mjs';
 import {sensitiveBrief} from '../images/social-image-spec.mjs';
-import {h3Guide,conciseRemoval} from './social-image-h3.mjs';
-import {imageBrief,planSocialImage,socialImagePrompts,treatment} from './social-image-plan.mjs';
-import {compileImagePlan,copyPolicy,planningInstructions} from './social-image-policy.mjs';
+import {excludedSocialSource} from '../images/social-image-target.mjs';
+import {h3Guide} from './social-image-h3.mjs';
+import {imageBrief,planSocialImage,socialImagePrompts} from './social-image-plan.mjs';
+import {compileImagePlan,planningInstructions} from './social-image-policy.mjs';
 
 const failures={
+  excluded:['引用授权','本轮包含明确排除的图片，请移除不参与的图片后再试。'],
   consent:['引用授权','尚未授权发送这些图片的预览。核对引用后可重试分析。'],
   unsupported:['模型能力','当前模型不支持本轮分析，请切换模型。'],
   unconfigured:['模型配置','没有可用的分析模型，请检查设置。'],
@@ -30,9 +32,7 @@ const failures={
   unreadable:['读取图片','模型未能看清图片，请更换参考图或切换视觉模型。'],
   parse:['解析方案','未收到完整、格式正确的创作方案。'],
   ambiguous:['确认需求','修改目标、参考用途或要求不明确，请重新编辑并说明。'],
-  conflict:['核对方案','方案中的文案、引用或修改范围与本轮要求冲突。'],
   unsafe:['核对方案','方案包含无关指令或敏感信息，已拦截。'],
-  unchanged:['核对方案','模型未给出可执行的改写，已停止生成。'],
 };
 // Only normalized application codes and HTTP status influence the public card.
 // Never store provider text, stacks, payloads, URLs or authorization details.
@@ -73,28 +73,8 @@ function nameOf(provider){
   return '未指定';
 }
 
-// Keep a transition path for the older, strictly enumerated observation. It
-// cannot inject copy or broaden a scoped edit. All new requests use one schema.
-function compile(brief,data){
-  const removal=brief.refCount===1&&conciseRemoval(data);
-  if(removal&&treatment(brief.text,1).mode==='remove'){
-    const result=socialImagePrompts({...brief,removal});
-    if(result.prompts[0]===removal)return {...result,summary:'移除叠加文字',roles:['图1 · 修改目标'],
-      visible:data.position+data.surface+'中的'+data.color+data.kind,changes:removal,keep:'其余画面',creative:'',copy:''};
-  }
-  return compileImagePlan(brief,data);
-}
-
-export function directImagePlan(brief,source){
-  const policy=copyPolicy(brief.text,brief.refCount);
-  // These are only ever offered for a separate, explicit user confirmation.
-  // Do not invent ad copy on the local path or attach a conflicting no-text suffix.
-  if(policy.mode==='add')return {intent:brief.refCount?'edit':'create',textMode:'add',
-    prompts:Array(brief.count).fill(brief.text.trim())};
-  const local=socialImagePrompts({...brief,source});
-  if(policy.mode==='remove'&&local.textMode!=='remove')return {intent:'edit',textMode:'remove',
-    prompts:Array(brief.count).fill(brief.text.trim())};
-  return local;
+export function directImagePlan(brief){
+  return socialImagePrompts(brief);
 }
 
 function analysisBase(brief,providerRef){
@@ -103,7 +83,7 @@ function analysisBase(brief,providerRef){
 function failure(base,code){
   const [stage,reason]=failures[code];
   return {...base,state:'failed',stage,reason,code,
-    canDirect:!['consent','ambiguous','unsafe','preview','cancelled','filtered'].includes(code),prompts:[]};
+    canDirect:!['excluded','consent','ambiguous','unsafe','preview','cancelled','filtered'].includes(code),prompts:[]};
 }
 
 export function interruptedAnalysis(brief,providerRef,code,progress){
@@ -125,6 +105,7 @@ async function analyze({brief,providerRef,plan=planSocialImage,readNative,home,m
   const base=analysisBase(brief,providerRef);
   const fail=code=>failure(base,code);
   if(signal?.aborted)return fail(transportCode(signal.reason,signal));
+  if(visual&&excludedSocialSource(brief.text))return fail('excluded');
   if(ambiguous)return fail('ambiguous');
   if(visual&&!allowVision)return fail('consent');
   if(!providerRef)return fail('unconfigured');
@@ -164,17 +145,17 @@ async function analyze({brief,providerRef,plan=planSocialImage,readNative,home,m
     }else raw=result;
   }catch(error){return fail(transportCode(error,signal));}
   finally{progress.endRequest();}
-  progress.update('正在核对文案、图片引用和修改范围');
+  progress.update('正在检查方案格式和图片引用');
   try{
     const data=projection(raw);
-    if(!visual&&['edit','reference'].includes(data.intent)&&brief.hint!=='create')return {needsReference:true};
-    const {intent,textMode,summary,visible,roles,changes,keep,creative,copy,prompts}=compile(brief,data);
+    if(!visual&&['edit','reference'].includes(data.intent))return {needsReference:true};
+    const {intent,textMode,summary,visible,roles,changes,keep,creative,copy,prompts}=compileImagePlan(brief,data);
     const fields={intent,textMode,summary,visible,roles,changes,keep,creative,copy,prompts};
     if(sensitiveBrief.test(JSON.stringify(fields)))return fail('unsafe');
     if(!Array.isArray(prompts)||prompts.length!==brief.count||prompts.some(p=>typeof p!=='string'||!p.trim()))return fail('parse');
-    return {...base,...fields,state:'planned',stage:visual?'图片理解与提示词检查通过':'需求理解与提示词检查通过',
+    return {...base,...fields,state:'planned',stage:visual?'图片理解与方案解析完成':'需求理解与方案解析完成',
       reason:'',canDirect:false};
   }catch(error){
-    return fail(['parse','unsafe','conflict','ambiguous','unchanged'].includes(error.message)?error.message:'parse');
+    return fail(['parse','unsafe','ambiguous'].includes(error.message)?error.message:'parse');
   }
 }

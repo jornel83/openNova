@@ -9,7 +9,8 @@ const slot=/(?:第([\d一二两三四五六七八九十]+)(?:张|幅)|图(?!一[
 function position(text){
   const groups=new Set(),indices=new Set();
   for(const m of text.matchAll(/第([\d一二两三四五六七八九十]+)(?:组|轮|批)/gu))groups.add(number(m[1]));
-  for(const m of text.matchAll(slot))indices.add(number(m[1]||m[2]));
+  const outputs=describesOutputs(text);
+  for(const m of text.matchAll(slot))if(m[2]||!outputs)indices.add(number(m[1]||m[2]));
   return {groups:[...groups],indices:[...indices]};
 }
 
@@ -32,7 +33,7 @@ function classify(prompt){
   const raw=original.replace(/\s+/gu,'');
   const t=request.replace(/\s+/gu,'').replace(/^[，,。;；:：、!！?？]+/u,'');
   if(startOver.test(t))return {fresh:true};
-  const {groups,indices}=position(describesOutputs(t)?t.replace(/第[\d一二两三四五六七八九十]+[张幅]/gu,''):t);
+  const {groups,indices}=position(t);
   const creating=create.test(t);
   const numberedEdit=indices.length>1&&/第[\d一二两三四五六七八九十]+[张幅][^，,。；;、]{0,12}(?:不动|原样|提亮|压暗|不改|照旧|不处理|磨皮|调色)/u.test(t);
   const strong=numberedEdit||correction.test(t)||/\b(?:remove|erase|delete|replace|retouch|edit|change)\b/i.test(request);
@@ -67,10 +68,27 @@ function choices(rounds){
 const combine=/融合|合成|结合|组合|拼(?:成|接|合)|迁移|套用|借鉴|沿用|融入|移到|放到/u;
 const attribute=/人物|人像|主体|场景|背景|风格|色调|配色|构图|衣服|服装|发型|角色|姿势|脸|产品|商品|颜色|光线|天空/u;
 const batch=/(?:都|各自?|分别|全部|均|每张|批量)(?:要|给我|帮我|只)?(?:改|换|修|处理|调|去|删|移除|擦|加|提亮|磨皮|变|抠|优化|编辑)/u;
-const excluded=/(?:不要|别|请勿|不)(?:再)?(?:用|使用|参考|引用|发送|上传|关联|沿用)(?:第[\d一二三四]组的?)?@?(?:图[\d一二三四]|第[\d一二三四][张幅])|(?:图[\d一二三四]|第[\d一二三四][张幅])(?:不用|不要用|不作为参考)/u;
+// Only an operation on the pictures themselves identifies a batch. An
+// operation on multiple parts of a picture tells us nothing about input IDs.
+const sourceBatch=new RegExp('(?:^|[，,。;；:：、]|'+slot.source+'|'+namedSet.source+'|图片?|照片|图像|[张幅])(?:请|帮我)?'+batch.source,'u');
+// A negated transfer/reference applies to the named input, regardless of
+// mention order. Do not interpret “do not change” as “do not share”.
+const address='(?:第[\\d一二两三四五六七八九十]+组的?)?@?(?:'+slot.source+')(?:图片?|照片|图像)?';
+const denial=/(?:不要|别|请勿|勿|禁止|不准|不能|不允许|不需要|不用|无需|不)(?:再|直接|自动)?/.source;
+const transfer=/(?:使用|参考|参照|引用|关联|沿用|发送|发给|发到|发往|上传|传给|传到|传输|提交|共享|交给|提供给|(?:作为|当作|当成|做为|用于|用作)(?:参考|输入|素材))/.source;
+// “图2不用改” still allows the image to serve as a reference.
+const afterSource='(?:'+transfer+'|[用发](?=$|[,。;、!?]))';
+const excluded=new RegExp([
+  '(?:'+denial+'(?:用|发|'+transfer+')|排除|忽略)'+address,
+  denial+'(?:把|将)?'+address+afterSource,
+  address+'[,、]?'+denial+afterSource,
+].join('|'),'u');
+export function excludedSocialSource(text){
+  return excluded.test(instructions(text).replace(/\s+/gu,''));
+}
 const conflict=/(?:不要|不用|别|不参考|排除|忽略|二选一|或者|还是|任选).{0,8}(?:图[\d一二三四]|第[\d一二三四]张)|(?:图[\d一二三四]|第[\d一二三四]张)(?:不用|不动|不要用|保持原样)/u;
 function combinesSlots(request){
-  if(batch.test(request)||conflict.test(request))return false;
+  if(sourceBatch.test(request)||conflict.test(request))return false;
   if(combine.test(request))return true;
   const parts=request.replace(slot,'\0').split('\0');
   return parts.slice(1,-1).some((a,i)=>{
@@ -83,27 +101,18 @@ function combinesSlots(request){
 }
 
 export function missingSocialSlot(text,refCount){
-  for(const m of instructions(text).replace(/\s+/gu,'').matchAll(slot)){
-    if(m[2]&&(number(m[2])<1||number(m[2])>refCount))return true;
-  }
-  return false;
+  return position(instructions(text).replace(/\s+/gu,'')).indices.some(i=>i<1||i>refCount);
 }
 
-// Run on the normalized transport brief, after history selection and @
-// resolution. Leave ordinary references and creative role inference to the
-// planner. Never authorize an explicitly plural edit by choosing one file.
+// Bound slots are already authorized by the editor. Do not infer their
+// creative roles again here. Check addresses, exclusions and batch scope only.
 export function ambiguousSocialSources(text,refCount){
-  const {fresh,request,groups,indices,plural,edit}=classify(text);
-  if(refCount&&excluded.test(instructions(text).replace(/\s+/gu,'')))return true;
-  if(fresh)return false;
+  const request=instructions(text).replace(/\s+/gu,'');
+  const {groups,indices}=position(request);
   if(groups.length>1||indices.some(i=>i<1||i>refCount))return true;
-  if(plural||indices.length>1||refCount>1&&!indices.length){
-    if(batch.test(request)||conflict.test(request))return true;
-    if(combinesSlots(request))return false;
-    if(create.test(request)&&/(?:参考|借鉴|配色|风格)/u.test(request)&&!correction.test(request))return false;
-    if(edit||/(?:提亮|不动|暗一点|亮一点|调色|保持原样)/u.test(request))return true;
-  }
-  return false;
+  if(refCount&&excludedSocialSource(text))return true;
+  const plural=namedSet.test(request)||(!create.test(request)&&countSet.test(request));
+  return refCount<2?plural:sourceBatch.test(request);
 }
 
 function previousSources(rounds,all,group){
