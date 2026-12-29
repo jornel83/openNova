@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {EventEmitter, once} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {WebSocket} from '../../../services/bot/desktop/node_modules/ws/wrapper.mjs';
-import {startProbe} from '../xiaozhi-probe.mjs';
+import {parseTransport, startProbe} from '../xiaozhi-probe.mjs';
 import {startVoice} from '../xiaozhi-voice.mjs';
 import {startPanel} from '../xiaozhi-panel.mjs';
 
@@ -492,6 +492,223 @@ test('voice panel separates OTA, missing credentials, stale tokens and authentic
   ws.close();
   await Promise.all([closed, disconnected]);
   assert.equal(probe.status().phase, 'standby');
+});
+
+test('Wi-Fi is explicit, cannot select USB too, and does not accept legacy resume URLs', async () => {
+  assert.deepEqual(parseTransport([]), {});
+  assert.deepEqual(parseTransport(['--wifi']), {wifi:true});
+  assert.deepEqual(parseTransport(['--usb', '/dev/cu.usbserial-sample']), {port:'/dev/cu.usbserial-sample'});
+  for (const invalid of [['--wifi', '--usb', 'port'], ['--usb', '--wifi'], ['--wifi', 'extra'], ['--wf']]) {
+    assert.throws(() => parseTransport(invalid), /--wifi/);
+  }
+  await assert.rejects(startProbe({wifi:true, usb:fakeUsb()}), /单独/);
+  await assert.rejects(startProbe({wifi:'false'}), /单独/);
+  for (const bad of ['invalid', 'http://127.0.0.1:1234/m0/abcdabcdabcdabcd', 'http://127.0.0.1:1234/m0/' + 'a'.repeat(22) + '?extra']) {
+    await assert.rejects(startProbe({wifi:true, resumeUrl:bad}), /M0/);
+  }
+});
+
+// Emulate v1.9.4 retaining only the URL and version in its websocket namespace.
+// No serial events, Authorization header, device I/O or model services.
+async function wireless(t, {voice = false, resumeUrl, muted = false} = {}) {
+  const workers = [];
+  const {probe, events, post} = await setup(t, opts => {
+    const options = {...opts, wifi:true, resumeUrl};
+    return voice ? startVoice({...options, mode:'codex', muted, launch:() => {
+      const child = fakeWorker();
+      workers.push(child);
+      return child;
+    }}) : startProbe(options);
+  });
+  async function boot() {
+    const result = await post();
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('cache-control'), 'no-store');
+    const {websocket} = await result.json();
+    assert.deepEqual(Object.keys(websocket).sort(), ['url', 'version']);
+    assert.equal(websocket.version, 1);
+    return websocket.url;
+  }
+  async function open(url, changes = {}) {
+    const ws = new WebSocket(url, {headers:{...headers, 'Protocol-Version':'1', ...changes}});
+    await once(ws, 'open');
+    t.after(() => ws.terminate());
+    return ws;
+  }
+  async function begin(ws) {
+    ws.send(JSON.stringify(hello));
+    return JSON.parse((await once(ws, 'message'))[0]).session_id;
+  }
+  function listen(ws, session_id) {
+    ws.send(JSON.stringify({type:'listen', state:'start', session_id}));
+  }
+  return {probe, events, post, workers, boot, open, begin, listen};
+}
+
+test('Wi-Fi only issues one compact WS address to the configured peer, with no firmware or token changes', async t => {
+  const {probe, post, boot, events} = await wireless(t);
+  const ota = new URL(probe.otaUrl);
+  assert.match(ota.pathname, /^\/m0\/[\w-]{22}$/);
+  const url = new URL(await boot());
+  assert.equal(url.protocol, 'ws:');
+  assert.equal(url.host, ota.host);
+  assert.match(url.pathname, /^\/[\w-]{22}$/);
+  assert.notEqual(url.pathname.slice(1), ota.pathname.split('/').at(-1));
+  assert.equal(url.search + url.hash, '');
+  assert.deepEqual(Object.keys(await (await post()).json()).sort(), ['server_time', 'websocket']);
+  assert.equal(await boot(), url.href);
+  assert.equal((await post(fixture, {'Device-Id':'other'})).status, 403);
+  assert.equal((await post(fixture, {'Client-Id':'other'})).status, 403);
+  assert.equal((await post(fixture, {Origin:'https://example.invalid'})).status, 404);
+  assert.equal((await fetch(new URL(url.pathname, ota))).status, 404);
+  for (const secret of [url.pathname, ota.pathname, headers['Device-Id'], headers['Client-Id']]) {
+    assert.ok(!JSON.stringify(events).includes(secret));
+  }
+});
+
+test('Wi-Fi rejects wrong credentials, origin, identity and protocol even with a header', {timeout:5000}, async t => {
+  const {open, boot, events, workers} = await wireless(t, {voice:true});
+  const url = await boot();
+  const path = new URL(url).pathname;
+  const wrong = path.slice(0, -1) + (path.endsWith('x') ? 'y' : 'x');
+  for (const suffix of ['/', '/m0/ws', wrong, path + '/', path + '?extra']) {
+    await assert.rejects(open(new URL(suffix, url), {Authorization:'Bearer ' + path.slice(1)}), /403/);
+    assert.equal(events.at(-1)[1].reason, 'wifi-mismatch');
+  }
+  for (const header of [{'Device-Id':'other'}, {'Client-Id':'other'}, {'Protocol-Version':'3'}, {Origin:'https://example.invalid'}]) {
+    await assert.rejects(open(url, header), /403/);
+  }
+  assert.equal(workers.length, 0);
+  assert.ok(!JSON.stringify(events).includes(path.slice(1)));
+});
+
+test('Wi-Fi repeated boots, reconnects and stale sessions need the current exact path and fresh listen', {timeout:5000}, async t => {
+  const {open, boot, begin, listen, events} = await wireless(t);
+  const sessions = new Set();
+  let url;
+  for (let i = 0; i < 12; i++) {
+    if (!(i % 2)) url = await boot();
+    const ws = await open(url);
+    const session = await begin(ws);
+    assert.ok(session && !sessions.has(session));
+    sessions.add(session);
+    const closed = once(ws, 'close');
+    listen(ws, session);
+    assert.equal((await closed)[0], 1000);
+  }
+  assert.equal(events.filter(([name]) => name === 'listen-confirmed').length, 12);
+  assert.equal(events.filter(([name]) => name === 'ota').length, 6);
+});
+
+test('Wi-Fi service restart keeps the OTA entry only, invalidating the old path', {timeout:5000}, async t => {
+  const first = await wireless(t);
+  const old = await first.boot();
+  const resumeUrl = first.probe.otaUrl;
+  first.probe.close();
+  await assert.rejects(startProbe({resumeUrl}), /M0/);
+  const {open, boot, events, begin, listen} = await wireless(t, {resumeUrl});
+  await assert.rejects(open(old), /403/);
+  assert.equal(events.at(-1)[1].reason, 'configuration');
+  const fresh = await boot();
+  assert.notEqual(old, fresh);
+  await assert.rejects(open(old), /403/);
+  assert.equal(events.at(-1)[1].reason, 'wifi-mismatch');
+  const ws = await open(fresh);
+  const session = await begin(ws);
+  const closed = once(ws, 'close');
+  listen(ws, session);
+  await closed;
+  assert.deepEqual(events.at(-1), ['listen-confirmed']);
+});
+
+test('Wi-Fi mute verifies the path without a worker, then listen gates audio and voice mute blocks re-entry', {timeout:5000}, async t => {
+  const {probe, open, boot, begin, listen, workers, events} = await wireless(t, {voice:true, muted:true});
+  const panel = await startPanel(probe);
+  const status = async () => (await fetch(panel + 'status')).json();
+  const locked = async wifi => assert.deepEqual(await status(), {phase:'muted', expiresAt:probe.expiresAt, wifi});
+  await locked('waiting');
+  const url = await boot();
+  await locked('configured');
+  await assert.rejects(open(url + 'x'), /403/);
+  await locked('wifi-mismatch');
+  await assert.rejects(open(url), /403/);
+  await locked('standby');
+  assert.equal(workers.length, 0);
+  probe.control('unmute');
+  const ws = await open(url);
+  const session = await begin(ws);
+  await assert.rejects(open(url), /409/);
+  listen(ws, 'stale');
+  ws.send(Buffer.from('discard'));
+  ws.ping();
+  await once(ws, 'pong');
+  assert.equal(workers.length, 0);
+  listen(ws, session);
+  ws.send(Buffer.from('test'));
+  ws.ping();
+  await once(ws, 'pong');
+  assert.equal(workers.length, 1);
+  assert.equal(workers[0].stdin.read().toString(), 'start\n+dGVzdA==\n');
+  const closed = once(ws, 'close');
+  workers[0].emitReply('start');
+  workers[0].emitReply('control', 'mute');
+  await closed;
+  await assert.rejects(open(await boot()), /403/);
+  await locked('standby');
+  assert.equal(workers.length, 1);
+  assert.doesNotMatch(JSON.stringify(events), /dGVzdA|test-board|test-client/);
+});
+
+test('a valid Wi-Fi reboot closes a stranded voice session but rejected OTA attempts leave it alone', {timeout:5000}, async t => {
+  const {probe, post, boot, open, begin, listen, workers} = await wireless(t, {voice:true});
+  const url = await boot();
+  const first = await open(url);
+  const old = await begin(first);
+  listen(first, old);
+  first.ping();
+  await once(first, 'pong');
+  workers[0].emitReply('start');
+  assert.equal((await post(fixture, {'Device-Id':'other'})).status, 403);
+  assert.equal((await post({})).status, 422);
+  await fetch(probe.otaUrl);
+  assert.equal(probe.status().phase, 'thinking');
+  assert.equal(first.readyState, WebSocket.OPEN);
+  const finished = once(workers[0].stdin, 'finish');
+  const closed = once(first, 'close');
+  assert.equal(await boot(), url);
+  await Promise.all([finished, closed]);
+  assert.equal(probe.status().phase, 'configured');
+  const second = await open(url);
+  const fresh = await begin(second);
+  assert.notEqual(old, fresh);
+  listen(second, fresh);
+  second.ping();
+  await once(second, 'pong');
+  assert.equal(workers.length, 2);
+  workers[0].emitReply('control', 'mute');
+  assert.equal(probe.status().phase, 'listening');
+  assert.equal(probe.status().wifi, 'standby');
+  const done = once(workers[1].stdin, 'finish');
+  second.close();
+  await done;
+});
+
+test('expiry closes the Wi-Fi service, pending socket and control page together', {timeout:5000}, async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {probe, boot, open, workers} = await wireless(t, {voice:true});
+  const panel = await startPanel(probe);
+  const url = await boot();
+  t.mock.timers.tick(60 * 60 * 1000 - 1);
+  const ws = await open(url);
+  assert.equal(probe.signal.aborted, false);
+  const closed = once(ws, 'close');
+  t.mock.timers.tick(1);
+  await closed;
+  assert.equal(probe.signal.aborted, true);
+  assert.equal(workers.length, 0);
+  await assert.rejects(fetch(panel + 'status'));
+  await assert.rejects(fetch(probe.otaUrl));
+  await assert.rejects(open(url));
 });
 
 function fakeUsb() {

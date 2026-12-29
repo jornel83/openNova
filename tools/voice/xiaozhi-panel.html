@@ -16,6 +16,10 @@
   main {width:min(100%,440px); min-width:0}
   header {display:flex; align-items:center; justify-content:space-between; gap:8px; margin:0 3px 14px}
   h1 {font-size:17px; margin:0}
+  #expiry {font-size:12px; white-space:nowrap}
+  #wifi {margin:0 3px 12px; font-size:14px; overflow-wrap:anywhere}
+  #wifi[data-state="standby"] {color:var(--accent)}
+  #wifi[data-state="wifi-mismatch"] {color:var(--quiet)}
   small, p {color:var(--sub)}
   section {text-align:center; background:var(--card); padding:28px 22px 22px; border-radius:22px;
     border:1px solid var(--line); box-shadow:0 8px 28px #0f282e08}
@@ -35,9 +39,20 @@
   button:focus-visible {outline:3px solid var(--accent); outline-offset:2px}
   footer {margin:16px 5px 0; font-size:13px}
   footer p+p {margin-top:6px}
+  @media (max-height:650px) {
+    body {padding:12px}
+    header {margin-bottom:8px}
+    #wifi {margin-bottom:8px}
+    section {padding:16px}
+    svg {width:60px; padding:12px}
+    h2 {margin-top:6px}
+    button:first-of-type {margin-top:12px}
+    footer {margin-top:10px}
+  }
 </style>
 <main>
   <header><h1>小智语音控制</h1><small id="expiry">仅限本机</small></header>
+  <p id="wifi" role="status" hidden></p>
   <section class="offline">
     <svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
       <rect x="12" y="3" width="8" height="16" rx="4"/>
@@ -59,6 +74,7 @@ const states = {
   configured:['等待唤醒','已收到配置请求，连接尚未验证。请唤醒小智或按对话键。'],
   'missing-token':['设备未发送令牌','本机已拒绝连接。请检查小智是否成功保存配置，暂时不用说话。'],
   'token-mismatch':['设备令牌不匹配','请确认小智待机且未在升级，短按一次 RST 重新获取配置后再唤醒。'],
+  'wifi-mismatch':['无线认证未通过','请确认小智待机且未在升级，短按一次 RST 重新获取配置后再唤醒。'],
   'usb-timeout':['USB 认证超时','未收到匹配的串口回执。请检查 USB 插线及串口选择。'],
   standby:['等待唤醒','当前没有语音连接。小智待机时，喊“你好，小智”或按一下对话键。'],
   connecting:['正在连接','连接通过后，等小智显示聆听再说话。'],
@@ -69,6 +85,12 @@ const states = {
   closing:['正在结束','正在断开这次语音连接。'],
   muted:['已闭麦','本机拒绝新的语音连接。解除后需再次唤醒小智。'],
   offline:['无法确认状态','本机服务可能已停止。请重试，或在 Mac 上检查联调服务。']
+};
+const wifiStates = {
+  waiting:'Wi-Fi · 等待设备取配置。请核对当前网络和自定义 OTA 地址。',
+  configured:'Wi-Fi · 已下发配置，尚未验证。按一次对话键即可验证。闭麦时小智可能提示连接失败。',
+  'wifi-mismatch':'Wi-Fi · 设备使用的连接地址已失效。请核对本次配置后重试。',
+  standby:'Wi-Fi · 上次无线认证通过。'
 };
 const find = selector => document.querySelector(selector);
 const toggle = find('#toggle'), end = find('#end');
@@ -93,11 +115,20 @@ async function update(action = 'status') {
       headers:{'X-Voice-Control':'1'}, signal:AbortSignal.timeout(3000)});
     if (!result.ok) throw Error();
     const data = await result.json();
-    if (request === serial && data.usb) find('h1').textContent = '小智语音控制 · USB';
-    if (request === serial && data.phase !== phase) show(data.phase, data.expiresAt);
-    else if (request === serial && change) show(phase, data.expiresAt);
+    if (request !== serial) return;
+    find('h1').textContent = data.usb ? '小智语音控制 · USB' : '小智语音控制';
+    const wifi = find('#wifi');
+    wifi.hidden = !wifiStates[data.wifi];
+    if (!wifi.hidden && wifi.dataset.state !== data.wifi) {
+      wifi.dataset.state = data.wifi;
+      wifi.textContent = wifiStates[data.wifi];
+    }
+    if (data.phase !== phase || change) show(data.phase, data.expiresAt);
   } catch {
-    if (request === serial) show('offline');
+    if (request === serial) {
+      find('#wifi').hidden = true;
+      show('offline');
+    }
   }
   if (request === serial && phase !== 'offline') timer = setTimeout(update, 1000);
 }
