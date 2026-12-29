@@ -119,6 +119,7 @@ class ProtocolTests(unittest.TestCase):
 class LiveOutputTests(unittest.IsolatedAsyncioTestCase):
     async def test_live_progress_and_final_text_are_visible_even_without_final_revision(self):
         incoming = asyncio.Queue()
+        requests = []
 
         def respond(text=None, final=False):
             body = {} if text is None else {'result': {'text': text}}
@@ -132,6 +133,7 @@ class LiveOutputTests(unittest.IsolatedAsyncioTestCase):
 
             async def send(self, packet):
                 if packet[1] >> 4 == 1:
+                    requests.append(json.loads(gzip.decompress(packet[8:]))['request'])
                     respond()
                 else:
                     self.packets += 1
@@ -167,6 +169,12 @@ class LiveOutputTests(unittest.IsolatedAsyncioTestCase):
         output = io.StringIO()
         with patch.dict(sys.modules, modules), patch.object(asr, 'microphone_chunks', capture), redirect_stdout(output):
             report = await asr.recognize(None, 'test-secret', 'test-resource', mic_seconds=2)
+            await asr.recognize(None, 'test-secret', 'test-resource', mic_seconds=2,
+                                hotwords=('闭麦', '结束对话'))
+        self.assertNotIn('corpus', requests[0])
+        self.assertEqual(json.loads(requests[1].pop('corpus')['context']),
+                         {'hotwords': [{'word': '闭麦'}, {'word': '结束对话'}]})
+        self.assertEqual(requests[0], requests[1])
         self.assertTrue(report['success'])
         self.assertEqual(report['text'], '测试实时转写。')
         log = output.getvalue()

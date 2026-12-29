@@ -66,6 +66,47 @@ class VoiceTests(IsolatedAsyncioTestCase):
         self.assertIsNone(self.session.current)
         self.recognize.assert_not_awaited()
 
+    def test_only_standalone_control_phrases(self):
+        for phrase in ('闭麦。', '小智，请帮我关闭麦克风！', '麦克风静音', '关掉麦克风吧'):
+            self.assertEqual(voice.voice_control(phrase), 'mute')
+        for phrase in ('结束对话', '请结束本次对话。', '你好，小智，再见！', '先这样吧', '回到待机'):
+            self.assertEqual(voice.voice_control(phrase), 'end')
+        for phrase in ('不要闭麦', '怎么闭麦', '闭麦吗', '闭麦？', '请解释结束对话', '再见是什么意思',
+                       '解除闭麦', '开麦', '你好小智', '请说再见', '结束对话后再唤醒', '请关闭音量'):
+            self.assertIsNone(voice.voice_control(phrase))
+
+    async def check_control(self, text, action):
+        self.session.mode = 'codex'
+        self.session.history = [{'user': '提问', 'assistant': '回复'}]
+        self.recognize.return_value = text
+        self.start_speech()
+        self.session.finish()
+        await self.session.current
+        self.assertEqual(self.events[-3:], [('voice-' + action,), ('control', action), ('stop',)])
+        self.assertEqual(self.session.history, [])
+        self.agent.ask.assert_not_awaited()
+        voice.synthesize.assert_not_called()
+        self.play.assert_not_awaited()
+        self.assertNotIn(text, repr(self.events))
+        self.start_speech()
+        self.assertFalse(self.session.listening)
+        self.assertFalse(self.session.pcm)
+
+    async def test_mute_skips_model_speech_and_history(self):
+        await self.check_control('请闭麦。', 'mute')
+
+    async def test_end_skips_model_speech_and_history(self):
+        await self.check_control('小智，结束对话。', 'end')
+
+    async def test_question_about_muting_still_gets_answer(self):
+        self.session.mode = 'codex'
+        self.recognize.return_value = '有没有办法闭麦？'
+        self.start_speech()
+        self.session.finish()
+        await self.session.current
+        self.play.assert_awaited_once()
+        self.assertEqual(self.events[-2:], [('answered', 1), ('stop',)])
+
     async def test_interrupt_during_playback_discards_unplayed_answer(self):
         entered = asyncio.Event()
 

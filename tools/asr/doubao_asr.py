@@ -197,7 +197,7 @@ async def file_chunks(pcm):
 
 
 async def recognize(pcm, key, resource_id, *, mic_seconds=None, device=None,
-                    audio_source=None, audio_seconds_limit=48, turn_id=None, on_text=None):
+                    audio_source=None, audio_seconds_limit=48, turn_id=None, on_text=None, hotwords=()):
     from websockets.asyncio.client import connect
     from websockets.exceptions import InvalidStatus
 
@@ -211,6 +211,10 @@ async def recognize(pcm, key, resource_id, *, mic_seconds=None, device=None,
                     'enable_ddc': False, 'enable_nonstream': True,
                     'show_utterances': True, 'result_type': 'full'},
     }
+    if hotwords:
+        # v3/sauc expects context as a JSON string inside the request.
+        params['request']['corpus'] = {'context': json.dumps(
+            {'hotwords': [{'word': word} for word in hotwords]}, ensure_ascii=False)}
     prefix = f'[第 {turn_id} 轮] ' if turn_id is not None else ''
     duration = (audio_seconds_limit if audio_source is not None else mic_seconds
                 if mic_seconds is not None else round(len(pcm) / BYTES_PER_SECOND, 3))

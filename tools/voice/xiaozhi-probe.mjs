@@ -53,7 +53,8 @@ export function startProbe({host, resumeUrl, report} = {}) {
   return startEndpoint({host, resumeUrl, report});
 }
 
-export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () => {}, onListen}) {
+export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () => {}, onListen,
+  isMuted = () => false, onConnect}) {
   if (!privateHost(host)) throw Error('请指定本机局域网 IPv4 地址或 127.0.0.1');
   // Reuse only the address already entered on the phone. A restart always
   // requires a fresh OTA request and generates new session credentials.
@@ -115,7 +116,8 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
       identity(req) !== target ? 'device' :
       !auth ? 'missing-token' :
       auth !== 'Bearer ' + token ? 'token-mismatch' :
-      req.headers['protocol-version'] !== '1' ? 'protocol' : null;
+      req.headers['protocol-version'] !== '1' ? 'protocol' :
+      isMuted() ? 'muted' : null;
     if (reason) {
       report('upgrade-rejected', {reason});
       return socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n', () => socket.destroy());
@@ -127,20 +129,26 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
     wss.handleUpgrade(req, socket, head, ws => {
       if (onListen) report('upgraded');
       handshake(ws, report, onListen);
+      onConnect?.(ws);
     });
   });
   server.listen(resume ? Number(resume.port) : 0, host);
   await once(server, 'listening');
   const otaUrl = 'http://' + host + ':' + server.address().port + otaPath;
-  const expiry = setTimeout(close, (onListen ? 60 : 15) * 60 * 1000);
+  const lifetime = (onListen ? 60 : 15) * 60 * 1000;
+  const expiresAt = Date.now() + lifetime;
+  const expiry = setTimeout(close, lifetime);
+  const shutdown = new AbortController();
   function close() {
+    if (shutdown.signal.aborted) return;
+    shutdown.abort();
     clearTimeout(expiry);
     for (const ws of wss.clients) ws.terminate();
     wss.close();
     server.close();
     server.closeAllConnections();
   }
-  return {otaUrl, close};
+  return {otaUrl, close, expiresAt, signal:shutdown.signal};
 }
 
 if (import.meta.main) {
