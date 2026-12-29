@@ -611,6 +611,233 @@ function characterFixture(t,overrides={}){
   return {f,settings,deltas,body,card,act,attach,turn};
 }
 
+const independent={...expanded,reference:canvases};
+const visualResult=value=>({status:'read',content:JSON.stringify(value)});
+const refPlan={intent:'reference',textMode:'none',roles:['借鉴人物装扮'],prompts:[portraitPlan.prompt]};
+const refChecks={identity:'passed',action:'passed',framing:'passed'};
+const reviewed={status:'passed',reason:'服饰、姿态和取景符合要求',issues:[],suggestion:'',checks:refChecks};
+const directVision=async data=>visualResult(data.filename==='result.jpg'?reviewed:refPlan);
+
+test('native reference / automatic 567×800 character is authorized once, uses the original pixels and reviews all three checks',async t=>{
+  const {f,card,body,attach,turn}=characterFixture(t,{caps:independent,readNative:directVision});
+  const source=await attach(),id=await turn(archery,source);
+  assert.deepEqual([card(id).method,card(id).size,card(id).editSizes],['auto','960x1280',[]]);
+  assert.deepEqual(new Set(card(id).autoSizes),new Set(canvases));
+  assert.deepEqual(new Set(card(id).referenceSizes),new Set(canvases));
+  assert.throws(()=>f.generator.action(body(id,'confirm',{allowVision:false})),/image_authorization_required/);
+  await f.reopen();
+  assert.deepEqual([f.reads.length,f.renders.length],[0,0]);
+  const confirm=body(id,'confirm',{allowReview:true});
+  await Promise.all([f.generator.action(confirm),f.generator.action(confirm)]);
+  await f.generator.idle();
+  const row=f.ops.get(id);
+  assert.equal(row.status,'completed',row.error||row.imagePlan.reason);
+  assert.equal(row.imagePlan.method,'reference');
+  assert.equal(row.imagePlan.refs[0].role,'参考图');
+  assert.equal(row.generation.mode,'reference');
+  assert.deepEqual(row.visualReview.checks,refChecks);
+  assert.deepEqual(f.reads.map(r=>r.filename),['source.jpg','result.jpg']);
+  assert.match(f.reads[0].question,/自动判断用途/);
+  assert.equal(f.reads[1].referenceImages.length,1);
+  assert.equal(f.renders.length,1);
+  const {env:{arguments:args,context}}=f.renders[0];
+  assert.deepEqual([args.mode,args.size,args.width,args.height,args.prompt],['reference','960x1280',960,1280,portraitPlan.prompt]);
+  assert.equal(args.references.length,1);
+  assert.equal(hash(readFileSync(args.references[0])),source.sha256);
+  assert.deepEqual(context.expectedReferenceHashes,{[args.references[0]]:source.sha256});
+  assert.equal(context.sparkReference,true);
+  assert.equal(context.sparkEditFrame,true);
+  assert.ok(Number.isInteger(context.sparkSeed));
+});
+
+test('native reference / choosing a different mode and canvas expires old consent and follows a new turn',async t=>{
+  const {f,card,body,act,attach,turn}=characterFixture(t,{caps:independent,readNative:directVision});
+  const id=await turn(archery,await attach()),old=body(id,'confirm');
+  await act(id,'configure',{method:'reference',size:'2048x1152'});
+  assert.throws(()=>f.generator.action(old),/image_plan_changed/);
+  assert.deepEqual([card(id).method,card(id).size],['reference','2048x1152']);
+  const next=await turn('继续，人物向左瞄准');
+  assert.deepEqual([card(next).method,card(next).size],['reference','2048x1152']);
+  assert.deepEqual([f.reads.length,f.renders.length],[0,0]);
+  await act(next,'confirm');
+  assert.equal(f.ops.get(next).status,'completed',card(next).reason||f.ops.get(next).error);
+  assert.equal(f.renders[0].env.arguments.mode,'reference');
+  assert.equal(f.renders[0].env.arguments.size,'2048x1152');
+  assert.match(f.reads[0].question,/用户选择的用途为 reference/);
+});
+
+test('native reference / an incompatible edit blocks generation until a fresh user decision',async t=>{
+  const {f,settings,card,act,attach,turn}=characterFixture(t,{caps:independent});
+  const id=await turn(archery+'，9:16 1K',await attach());
+  assert.equal(card(id).size,'864x1536');
+  await act(id,'confirm');
+  assert.equal(f.ops.get(id).error,'image_analysis_failed');
+  assert.match(card(id).reason,/原图比例/);
+  assert.equal(card(id).canRetry,true);
+  assert.equal(f.renders.length,0);
+  await act(id,'configure',{method:'reference'});
+  assert.equal(card(id).size,'864x1536');
+  assert.equal(f.renders.length,0);
+  settings.readNative=directVision;
+  await act(id,'confirm');
+  assert.deepEqual(f.renders.map(({env})=>[env.arguments.mode,env.arguments.size]),[['reference','864x1536']]);
+});
+
+test('native reference / preserving the original frame is still a normal edit if the model identifies an edit',async t=>{
+  const {f,card,act,attach,turn}=characterFixture(t,{caps:independent});
+  const id=await turn('保留构图，将披风改为绿色。',await attach('原图.png',888,1184));
+  assert.deepEqual([card(id).method,card(id).size],['auto','1536x2048']);
+  await act(id,'confirm');
+  assert.equal(card(id).method,'edit');
+  assert.equal(f.renders[0].env.arguments.mode,'edit');
+  assert.equal(f.renders[0].env.context.sparkReference,undefined);
+  assert.equal(f.renders[0].env.context.sparkWhite,true);
+});
+
+test('native reference / when a grant disappears before consent or during planning the host cannot reinterpret or dispatch',async t=>{
+  for(const early of [true,false]){
+    const {f,settings,act,attach,turn}=characterFixture(t,{caps:independent});
+    const id=await turn(archery,await attach());
+    if(early)settings.caps=expanded;
+    else settings.readNative=async()=>{settings.caps=expanded;return visualResult(refPlan);};
+    await act(id,'confirm');
+    assert.equal(f.ops.get(id).error,'unsupported_spark_image_size');
+    assert.equal(f.reads.length,early?0:1);
+    assert.equal(f.renders.length,0);
+  }
+});
+
+test('native reference / multiple attachments stay in explicit order even with no ordinary edit or multi grant',async t=>{
+  const multi={...refPlan,roles:['参考人物','参考长弓'],prompts:['<Picture 1> 的人物举起 <Picture 2> 的弓向左瞄准。']};
+  const {f,act,card,attach,turn}=characterFixture(t,{caps:{...independent,edit:[],multi:[]},
+    readNative:async()=>visualResult(multi)});
+  const bow=await attach('复合弓.png',512,512,78),elf=await attach();
+  const id=await turn('参考@图2的人物和@图1的长弓，画一张16:9 1K射箭插画',[bow,elf]);
+  assert.deepEqual(card(id).refs.map(f=>f.id),[elf.id,bow.id]);
+  await act(id,'confirm');
+  const row=f.ops.get(id);
+  assert.equal(row.status,'completed',row.error||row.imagePlan.reason);
+  assert.deepEqual(row.inputs.map(r=>r.sha256),[elf.sha256,bow.sha256]);
+  assert.deepEqual([row.generation.mode,row.generation.size],['reference','1536x864']);
+  assert.equal(f.reads[0].referenceImages.length,1);
+});
+
+for(const [followup,normalized] of [
+  ['继续，让@图2的弓由@图1的角色左手握住。','继续，让图2的弓由图1的角色左手握住。'],
+  ['继续，把@图2的弓改成红色。','继续，把图2的弓改成红色。'],
+  ['继续，第二张的弓要有「图3」字样。','继续，图2的弓要有「图3」字样。'],
+]){
+  test('native reference / follow-up preserves the card slots through planning and submission: '+followup,async t=>{
+    const multi={...refPlan,roles:['人物形象','长弓造型'],prompts:['<Picture 1> 的人物左手握住 <Picture 2> 的红色长弓。']};
+    const {f,card,turn,act,attach}=characterFixture(t,{caps:{...independent,edit:[],multi:[]},
+      completeDelta:async()=>JSON.stringify({...continued,change:'图1的弓由图2的角色拿起'}),
+      readNative:async data=>visualResult(data.filename==='result.jpg'?reviewed:multi)});
+    const elf=await attach('人物.png'),bow=await attach('弓.png',512,512,78);
+    const base=await turn('参考@图1的角色和@图2的弓，画一张16:9 1K射箭插画',[elf,bow]);
+    const original=card(base).text;
+    await f.reopen();
+    const id=await turn(followup);
+    const text=original+'\n本轮调整：'+normalized;
+    assert.equal(card(id).text,text);
+    assert.equal(card(id).size,'1536x864');
+    assert.deepEqual(card(id).refs.map(ref=>ref.sha256),[elf.sha256,bow.sha256]);
+    assert.deepEqual([f.reads.length,f.renders.length],[0,0]);
+    await act(id,'confirm',{allowReview:true});
+    const row=f.ops.get(id);
+    assert.equal(row.status,'completed',row.error||row.imagePlan.reason);
+    const brief=JSON.parse(f.reads[0].question.split('\n').at(-1));
+    assert.deepEqual([brief.text,brief.refCount],[text,2]);
+    assert.equal(f.reads[1].referenceImages.length,2);
+    assert.equal(f.renders.length,1);
+    assert.deepEqual(row.inputs.map(r=>r.sha256),[elf.sha256,bow.sha256]);
+    assert.equal(f.renders[0].env.arguments.prompt,multi.prompts[0]);
+  });
+}
+
+test('native reference / multi-image corrections keep initial @ order and reject ambiguous replacements before revocation',async t=>{
+  const {f,card,turn,act,attach}=characterFixture(t,{caps:independent});
+  const elf=await attach('人物.png'),bow=await attach('弓.png',512,512,78);
+  const base=await turn('参考@图2的角色和@图1的弓，画一张射箭插画',[bow,elf]);
+  assert.deepEqual(card(base).refs.map(r=>r.id),[elf.id,bow.id]);
+  for(const [text,images] of [['使用@图3',null],['继续，用这张图替换',bow],['继续，换用这组',[bow,elf]]]){
+    const bad=await turn(text,images);
+    assert.equal(f.ops.get(bad).error,'edit_reference_required');
+    assert.ok(!card(base).revoked);
+  }
+  const next=await turn('继续，只改@图2的颜色');
+  assert.match(card(next).text,/图1的角色和图2的弓.*\n本轮调整：继续，只改图2的颜色/);
+  await act(next,'configure',{text:'让@图2的弓交给第一张的精灵。'});
+  assert.equal(card(next).text,'让图2的弓交给图1的精灵。');
+  assert.deepEqual(card(next).refs.map(r=>r.id),[elf.id,bow.id]);
+  assert.deepEqual([f.reads.length,f.renders.length],[0,0]);
+});
+
+test('native reference / missing source echo or wrong mode, seed or sampling cannot publish or trigger a second submission',async t=>{
+  for(const mutate of [
+    r=>{delete r.inputs;},r=>{r.generation.mode='edit';},
+    r=>{delete r.generation.seed;},r=>{r.generation.samplingSize='1536x2048';},
+  ]){
+    const {f,act,attach,turn}=characterFixture(t,{caps:independent,readNative:directVision,
+      runner:(env,opt,done)=>{const result=done(env);mutate(result);return result;}});
+    const id=await turn(archery,await attach());
+    await act(id,'confirm');
+    const row=f.ops.get(id);
+    assert.equal(row.error,'invalid_image_executor_receipt');
+    assert.equal(row.artifact,undefined);
+    await assert.rejects(act(id,'confirm'),/image_plan_changed/);
+    assert.equal(f.renders.length,1);
+  }
+});
+
+test('native reference / a provider change never grants independent reference to Ark',async t=>{
+  const {f,act,card,attach,turn}=characterFixture(t,{caps:independent});
+  f.pipeline.settings({provider:'ark',revision:'initial'});
+  const id=await turn(archery,await attach());
+  assert.equal(card(id).method,'redraw');
+  assert.deepEqual(card(id).referenceSizes,[]);
+  await assert.rejects(act(id,'configure',{method:'reference',size:'1536x2048'}),/image_plan_changed/);
+  assert.deepEqual([f.renders.length,f.reads.length],[0,0]);
+});
+
+test('native reference / pending jobs only recover the frozen request when the direct grant disappears',async t=>{
+  const {f,settings,act,attach,turn}=characterFixture(t,{caps:independent,readNative:directVision,
+    runner:(env,{recoverOnly},done)=>recoverOnly?done(env):{tool:env.tool,operationId:env.context.operationId,
+      binding:env.context.binding,status:'pending',error:{code:'spark_image_status_unavailable'},
+      generation:{provider:'spark',model:env.arguments.model,size:env.arguments.size,mode:'reference',
+        seed:env.context.sparkSeed,status:'pending',taskId}}});
+  const id=await turn(archery,await attach());
+  await act(id,'confirm');
+  assert.equal(f.ops.get(id).status,'pending',f.ops.get(id).error);
+  settings.caps=expanded;
+  await f.reopen();
+  assert.equal(f.ops.get(id).status,'completed',f.ops.get(id).error);
+  assert.equal(f.ops.get(id).visualReview.status,'uncertain');
+  assert.deepEqual(f.renders.map(({opt})=>opt.recoverOnly),[false,true]);
+  assert.deepEqual(f.renders[0].env,f.renders[1].env);
+  assert.equal(f.reads.length,1);
+});
+
+test('native reference / missing checks require human review and repair edits only the generated result',async t=>{
+  const {f,settings,act,attach,turn}=characterFixture(t,{caps:independent,
+    readNative:async data=>visualResult(data.filename==='result.jpg'?{...reviewed,checks:undefined}:refPlan)});
+  const id=await turn(archery,await attach());
+  await act(id,'confirm',{allowReview:true});
+  const before=f.ops.get(id);
+  assert.equal(before.visualReview.status,'uncertain');
+  assert.equal(before.imagePlan.canRepair,true);
+  assert.equal(f.renders.length,1);
+  settings.readNative=async()=>visualResult({...refPlan,intent:'edit',roles:['修改目标']});
+  const decision={action:'repair',actionId:'approved-correction',allowReview:false};
+  const after=await f.confirm(id,decision);
+  assert.equal(after.status,'completed',after.error);
+  assert.equal(after.imagePlan.method,'edit');
+  await f.confirm(id,decision);
+  assert.equal(f.renders.length,2);
+  assert.deepEqual(f.renders[1].env.arguments.references,[before.artifact.path]);
+  assert.equal(f.renders[1].env.arguments.mode,'edit');
+  assert.equal(f.renders[1].env.context.sparkReference,undefined);
+});
+
 test('567×800 transparent character survives follow-up, identical upload, description review and text-only 1K rendering',async t=>{
   const {f,card,act,body,attach,turn,deltas}=characterFixture(t);
   const image=await attach();

@@ -9,14 +9,20 @@ const dimension=n=>Number.isSafeInteger(n)&&n>0&&n<=16384;
 
 // Project only known v1 fields. Missing/malformed modes cannot inherit sizes
 // from another mode. An old server may still retrieve existing receipts.
-export function h3Capabilities(value,{legacy=false}={}){
-  if(!value||Array.isArray(value)||value.version!==1||Object.keys(value).length!==4||
+function nativeList(sizes){
+  return Array.isArray(sizes)&&sizes.length<=h3NativeSizes.length&&new Set(sizes).size===sizes.length&&
+    sizes.every(s=>h3NativeSizes.includes(s));
+}
+export function h3Capabilities(value,{legacy=false,wire=false}={}){
+  // Independent reference is a separate top-level grant on the wire.
+  // Only the normalized, host-owned copy can contain the fifth field.
+  const independent=!legacy&&!wire&&value&&Object.hasOwn(value,'reference');
+  if(!value||Array.isArray(value)||value.version!==1||Object.keys(value).length!==(independent?5:4)||
      !['version','create','edit','multi'].every(k=>Object.hasOwn(value,k)))return null;
   const result={version:1};
-  for(const mode of ['create','edit','multi']){
+  for(const mode of ['create','edit','multi',...independent?['reference']:[]]){
     const sizes=value[mode];
-    if(!Array.isArray(sizes)||sizes.length>h3NativeSizes.length||new Set(sizes).size!==sizes.length||
-       sizes.some(s=>!h3NativeSizes.includes(s)||legacy&&!h3TwoKSizes.includes(s)&&(mode==='create'||s!=='864x1536')))return null;
+    if(!nativeList(sizes)||legacy&&sizes.some(s=>!h3TwoKSizes.includes(s)&&(mode==='create'||s!=='864x1536')))return null;
     result[mode]=h3NativeSizes.filter(s=>sizes.includes(s));
   }
   return result;
@@ -26,8 +32,30 @@ export function h3Capabilities(value,{legacy=false}={}){
 // Never merge modes or downgrade a malformed native advertisement.
 export function h3Advertised(data){
   if(!data||typeof data!=='object')return null;
-  return Object.hasOwn(data,'h3ImageNative')?h3Capabilities(data.h3ImageNative):
-    h3Capabilities(data.h3Image,{legacy:true});
+  if(!Object.hasOwn(data,'h3ImageNative'))return h3Capabilities(data.h3Image,{legacy:true});
+  const caps=h3Capabilities(data.h3ImageNative,{wire:true});
+  if(!caps||!Object.hasOwn(data,'h3ImageReference'))return caps;
+  const grant=data.h3ImageReference;
+  if(!grant||Array.isArray(grant)||grant.version!==1||Object.keys(grant).length!==2||
+    !Object.hasOwn(grant,'sizes')||!nativeList(grant.sizes))return null;
+  return {...caps,reference:h3NativeSizes.filter(s=>grant.sizes.includes(s))};
+}
+
+// Mirror the H3 client area sampler. Use one exact scale for both axes.
+// The final partial pixel must have its centre inside the source. No
+// off-image taps or separate rounding of x/y to a convenient aspect.
+export function h3ReferenceGrid(width,height){
+  if(!dimension(width)||!dimension(height)||width*height>36_000_000)return null;
+  const a=Math.min(width,height),b=Math.max(width,height);
+  if(a<=14||3*b>7*a)return null;
+  for(let x=576;x>=32;x-=32){
+    for(let y=x;y<=1792&&3*y<=7*x;y+=32){
+      const diff=x*b-y*a;
+      if(x*y>=65536&&2*Math.abs(diff)<(diff<0?a:b))
+        return width<=height?[x,y]:[y,x];
+    }
+  }
+  return null;
 }
 
 export function sameRatio(width,height,size){

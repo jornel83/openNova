@@ -95,7 +95,7 @@ test('cancelling a model call cannot silently start generation with a fallback',
 });
 
 test('an observation without an executable description never creates a removal prompt',()=>{
-  assert.deepEqual(h3Guide,{model:'minimax-h3-image',revision:3});
+  assert.deepEqual(h3Guide,{model:'minimax-h3-image',revision:4});
   assert.equal(socialDirectionCount,8);
   const plan={position:'上方',surface:'天空',color:'米白色',backgroundColor:'蓝色',kind:'手写标题',fill:'渐变'};
   for(const text of ['去掉图1的标题','增加广告语'])

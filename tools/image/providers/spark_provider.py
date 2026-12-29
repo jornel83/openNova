@@ -81,7 +81,66 @@ def require_delivery_size(request, native):
                              else "unsupported_spark_image_size")
 
 
-def prepare_reference(snapshot, requested_size, *, frame=False):
+def check_reference_transparency(data):
+    """Reject keyed PNG samples whose values Pillow may quantize before matching."""
+    if (len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n") or
+            data[24] == 8 or data[25] not in (0, 2)):
+        return
+    # Walk chunks, never search arbitrary compressed or metadata bytes.
+    pos = 33
+    while pos + 12 <= len(data):
+        kind = data[pos+4:pos+8]
+        if kind == b"tRNS":
+            raise OperationError("unsupported_spark_reference_transparency")
+        if kind == b"IEND":
+            return
+        pos += 12 + int.from_bytes(data[pos:pos+4], "big")
+
+
+def _checked_reference(snapshot):
+    if isinstance(snapshot, bytes):
+        data = snapshot
+    elif isinstance(snapshot, io.BytesIO):
+        data = snapshot.getvalue()
+    else:
+        with open(snapshot, "rb") as source:
+            data = source.read(MAX_INPUT_BYTES+1)
+    if len(data) > MAX_INPUT_BYTES:
+        raise OperationError("inputs_too_large")
+    check_reference_transparency(data)
+    return io.BytesIO(data)
+
+
+def orient_reference(source):
+    """Validate source bounds and bake its orientation into the pixels in place."""
+    if (source.width * source.height > 36_000_000 or max(source.size) > 16384
+            or getattr(source, "n_frames", 1) != 1):
+        raise OperationError("invalid_spark_reference")
+    orientation = source.getexif().get(274, 1)
+    if type(orientation) is not int or not 1 <= orientation <= 8:
+        raise OperationError("invalid_spark_reference")
+    ImageOps.exif_transpose(source, in_place=True)
+
+
+def reference_rgba(upright):
+    """Convert 16-bit grayscale without clipping all values above 255 to white."""
+    if upright.mode.startswith("I;16") or (upright.mode == "I" and upright.format == "PNG"):
+        if "transparency" in upright.info:
+            raise OperationError("unsupported_spark_reference_transparency")
+        # Match the high-byte mapping Pillow uses for 16-bit RGB PNGs.
+        upright = upright.convert("I").point(lambda x: x / 256).convert("L")
+    return upright if upright.mode == "RGBA" else upright.convert("RGBA")
+
+
+def white_reference(upright):
+    """Composite before filtering, including palette alpha and 8-bit tRNS."""
+    rgba = reference_rgba(upright)
+    image = Image.new("RGB", upright.size, "white")
+    image.paste(rgba, mask=rgba.getchannel("A"))
+    return image
+
+
+def prepare_reference(snapshot, requested_size, *, frame=False, white=False):
     """Resolve an exact base ratio. The legacy small 9:16 edit remains the default for that ratio."""
     # Old workbench calls include frame=True. It still requires an explicit
     # size but never authorizes padding, cropping, or a change of aspect.
@@ -89,8 +148,12 @@ def prepare_reference(snapshot, requested_size, *, frame=False):
     if not infer_one_k and (frame or requested_size is not None) and (
             not isinstance(requested_size, str) or requested_size not in EDIT_INPUT_SIZES):
         raise OperationError("unsupported_spark_image_size")
-    with Image.open(snapshot) as source:
-        upright = ImageOps.exif_transpose(source)
+    with Image.open(_checked_reference(snapshot) if white else snapshot) as source:
+        if white:
+            orient_reference(source)
+            upright = source
+        else:
+            upright = ImageOps.exif_transpose(source)
         if infer_one_k:
             requested_size = one_k_size(upright.size)
         native = requested_size or next(
@@ -100,21 +163,26 @@ def prepare_reference(snapshot, requested_size, *, frame=False):
         input_size = EDIT_INPUT_SIZES[native]
         if not same_ratio(upright.size, input_size):
             raise OperationError("spark_reference_size_mismatch")
-        if upright.size == input_size and source.format == "PNG" and source.mode == "RGB" and not source.info:
+        if not white and upright.size == input_size and source.format == "PNG" and source.mode == "RGB" and not source.info:
             return Path(snapshot).read_bytes(), native
-        image = upright.convert("RGB").resize(input_size, Image.Resampling.LANCZOS)
+        image = white_reference(upright) if white else upright.convert("RGB")
+        image = image.resize(input_size, Image.Resampling.LANCZOS)
         image.info.clear()
         buffer = io.BytesIO()
         image.save(buffer, "PNG")
         return buffer.getvalue(), native
 
 
-def prepare_additional_reference(snapshot, native=SQUARE):
+def prepare_additional_reference(snapshot, native=SQUARE, *, white=False):
     """Preserve orientation and framing without sending full-resolution originals."""
     if not isinstance(native, str) or native not in NATIVE_SIZES:
         raise OperationError("unsupported_spark_image_size")
-    with Image.open(snapshot) as source:
-        image = ImageOps.exif_transpose(source).convert("RGB")
+    with Image.open(_checked_reference(snapshot) if white else snapshot) as source:
+        if white:
+            orient_reference(source)
+            image = white_reference(source)
+        else:
+            image = ImageOps.exif_transpose(source).convert("RGB")
         # A rounded thumbnail can change the ratio, especially when the two
         # dimensions are coprime. Use an integer multiple of the reduced pair.
         short, long = sorted(image.size)
@@ -130,6 +198,79 @@ def prepare_additional_reference(snapshot, native=SQUARE):
         buffer = io.BytesIO()
         image.save(buffer, "PNG")
         return buffer.getvalue()
+
+
+def reference_grid(width, height):
+    """Largest jointly aligned Qwen/VAE grid covered at one isotropic scale.
+
+    A fractional last row/column is allowed only if its center is inside
+    the image. Search in integer units to match the workbench preflight.
+    """
+    if any(type(n) is not int or not 14 < n <= 16384 for n in (width, height)):
+        raise OperationError("invalid_spark_reference")
+    a, b = sorted((width, height))
+    if a * b > 36_000_000 or 3 * b > 7 * a:
+        raise OperationError("unsupported_spark_reference_aspect_ratio")
+    for x in range(576, 0, -32):
+        for y in range(x, min(1792, 7 * x // 3) + 1, 32):
+            delta = x * b - y * a
+            if x * y >= 65536 and 2 * abs(delta) < (a if delta < 0 else b):
+                return (x, y) if width <= height else (y, x)
+    raise OperationError("unsupported_spark_reference_aspect_ratio")
+
+
+def _coverage(length, numerator, denominator):
+    """Integer overlap of each output cell with every contributing source pixel."""
+    end = length * numerator
+    for start in range(0, end, denominator):
+        stop = min(start + denominator, end)
+        weights = [(i, min(stop, (i+1)*numerator) - max(start, i*numerator))
+                   for i in range(start // numerator, (stop-1) // numerator + 1)]
+        yield weights, stop - start
+
+
+def _sample_reference(image, grid):
+    # Keep the same step on both axes. Normalize the terminal fractional
+    # cell by its actual coverage, never extending or dropping edge pixels.
+    w, h = grid
+    numerator, denominator = (w, image.width) if w * image.height <= h * image.width else (h, image.height)
+    xs = list(_coverage(image.width, numerator, denominator))
+    ys = list(_coverage(image.height, numerator, denominator))
+    if (len(xs), len(ys)) != grid:
+        raise OperationError("unsupported_spark_reference_aspect_ratio")
+    pixels = image.load()
+    out = bytearray()
+    for rows, dy in ys:
+        for columns, dx in xs:
+            # Integrate premultiplied channels over white, rounding only
+            # once. Fully transparent RGB values must not reach the model.
+            r = g = b = 0
+            for j, ay in rows:
+                for i, ax in columns:
+                    red, green, blue, alpha = pixels[i, j]
+                    k = ax * ay * alpha
+                    r += (255 - red) * k
+                    g += (255 - green) * k
+                    b += (255 - blue) * k
+            area = 255 * dx * dy
+            base = 255 * area + area // 2
+            out.extend(((base-r) // area, (base-g) // area, (base-b) // area))
+    return Image.frombytes("RGB", grid, bytes(out))
+
+
+def prepare_independent_reference(snapshot):
+    """Bake orientation and opacity into a metadata-free RGB PNG for reference mode."""
+    with Image.open(_checked_reference(snapshot)) as source:
+        orient_reference(source)
+        grid = reference_grid(*source.size)
+        if source.size == grid and source.mode == "RGB" and "transparency" not in source.info:
+            image = source.copy()
+            image.info.clear()
+        else:
+            image = _sample_reference(reference_rgba(source), grid)
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    return buffer.getvalue()
 
 
 def _ssh(hostname, command, body=None, *, output=None):

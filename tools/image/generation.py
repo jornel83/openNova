@@ -56,8 +56,9 @@ def _size(request):
     return f'{w}x{h}'
 
 
-def _request(arguments, workspace, *, spark_edit_frame=False):
-    req = normalize('image_generate', arguments, workspace, spark_edit_frame=spark_edit_frame)
+def _request(arguments, workspace, *, spark_edit_frame=False, spark_reference=False, spark_white=False):
+    req = normalize('image_generate', arguments, workspace, spark_edit_frame=spark_edit_frame,
+                    spark_reference=spark_reference, spark_white=spark_white)
     suffix = FORMATS.get(Path(req['outputPath']).suffix.lower())
     if suffix not in ('jpeg', 'png', 'webp') or req.get('outputFormat', suffix) != suffix:
         raise OperationError('output_format_mismatch')
@@ -67,7 +68,10 @@ def _request(arguments, workspace, *, spark_edit_frame=False):
     req.setdefault('references', [])
     if req['provider'] == 'spark':
         size = req.get('size', spark.SQUARE if req['mode'] == 'create' else None)
-        if size == '2K':
+        if spark_reference:
+            if spark.NATIVE_SIZES.get(size) != (req['width'], req['height']):
+                raise OperationError('unsupported_spark_image_size')
+        elif size == '2K':
             size = spark.SQUARE
         elif size == '1K':
             # Only a public edit without delivery dimensions needs to wait for
@@ -77,7 +81,7 @@ def _request(arguments, workspace, *, spark_edit_frame=False):
         elif size is not None and size not in spark.H3_SIZES[req['mode']]:
             raise OperationError('unsupported_spark_image_size')
         limit = SPARK_EDIT_MAX_INPUTS if spark_edit_frame is True else 1
-        if len(req['references']) > (limit if req['mode'] == 'edit' else 0):
+        if len(req['references']) > (0 if req['mode'] == 'create' else limit):
             raise OperationError('invalid_spark_image_reference_count')
         if req.get('watermark'):
             raise OperationError('unsupported_spark_image_watermark')
@@ -325,6 +329,35 @@ def _series_output(state, series):
 def _spark_inputs(record):
     req, gen = record['request'], record['generation']
     validate_snapshot(record)
+    independent = req['mode'] == 'reference'
+    if independent or record.get('sparkWhite'):
+        if (record.get('sparkReference', False) is not independent or
+                record.get('sparkWhite', False) is not (req['mode'] == 'edit') or
+                [f['originalPath'] for f in record['inputs']] != req['references'] or
+                any(f['sha256'] != record['expectedReferenceHashes'].get(f['originalPath'])
+                    for f in record['inputs'])):
+            raise OperationError('input_snapshot_changed')
+        # Decode exactly the approved bytes. Repeated roles share an encoding
+        # but keep their individual positions in the worker's reference list.
+        encoded = {}
+        inputs = []
+        for index, item in enumerate(record['inputs']):
+            digest = item['sha256']
+            base = not independent and index == 0
+            key = (digest, base)
+            if key not in encoded:
+                with open(item['snapshotPath'], 'rb') as source:
+                    data = source.read(MAX_INPUT_BYTES + 1)
+                if len(data) != item['bytes'] or hashlib.sha256(data).hexdigest() != digest:
+                    raise OperationError('input_snapshot_changed')
+                if independent:
+                    encoded[key] = spark.prepare_independent_reference(data)
+                elif base:
+                    encoded[key], _ = spark.prepare_reference(data, gen['size'], frame=True, white=True)
+                else:
+                    encoded[key] = spark.prepare_additional_reference(data, gen['size'], white=True)
+            inputs.append(encoded[key])
+        return inputs
     if not record['inputs']:
         return []
     reference, gen['size'] = spark.prepare_reference(
@@ -357,7 +390,7 @@ def _api_state(record, path, client, inputs, hook, cancel_check):
     payload = spark.api_payload(record)
     if [hashlib.sha256(data).hexdigest() for data in inputs] != payload['references']:
         raise OperationError('input_snapshot_changed')
-    mode = 'multi' if len(inputs) > 1 else payload['mode']
+    mode = 'multi' if len(inputs) > 1 and payload['mode'] == 'edit' else payload['mode']
     spark.require_delivery_size(record['request'], gen['size'])
     spark_api.check_h3_size(info, mode, gen['size'], spark.H3_SIZES)
 
@@ -402,13 +435,16 @@ def _spark_step(record, path, *, submit, hook=None, cancel_check=None):
     if submit:
         if series and series['index'] != 0:
             raise OperationError('invalid_host_context')
+        use_api = spark_api.configured()
+        if (req['mode'] == 'reference' or record.get('sparkWhite')) and not use_api:
+            raise OperationError('spark_api_disconnected')
         inputs = _spark_inputs(record)
         spark.require_delivery_size(req, gen['size'])
         digests = [hashlib.sha256(data).hexdigest() for data in inputs]
         if len(digests) > 1:
             record['sparkAdditionalReferenceSha256'] = digests[1:]
         task_id = series['taskId'] if series else 'h3-image-' + uuid.uuid4().hex
-        if spark_api.configured():
+        if use_api:
             client = spark_api.Client.from_fd()
             record['sparkApi'] = client.binding
             record['sparkImageVersion'] = 1
@@ -546,7 +582,7 @@ def _spark_step(record, path, *, submit, hook=None, cancel_check=None):
         raise OperationError('invalid_generated_image')
     # A valid PNG can still be an empty render. Report this separately from
     # semantic review: a flat colour can be legitimate for other image jobs.
-    if req['mode'] == 'edit':
+    if req['mode'] in ('edit', 'reference'):
         extrema = media.images[0].getextrema()
         empty = extrema[3][1] < 4 or all(hi - lo <= 2 for lo, hi in extrema)
         gen['frameIntegrity'] = 'empty' if empty else 'nonuniform'
@@ -678,11 +714,14 @@ def _receive(record, path, credential, client_factory, hook, cancel_check):
 
 def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, cancel_check=None,
               hook=None, client_factory=None, expected_reference_hashes=None, recover_only=False,
-              spark_edit_frame=False, spark_series=None, spark_seed=..., static_image=False):
+              spark_edit_frame=False, spark_series=None, spark_seed=..., static_image=False,
+              spark_reference=False, spark_white=False):
     if not isinstance(operation_id, str) or not _OPERATION_ID.fullmatch(operation_id):
         raise OperationError('invalid_operation_id')
     workspace = Path(base_dir).resolve(strict=True)
-    req = _request(arguments, workspace, spark_edit_frame=spark_edit_frame)
+    req = _request(arguments, workspace, spark_edit_frame=spark_edit_frame,
+                   spark_reference=spark_reference, spark_white=spark_white)
+    trusted_static = spark_reference or spark_white
     expected = _expected_hashes(expected_reference_hashes, req['references'], workspace)
     binding = binding or {}
     if (not isinstance(binding, dict) or set(binding) - {'projectId','requestId','taskId','runId'} or
@@ -701,13 +740,17 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
         _static_size(req)
         signature.append({'staticImage': True})
     if spark_edit_frame is not False:
-        if (spark_edit_frame is not True or req['provider'] != 'spark' or req['mode'] != 'edit'
+        if (spark_edit_frame is not True or req['provider'] != 'spark' or req['mode'] not in ('edit', 'reference')
                 or arguments.get('size') not in spark.NATIVE_SIZES or 'width' not in req):
             raise OperationError('invalid_host_context')
-        if len(req['references']) > 1 and (set(binding) != {'projectId', 'requestId'} or
+        if (trusted_static or len(req['references']) > 1) and (set(binding) != {'projectId', 'requestId'} or
                 not all(binding.values()) or set(req['references']) != set(expected)):
             raise OperationError('invalid_host_context')
         signature.append({'sparkEditFrame': True})
+    if trusted_static:
+        if spark_series is not None or not spark.valid_seed(spark_seed):
+            raise OperationError('invalid_host_context')
+        signature.append({'sparkReference' if spark_reference else 'sparkWhite': True})
     series_fields = {}
     if spark_series is not None:
         if not spark_edit_frame:
@@ -764,6 +807,10 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
                 record['staticImage'] = True
             if spark_edit_frame:
                 record['sparkEditFrame'] = True
+            if spark_reference:
+                record['sparkReference'] = True
+            if spark_white:
+                record['sparkWhite'] = True
             if spark_series:
                 record['sparkSeries'] = spark_series
                 record['generation'].update(series_fields)
@@ -778,8 +825,12 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
             record = json.loads(path.read_text())
             if (record.get('tool') != 'image_generate' or record.get('fingerprint') != fingerprint
                     or record.get('staticImage', False) is not static_image
-                    or (static_image and (record.get('request') != req or record.get('binding') != binding
+                    or ((static_image or trusted_static) and (record.get('request') != req or record.get('binding') != binding
                         or any(record['generation'].get(k) != req[k] for k in ('provider', 'model', 'size', 'mode'))))
+                    or record.get('sparkReference', False) is not spark_reference
+                    or record.get('sparkWhite', False) is not spark_white
+                    or (trusted_static and ('sparkHost' in record or
+                        ('taskId' in record['generation'] and 'sparkImageVersion' not in record)))
                     or ('sparkApi' in record and record.get('request') != req)
                     or ('sparkImageVersion' in record and
                         (type(record['sparkImageVersion']) is not int or record['sparkImageVersion'] != 1
@@ -866,7 +917,7 @@ def run_image(arguments, *, base_dir, state_dir, operation_id, binding=None, can
                                binding=binding, cancel_check=cancel_check, hook=hook,
                                expected_parent_identity=record['parentIdentity'],
                                expected_reference_hashes={source['path']: source['sha256']}
-                               if static_image or 'publishAttempt' in record else None)
+                               if static_image or trusted_static or 'publishAttempt' in record else None)
             for name in ('status','artifact','fileValidation','animationValidation','error'):
                 if name in child:
                     record[name] = child[name]

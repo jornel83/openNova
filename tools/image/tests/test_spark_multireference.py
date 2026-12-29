@@ -13,6 +13,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from tools import spark_transport
+from tools.image.operations import OperationError
 from tools.image.providers import spark_provider as spark
 from tools.image.schema import ContractError, normalize
 from tools.image.tool import invoke
@@ -20,6 +21,94 @@ from tools.image.tool import invoke
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class IndependentEncodingTest(unittest.TestCase):
+    def encode(self, source, fmt='PNG', **opts):
+        data = BytesIO()
+        source.save(data, fmt, **opts)
+        packet = spark.prepare_independent_reference(data)
+        self.assertEqual(packet[24:26], b'\x08\x02')  # PNG IHDR: 8-bit truecolour
+        result = self.enterContext(Image.open(BytesIO(packet)))
+        self.assertEqual((result.mode, result.info), ('RGB', {}))
+        return result
+
+    def test_grid_uses_integer_coverage_and_rejects_infeasible_shapes(self):
+        for size, grid in [((567, 800), (544, 768)), ((888, 1184), (576, 768)),
+                           ((15, 15), (576, 576)), ((6000, 6000), (576, 576)),
+                           ((1500, 3500), (576, 1344))]:
+            for src, expected in [(size, grid), (size[::-1], grid[::-1])]:
+                self.assertEqual(spark.reference_grid(*src), expected)
+        for bad in [(14, 14), (16385, 16385), (6000, 6001), (1500, 3501), (500, 520),
+                    (True, 800), (567.0, 800), (567, '800')]:
+            with self.subTest(bad=bad), self.assertRaises(OperationError):
+                spark.reference_grid(*bad)
+
+    def test_fractional_last_row_is_normalized_by_its_actual_support(self):
+        source = Image.new('RGBA', (567, 800), (12, 34, 56, 0))
+        source.paste((0, 255, 0, 255), (0, 0, 567, 1))
+        source.paste((0, 0, 255, 255), (0, 799, 567, 800))
+        for x in (0, 566):
+            source.putpixel((x, 0), (255, 0, 0, 255))
+            source.putpixel((x, 799), (0, 0, 0, 255))
+        source.putpixel((283, 400), (0, 0, 0, 128))
+        out = self.encode(source)
+        self.assertEqual(out.size, (544, 768))
+        for x in (0, 543):
+            self.assertGreater(out.getpixel((x, 0))[0], 240)
+            self.assertEqual(out.getpixel((x, 767)), (0, 0, 10))
+        self.assertEqual(out.getpixel((272, 0)), (10, 255, 10))
+        self.assertEqual(out.getpixel((272, 5)), (255, 255, 255))
+        self.assertNotEqual(out.getpixel((272, 384)), (255, 255, 255))
+        self.assertEqual(out.getpixel((272, 766)), (150, 150, 255))
+        self.assertEqual(out.getpixel((272, 767)), (0, 0, 255))
+        rotated = self.encode(source.transpose(Image.Transpose.TRANSPOSE))
+        self.assertEqual(rotated.tobytes(), out.transpose(Image.Transpose.TRANSPOSE).tobytes())
+
+    def test_large_source_preserves_every_input_pixel_in_both_axes(self):
+        # The four corner samples integrate 25 pixels each. A single black
+        # pixel at the outermost edge must still contribute exactly 1/25.
+        source = Image.new('RGB', (2880, 2880), 'white')
+        for x in (0, 2879):
+            for y in (0, 2879):
+                source.putpixel((x, y), (0, 0, 0))
+        out = self.encode(source)
+        self.assertEqual(out.size, (576, 576))
+        self.assertEqual(dict(out.getcolors()), {4: (245, 245, 245), 576**2-4: (255, 255, 255)})
+
+    def test_exif_normalized_before_sampling_and_transparency_removed(self):
+        source = Image.new('RGB', (768, 576), 'blue')
+        source.paste('red', (0, 0, 32, 32))
+        exif = Image.Exif()
+        exif[274], exif[315] = 6, 'private'
+        for fmt in ('JPEG', 'PNG'):
+            image = self.encode(source, fmt, exif=exif)
+            self.assertEqual(image.size, (576, 768))
+            self.assertGreater(image.getpixel((570, 5))[0], 240)
+        keyed = self.encode(source, transparency=(255, 0, 0))
+        self.assertEqual(keyed.getpixel((0, 0)), (255, 255, 255))
+        self.assertEqual(keyed.getpixel((767, 575)), (0, 0, 255))
+        exif[274] = 9
+        with self.assertRaises(OperationError):
+            self.encode(source, exif=exif)
+
+    def test_white_preview_and_independent_reference_agree_on_eight_bit_keys_and_palette_alpha(self):
+        indexed = Image.new('P', (576, 576), 0)
+        indexed.putpalette([222, 0, 114, 0, 255, 0])
+        indexed.putpixel((575, 575), 1)
+        for source, opts in ((indexed, dict(transparency=bytes([0, 128]), bits=1)),
+                             (Image.new('L', (576, 576), 33), dict(transparency=33)),
+                             (Image.new('RGB', (576, 576), 'blue'), dict(transparency=(0, 0, 255)))):
+            data = BytesIO()
+            source.save(data, 'PNG', **opts)
+            spark.check_reference_transparency(data.getvalue())
+            with Image.open(data) as preview:
+                spark.orient_reference(preview)
+                rgb = spark.white_reference(preview)
+            self.assertEqual(rgb.getpixel((0, 0)), (255, 255, 255))
+            if source is indexed:
+                self.assertEqual(rgb.getpixel((575, 575)), (127, 255, 127))
+            self.assertEqual(rgb.tobytes(), self.encode(source, **opts).tobytes())
 
 
 class MultiReferenceTest(unittest.TestCase):

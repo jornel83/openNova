@@ -48,6 +48,10 @@ function inventory(snapshot){
   // Both API generations have the same manifest. Only a runtime which
   // verifies a sampled canvas can start a new H3 job. Keep old readers pinned.
   const native=api&&files.has(modules[1])&&/\bsamplingSize\b/.test(readFileSync(join(snapshot.archiveRoot,modules[1]),'utf8'));
+  const executor=files.has('tools/image/tool.py')?readFileSync(join(snapshot.archiveRoot,'tools/image/tool.py'),'utf8'):'';
+  const reference=native&&files.has('tools/spark_api.py')&&
+    /\bh3ImageReference\b/.test(readFileSync(join(snapshot.archiveRoot,'tools/spark_api.py'),'utf8'))&&
+    ['sparkReference','sparkWhite'].every(key=>executor.includes(key));
   const required=!supportsSpark?LEGACY_IMAGE_EXECUTOR_RESOURCES:api?IMAGE_EXECUTOR_RESOURCES:
     shared?SSH_IMAGE_EXECUTOR_RESOURCES:LEGACY_SPARK_IMAGE_EXECUTOR_RESOURCES;
   if(files.size!==snapshot.resources.length||required.some(path=>!files.has(path))||
@@ -64,13 +68,13 @@ function inventory(snapshot){
     }
   }
   scan(snapshot.archiveRoot);
-  return {supportsSpark,api,native};
+  return {supportsSpark,api,native,reference};
 }
 
 export function pinImageRuntime(snapshot,{credentials=true,spark=false}={}){
   if(snapshot?.name!=='image-production')throw Error('invalid_image_executor_snapshot');
   verifySkillSnapshot(snapshot);
-  const {supportsSpark,api,native}=inventory(snapshot);
+  const {supportsSpark,api,native,reference}=inventory(snapshot);
   if(spark&&!supportsSpark)throw Error('image_snapshot_model_unavailable');
   const archiveRoot=realpathSync(snapshot.archiveRoot);
   const lock=readFileSync(join(archiveRoot,lockName));
@@ -87,5 +91,5 @@ export function pinImageRuntime(snapshot,{credentials=true,spark=false}={}){
   let actual;
   if(result.status===0)try{actual=JSON.parse(result.stdout);}catch{}
   if(!/^3\.11\.\d+$/.test(actual?.python??'')||actual.pillow!==expected)throw Error('image_runtime_incompatible');
-  return {python,archiveRoot,api,native,env:imageRuntimeEnv({credentials,spark}),runtime:{python:actual.python,pillow:actual.pillow,skillVersion:snapshot.version,requirementsSha256:digest(lock)}};
+  return {python,archiveRoot,api,native,reference,env:imageRuntimeEnv({credentials,spark}),runtime:{python:actual.python,pillow:actual.pillow,skillVersion:snapshot.version,requirementsSha256:digest(lock)}};
 }

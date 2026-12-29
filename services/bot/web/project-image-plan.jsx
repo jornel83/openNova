@@ -6,7 +6,7 @@ import {socialSizes} from '../images/social-image-spec.mjs';
 import {h3Quality} from '../images/h3-native.mjs';
 import {ImageReview,ImageRoute,ReviewPermission} from './image-review.jsx';
 
-const methods={edit:'原图修改',redraw:'按描述重绘',create:'文字生成'};
+const methods={auto:'智能判断',reference:'参考创作',edit:'原图修改',redraw:'按描述重绘',create:'文字生成'};
 const pixels=size=>size?.replace('x',' × ');
 function sizeLabel(size){
   const frame=Object.keys(socialSizes).find(key=>socialSizes[key].some(pair=>pair.join('x')===size));
@@ -42,12 +42,14 @@ function ConfirmGeneration({plan,check,setCheck,retry,locked,run}){
 // Only the host can bind a saved source to a plan or offer a native size.
 // A changed control removes the old approval buttons until a new version arrives.
 function EditablePlan({plan,locked,run,canDiscard,children}){
-  const {method,text='',size='',sizes=[],editSizes,redrawSizes,refs=[]}=plan;
+  const {method,text='',size='',sizes=[],editSizes,redrawSizes,referenceSizes,autoSizes,refs=[]}=plan;
   const [changes,change]=useState({});
   const [editing,setEditing]=useState(false);
   const [discard,setDiscard]=useState(false);
   const chosen=changes.method??method;
-  const allowed=chosen==='edit'?editSizes:chosen==='redraw'?redrawSizes:sizes;
+  const direct=plan.provider==='spark'&&!!referenceSizes?.length;
+  const modes={auto:direct?autoSizes:[],edit:editSizes,reference:direct?referenceSizes:[],redraw:redrawSizes,create:sizes};
+  const allowed=modes[chosen];
   const options=chosen===method?sizes.filter(item=>!allowed||allowed.includes(item)):allowed??[];
   const selected=changes.size??size;
   const updated=changes.text??text;
@@ -55,7 +57,7 @@ function EditablePlan({plan,locked,run,canDiscard,children}){
   const choosing=method==='choose';
   const redraw=method==='redraw';
   const ready=!!plan.modelRevision&&['spark','ark'].includes(plan.provider)&&!!size&&options.includes(size)&&
-    (method==='create'?!refs.length:(redraw||method==='edit')&&!!refs.length);
+    (method==='create'?!refs.length:(redraw||method==='edit'||direct&&['auto','reference'].includes(method))&&!!refs.length);
   const canDescribe=redraw&&plan.draft&&!plan.description&&ready;
   const canConfirm=!plan.draft&&ready&&(!redraw||!!plan.description?.trim()&&plan.prompts?.length===1&&!!plan.prompts[0]?.trim());
   const settings={
@@ -77,8 +79,8 @@ function EditablePlan({plan,locked,run,canDiscard,children}){
             const method=e.target.value;
             change({...changes,method});
           }}>
-            {['edit','redraw'].map(value=><option key={value} value={value}
-              disabled={!(value==='edit'?editSizes:redrawSizes)?.length}>{methods[value]}</option>)}
+            {['auto','edit','reference','redraw'].filter(value=>direct||value===method||value==='edit'||value==='redraw')
+              .map(value=><option key={value} value={value} disabled={!modes[value]?.length}>{methods[value]}</option>)}
           </select>
         </label>}
         <label>原生画幅
@@ -89,6 +91,10 @@ function EditablePlan({plan,locked,run,canDiscard,children}){
           </select>
         </label>
       </div>
+      {(chosen==='auto'||chosen==='reference')&&<div className="wb-image-warning">
+        {chosen==='auto'&&'视觉模型将判断是修改原图还是参考创作。'}
+        参考创作会重新构图，透明区域按白底处理，角色细节可能变化。
+      </div>}
       {editing&&<label className="wb-image-requirements">完整创作要求
         <textarea value={updated} rows="3" disabled={locked} maxLength={4000}
           onChange={e=>change({...changes,text:e.target.value})}/>
@@ -102,8 +108,8 @@ function EditablePlan({plan,locked,run,canDiscard,children}){
         {redraw&&<div className="wb-image-warning">
           根据角色描述重新构图，人物细节可能不同，无法保证透明背景。原图不会发给生成模型。
         </div>}
-        {method==='edit'&&!!refs.length&&<div>原图修改仅等比缩放，保持原图比例。</div>}
-        {!!refs.length&&editSizes?.length===0&&<div>当前无法直接修改原图。可在项目对话中上传其他图片。</div>}
+        {method==='edit'&&!!refs.length&&<div>原图修改仅等比缩放，保持原图比例。{direct&&'透明区域按白底处理。'}</div>}
+        {!!refs.length&&editSizes?.length===0&&!direct&&<div>当前无法直接修改原图。可在项目对话中上传其他图片。</div>}
         {redraw&&plan.description&&<div className="wb-image-description">
           <strong>角色描述</strong><p>{plan.description}</p>
           {!!plan.prompts?.length&&<><strong>生成提示词</strong>{plan.prompts.map((p,i)=><p key={i}>{p}</p>)}</>}

@@ -27,14 +27,16 @@ const safeError=error=>/^(?:project_|image_|edit_reference_|invalid_image_|inval
 const get=(ops,id)=>{try{return ops.get(id);}catch(error){if(error.message!=='unknown_id')throw error;}};
 function publicPlan(slot){
   const {route,sourceId,text,refs,allowVision,allowReview,report}=slot;
-  const {provider,model,modelRevision,frame,quality,size,width,height,analysisModel}=route;
+  const {provider,model,modelRevision,frame,quality,size,width,height,analysisModel,imageMode}=route;
+  const method=imageMode??slot.method;
   return {version:1,text,provider,model,modelRevision,frame,quality,size,width,height,analysisModel,
-    method:slot.method,planRevision:slot.planRevision,draft:slot.draft,sameImage:slot.sameImage,
+    method,planRevision:slot.planRevision,draft:slot.draft,sameImage:slot.sameImage,
+    referenceSizes:slot.referenceSizes,autoSizes:slot.autoSizes,
     sizes:slot.sizes,editSizes:slot.editSizes,redrawSizes:slot.redrawSizes,description:slot.description,
     choices:slot.choices?.map(({operationId,text,size})=>({operationId,text,size})),reason:slot.reason,
     allowVision:!!allowVision,allowReview:!!allowReview,canRepair:false,...(sourceId&&{sourceId}),
     refs:refs.map((f,i)=>({name:f.name,sha256:f.sha256,width:f.width,height:f.height,
-      role:slot.method==='redraw'?'角色参考':i?'参考图':'修改目标',
+      role:method==='redraw'?'角色参考':method==='auto'?'待分析':method==='reference'||i?'参考图':'修改目标',
       ...(f.attachment?{id:f.id,sourceRequestId:f.sourceRequestId??slot.requestId}:{path:relative(slot.workspace,f.path)})})),
     ...(report&&{prompts:report.prompts,reason:report.reason??slot.reason,summary:report.summary})};
 }
@@ -143,7 +145,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     // Legacy adapters omitted the input echo. If present it must prove the
     // exact count, hashes and input order, not just a matching first image.
     const refs=generationRefs(slot);
-    if(sources!==undefined)check(Array.isArray(sources)&&sources.length===refs.length&&
+    if(sources!==undefined||route.imageMode==='reference')check(Array.isArray(sources)&&sources.length===refs.length&&
       refs.every((ref,i)=>sources[i]?.originalPath===ref.path&&sources[i].sha256===ref.sha256),invalid);
     check(result.generation?.frameIntegrity!=='empty',invalid);
     check(artifact?.width===route.width&&artifact.height===route.height&&result.generation?.model===route.model&&
@@ -175,6 +177,14 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
   function verifyLookup(slot,row){
     const {route,envelope,workspace,projectId,requestId}=slot,refs=generationRefs(slot);
     const project=projects.store.get(projectId);
+    if(route.imageMode||envelope?.arguments?.mode==='reference'||envelope?.context?.sparkReference||envelope?.context?.sparkWhite){
+      check(route.provider==='spark'&&['edit','reference'].includes(route.imageMode)&&refs.length>0&&
+        envelope?.arguments?.mode===route.imageMode&&
+        envelope.context?.sparkReference===(route.imageMode==='reference'?true:undefined)&&
+        envelope.context?.sparkWhite===(route.imageMode==='edit'?true:undefined)&&
+        envelope.context.sparkEditFrame===true&&envelope.arguments.width===route.width&&
+        envelope.arguments.height===route.height&&envelope.arguments.prompt===slot.report?.prompts?.[0],invalid);
+    }
     check(project.workspace===workspace&&project.status==='active'&&hash(directoryProof(workspace))===hash(slot.directoryProof)&&
       row.projectId===projectId&&row.requestId===requestId&&row.id===slot.operationId&&row.workspace===workspace&&
       envelope?.context?.operationId===row.id&&envelope.context.workspace===workspace&&envelope.context.stateDir===stateDir&&
@@ -202,6 +212,8 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
       check(result?.tool==='image_generate'&&result.operationId===row.id&&result.binding?.requestId===row.requestId&&
         result.binding?.projectId===row.projectId,invalid);
       const g=result.generation,spark=route.provider==='spark',sent=slot.envelope;
+      if(route.imageMode==='reference'&&['pending','completed'].includes(result.status))
+        check(g?.mode==='reference'&&g.size===route.size&&g.seed===sent.context.sparkSeed,invalid);
       check(g&&g.provider===route.provider&&g.model===route.model&&
         (g.size===undefined||g.size===route.size)&&(g.mode===undefined||g.mode===sent.arguments.mode)&&
         (g.seed===undefined||g.seed===sent.context.sparkSeed)&&g.seriesIndex===undefined&&g.seriesCount===undefined,invalid);
@@ -239,13 +251,13 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
         const guard=()=>verify(slot,slot.expected);
         guard();validateTarget(slot.workspace,slot.targetPath);
         const refs=generationRefs(slot);
-        await pipeline.verify(slot.route,refs,signal);
+        const verified=await pipeline.verify(slot.route,refs,signal);
         guard();
         if(refs.length)stageChatImages(ops,slot);
         save(slot,row);
         guard();
         const report=slot.method==='redraw'?{...slot.report,state:'planned'}:await pipeline.plan({text:slot.text,refs,history:slot.history,allowVision:slot.allowVision,
-          route:slot.route,signal,repair:!!slot.sourceId,verify:guard});
+          route:{...slot.route,allowedImageModes:verified?.allowedImageModes},signal,repair:!!slot.sourceId,verify:guard});
         guard();
         if(report?.state!=='planned'||!Array.isArray(report.prompts)||report.prompts.length!==1||typeof report.prompts[0]!=='string'||!report.prompts[0].trim()){
           row.imagePlan.reason=report?.reason;
@@ -256,11 +268,26 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
         const {provider,model,size,width,height}=slot.route;
         const references=refs.map(f=>f.path);
         const spark=provider==='spark',edit=references.length>0;
-        const args={provider,model,size,width,height,prompt:prompts[0],mode:edit?'edit':'create',references,outputPath:slot.targetPath};
+        let mode=edit?'edit':'create';
+        if(slot.route.referenceMode){
+          const requested=slot.route.referenceMode;
+          mode=report.imageMode??requested;
+          // Both an independent grant for this exact set of inputs and the
+          // user's current plan are required. Redraw never enters this path.
+          if(!(spark&&edit&&['edit','reference'].includes(mode)&&(requested==='auto'||requested===mode)&&
+             (mode==='reference'?slot.referenceSizes:slot.editSizes)?.includes(size))){
+            row.imagePlan.reason='分析结果与已选画幅或生成方式不匹配，请调整方案后重试。';
+            throw Error('image_analysis_failed');
+          }
+          Object.assign(slot.route,{referenceMode:mode,imageMode:mode});
+        }
+        const args={provider,model,size,width,height,prompt:prompts[0],mode,references,outputPath:slot.targetPath};
         const expectedReferenceHashes=Object.fromEntries(refs.map(f=>[f.path,f.sha256]));
         slot.envelope={tool:'image_generate',arguments:args,context:{operationId:row.id,workspace:slot.workspace,stateDir,
           binding:{projectId:row.projectId,requestId:row.requestId},...(edit&&{expectedReferenceHashes}),
-          ...(spark&&edit&&{sparkEditFrame:true,sparkSeed:randomInt(1,2147483645)}),...(!spark&&{staticImage:true})}};
+          ...(spark&&edit&&{sparkEditFrame:true,sparkSeed:randomInt(1,2147483645)}),
+          ...(mode==='reference'&&{sparkReference:true}),...(slot.route.imageMode==='edit'&&{sparkWhite:true}),
+          ...(!spark&&{staticImage:true})}};
         slot.skillVersion=getRuntime?.()?.version;
         await pipeline.verify(slot.route,refs,signal);
         guard();
@@ -340,11 +367,16 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
       const id='image-'+hash(['repair',operationId]).slice(0,40);
       check(!get(ops,id),'image_repair_unavailable');
       slot={id:slotId(id),operationId:id,kind:'chat_image_plan',sourceId:operationId,projectId:saved.projectId,workspace:saved.workspace,
-        directoryProof:saved.directoryProof,requestId:saved.requestId,original:saved.original,route:saved.route,
+        directoryProof:saved.directoryProof,requestId:saved.requestId,original:saved.original,route:{...saved.route},method:'edit',
         originalCopy:saved.originalCopy||saved.report?.copy,originalBrief:saved.originalBrief||saved.text,
         refs:[{...result,name:basename(result.path),operationId}],text:repairText(saved.originalBrief||saved.text,source.visualReview)+
           (saved.report?.copy?'\n原方案指定文案：'+saved.report.copy:''),
         targetPath:join(saved.workspace,'返工-'+id+'.png')};
+      // A repair is always a same-ratio edit of the reviewed result. The
+      // original reference grant is not transferable to this new operation.
+      delete slot.route.referenceMode;
+      delete slot.route.imageMode;
+      delete slot.route.allowedImageModes;
       row=makeRow(slot);
       source.imagePlan.repairId=id;
       source.imagePlan.canRepair=false;

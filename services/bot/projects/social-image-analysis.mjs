@@ -14,6 +14,7 @@ const failures={
   unsupported:['模型能力','当前模型不支持本轮分析，请切换模型。'],
   unconfigured:['模型配置','没有可用的分析模型，请检查设置。'],
   preview:['准备图片','未能生成完整的参考图预览，请检查或更换图片。'],
+  transparency:['准备图片','无法安全读取这张 PNG 的透明颜色。请换用带 8 位透明通道的 PNG。尚未发送图片。'],
   transport:['请求模型','连接失败或响应中断，请检查网络和模型服务。'],
   timeout:['等待分析','图片分析超时，请稍后重试或切换模型。'],
   cancelled:['取消分析','分析已取消，未提交图片生成。'],
@@ -83,7 +84,7 @@ function analysisBase(brief,providerRef){
 function failure(base,code){
   const [stage,reason]=failures[code];
   return {...base,state:'failed',stage,reason,code,
-    canDirect:!['excluded','consent','ambiguous','unsafe','preview','cancelled','filtered'].includes(code),prompts:[]};
+    canDirect:!['excluded','consent','ambiguous','unsafe','preview','transparency','cancelled','filtered'].includes(code),prompts:[]};
 }
 
 export function interruptedAnalysis(brief,providerRef,code,progress){
@@ -113,7 +114,12 @@ async function analyze({brief,providerRef,plan=planSocialImage,readNative,home,m
   if(!visual&&plan===planSocialImage&&!['chatgpt','google','openai','compatible','deepseek'].includes(providerRef.id))
     return fail('unsupported');
   if(visual)progress.update('正在准备参考图预览');
-  const images=visual?await previews(signal):null;
+  let images;
+  try{if(visual)images=await previews(signal);}
+  catch(error){
+    if(error.message==='unsupported_spark_reference_transparency')return fail('transparency');
+    throw error;
+  }
   if(signal?.aborted)return fail(transportCode(signal.reason,signal));
   if(visual&&!images)return fail('preview');
   verify();

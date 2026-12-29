@@ -5,4 +5,4 @@
  */
 import {sparkImageModel} from '../images/providers.mjs';
 
-export const h3Guide=Object.freeze({model:sparkImageModel,revision:3});
+export const h3Guide=Object.freeze({model:sparkImageModel,revision:4});

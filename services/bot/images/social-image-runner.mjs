@@ -75,7 +75,7 @@ function bound(result,tool,{operationId,binding}){
 export function createSocialImageRunner({home,projects,getRuntime,runner=runImageGenerator,pollMs=3000,timeoutMs=1800000}){
   const stateDir=join(realpathSync(home),'image-generations');
   return async function execute({project,directory,operationId,requestId,prompt,refs=[],provider='spark',size='2048x2048',
-    width,height,seed,outputPath,recoverOnly=false,nativeVersion=1,taskId,skillVersion,signal,onProgress,assertCurrent}){
+    width,height,seed,outputPath,recoverOnly=false,nativeVersion=1,taskId,skillVersion,signal,onProgress,assertCurrent,imageMode}){
     let recovery=recoverOnly||taskId!==undefined;
     let definitive=!recovery,remoteReceipt;
     try{
@@ -88,7 +88,9 @@ export function createSocialImageRunner({home,projects,getRuntime,runner=runImag
       check(typeof prompt==='string'&&prompt.trim()&&!prompt.includes('\0')&&prompt.isWellFormed()&&
         [...prompt].length<=32000,'invalid_image_prompt');
       check(Array.isArray(refs)&&refs.length<=4,'invalid_image_references');
-      const edit=refs.length>0,mode=edit?'edit':'create';
+      const edit=refs.length>0,mode=imageMode??(edit?'edit':'create');
+      check(imageMode===undefined||edit&&!ark&&nativeVersion===1&&['edit','reference'].includes(imageMode),
+        'invalid_image_arguments');
       check(edit&&!ark?Number.isInteger(seed)&&seed>=1&&seed<=2147483644:seed===undefined,'invalid_spark_image_seed');
       const legacy=recovery&&nativeVersion===0;
       const mismatch=ark?'seedream_image_size_mismatch':'spark_image_size_mismatch';
@@ -97,7 +99,8 @@ export function createSocialImageRunner({home,projects,getRuntime,runner=runImag
       const [nativeWidth,nativeHeight]=size.split('x').map(Number);
       check(Number.isSafeInteger(width)&&width>0&&width<=nativeWidth&&
         Number.isSafeInteger(height)&&height>0&&height<=nativeHeight&&
-        (legacy||sameRatio(width,height,size)),'unsupported_spark_image_size');
+        (legacy||sameRatio(width,height,size))&&
+        (mode!=='reference'||width===nativeWidth&&height===nativeHeight),'unsupported_spark_image_size');
       const target=localPath(directory,outputPath);
       const current=bindDirectory(projects,project,directory,dirname(target),assertCurrent,signal);
       // Older non-square creations stored the actual PNG at a different
@@ -107,7 +110,8 @@ export function createSocialImageRunner({home,projects,getRuntime,runner=runImag
       if(!recovery)check(!entry(target),'media_target_exists');
       const {references,expectedReferenceHashes}=inputs(directory,projectId,refs,recovery);
       const context={workspace:directory,stateDir,operationId,binding:{projectId,requestId},expectedReferenceHashes,
-        ...(ark?{staticImage:true}:edit?{sparkEditFrame:true,sparkSeed:seed}:{})};
+        ...(ark?{staticImage:true}:edit?{sparkEditFrame:true,sparkSeed:seed}:{}),
+        ...mode==='reference'&&{sparkReference:true},...imageMode==='edit'&&{sparkWhite:true}};
       const envelope={tool:'image_generate',arguments:{mode,provider,model:staticModels[provider],
         size,...(original?{}:{width,height}),references,prompt,outputPath:source},context};
       const options={home,signal,snapshot:getRuntime?.(skillVersion)};

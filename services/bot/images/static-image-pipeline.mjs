@@ -79,7 +79,8 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
        route.modelRevision!==preference().revision||identity(route.provider)!==route.identity||
        route.analysisBinding!==hash(active()))changed();
   }
-  async function resolve({text,provider,modelRevision,refs=[],signal,width,height,size,ratio,quality,scene=-1,frozen}){
+  async function resolve({text,provider,modelRevision,refs=[],signal,width,height,size,ratio,quality,scene=-1,frozen,
+    referenceMode,imageMode}){
     signal?.throwIfAborted();
     const route=bind({text,provider,modelRevision,frozen});
     const ark=route.provider==='ark';
@@ -87,16 +88,23 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
     signal?.throwIfAborted();
     assert(route);
     if(!caps)throw Error('spark_image_capabilities_unavailable');
-    const options=refs.every(validSparkSource)?socialOptions(caps,refs):[];
+    const selectedMode=imageMode??referenceMode;
+    if(referenceMode!==undefined&&(!['auto','edit','reference'].includes(referenceMode)||!refs.length||ark)||
+        imageMode!==undefined&&(!['edit','reference'].includes(imageMode)||!refs.length||ark||
+          referenceMode!=='auto'&&referenceMode!==imageMode))throw Error('image_model_invalid');
+    const options=refs.every(validSparkSource)?socialOptions(caps,refs,selectedMode):[];
     let frame;
     if(ratio!==undefined){
-      const selected=socialFrame({ratio,quality,scene},refs[0],caps,refs.length);
+      const selected=socialFrame({ratio,quality,scene,referenceMode:selectedMode},refs[0],caps,refs.length,refs);
       frame=options.find(item=>item.size===selected?.size);
     }else{
       frame=chatFrame(options,{text,refs,width,height,size,quality,provider:route.provider});
     }
     if(!frame)throw Error(ark?'unsupported_seedream_size':'unsupported_spark_image_size');
-    return {...route,...frame};
+    if(!selectedMode)return {...route,...frame};
+    const allowedImageModes=['edit','reference'].filter(mode=>
+      socialOptions(caps,refs,mode).some(o=>o.size===frame.size));
+    return {...route,...frame,referenceMode,allowedImageModes,...imageMode&&{imageMode}};
   }
   async function verify(route,refs=[],signal){
     assert(route);
@@ -113,16 +121,31 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
     check();
     const input={...(brief??{text,scene:-1,camera:0,tone:0,style:0,count:1,history,
       bindings:refs.map((_,i)=>({picture:i+1,source:'project'}))}),
-      frame:route.frame,provider:route.provider,executionModel:route.model,refCount:refs.length,repair};
+      frame:route.frame,provider:route.provider,executionModel:route.model,refCount:refs.length,repair,
+      referenceMode:route.referenceMode};
     if(repair&&refs.length!==1)throw Error('image_repair_unavailable');
     if(sensitiveBrief.test(input.text))throw Error('image_model_invalid');
     const result=await withinImageBudget(signal,imageAnalysisTimeoutMs,inner=>analyze({
       brief:input,providerRef:active(),readNative,home,models,clientFactory,plan,signal:inner,progress,
       allowVision:allowVision===true,verify:check,ambiguous:!repair&&ambiguousSocialSources(input.text,refs.length),
-      previews:previews??(async s=>{try{return await staticPreviews(refs,s,check);}catch{return undefined;}}),
+      previews:previews??(async s=>{try{return await staticPreviews(refs,s,check,{white:!!route.referenceMode});}
+        catch(error){if(error.message==='unsupported_spark_reference_transparency')throw error;}}),
     }));
     check();
-    return result;
+    // The planner is the sole intent classifier. Never change an edit into
+    // a redraw just because only a reference canvas fits (or vice versa).
+    if(!route.referenceMode||!refs.length||repair)return result;
+    if(result.state!=='planned'){
+      return route.referenceMode==='auto'?{...result,canDirect:false}:result;
+    }
+    const mode=result.intent;
+    if(!['edit','reference'].includes(mode)||route.referenceMode!=='auto'&&route.referenceMode!==mode||
+      route.allowedImageModes&&!route.allowedImageModes.includes(mode)){
+      return {...result,state:'failed',code:'image_mode',stage:'核对图片用途',canDirect:false,prompts:[],
+        reason:mode==='edit'?'分析结果需要修改原图，请使用原图比例，或明确说明要参考原图重新创作。':
+          '分析结果需要参考创作，请核对图片用途和当前可用画幅，或明确说明要保留原构图。'};
+    }
+    return {...result,imageMode:mode};
   }
   async function review(options){
     const check=()=>{options.signal?.throwIfAborted();options.verify?.();assert(options.route);};

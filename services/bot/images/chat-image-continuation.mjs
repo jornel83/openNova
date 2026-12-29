@@ -153,16 +153,24 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
         request:{binding:{cwd:slot.workspace}}});
       Object.assign(base,captured);
     }
+    const attached=!!ops.request(slot.requestId).images?.length;
+    const refs=attached?slot.refs:base.refs;
+    if(attached&&base.refs.length){
+      // Do not collapse an existing multi-image brief into a single new
+      // upload or reassign an old source to another role without a choice.
+      check(refs.length>=base.refs.length&&refs.every((f,i)=>base.refs[i]?.sha256===f.sha256||
+        !base.refs.some(old=>old.sha256===f.sha256)),'edit_reference_required');
+    }
+    // New attachments have already been numbered by captureImageSources.
+    // Otherwise use the card's existing numbers, never the mention order
+    // of this one sentence. The delta model cannot invent or reorder IDs.
+    const text=attached?slot.text:slot.original;
+    check(!missingSocialSlot(text,refs.length),'edit_reference_required');
+    const mapped=socialMentions(text,refs,[],{bound:true});
+    if(mapped.addressed||delta.change&&socialMentions(delta.change,refs,[],{bound:true}).addressed)
+      delta={...delta,change:mapped.text};
     inheritDraft(slot,base,delta);
     if(!base.historical&&!slot.sameImage&&slot.refs.some(f=>!f.attachment))verifyImageSources(ops,projects,base);
-    if(!ops.request(slot.requestId).images?.length){
-      check(!missingSocialSlot(slot.original,slot.refs.length),'edit_reference_required');
-      const mapped=socialMentions(slot.original,slot.refs);
-      if(mapped.order.length!==slot.refs.length||mapped.order.some((v,i)=>v!==i)){
-        slot.refs=mapped.order.map(i=>slot.refs[i]);
-        if(delta.change)slot.text=validBrief(base.text+'\n本轮调整：'+mapped.text);
-      }
-    }
     guard();verifyBase(slot,base);
     verifyImageSources(ops,projects,slot);
   }
@@ -233,7 +241,7 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
       return ok;
     }
     check((slot.method==='choose')===(action==='choose'));
-    check(method===undefined||['edit','redraw','create'].includes(method),'image_action_invalid');
+    check(method===undefined||['auto','reference','edit','redraw','create'].includes(method),'image_action_invalid');
     check(size===undefined||!!h3Quality(size),'image_action_invalid');
     if(action==='describe'){
       check(slot.method==='redraw'&&slot.draft&&slot.route?.size&&slot.sizes.includes(slot.route.size)&&
@@ -263,11 +271,11 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
           await pipeline.verify(slot.route,[],abort);
           verify();
           check(result?.description?.trim()&&result?.prompt?.trim(),'image_analysis_failed');
-          const options=slot.sizes,edits=slot.editSizes;
+          const {sizes,editSizes,referenceSizes,autoSizes}=slot;
           forgetConsent(slot);
           slot.description=result.description;
           slot.report={prompts:[result.prompt],summary:result.description};
-          slot.draft=false;slot.sizes=options;slot.editSizes=edits;slot.redrawSizes=options;
+          Object.assign(slot,{draft:false,methodChoice:'redraw',sizes,editSizes,referenceSizes,autoSizes,redrawSizes:sizes});
           slot.reason='请核对角色描述、动作和实际提示词，确认后只按文字生成。';
         }catch(error){
           guard();
@@ -290,8 +298,7 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
         if(text!==undefined){
           const userText=validBrief(text);
           check(!missingSocialSlot(userText,slot.refs.length),'edit_reference_required');
-          const mapped=socialMentions(userText,slot.refs);
-          slot.refs=mapped.order.map(index=>slot.refs[index]);
+          const mapped=socialMentions(userText,slot.refs,[],{bound:true});
           updateDraftBrief(slot,mapped.text);
         }
         verifyImageSources(ops,projects,slot);

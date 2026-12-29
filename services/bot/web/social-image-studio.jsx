@@ -4,7 +4,7 @@ import {Icon} from './icons.jsx';
 import {formStore} from './ai-edit-studio.jsx';
 import {validSparkSource} from '../images/ai-edit-spec.mjs';
 import {localAsset} from './ai-edit-draft.mjs';
-import {composerCanvas,historySuggestion,imageSession,insertImageMention,invalidDraft,maxRefs,imageRoute,nativeSelection,newDraft,referencePrompt,restoredDraft,reviewing,running,
+import {composerCanvas,historySuggestion,imageSession,insertImageMention,invalidDraft,maxRefs,imageRoute,nativeSelection,newDraft,suggestedPrompt,restoredDraft,reviewing,running,
   submitImageAction,useExample,withHistoryImage} from './social-image-draft.mjs';
 import {Composer,Inspiration} from './social-image-composer.jsx';
 import {AnalysisProgress} from './social-image-analysis.jsx';
@@ -115,7 +115,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
       }
       const refs=[...resolved.refs,...additions];
       const prompt=at!==null?insertImageMention(resolved,at,resolved.refs.length+1).prompt:
-        resolved.prompt.trim()?resolved.prompt:referencePrompt;
+        resolved.prompt.trim()?resolved.prompt:suggestedPrompt({...resolved,refs},route.caps,rounds);
       change({...resolved,prompt,refs});
       if(active())focus();
     }catch(e){update({error:e.message});}
@@ -124,9 +124,12 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
 
   function useReference(round,file){
     setPreview(null);
-    const source=suggestion?draft:{...newDraft(),prompt:referencePrompt,
-      ...draft.chosen?.quality&&{quality:draft.quality,chosen:{quality:draft.quality}}};
-    change(withHistoryImage(source,file));
+    const chosen=route.caps?.reference?.length?draft.chosen:{quality:draft.chosen?.quality};
+    const source=suggestion?draft:{...newDraft(),chosen,
+      ...chosen?.ratio&&{ratio:chosen.ratio},...chosen?.quality&&{quality:chosen.quality},
+      ...chosen?.referenceMode&&{referenceMode:chosen.referenceMode}};
+    const next=withHistoryImage(source,file);
+    change(suggestion?next:{...next,prompt:suggestedPrompt(next,route.caps,rounds)});
     if(!suggestion)update({notice:'已放入参考图，可直接修改描述。'});
     focus();
   }

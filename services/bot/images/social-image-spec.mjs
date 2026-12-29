@@ -1,4 +1,4 @@
-import {h3AdditionalReference,h3Capabilities,h3Mode,h3Quality,sameRatio} from './h3-native.mjs';
+import {h3AdditionalReference,h3Capabilities,h3Mode,h3Quality,h3ReferenceGrid,sameRatio} from './h3-native.mjs';
 import {arkCanvases} from './static-image-spec.mjs';
 
 // Shared with the host. Reject sensitive input before creating a project or storing its goal.
@@ -29,23 +29,32 @@ export const socialSceneRatio=scene=>defaultRatios[scene]??'3:4';
 const nativeOptions=Object.entries(socialSizes).flatMap(([frame,sizes])=>
   sizes.map(([width,height])=>({frame,width,height,size:width+'x'+height,quality:h3Quality(width+'x'+height)})));
 
-function optionsFor(h3Image,first,refCount){
-  const sizes=h3Capabilities(h3Image)?.[h3Mode(refCount)];
-  if(!sizes||!Number.isInteger(refCount)||refCount<0||refCount>socialConfig.maxRefs)return [];
-  return nativeOptions.filter(({size})=>sizes.includes(size)&&
-    (!refCount||sameRatio(first?.width,first?.height,size)));
+function optionsFor(h3Image,first,refCount,mode='edit',others=[]){
+  const caps=h3Capabilities(h3Image);
+  if(!caps||!Number.isInteger(refCount)||refCount<0||refCount>socialConfig.maxRefs||
+    !['auto','edit','reference'].includes(mode))return [];
+  if(!refCount)return mode==='reference'?[]:nativeOptions.filter(o=>caps.create.includes(o.size));
+  // Validate the complete ordered set for each route separately. Never
+  // combine a valid edit base with auxiliary inputs only valid for reference.
+  const independent=mode!=='edit'&&caps.reference?.length&&
+    [first,...others].every(f=>h3ReferenceGrid(f?.width,f?.height));
+  const edits=caps[h3Mode(refCount)];
+  return nativeOptions.filter(({size})=>
+    independent&&caps.reference.includes(size)||
+    mode!=='reference'&&edits.includes(size)&&sameRatio(first?.width,first?.height,size)&&
+      (h3Image===arkCanvases||others.every(f=>h3AdditionalReference(f?.width,f?.height,size))));
 }
 
-export function socialOptions(h3Image,refs=[]){
+export function socialOptions(h3Image,refs=[],mode){
   if(!Array.isArray(refs))return [];
-  return optionsFor(h3Image,refs[0],refs.length)
-    .filter(({size})=>h3Image===arkCanvases||refs.slice(1).every(f=>h3AdditionalReference(f?.width,f?.height,size)))
+  return optionsFor(h3Image,refs[0],refs.length,mode,refs.slice(1))
     .map(item=>({...item}));
 }
 
-export function socialFrame({ratio,quality,scene},first,h3Image,refCount=first?1:0){
-  const options=optionsFor(h3Image,first,refCount).filter(o=>o.quality===quality);
-  const match=ratio==='auto'?(options.find(o=>o.frame===socialSceneRatio(scene))??options[0]):
+export function socialFrame({ratio,quality,scene,referenceMode},first,h3Image,refCount=first?1:0,refs){
+  const options=optionsFor(h3Image,first,refCount,referenceMode,refs?.slice(1)).filter(o=>o.quality===quality);
+  const match=ratio==='auto'?(options.find(o=>first&&sameRatio(first.width,first.height,o.size))??
+    options.find(o=>o.frame===socialSceneRatio(scene))??options[0]):
     options.find(o=>o.frame===ratio);
   if(!match)return null;
   const {frame,width,height,size}=match;
@@ -80,13 +89,16 @@ export function describesOutputs(text){
   });
 }
 
-export function socialMentions(prompt,refs,rounds=[]){
+export function socialMentions(prompt,refs,rounds=[],{bound=false}={}){
   const tokens=[];
   const outputs=describesOutputs(prompt);
-  const order=[];
+  // A follow-up addresses the slots on an existing card. Their order and
+  // membership have already been bound, even if only one is mentioned now.
+  const order=bound?refs.map((_,i)=>i):[];
   for(const m of prompt.matchAll(mention)){
     if(!m[2]&&(!m[3]||outputs))continue;
     const value=(m[2]||m[3]).normalize('NFKC'),i=socialSlotNumber(value)-1;
+    if(bound&&!refs[i])throw Error('social_image_missing_ref');
     if(m[1]){
       if(!/^[1-4]$/.test(value)||!refs[i])throw Error('social_image_missing_ref');
       if(!order.includes(i))order.push(i);
@@ -109,5 +121,5 @@ export function socialMentions(prompt,refs,rounds=[]){
     text+=prompt.slice(cursor,start)+(mapped<0?prompt.slice(start,end):'图'+(mapped+1));
     cursor=end;
   }
-  return {text:text+prompt.slice(cursor),order};
+  return {text:text+prompt.slice(cursor),order,...bound&&{addressed:true}};
 }
