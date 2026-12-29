@@ -1,17 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {once} from 'node:events';
+import {EventEmitter, once} from 'node:events';
+import {PassThrough} from 'node:stream';
 import {WebSocket} from '../../../services/bot/desktop/node_modules/ws/wrapper.mjs';
 import {startProbe} from '../xiaozhi-probe.mjs';
+import {startVoice} from '../xiaozhi-voice.mjs';
 
 const headers = {'Device-Id':'test-board', 'Client-Id':'test-client', 'Content-Type':'application/json'};
 const fixture = {application:{version:'1.9.4'}, board:{type:'bread-compact-wifi', ssid:'not-for-logs'}};
 const hello = {type:'hello', version:1, transport:'websocket', features:{mcp:true},
   audio_params:{format:'opus', sample_rate:16000, channels:1, frame_duration:60}};
 
-async function setup(t) {
+async function setup(t, start = startProbe) {
   const events = [];
-  const probe = await startProbe({report:(...event) => events.push(event)});
+  const probe = await start({report:(...event) => events.push(event)});
   t.after(probe.close);
   const post = (body = fixture, overrides = {}) => fetch(probe.otaUrl, {
     method:'POST', headers:{...headers, ...overrides}, body:typeof body === 'string' ? body : JSON.stringify(body)
@@ -124,4 +126,107 @@ test('only a matching listen/start after server hello confirms the new session',
   const [code] = await once(ws, 'close');
   assert.equal(code, 1000);
   assert.deepEqual(events.slice(1), [['hello', {frameMs:60, mcp:true}], ['listen-confirmed']]);
+});
+
+function fakeWorker() {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.emitReply = (event, value) => child.stdout.write(JSON.stringify([event, value]) + '\n');
+  return child;
+}
+
+test('voice only opens after listen, pins one client and forwards audio in order', {timeout:5000}, async t => {
+  const calls = [], child = fakeWorker();
+  const {connect, events} = await setup(t, opts => startVoice({...opts, mode:'echo-first',
+    launch:(...args) => { calls.push(args); return calls.length === 1 ? child : fakeWorker(); }}));
+  const ws = await connect();
+  await assert.rejects(connect(), /409/);
+  ws.send(JSON.stringify(hello));
+  const {session_id} = JSON.parse((await once(ws, 'message'))[0]);
+  ws.send(Buffer.from('wakeword'));
+  ws.send(JSON.stringify({type:'listen', state:'start', session_id:'old'}));
+  ws.ping();
+  await once(ws, 'pong');
+  assert.equal(calls.length, 0);
+  const input = [];
+  child.stdin.on('data', data => input.push(data.toString()));
+  const listen = JSON.stringify({type:'listen', state:'start', session_id});
+  ws.send(listen);
+  ws.send(Buffer.from('audio'));
+  ws.send(JSON.stringify({type:'abort', session_id:'old'}));
+  ws.ping();
+  await once(ws, 'pong');
+  assert.deepEqual(calls, [[60, 'echo-first']]);
+  assert.deepEqual(input, ['start\n', '+YXVkaW8=\n']);
+  const received = [];
+  ws.on('message', (raw, binary) => received.push(binary ? raw : JSON.parse(raw)));
+  const reply = once(ws, 'message');
+  child.emitReply('start');
+  child.emitReply('status', '回声测试');
+  child.emitReply('packet', 'AQID');
+  child.emitReply('echoed');
+  child.emitReply('stop');
+  await reply;
+  ws.send(listen);
+  ws.send(Buffer.from('next'));
+  ws.send(JSON.stringify({type:'abort', session_id}));
+  ws.send(JSON.stringify({type:'listen', state:'stop', session_id}));
+  ws.ping();
+  await once(ws, 'pong');
+  assert.deepEqual(received, [
+    {type:'tts', state:'start', session_id},
+    {type:'tts', state:'sentence_start', session_id, text:'回声测试'},
+    Buffer.from([1,2,3]),
+    {type:'tts', state:'stop', session_id}
+  ]);
+  assert.deepEqual(input.slice(2), ['start\n', '+bmV4dA==\n', 'abort\n', 'stop\n']);
+  assert.doesNotMatch(JSON.stringify(events), /回声测试|YXVkaW8|bmV4dA|AQID/);
+  const ended = once(child.stdin, 'end');
+  ws.close();
+  await ended;
+  const next = await connect();
+  next.send(JSON.stringify(hello));
+  const session2 = JSON.parse((await once(next, 'message'))[0]).session_id;
+  assert.notEqual(session2, session_id);
+  next.send(JSON.stringify({type:'listen', state:'start', session_id:session2}));
+  next.ping();
+  await once(next, 'pong');
+  assert.deepEqual(calls[1], [60, 'codex']);
+});
+
+test('worker failure closes the socket without exposing error details', {timeout:5000}, async t => {
+  const child = fakeWorker();
+  const {connect, events} = await setup(t, opts => startVoice({...opts, mode:'echo', launch:() => child}));
+  const ws = await connect();
+  ws.send(JSON.stringify(hello));
+  const {session_id} = JSON.parse((await once(ws, 'message'))[0]);
+  ws.send(JSON.stringify({type:'listen', state:'start', session_id}));
+  await once(child.stdin, 'readable');
+  child.emit('error', new Error('secret'));
+  await once(ws, 'close');
+  assert.doesNotMatch(JSON.stringify(events), /secret/);
+});
+
+test('realtime mode accepts the next utterance without a second listen/start', {timeout:5000}, async t => {
+  const child = fakeWorker(), input = [];
+  child.stdin.on('data', data => input.push(data.toString()));
+  const {connect} = await setup(t, opts => startVoice({...opts, mode:'echo', launch:() => child}));
+  const ws = await connect();
+  ws.send(JSON.stringify(hello));
+  const {session_id} = JSON.parse((await once(ws, 'message'))[0]);
+  ws.send(JSON.stringify({type:'listen', state:'start', mode:'realtime', session_id}));
+  ws.ping();
+  await once(ws, 'pong');
+  child.emitReply('start');
+  await once(ws, 'message');
+  ws.send(Buffer.from('speaker'));
+  ws.ping();
+  await once(ws, 'pong');
+  child.emitReply('stop');
+  await once(ws, 'message');
+  ws.send(Buffer.from('next'));
+  ws.ping();
+  await once(ws, 'pong');
+  assert.deepEqual(input, ['start\n', 'start\n', '+bmV4dA==\n']);
 });
