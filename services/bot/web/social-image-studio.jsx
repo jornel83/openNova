@@ -4,7 +4,7 @@ import {Icon} from './icons.jsx';
 import {formStore} from './ai-edit-studio.jsx';
 import {validSparkSource} from '../images/ai-edit-spec.mjs';
 import {localAsset} from './ai-edit-draft.mjs';
-import {historySuggestion,imageSession,insertImageMention,invalidDraft,maxRefs,imageRoute,nativeSelection,newDraft,referencePrompt,restoredDraft,reviewing,running,
+import {composerCanvas,historySuggestion,imageSession,insertImageMention,invalidDraft,maxRefs,imageRoute,nativeSelection,newDraft,referencePrompt,restoredDraft,reviewing,running,
   submitImageAction,useExample,withHistoryImage} from './social-image-draft.mjs';
 import {Composer,Inspiration} from './social-image-composer.jsx';
 import {AnalysisProgress} from './social-image-analysis.jsx';
@@ -37,12 +37,19 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   const [samples,setSamples]=useState(null),[sampleFailure,setSampleFailure]=useState(false),[retrySamples,reloadSamples]=useState(0);
   const mounted=useRef(false),idea=useRef(null),flow=useRef(null);
   const config=useWorkbenchRead('social-image-config',{},30000);
-  const routeFor=(prompt,frozen)=>imageRoute(config.error?null:config.value,prompt,frozen);
+  const previous=useRef(null);
+  const routeFor=(prompt,frozen)=>{
+    const current=imageRoute(config.value,prompt,frozen);
+    // On transport failure the read hook retains settings for display.
+    // Never let the retained capabilities enable a new request.
+    return config.error||config.loading?{...current,caps:null,error:'image_model_unavailable',
+      connection:config.loading?'loading':'unknown'}:current;
+  };
   const route=routeFor(draft.prompt);
-  const unavailable=config.loading?'正在读取图片模型和原生画幅…':
-    config.error?'未能读取可用画幅，请检查模型连接。':
-    route.error==='spark_api_disconnected'?'请重新连接 Spark 后再生成图片。':
-    route.error?message(route.error):'';
+  useEffect(()=>{
+    if(route.caps)previous.current=route;
+    else if(previous.current?.modelRevision!==route.modelRevision)previous.current=null;
+  },[config.value,config.error,route.provider]);
   // Existing projects already poll the workbench. A new creation has no
   // project page until its first request finishes, so follow it here.
   const creation=useWorkbenchRead(!projectId&&pending?'social-image-state':null,{projectId:pending?.projectId},2000);
@@ -58,7 +65,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   const target=suggestion?.target||suggestion?.targets?.[0];
   const bound=target?withHistoryImage(draft,target.file):draft;
   const resolved=suggestion?.targets?.length?{...bound,refs:suggestion.targets.map(item=>item.file),originalId:undefined}:bound;
-  const canvas=route.caps?nativeSelection(resolved,route.caps,rounds):{options:[],issue:unavailable};
+  const canvas=composerCanvas(resolved,route,rounds,previous.current);
   const needsReference=!!suggestion&&!target;
   const live=rounds.find(r=>r.candidates.some(running));
   const uncertain=rounds.some(r=>r.candidates.some(c=>c.status==='unknown'));
@@ -126,7 +133,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
 
   async function run(fields=null,repeat=null){
     if(get().status||planning||read?.error)return;
-    if(!fields&&!repeat&&needsReference)return;
+    if(!fields&&!repeat&&(needsReference||!canvas.supported))return;
     const generation=fields?null:repeat?restoredDraft(repeat):resolved;
     if(generation&&(invalidDraft(generation,rounds)||live||uncertain))return;
     const source=fields&&rounds.find(r=>r.id===fields.roundId);
@@ -188,7 +195,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     }finally{update({status:'',planning:null});}
   }
 
-  const context={projectId,revision,busy:busy||!!read?.error,routeFor,live,uncertain,open,run,useReference,
+  const context={projectId,revision,busy:busy||!!read?.error,routeFor,composerProvider:route.provider,live,uncertain,open,run,useReference,
     retryRoundId:planning?.retryRoundId??pending?.retryRoundId,
     edit:round=>{change(restoredDraft(round));focus();}};
   const hasFiles=e=>Array.from(e.dataTransfer.types).includes('Files');
@@ -233,7 +240,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
       reconnect={()=>{update({form:{...draft,detached:false},choices:null});focus();}}
       stop={live&&!read?.error?()=>run({action:'stop',roundId:live.id}):null}
       stopLabel={live?.candidates.some(reviewing)?'停止本轮审阅':live?.candidates.some(c=>c.status==='running')?'停止等待':'取消排队'}
-      blocked={uncertain||!!read?.error||needsReference}/>
+      blocked={uncertain||!!read?.error||needsReference||!canvas.supported}/>
     {enlarged&&<ImagePreview round={enlarged} index={preview.index} context={context} error={read?.error||error}
       close={()=>setPreview(null)} jump={index=>open(preview.id,index)}/>}
   </section>;

@@ -14,7 +14,7 @@ export const message=(error,fallback='请刷新图片记录后再试。')=>{
   const code=error?.code||error?.message||error;
   if(['project_asset_changed','social_image_file_changed'].includes(code))return '文件不可用，可能已被移动或更改。';
   if(code==='unsupported_spark_image_size')return '当前服务不支持这个尺寸。请重新编辑并选择可用的原生画幅。';
-  if(code==='spark_image_capabilities_unavailable')return '暂时无法核对原生画幅，请检查 Spark 连接后重试。';
+  if(code==='spark_image_capabilities_unavailable')return '上次操作未能核对画幅，请确认图片服务连接后重试。';
   return Object.hasOwn(labels,code)?labels[code]:fallback;
 };
 
@@ -230,7 +230,7 @@ export function ImageRound({round,group,context,latest}){
       <ImageRoute provider={provider} refs={!!refs.length}/>
       <ReviewPermission checked={allowReview} onChange={setReview} disabled={busy||!!live} refs={!!refs.length}/>
     </div>}
-    {route.error&&<div className="si-analysis-note">{message(route.error)}</div>}
+    {route.error&&latest&&provider!==context.composerProvider&&<div className="si-analysis-note">{message(route.error)}</div>}
     <div className="si-round-actions">
       <button className="si-small" disabled={busy} onClick={()=>edit(round)}><Icon name="compose"/>重新编辑</button>
       {!!items.length&&<button className="si-small" disabled={busy||!!live||uncertain||!repeat.caps} title={refs.length?imageAnalysisNote:undefined} onClick={()=>run(null,{...round,allowReview})}>

@@ -1,9 +1,9 @@
-import React,{useEffect,useRef,useState} from 'react';
+import React,{useEffect,useId,useRef,useState} from 'react';
 import {Icon} from './icons.jsx';
 import {imageAnalysisNote,insertImageMention,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
   moveReference,removeReference,scenes,selectedLooks,referenceOrder} from './social-image-draft.mjs';
 import {Photo} from './social-image-results.jsx';
-import {ImageRoute,ReviewPermission} from './image-review.jsx';
+import {imageModelName} from '../images/static-image-spec.mjs';
 
 export function Inspiration({draft,samples,choose,history,count,busy,onBack}){
   const [page,setPage]=useState(draft.scene>2?1:0);
@@ -53,7 +53,7 @@ function LookPicker({draft,tab,setTab,setLook,samples,close}){
 }
 
 const pixels=option=>option.width+' × '+option.height;
-function RatioMenu({draft,change,canvas:{options,size,preferred}}){
+function RatioMenu({draft,change,canvas:{options,size,preferred,available}}){
   const frames=[...new Set(options.map(item=>item.frame))];
   const ratios=draft.refs.length||frames.length===1?frames:['auto',...frames];
   const frame=size?.frame||(draft.refs.length?frames[0]:draft.ratio);
@@ -65,21 +65,65 @@ function RatioMenu({draft,change,canvas:{options,size,preferred}}){
     {ratios.length>1||!size?<div className="si-options si-ratios">
       {ratios.map(ratio=>{
         const [x,y]=ratio.split(':').map(Number);
-        const available=ratio==='auto'?options:options.filter(o=>o.frame===ratio);
-        const tier=available.find(o=>o.quality===quality)?.quality||available[0].quality;
-        return <button key={ratio} aria-pressed={selected===ratio&&!!size} onClick={()=>change({ratio,quality:tier})}>
+        // Only a click may switch tiers. The label and the click must use
+        // the same eligible sizes, including for smart framing.
+        const choices=options.filter(o=>(ratio==='auto'||o.frame===ratio)&&(!available||available.has(o.size)));
+        const tier=choices.find(o=>o.quality===quality)?.quality||choices[0]?.quality;
+        return <button key={ratio} aria-pressed={selected===ratio&&!!size&&tier===quality}
+          disabled={!tier} title={!tier?'当前服务暂不支持此比例':undefined} onClick={()=>change({ratio,quality:tier})}>
           {ratio==='auto'?<Icon name="spark"/>:<i style={{width:Math.min(22,22*x/y),height:Math.min(22,22*y/x)}}/>}
-          {ratioLabel(ratio)}{tier!==quality&&' · '+tier}
+          {ratioLabel(ratio)}{tier&&tier!==quality&&' · '+tier}
         </button>;
       })}
     </div>:<strong>{size.frame}</strong>}
     {same.length>1||!size&&same.length===1?<><h3>原生尺寸</h3>
       <div className="si-options si-sizes">
-        {same.map(item=><button key={item.size} aria-pressed={size?.size===item.size}
+        {same.map(item=><button key={item.size} aria-pressed={size?.size===item.size} disabled={available&&!available.has(item.size)}
+          title={available&&!available.has(item.size)?'当前服务暂不支持此尺寸':undefined}
           onClick={()=>change({ratio:item.frame,quality:item.quality})}>{item.quality} <span>{pixels(item)} px</span></button>)}
       </div></>:size&&<p>原生尺寸 {pixels(size)} px · {size.quality}</p>}
-    {!size&&<p>请选择当前可用的原生画幅。</p>}
+    {!available?<p>可先选好画幅，确认服务支持后再生成。</p>:
+      available.size<options.length&&<p>灰色选项为当前服务暂不支持的规格。</p>}
   </>;
+}
+
+function ModelStatus({route,reload,refs,supported}){
+  const {provider,caps,error,connection}=route;
+  if(provider==='ambiguous')return <span role="alert">请只指定一个图片模型。</span>;
+  const ark=provider==='ark';
+  const status=connection==='loading'?'检查中':connection==='unknown'?'连接待确认':
+    caps?(ark?'已配置':'已连接'):error==='spark_api_disconnected'?'未连接':
+    error==='spark_image_capabilities_unavailable'?'连接待确认':
+    error==='image_model_invalid'?'请检查模型设置':'暂不可用';
+  const destination=(refs?'提示词和引用图':'提示词')+'发往'+(ark?'火山方舟云端':' Spark');
+  return <div className="si-provider">
+    <strong title={destination}>{imageModelName(provider)}</strong>
+    <span className="si-connection" data-ready={!!caps} aria-live="polite">
+      {status}
+      {reload&&!supported&&<button type="button" aria-label="刷新连接" title="刷新连接" onClick={reload}>
+        <Icon name="refresh" width="14" height="14"/>
+      </button>}
+    </span>
+    {(ark||refs)&&<span>{destination}</span>}
+  </div>;
+}
+
+function ReviewControl({checked,onChange,refs}){
+  const id=useId();
+  const [hint,setHint]=useState('');
+  return <div className="si-review-control">
+    <label><input type="checkbox" checked={checked} onChange={e=>onChange(e.target.checked)}/>AI 审图</label>
+    <button type="button" aria-label="AI 审图说明" aria-expanded={!!hint} aria-describedby={hint?id:undefined}
+      onMouseEnter={()=>setHint(s=>s||'hover')} onMouseLeave={()=>setHint(s=>s==='hover'?'':s)}
+      onFocus={()=>setHint('focus')} onBlur={()=>setHint('')}
+      onClick={e=>{e.currentTarget.focus();setHint(s=>s==='pinned'?'':'pinned');}}
+      onKeyDown={e=>{if(e.key==='Escape')setHint('');}}>
+      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+        <circle cx="10" cy="10" r="8"/><path strokeLinecap="round" d="M10 9v5M10 6v.2"/>
+      </svg>
+    </button>
+    {hint&&<div role="tooltip" id={id}>开启后，将创作要求和成图{refs?'、引用图':''}的压缩预览发给当前分析模型，检查文字、构图和细节。可能使用云端服务并产生费用。关闭后不发送成图预览。返工需另行确认。</div>}
+  </div>;
 }
 
 const origin=({group,index,uploaded})=>'第 '+group+' 组 · '+(uploaded?'上传图 ':'图 ')+index;
@@ -246,9 +290,9 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
       {!!resolved.refs.length&&!issue&&<div className="si-analysis-note">
         {resolved.refs.length>1&&'本轮按顺序引用'+referenceOrder(resolved)+'。'}{imageAnalysisNote}
       </div>}
-      <div className="si-model">
-        {['ark','spark'].includes(route.provider)&&<ImageRoute provider={route.provider} refs={!!resolved.refs.length}/>}
-        <ReviewPermission checked={draft.allowReview!==false} refs={!!resolved.refs.length} onChange={allowReview=>change({...draft,allowReview})}/>
+      <div className="si-model si-model-bar">
+        <ModelStatus route={route} refs={!!resolved.refs.length} reload={reload} supported={canvas.supported}/>
+        <ReviewControl checked={draft.allowReview!==false} refs={!!resolved.refs.length} onChange={allowReview=>change({...draft,allowReview})}/>
       </div>
       <div className="si-controls">
         {tool('scene','创作场景','image',scenes[draft.scene]?.title||'图片生成')}
@@ -259,10 +303,7 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
         <button className="si-go" type="button" disabled={!stop&&(!!issue||blocked||!size)} title={stop?stopLabel:'生成图片'}
           aria-label={stop?stopLabel:'生成图片'} onClick={stop||submit}><Icon name={stop?'stop':'send'} width="20" height="20"/></button>
       </div>
-      {!size&&(!issue||!resolved.prompt.trim())&&<div className="si-canvas-status" role={reload?'alert':'status'}>
-        <span>{canvas.issue}</span>
-        {reload&&!options.length&&<button type="button" onClick={reload}>刷新画幅</button>}
-      </div>}
+      {canvas.issue&&(!issue||!resolved.prompt.trim())&&<div className="si-canvas-status" role="alert">{canvas.issue}</div>}
       {menu==='style'?<LookPicker {...{draft,tab,setTab,setLook,samples,close}}/>:menu&&(menu!=='ratio'||!!options.length)&&
         <div className={'si-menu si-menu-'+menu} style={{'--offset':offset+'px'}}>
           {menu==='scene'&&<>

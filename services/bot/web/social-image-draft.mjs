@@ -1,5 +1,5 @@
 import {sensitiveBrief,socialConfig,socialMentions,socialScenes,socialSceneRatio,socialOptions,socialFrame} from '../images/social-image-spec.mjs';
-import {h3Capabilities,h3Quality,sameRatio} from '../images/h3-native.mjs';
+import {h3Capabilities,h3NativeSizes,h3Quality,sameRatio} from '../images/h3-native.mjs';
 import {arkCanvases,requestedDimensions,requestedProvider,requestedQuality} from '../images/static-image-spec.mjs';
 import {ambiguousSocialSources,excludedSocialSource,missingSocialSlot,socialEditRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
 export const {maxRefs,maxPrompt,looks}=socialConfig;
@@ -136,6 +136,27 @@ export function nativeSelection(draft,h3Image,rounds){
   if(!size&&!inherited&&!tier&&draft.quality==='2K')size=resolve('1K');
   const issue=size?'':'当前比例的 '+preferred+' 尺寸不可用，请重新选择原生画幅。';
   return {options,size,issue,preferred};
+}
+
+// The picker is local. Neither this catalogue nor a previous successful
+// read may authorize generation, including retries of saved rounds.
+const sparkMenu=Object.freeze({version:1,create:h3NativeSizes,edit:h3NativeSizes,multi:h3NativeSizes});
+export function composerCanvas(draft,route,rounds,previous){
+  const menu=route.provider==='spark'?sparkMenu:route.provider==='ark'?arkCanvases:null;
+  if(!menu)return {options:[],supported:false};
+  const local=nativeSelection(draft,menu,rounds);
+  const live=route.caps&&nativeSelection(draft,route.caps,rounds);
+  const cached=!live&&previous?.provider===route.provider&&previous.modelRevision===route.modelRevision
+    &&nativeSelection(draft,previous.caps,rounds);
+  // Preserve the smart default on a limited service through a failed
+  // refresh. Explicit choices stay visible even when support disappears.
+  const size=live?.size||cached?.size||local.size;
+  // Offline drafts can use the catalogue. A verified empty mode, however,
+  // has no selectable size until the service advertises one.
+  const available=live?new Set(live.options.map(o=>o.size)):null;
+  const issue=local.issue||(live&&!available.size?'当前服务暂无匹配的画幅，请稍后刷新连接。':
+    live&&!live.size?'当前服务不支持所选尺寸，请重新选择画幅。':'');
+  return {...local,size,issue,available,supported:!!live?.size};
 }
 
 export function imageRoute(config,prompt,frozen){
