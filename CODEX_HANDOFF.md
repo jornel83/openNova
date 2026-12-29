@@ -1,6 +1,6 @@
 # 用 Codex 接手 OpenNova
 
-想继续开发，选 [main](https://github.com/jornel83/openNova)。想重现 26.1229.107，选[固定标签](https://github.com/jornel83/openNova/tree/v26.1229.107)，按[该版本说明](docs/releases/v26.1229.107.md)操作。标签早于本指南和首次配置脚本。
+想继续开发，选 [main](https://github.com/jornel83/openNova)。也可以[下载 main 源码](https://github.com/jornel83/openNova/archive/refs/heads/main.zip)解压后打开。想重现 26.1229.107，选[固定标签](https://github.com/jornel83/openNova/tree/v26.1229.107)，按[该版本说明](docs/releases/v26.1229.107.md)操作。标签早于本指南和首次配置脚本。
 
 ## 1. 把这一条发给 Codex
 
@@ -8,7 +8,7 @@
 
 ```text
 请帮我接手 https://github.com/jornel83/openNova ，目标是在独立环境完成开发准备。
-先核对工作目录、仓库、远端、分支和未提交改动。在空开发目录里，把上游 main 克隆到新的 OpenNova 子目录。已有克隆或 Fork 就复用，先核对与上游 main 的差异，保留已有分支和改动。只在全新检出时从 main 建个人开发分支 dev/first-task。
+先核对工作目录、仓库、远端、分支和未提交改动。在空开发目录里，把上游 main 克隆到新的 OpenNova 子目录。已有克隆或 Fork 就复用，先核对与上游 main 的差异，保留已有分支和改动。只在全新检出时从 main 建个人开发分支 dev/first-task。若是解压的源码且没有 .git，直接检查环境，跳过 Git 操作，不要在上层仓库提交。
 阅读 AGENTS.md、CODEX_HANDOFF.md、README.md、CONTRIBUTING.md 和 docs/development.md。按任务查产品需求和相关源码，不继承原团队的对话、派工授权、服务地址或凭据。
 先执行 node scripts/first-run.mjs。环境就绪时，允许联网安装本项目锁定的依赖，执行 node scripts/first-run.mjs --setup，再运行本指南的基础测试。缺少工具请列出修复方法，不修改系统或全局配置。即使构建受阻也请继续梳理代码。
 用中文列出分支和提交、通过和失败的检查、产品能力与待验证功能、模块入口。测试只用临时数据与模拟服务。不要启动真实服务、接入设备、调用付费模型、操作我的其他项目、安装桌面应用或推送发布。等我给出第一项需求。
@@ -18,7 +18,7 @@
 
 | 检查 | 看什么 |
 | --- | --- |
-| 开发基线 | `git status -sb` 和 `git log -1 --oneline` 显示预期分支和提交。没有覆盖已有改动。 |
+| 开发基线 | `git status -sb` 和 `git log -1 --oneline` 显示预期分支和提交。没有覆盖已有改动。下载 ZIP 的用户跳过这项。 |
 | 环境 | [首次配置](docs/first-run.md)的只读预检通过。首次下载依赖需要网络，配置成功后无需账号即可运行基础测试。 |
 | 构建 | 安装依赖、构建、`doctor`、`audit:sources` 四步依次成功。没有启动应用，也没有向模型发送内容。 |
 | 基础测试 | 以下命令退出码为 0，结果中没有失败。它只验证启动准备和源码边界，媒体服务效果另验。 |

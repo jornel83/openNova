@@ -4,7 +4,9 @@ OpenNova 是一款面向 macOS 的 AI 工作台。围绕一个项目，你可以
 
 [首次运行](docs/first-run.md) · [交给 Codex 接手](CODEX_HANDOFF.md) · [开发与测试](docs/development.md) · [许可说明](docs/licensing.md)
 
-默认从 `main` 分支开始。想让 Codex 帮忙搭建环境，可直接复制交接指南里的第一条指令。[`v26.1229.107`](docs/releases/v26.1229.107.md) 仅是源码标签，早于本指南和首次配置脚本。
+**继续开发请从 `main` 开始。** 可以直接复制交接指南里的第一条指令，也可以[下载 main 源码包](https://github.com/jornel83/openNova/archive/refs/heads/main.zip)后解压。若需复现旧版本，请看 [v26.1229.107 源码标签说明](docs/releases/v26.1229.107.md)。
+
+> 当前提供源码，Mac 独立安装包尚未发布。OpenNova 自有代码使用 Apache-2.0，随附的 [SIWC 组件](engine/siwc/LICENSE) 及其补丁限非商业用途。
 
 ## 用 OpenNova 筹备一场城市观星夜
 
@@ -80,6 +82,11 @@ pnpm start -- --no-ui
 
 启动后打开[本地工作台](http://127.0.0.1:18560/workbench)，点击左侧底部的 **设置 → 模型**（快捷键 `⌘,`）。在「添加模型提供商」中连接账号或填写密钥，保存后可以将该提供商设为默认。工作台的项目对话直接在所选项目中执行，切换项目时从侧栏打开目标项目。伴随窗和语音对话使用所选模型识别话题归属。
 
+## 按需配置和技术参考
+
+<details>
+<summary>连接模型、授权账号与启动桌面窗口</summary>
+
 ### 模型与授权
 
 - **ChatGPT Auth** 复用 OpenNova 已有的 ChatGPT 授权。首次使用可在设置中打开官方授权页并登录；模型 ID 需在该账号可用范围内。
@@ -110,6 +117,11 @@ pnpm start
 默认支持增量回答：模型明确标记的最终答案会提前显示在右侧窗口，并按稳定语句开始合成；播放当前句时最多预合成下一句。未提供可靠回答标记的响应继续等待完整结果。工具执行、来源和会话提交仍以完整校验后的结果为准；取消或失败后的部分文字会标明未完成。启动已有 Bot 时沿用该进程的模式，更新后需在结束当前工作并退出语音后重启 Bot。
 
 回退时，在停止现有 Bot 后使用 `OPENNOVA_REPLY_MODE=settled OPENNOVA_TTS_PREFETCH=0 ./start.command --tts-provider doubao`。实现、测速命令和验证边界见 [回复速度与流式播报验收](docs/research/opennova-reply-streaming-verification.md)。
+
+</details>
+
+<details>
+<summary>项目、团队协作、技能与媒体创作的详细用法</summary>
 
 ## 功能与技术说明
 
@@ -157,6 +169,11 @@ A1 项目上下文首版已实现：支持创建、选择、归档和恢复项�
 
 同一技能可委派给已绑定 `image-production` 的员工。后台任务使用委派时的项目、角色、来源和版本；成品及抽帧审阅随任务报告送回，等待或重启不会额外提交生成。项目内保存须在委派时给出明确的新路径。
 
+</details>
+
+<details>
+<summary>工程目录、源码依赖和各模块职责</summary>
+
 ## 工程结构
 
 DeepSeek Harness、DeepSeek-Bot 和 SIWC DevKit 的完整工程源码已通过 **Git subtree** 纳入本仓库。普通 clone 或源码压缩包包含这三部分，无需相邻目录、私有 GitHub SSH 仓库、submodule 或源码软链接。安装 npm/Python 依赖仍需要网络；模型授权、语音服务与模型权重按需配置。
@@ -187,6 +204,11 @@ flowchart TD
   Harness --> State[仓库外的会话 / 记忆 / SQLite]
 ```
 
+</details>
+
+<details>
+<summary>语音服务、麦克风和本地配置</summary>
+
 ## 语音与本地配置
 
 首次配置可复制模板，已有文件请保留：
@@ -215,6 +237,8 @@ pnpm run start:voice -- --help
 语音 `--check` 与 `pnpm run doctor` 不同：前者会检查实际服务和授权；豆包 TTS 模式会合成一段探针音频并产生少量计费用量。真人麦克风、声学打断和云端效果需要在目标设备另行验收。
 
 已有 Bot 数据仍在 `~/.local/share/opennova/bot-spike/`，独立 Harness 语音会话仍在 `~/.local/share/opennova/harness-home/`。迁移不搬动会话、记忆、权限或 Keychain。`agent.harness_root`、`agent.siwc_root` 和用户传入的 `OPENNOVA_HARNESS_ROOT`、`OPENNOVA_SIWC_ROOT` 不再选择外部源码；授权存储和 TTS 的机器配置继续有效。Keychain helper 及旧 `agent.keychain_helper` / `OPENNOVA_KEYCHAIN_HELPER` 路径覆盖已收拢为工程内 `output/bin/siwc-keychain`，由仓库内 Swift 源码构建；原 Keychain 身份保持不变。
+
+</details>
 
 ## 开发与许可
 
