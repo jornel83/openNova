@@ -4,6 +4,7 @@ import {once} from 'node:events';
 import {createServer} from 'node:http';
 import {createRequire} from 'node:module';
 import {isIPv4} from 'node:net';
+import {openUsb} from './xiaozhi-usb.mjs';
 
 // Reuse the desktop workspace's pinned dependency without a second installation.
 const {WebSocketServer} = createRequire(new URL('../../services/bot/desktop/package.json', import.meta.url))('ws');
@@ -14,13 +15,36 @@ function privateHost(host) {
   return isIPv4(host) && (host === '127.0.0.1' || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host));
 }
 
-function handshake(ws, report, onListen) {
-  const timeout = setTimeout(() => ws.terminate(), 10000);
-  ws.once('close', () => clearTimeout(timeout));
+function handshake(ws, report, onListen, usb) {
+  let verified = !usb, listening = false, realtime = false;
+  const timeout = setTimeout(() => {
+    if (!verified) report('usb-timeout');
+    ws.terminate();
+  }, 10000);
+  function cleanup() {
+    clearTimeout(timeout);
+    usb?.off('session', confirm);
+  }
+  ws.once('close', cleanup);
   ws.on('error', () => ws.terminate());
   const session = randomUUID();
   let frameMs;
   ws.on('message', receive);
+  function confirm(id) {
+    if (ws.readyState !== ws.OPEN || !frameMs || usb.closed || id !== session) return;
+    verified = true;
+    usb.off('session', confirm);
+    report('usb-confirmed');
+    start();
+  }
+  function start() {
+    if (!verified || !listening || ws.readyState !== ws.OPEN || usb?.closed) return;
+    cleanup();
+    ws.off('message', receive);
+    report('listen-confirmed');
+    if (onListen) onListen(ws, {session, frameMs, realtime});
+    else ws.close(1000);
+  }
   function receive(raw, binary) {
     if (ws.readyState !== ws.OPEN) return;
     // A wake word may precede listen. Never decode, log, store or forward audio.
@@ -35,26 +59,29 @@ function handshake(ws, report, onListen) {
           ![10, 20, 40, 60].includes(audio.frame_duration)) return ws.close(1008);
       frameMs = audio.frame_duration;
       report('hello', {frameMs: audio.frame_duration, mcp: msg.features?.mcp === true});
+      // In USB mode this socket is provisional. Only the selected physical
+      // UART can confirm this fresh UUID. Never accept an echo over Wi-Fi alone.
+      usb?.on('session', confirm);
       ws.send(JSON.stringify({type:'hello', version:1, transport:'websocket', session_id:session,
         audio_params:{format:'opus', sample_rate:24000, channels:1, frame_duration:audio.frame_duration}}));
       return;
     }
-    if (msg?.type === 'listen' && msg.state === 'start' && msg.session_id === session) {
-      report('listen-confirmed');
-      clearTimeout(timeout);
-      ws.off('message', receive);
-      if (onListen) onListen(ws, {session, frameMs, realtime:msg.mode === 'realtime'});
-      else ws.close(1000);
+    if (msg?.session_id !== session) return;
+    if (msg.type === 'abort' || (msg.type === 'listen' && msg.state === 'stop')) return ws.close(1000);
+    if (msg.type === 'listen' && msg.state === 'start') {
+      listening = true;
+      realtime = msg.mode === 'realtime';
+      start();
     }
   }
 }
 
-export function startProbe({host, resumeUrl, report} = {}) {
-  return startEndpoint({host, resumeUrl, report});
+export function startProbe({host, resumeUrl, report, usb} = {}) {
+  return startEndpoint({host, resumeUrl, report, usb});
 }
 
 export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () => {}, onListen,
-  isMuted = () => false, onConnect}) {
+  isMuted = () => false, onConnect, usb}) {
   if (!privateHost(host)) throw Error('请指定本机局域网 IPv4 地址或 127.0.0.1');
   // Reuse only the address already entered on the phone. A restart always
   // requires a fresh OTA request and generates new session credentials.
@@ -66,7 +93,7 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
   const otaPath = resume?.pathname ?? '/m0/' + randomBytes(8).toString('hex');
   const token = randomBytes(24).toString('hex');
   const wss = new WebSocketServer({noServer:true, maxPayload:4096, perMessageDeflate:false});
-  let target;
+  let target, configured = false, generation = 0;
   const server = createServer({headersTimeout:5000, requestTimeout:10000}, async (req, res) => {
     const reply = (code, result = {}) => {
       const data = JSON.stringify(result);
@@ -79,6 +106,7 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
     if (req.method !== 'POST') return reply(405);
     if (Number(req.headers['content-length']) > limit) return reply(413);
     const peer = identity(req);
+    const boot = generation;
     if (!peer || (target && peer !== target)) return reply(403);
     const chunks = [];
     let length = 0, info;
@@ -94,13 +122,15 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
       report('unexpected-board-or-version');
       return reply(422);
     }
-    if (target && peer !== target) return reply(403);
+    if (boot !== generation || usb?.closed || (target && peer !== target)) return reply(403);
     target = peer;
+    configured = true;
     report('ota', {board, version:'1.9.4'});
     // Omit firmware, activation and MQTT. v1.9.4 prefers MQTT if both are present.
     reply(200, {
       server_time:{timestamp:Date.now(), timezone_offset:-new Date().getTimezoneOffset()},
-      websocket:{url:'ws://' + host + ':' + server.address().port + '/m0/ws', token, version:1}
+      websocket:{url:'ws://' + host + ':' + server.address().port + '/m0/ws',
+        ...(usb ? {} : {token}), version:1}
     });
   });
   function identity(req) {
@@ -111,24 +141,24 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
   server.setTimeout(10000, socket => socket.destroy());
   server.on('upgrade', (req, socket, head) => {
     const auth = req.headers.authorization;
-    const reason = !target ? 'configuration' :
+    const reason = !configured || usb?.closed ? 'configuration' :
       req.url !== '/m0/ws' || req.headers.origin ? 'endpoint' :
       identity(req) !== target ? 'device' :
-      !auth ? 'missing-token' :
-      auth !== 'Bearer ' + token ? 'token-mismatch' :
+      !usb && !auth ? 'missing-token' :
+      !usb && auth !== 'Bearer ' + token ? 'token-mismatch' :
       req.headers['protocol-version'] !== '1' ? 'protocol' :
       isMuted() ? 'muted' : null;
     if (reason) {
       report('upgrade-rejected', {reason});
       return socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n', () => socket.destroy());
     }
-    if (onListen && wss.clients.size) {
+    if ((onListen || usb) && wss.clients.size) {
       report('upgrade-rejected', {reason:'busy'});
       return socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n', () => socket.destroy());
     }
     wss.handleUpgrade(req, socket, head, ws => {
       if (onListen) report('upgraded');
-      handshake(ws, report, onListen);
+      handshake(ws, report, onListen, usb);
       onConnect?.(ws);
     });
   });
@@ -139,9 +169,30 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
   const expiresAt = Date.now() + lifetime;
   const expiry = setTimeout(close, lifetime);
   const shutdown = new AbortController();
+  function restart() {
+    configured = false;
+    generation++;
+    for (const ws of wss.clients) ws.terminate();
+    report('usb-restart');
+  }
+  function disconnect() {
+    report('usb-disconnected');
+    close();
+  }
+  if (usb) {
+    if (usb.closed) {
+      close();
+      throw Error('小智 USB 已断开');
+    }
+    usb.on('restart', restart);
+    usb.on('disconnect', disconnect);
+  }
   function close() {
     if (shutdown.signal.aborted) return;
     shutdown.abort();
+    usb?.off('restart', restart);
+    usb?.off('disconnect', disconnect);
+    usb?.close();
     clearTimeout(expiry);
     for (const ws of wss.clients) ws.terminate();
     wss.close();
@@ -153,10 +204,15 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
 
 if (import.meta.main) {
   const [channel, host, ...extra] = process.argv.slice(2);
-  if (channel !== '--candidate' || !host || extra.length) throw Error('用法：node tools/voice/xiaozhi-probe.mjs --candidate <本机私网 IPv4>');
-  const probe = await startProbe({host, resumeUrl:process.env.OPENNOVA_M0_RESUME,
-    report:(event, details) => console.log(event, details ?? '')});
-  console.log('M0 临时配置地址（15 分钟有效，仅限可信局域网）', probe.otaUrl);
+  if (channel !== '--candidate' || !host || (extra.length && (extra.length !== 2 || extra[0] !== '--usb'))) {
+    throw Error('用法：node tools/voice/xiaozhi-probe.mjs --candidate <本机私网 IPv4> [--usb <串口>]');
+  }
+  const report = (event, details) => console.log(event, details ?? '');
+  const usb = extra.length ? await openUsb('python3.11', extra[1], report) : undefined;
+  const probe = await startProbe({host, usb, resumeUrl:process.env.OPENNOVA_M0_RESUME, report})
+    .catch(error => { usb?.close(); throw error; });
+  console.log('M0 握手测试（15 分钟有效，仅限可信局域网）', usb ? 'USB 认证' : '令牌认证');
+  if (!process.env.OPENNOVA_M0_RESUME) console.log('临时配置地址', probe.otaUrl);
   console.log('测试结束后请恢复设备原有 OTA 设置。停止此进程不会自动恢复设备。');
   process.once('SIGINT', probe.close);
   process.once('SIGTERM', probe.close);
