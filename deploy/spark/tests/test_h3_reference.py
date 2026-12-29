@@ -42,18 +42,19 @@ def run(run_id, prompt, reference_path, on_running, *, reference_mode, size, on_
 """
 
 
-def nonstandard_png(*, depth=8, color=2, extra=None):
-    """Otherwise valid PNGs that must not be treated as normalized RGB8 references."""
+def sample_png(*, depth=8, color=2, extra=None, after_idat=False, size=(544, 768)):
+    """Build an RGB8 or deliberately nonstandard PNG without using an image codec."""
     def chunk(tag, data):
         return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data))
 
-    header = struct.pack('>IIBBBBB', 256, 256, depth, color, 0, 0, 0)
+    width, height = size
+    header = struct.pack('>IIBBBBB', width, height, depth, color, 0, 0, 0)
     channels = {0: 1, 2: 3, 6: 4}[color]
-    rows = bytes(1 + 256 * channels * depth // 8) * 256
+    rows = bytes(1 + width * channels * depth // 8) * height
     data = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
-    if extra:
-        data += chunk(*extra)
-    return data + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b'')
+    pixels = chunk(b'IDAT', zlib.compress(rows))
+    metadata = chunk(*extra) if extra else b''
+    return data + (pixels + metadata if after_idat else metadata + pixels) + chunk(b'IEND', b'')
 
 
 class ReferenceTests(fixtures.Fixture):
@@ -134,18 +135,66 @@ class ReferenceTests(fixtures.Fixture):
         for options in (dict(color=6), dict(color=0), dict(depth=16), dict(extra=(b'tRNS', bytes(6))),
                         dict(extra=(b'eXIf', orientation))):
             with self.subTest(options=options):
-                bad = self.reference(nonstandard_png(**options))
+                bad = self.reference(sample_png(**options))
                 for refs in ([bad], [good, bad]):
                     self.assertEqual(self.put(dict(SPEC, references=refs), status=422)['error'], 'invalid_png')
         self.assertEqual(self.request(guests.CAPS)['queued'], 0)
         self.put(dict(SPEC, references=[good, self.reference(fixtures.png(576, 1344))]))
 
-    def test_guest_charged_once_per_candidate_and_revocation_cancels_waiting_job(self):
+    def guest_identity(self):
         self.auth.update(loginSha256=store.digest(guests.LOGINS[guests.OWNER].encode()),
                          tokens={store.digest(guests.OWNER.encode()): 'owner'})
         self.write_auth()
         admin = {'Tailscale-User-Login': guests.LOGINS[guests.OWNER]}
         guest = dict(token=guests.USER, headers={'Tailscale-User-Login': guests.LOGINS[guests.USER]})
+        return admin, guest
+
+    def test_reference_rejects_text_orientation_before_guest_admission_or_charge(self):
+        admin, guest = self.guest_identity()
+        self.request(guests.ADMIN, 'POST', guests.grant(), headers=admin)
+
+        def upload(raw):
+            key = store.digest(raw)
+            headers = guest['headers'] | {'X-Total-Bytes': str(len(raw)), 'X-Part-Sha256': key}
+            self.request('/v1/uploads/' + key + '/parts/0', 'PUT', raw, headers=headers, token=guests.USER)
+            return key
+
+        # Same representations as Pillow PngInfo.add_text and add_itxt. The
+        # language and translated keyword are empty in both iTXt variants.
+        raw = b'Exif\0\0' + bytes.fromhex('49492a0008000000010012010300010000000600000000000000')
+        profile = f'\nexif\n{len(raw):8}\n{raw.hex()}\n'.encode()
+        xml = b'<rdf:Description tiff:Orientation="6"/>'
+        variants = (
+            (b'zTXt', b'Raw profile type exif\0\0' + zlib.compress(profile)),
+            (b'tEXt', b'Raw profile type exif\0' + profile),
+            (b'iTXt', b'XML:com.adobe.xmp\0\0\0\0\0' + xml),
+            (b'iTXt', b'XML:com.adobe.xmp\0\1\0\0\0' + zlib.compress(xml)),
+            (b'tEXt', b'Raw profile type APP1\0' + profile),
+            (b'tEXt', b'XMP\0' + xml),
+        )
+        good = upload(sample_png(extra=(b'tEXt', b'Comment\0ordinary text')))
+        for extra in variants:
+            for after in (False, True):
+                bad = upload(sample_png(extra=extra, after_idat=after))
+                for slot in range(4):
+                    with self.subTest(tag=extra[0], key=extra[1].split(b'\0')[0], after=after, slot=slot):
+                        spec = dict(SPEC, references=[good] * slot + [bad], count=2)
+                        self.assertEqual(self.put(spec, status=422, **guest)['error'], 'invalid_png')
+        caps = self.request(guests.CAPS, **guest)
+        self.assertEqual((caps['queued'], caps['usage']['active'], caps['usage']['daily']), (0, 0, 0))
+        self.request(status=404, **guest)
+        self.assertEqual(self.put(dict(SPEC, references=[good]), **guest)['referenceSha256'], good)
+        self.assertEqual(self.request(guests.CAPS, **guest)['usage']['daily'], 1)
+
+    def test_reference_text_filter_does_not_change_edit_admission(self):
+        os.environ[native.ENV] = store.encode(native.ALL)
+        extra = (b'iTXt', b'XML:com.adobe.xmp\0\0\0\0\0<rdf:Description tiff:Orientation="6"/>')
+        ref = self.reference(sample_png(extra=extra, size=(1024, 576)))
+        spec = dict(SPEC, mode='edit', size='1536x864', references=[ref])
+        self.assertEqual(self.put(spec)['mode'], 'edit')
+
+    def test_guest_charged_once_per_candidate_and_revocation_cancels_waiting_job(self):
+        admin, guest = self.guest_identity()
         self.request(guests.ADMIN, 'POST', guests.grant(models=[store.VEDA_MODEL]), headers=admin)
         self.assertNotIn('h3ImageReference', self.request(guests.CAPS, **guest))
         self.put(dict(SPEC, references=['0'*64]), status=403, **guest)
@@ -259,7 +308,7 @@ class ReferenceTests(fixtures.Fixture):
             with self.assertRaises(ValueError):
                 supervisor.checked_references(job)
             for bad in (fixtures.png(544, 767), fixtures.png(768, 1024), fixtures.png(128, 128),
-                        fixtures.png(256, 608), nonstandard_png(color=6)):
+                        fixtures.png(256, 608), sample_png(color=6)):
                 Path('reference-02.png').write_bytes(bad)
                 with self.assertRaises(ValueError):
                     supervisor.checked_references(dict(job, additionalReferenceSha256=[store.digest(bad)]))

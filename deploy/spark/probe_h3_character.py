@@ -15,7 +15,7 @@ from PIL import Image
 # Only test the reviewed profile. The host runner separately checks the nine
 # installed scripts and uses the original image, GPU locks, cutoff and PSI guard.
 PROFILE = {
-    "edit_probe.py": "07ec29d3fdac1308ba3a2c3d2d9d3bf44af9051635536c262f85e38a743ab349",
+    "edit_probe.py": "9e175d5e8364d05b70fefdc18da922e40b90275f4398e81dda95dc4adefc7bb9",
     "generate.py": "558b768ce9a1740b24c84d9eb001ace70808bd51b6366c030fd98d55cb0e7426",
     "portrait_pipeline.json": "f3418c3544c2a6900d0486d7d79d213d5e915e6db21aa6cd282fdaf7ae3ea5a2",
     "portrait_stage.py": "0a188ab2b93b8317ea87028136cc454726df19ed499f88b861df8cfb26058715",

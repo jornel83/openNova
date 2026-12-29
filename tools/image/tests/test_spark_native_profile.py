@@ -7,7 +7,7 @@ from types import SimpleNamespace as Obj
 import unittest
 from unittest.mock import Mock, patch
 
-from PIL import Image
+from PIL import Image, ImageOps, PngImagePlugin
 
 import test_spark_series_profile as series
 from deploy.spark import probe_h3_character as character
@@ -300,6 +300,52 @@ class NativeProfile(unittest.TestCase):
                              on_sampling=self.events.append)
         self.assertEqual(self.fake.loads, 0)
         self.assertFalse(self.events)
+
+    def test_independent_text_orientation_rejected_at_staging_and_cpu_before_sampling(self):
+        plain = Image.new("RGB", (544, 768), "white")
+        plain.save(self.base)
+        for orientation in (6, 2):  # Rotation swaps axes. A mirror can evade a size-only check.
+            exif = Image.Exif()
+            exif[274] = orientation
+            raw = exif.tobytes()
+            profile = PngImagePlugin.PngInfo()
+            profile.add_text("Raw profile type exif", f"\nexif\n{len(raw):8}\n{raw.hex()}\n", zip=True)
+            xmp = PngImagePlugin.PngInfo()
+            xmp.add_itxt("XML:com.adobe.xmp", f'<rdf:Description tiff:Orientation="{orientation}"/>')
+            for name, metadata in (("raw", profile), ("xmp", xmp)):
+                plain.save(self.aux, pnginfo=metadata)
+                for slot, refs in enumerate((self.aux, [self.base, self.aux])):
+                    label = f"{name}-{orientation}-{slot}"
+                    with self.subTest(label=label):
+                        with self.assertRaisesRegex(ValueError, "EXIF or XMP"):
+                            self.independent(label, refs)
+                        # Exercise the CPU reader directly even if staging refused the image.
+                        out = self.root / "runs" / label
+                        with self.assertRaisesRegex(ValueError, "EXIF or XMP"):
+                            self.cpu(label, out / "geometry", "test", refs, None, canvas=(960, 1280),
+                                     native=True, reference_mode=True, pipeline_path=out / "pipeline.json")
+                        self.assertFalse((out / "geometry/fa4-geometry.json").exists())
+        self.assertEqual(self.fake.loads, 0)
+        self.assertFalse(self.events)
+
+    def test_independent_grid_uses_untransposed_pixels_with_benign_text(self):
+        info = PngImagePlugin.PngInfo()
+        info.add_text("Comment", "No EXIF. Keep these pixels.", zip=True)
+        plain = Image.new("RGB", (544, 768), "white")
+        plain.putpixel((0, 0), (255, 0, 0))
+        plain.save(self.base, pnginfo=info)
+        with patch.object(ImageOps, "exif_transpose", side_effect=AssertionError("unexpected reorientation")):
+            result = self.independent("upright", self.base)
+        root = result.parent.parent
+        self.assertEqual((root / "refs/01.png").read_bytes(), self.base.read_bytes())
+        geometry = json.loads((root / "geometry/fa4-geometry.json").read_text())
+        self.assertEqual(geometry["reference_sizes"], [[544, 768]])
+        self.assertEqual(geometry["qwen_image_grid_thw"], [[1, 48, 34]])
+        self.assertEqual(geometry["vae_reference_grids"], [[48, 34]])
+        proof = json.loads((result.parent / "sampling-42.json").read_text())
+        self.assertEqual(proof["references"], [[48, 34]])
+        self.assertEqual(proof["references_sha256"], [series.digest(self.base)])
+        self.assertEqual(self.events, ["960x1280"])
 
     def test_independent_encoder_and_sampling_proofs_cannot_drift(self):
         Image.new("RGB", (512, 512), "red").save(self.base)
