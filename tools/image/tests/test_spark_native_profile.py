@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 import test_spark_series_profile as series
+from deploy.spark import probe_h3_character as character
 
 H3 = "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3"
 CANVASES = {
@@ -231,6 +232,80 @@ class NativeProfile(unittest.TestCase):
             self.assertEqual(scaled.size, (768, 1024))
             for x, y in ((0, 0), (-1, 0), (0, -1), (-1, -1)):
                 self.assertEqual(scaled.getpixel((x, y)), im.getpixel((x, y)))
+
+    def test_character_probe_cli_defaults_offline_and_requires_exact_opt_in_on_spark(self):
+        argv = ["probe_h3_character.py", "--profile", str(series.PROFILE)]
+        runner = Mock()
+        sys.modules["generate"] = runner
+        self.enterContext(patch.object(character.os, "umask"))
+        self.enterContext(patch.object(sys, "stderr", Mock()))
+        with patch.object(sys, "argv", argv):
+            character.main()
+        for host, option, probe_id in (
+            ("spark-469e", "--run", "a"*32),
+            ("spark-469e", "--run-once", "../other"),
+            ("offline", "--run-once", "a"*32),
+        ):
+            with self.subTest(host=host, option=option), patch.object(sys, "argv", argv + [option, probe_id]), \
+                    patch.object(character.socket, "gethostname", return_value=host), self.assertRaises(SystemExit):
+                character.main()
+        runner.run.assert_not_called()
+
+    def test_character_probe_rejects_opaque_off_grid_alpha_and_changed_profile(self):
+        for mode, size, options in (
+            ("RGB", (567, 800), {}), ("RGBA", (567, 800), {}),
+            ("RGBA", (512, 512), {}), ("RGB", (512, 512), {"transparency": (0, 0, 0)}),
+        ):
+            with self.subTest(mode=mode, size=size):
+                Image.new(mode, size).save(self.base, **options)
+                with self.assertRaises(ValueError):
+                    character.checked_reference(self.base)
+        with self.assertRaisesRegex(ValueError, "no exact reference grid"):
+            self.profile.auxiliary_grid((567, 800), 768)
+        altered = self.root / "altered"
+        character.make_profile(series.PROFILE, altered)
+        with self.assertRaisesRegex(ValueError, "changed profile"):
+            character.make_profile(altered, self.root / "repeat")
+        self.assertEqual(self.fake.loads, 0)
+
+    def test_probe_only_square_reference_and_portrait_target_with_mock_sampling(self):
+        folder = self.root / "probe"
+        character.make_profile(series.PROFILE, folder)
+        character.fixture(self.base)
+        digest = character.checked_reference(self.base)
+        canvas = (960, 1280)
+        standard = self.probe
+        with self.assertRaisesRegex(ValueError, "base"):
+            self.profile.stage_native(self.root, canvas, self.base)
+        with patch.object(series, "PROFILE", folder):
+            isolated = series.module("edit_probe")
+        self.assertEqual(isolated.NATIVE, standard.NATIVE | {canvas: ((512, 512), 768)})
+        isolated.read_json = standard.read_json
+        isolated.edit_presentation = self.presentation
+        self.probe = self.fake.probe = sys.modules["edit_probe"] = isolated
+        self.profile.HERE = self.stage.HERE = folder
+        self.profile.prepare_geometry, self.stage.run = self.cpu, self.gpu
+
+        def run_once():
+            return self.profile.run("h3-image-probe-" + "1"*32, character.PROMPT, self.base, lambda: None,
+                                    size=character.TARGET, on_sampling=self.events.append)
+
+        output = run_once()
+        self.assertEqual(series.digest(output.parent.parent / "refs/01.png"), digest)
+        self.assertEqual(character.verify(output, digest, self.events), dict(
+            probeOnly=True, inputSize="512x512", samplingSize="960x1280", sha256=series.digest(output)))
+        with self.assertRaises(FileExistsError):
+            run_once()
+        self.assertEqual(self.fake.loads, 1)
+        self.assertEqual(standard.native_layout(canvas, 1), ((768, 1024), 768))
+        with self.assertRaises(RuntimeError):
+            character.verify(output, digest, [])
+        with self.assertRaises(RuntimeError):
+            character.verify(output, "0"*64, self.events)
+        evidence = output.parent / "sampling-42.json"
+        evidence.write_text(json.dumps(dict(json.loads(evidence.read_text()), references=[[64, 48]])))
+        with self.assertRaises(RuntimeError):
+            character.verify(output, digest, self.events)
 
     def test_native_image_command_preserves_guards_and_axes(self):
         for canvas in CANVASES:
