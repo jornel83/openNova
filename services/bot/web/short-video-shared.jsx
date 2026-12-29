@@ -5,8 +5,10 @@ import {Icon} from './icons.jsx';
 
 const messages={
   short_video_inspection_required:'请先复核提示的片内文字，确认哪些镜头可以加字幕。',
-  short_video_frame_text:'首帧疑似有字，已停止提交视频。请返回修改，上传干净首帧或移除后重新制作。',
-  short_video_frame_unknown:'未能可靠检查首帧，已停止提交视频。请核对原图并更换首帧。',
+  short_video_frame_text:'首帧审阅有待处理的问题，视频提交已暂停。请查看审阅结果，更换首帧或人工确认可用。',
+  short_video_frame_unknown:'未能可靠判断首帧，视频提交已暂停。请重新审阅或人工确认可用。',
+  short_video_analysis_permission:'请确认允许将所选素材的预览发送到当前视觉模型。',
+  short_video_stale:'审阅对象已更新，请刷新后核对当前素材。',
   short_video_no_change:'没有影响成片的修改。请检查目标时段、字幕开关和修复方式，未启动合成。',
   short_video_repair_scope:'当前操作超出了已确认的镜头范围。请先完成或撤回本次修复。',
   short_video_repair_receipt:'未核实新的生成回执或素材与原片相同。已停止合成，请核对本次任务。',

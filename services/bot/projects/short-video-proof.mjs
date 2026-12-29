@@ -1,11 +1,11 @@
-/** Local-only, project-bound evidence. A visual change does not prove that a request was fulfilled. */
+/** Project-bound evidence. A visual change does not prove that a request was fulfilled. */
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {snapshotAuditMedia} from './short-video-audit.mjs';
-import {glyphRegions,sampledRegions} from './short-video-audit-vision.mjs';
+import {checkReviewFailure,visualEvidence,reviewedText,validBand} from './short-video-audit-vision.mjs';
 
 const exec=promisify(execFile);
 const bin=name=>process.env.OPENNOVA_BIN_DIR?join(process.env.OPENNOVA_BIN_DIR,name):name;
@@ -13,11 +13,6 @@ const time=n=>Number.isFinite(n)&&n>=0&&n<=86400;
 const round=n=>Math.round(n*1000)/1000;
 const options=(signal,maxBuffer)=>({signal,maxBuffer,timeout:25000,killSignal:'SIGKILL',encoding:'buffer'});
 function unsupported(){throw Error('unsupported');}
-function checkFailure(error,signal){
-  signal.throwIfAborted();
-  if(error.message==='project_asset_changed')throw error;
-}
-
 async function source(asset,file,signal){
   const image=asset?.type?.startsWith('image/');
   if(!image&&!asset?.type?.startsWith('video/'))unsupported();
@@ -33,47 +28,39 @@ async function source(asset,file,signal){
   const w=width>height?480:288,h=Math.round(w*height/width);
   if(h<100||h>620)unsupported();
   const scale='scale='+w+':'+h+':flags=area';
-  async function decode({seek=0,span,filter,format='gray',limit=1}){
+  async function decode({seek,span,filter}){
     const {stdout}=await exec(bin('ffmpeg'),['-nostdin',...flags,'-xerror','-threads','2','-max_pixels','40000000',
-      '-filter_threads','1',...(!image?['-ss',String(seek),'-t',String(span)]:[]),'-i',file,'-map','0:V:0',
-      '-an','-sn','-dn','-vf',filter,'-frames:v',String(limit),'-pix_fmt',format,'-f','rawvideo','pipe:1'],
-    options(signal,w*h*limit*(format==='gray'?1:3)));
+      '-filter_threads','1','-ss',String(seek),'-t',String(span),'-i',file,'-map','0:V:0',
+      '-an','-sn','-dn','-vf',filter,'-frames:v','1','-pix_fmt','yuv444p','-f','rawvideo','pipe:1'],
+    options(signal,w*h*3));
     await check();
     return stdout;
   }
   return {image,check,w,h,duration,scale,decode,fps:numerator/denominator,frames:new Map()};
 }
 
-// Each time range is half open and in original media seconds. This does not
-// run ASR, consult a remote model, or treat a printed label as a known caption.
-export async function inspectVideoText({asset,start=0,end,signal=new AbortController().signal}){
+// A probe verifies identity and time bounds only. No pixel test can grant a
+// clear result. Legacy callers without an authorized reviewer get unknown.
+export async function inspectVideoText({asset,start=0,end,signal=new AbortController().signal,reviewVisual}){
   signal.throwIfAborted();
   const dir=await mkdtemp(join(tmpdir(),'opennova-text-probe-'));
   try{
-    const {image,w,h,duration,scale,decode,check}=await source(asset,join(dir,'input'),signal);
-    let regions,samples;
-    if(image){
-      const raw=await decode({filter:scale});
-      if(raw.length!==w*h)unsupported();
-      regions=glyphRegions(raw,w,h);
-      samples=1;
-    }else{
+    const {image,duration,check}=await source(asset,join(dir,'input'),signal);
+    if(!image){
       end??=duration;
       if(!time(start)||!time(end)||end<=start||end>duration+.001||end-start>20)unsupported();
-      const seconds=end-start,rate=12;
-      const raw=await decode({seek:start,span:seconds,filter:'trim=duration='+seconds+',fps='+rate+':round=up,'+scale,
-        limit:Math.ceil(seconds*rate)+1});
-      samples=raw.length/(w*h);
-      if(samples<Math.floor(seconds*rate))unsupported();
-      regions=(await sampledRegions(raw,w,h,seconds,rate,signal)).map(r=>({...r,
-        start:Math.max(start,round(start+r.start)),end:Math.min(end,round(start+r.end))}));
     }
     await check();
-    return {status:regions.length?'suspect':'clear',regions,samples,warnings:regions.length?
-      ['检测到疑似文字，请区分实物标记和画面叠字。']:[]};
+    const visualReview=await visualEvidence(reviewVisual,{asset,start,end,signal},signal);
+    await check();
+    const status=reviewedText(visualReview);
+    const regions=status==='present'?(visualReview.regions??[]).filter(r=>validBand(r)&&
+      (image||r.start>=start&&r.end<=end&&r.end>r.start)):[];
+    return {status,regions,visualReview,samples:visualReview?.times?.length??0,
+      warnings:status==='clear'?[]:[visualReview?.reason||'请人工复核片内文字。']};
   }catch(error){
-    checkFailure(error,signal);
-    return {status:'unknown',regions:[],samples:0,warnings:['无法可靠检测文字，请人工复核。']};
+    checkReviewFailure(error,signal);
+    return {status:'unknown',regions:[],samples:0,warnings:['无法可靠检查文字，请人工复核。']};
   }finally{await rm(dir,{recursive:true,force:true});}
 }
 
@@ -89,7 +76,7 @@ async function at(media,t){
   const seek=Math.max(0,Math.floor(t*4)/4-.25);
   const epsilon=Math.min(.000051,(Math.floor(t)+1-t)/2);
   const filter="select='lte(t,"+(t-seek+epsilon)+")',trim=end_frame=64,"+scale+',format=yuv444p,reverse';
-  const raw=await decode({seek,span:t-seek+.05,filter,format:'yuv444p'});
+  const raw=await decode({seek,span:t-seek+.05,filter});
   if(raw.length!==w*h*3)unsupported();
   media.frames.set(t,raw);
   return raw;
@@ -113,8 +100,7 @@ function compare(a,b,w,h){
   const difference=round(sum/pixels);
   const changed=difference>=7||strong>pixels*.015||(peak>=14&&strong>32)?true:
     difference<=2&&strong<=pixels*.001&&peak<8?false:null;
-  return {changed,difference,beforeRegions:glyphRegions(a.subarray(0,pixels),w,h),
-    afterRegions:glyphRegions(b.subarray(0,pixels),w,h)};
+  return {changed,difference};
 }
 
 export async function compareVideoFrames({before,after,samples,signal=new AbortController().signal}){
@@ -122,7 +108,7 @@ export async function compareVideoFrames({before,after,samples,signal=new AbortC
   const warning='部分画面无法可靠比较，请人工复核。';
   if(!Array.isArray(samples)||!samples.length||samples.length>24)return {results:[],warnings:[warning]};
   const results=samples.map(s=>({before:time(s?.before)?s.before:null,after:time(s?.after)?s.after:null,
-    changed:null,difference:null,beforeRegions:[],afterRegions:[]}));
+    changed:null,difference:null}));
   const dir=await mkdtemp(join(tmpdir(),'opennova-frame-compare-'));
   const bounded=AbortSignal.any([signal,AbortSignal.timeout(45000)]);
   try{
@@ -134,10 +120,10 @@ export async function compareVideoFrames({before,after,samples,signal=new AbortC
       try{
         const first=await at(a,row.before),last=await at(b,row.after);
         Object.assign(row,compare(first,last,a.w,a.h));
-      }catch(error){checkFailure(error,signal);}
+      }catch(error){checkReviewFailure(error,signal);}
     }
     await a.check();await b.check();
-  }catch(error){checkFailure(error,signal);}
+  }catch(error){checkReviewFailure(error,signal);}
   finally{await rm(dir,{recursive:true,force:true});}
   return {results,warnings:results.some(r=>r.changed===null)?[warning]:[]};
 }

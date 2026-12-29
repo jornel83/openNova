@@ -1,7 +1,7 @@
 /** Durable, project-owned short video production. No work is submitted by reads. */
 import {digest as digestMusic} from './music-spark.mjs';
 import {randomUUID} from 'node:crypto';
-import {unlinkSync,writeFileSync} from 'node:fs';
+import {constants,copyFileSync,unlinkSync,writeFileSync} from 'node:fs';
 import {checkedMediaFile} from '../images/generator.mjs';
 import {canObserveVideo} from './short-video-browser.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -16,9 +16,11 @@ import {generateShortVideoMedia} from './short-video-media.mjs';
 import {selectedShot,changeFrame,preparePickups,normalizeInsert,durationOf,anchorFor,pickupSpec,timelineShot,timingRecord} from './short-video-assembly.mjs';
 import {clearClip,frameSpec,isGeneratedShot,retakeMethod,supportsKeyframe} from './short-video-model.mjs';
 import {auditShortVideoShot} from './short-video-audit.mjs';
+import {mergeShotVisual} from './short-video-audit-vision.mjs';
 import {composeShortVideo,subtitleDocument} from './short-video-cut.mjs';
-import {hasOverlays} from './short-video-overlays.mjs';
-import {inspectVideoText,compareVideoFrames} from './short-video-proof.mjs';
+import {carryWindowReviews,hasOverlays,sameReviewWindow,sourceWindow} from './short-video-overlays.mjs';
+import {createVisualWorkflow} from './short-video-visual.mjs';
+import {compareVideoFrames} from './short-video-proof.mjs';
 import {checkOverlaySources,compositionCheck,confirmRepair,duplicateVersions,overlayChanges,repairProposal,textIssue,
   validateActions,verifyComposition} from './short-video-repair.mjs';
 
@@ -64,7 +66,7 @@ function pendingModel(w,method){
   return ['shots','compose'].includes(job.kind)&&!!job.queue?.slice(job.position).some(i=>
     Number.isInteger(i)&&board?.shots[i]?.method===method&&!board.shots[i].media);
 }
-function publicState(w){
+function publicState(w,visual){
   if(!w)return null;
   const {projectId,revision,stage,status,brief,research,originalResearch,groups,group,choice,direction,board,candidate,proposal,
     captions,music,error,updatedAt,job,versions,history,final,currentVersion}=w;
@@ -73,7 +75,8 @@ function publicState(w){
   const unsavedCut=hasUnsavedCut(w);
   // The browser can choose a registered asset, never a path, receipt or model endpoint.
   const assets=Object.fromEntries(Object.values(w.assets).map(({id,name,type,upload})=>[id,{id,name,type,upload}]));
-  return {projectId,revision,stage,status,brief,canObserveVideo:linkedVideo(brief),research,originalResearch,groups,group,choice,direction,board,candidate,proposal,
+  return {projectId,revision,stage,status,brief,visualAuto:visual.enabled(w),visualModel:visual.name(),visualModelKey:visual.modelKey(),
+    canReviewRepair:!!active?.verification?.tasks?.some(t=>t.reviewScope),canObserveVideo:linkedVideo(brief),research,originalResearch,groups,group,choice,direction,board,candidate,proposal,
     captions,music,error,updatedAt,history,final,currentVersion,unsavedCut,assets,canReuseScore:canReuseScore(w,proposal?.shots),
     duplicates:duplicateVersions(w),lastCheck:w.lastCheck,pendingRepair:w.pendingRepair,timings:w.timings||[],fps,coverAt:w.coverAt,
     versions:versions.map(({number,video,clean,subtitles,width,height,seconds,request,saved,createdAt,fps,cover,coverAt,board,verification,attachments})=>
@@ -83,13 +86,14 @@ function publicState(w){
       ...(job.kind==='research'&&job.researchPlan?{researchPlan:displayResearchPlan(job.researchPlan)}:{}),
       cloud:pendingModel(w,'happywan'),seedance:pendingModel(w,'seedance'),
       current:job.queue?.[job.position],phase:job.receipt?.phase,stop:job.stop,
-      request:job.request,key:job.key,hasReceipt:!!job.receipt,canDismiss:!job.outputId&&!job.musicAction}};
+      request:job.request,key:job.key,frameHold:job.frameHold,hasReceipt:!!job.receipt,canDismiss:!job.outputId&&!job.musicAction}};
 }
 
 export function createShortVideoService({home,ops,projects,events,music,arkCredential,modelContext={},
-  plan=planShortVideo,generate=generateShortVideoMedia,compose=composeShortVideo,audit=auditShortVideoShot,anchor=anchorFor,inspectText=inspectVideoText,compareFrames=compareVideoFrames}){
+  plan=planShortVideo,generate=generateShortVideoMedia,compose=composeShortVideo,audit=auditShortVideoShot,anchor=anchorFor,inspectText,reviewMedia,compareFrames=compareVideoFrames}){
   const controller=new AbortController(),{signal}=controller;
   const workers=new Map(),browsers=new Map();
+  const visual=createVisualWorkflow({projects,modelContext,persist,queue,signal,reviewMedia});
   const remount=createVideoRemountCheck({projects,workers,signal});
   function read(id){
     const key=rowId(identifier(id)),w=lookup(ops,key);
@@ -111,7 +115,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       return {webAccess};
     }
     ensure(projects.store.get(identifier(projectId)).sceneId==='social','invalid_project_scene');
-    return {projectId,workflow:publicState(read(projectId))};
+    return {projectId,workflow:publicState(read(projectId),visual)};
   };
   function feedback({projectId,ref,images}){
     const w=read(projectId);
@@ -139,6 +143,9 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       if(!matchesRow(w,row.id)||rowId(w.projectId)!==row.id||workers.has(w.projectId))continue;
       // A reserved output with no durable first receipt may already have been dispatched.
       if(w.job.kind==='research')w.job.canSkipVideo=false;
+      if(w.job.kind==='visualReview'){
+        w.status='ready';delete w.job;w.error='short_video_interrupted';persist(w);continue;
+      }
       w.status=w.job.outputId&&!w.job.receipt?'unconfirmed':'paused';
       w.error=w.status==='unconfirmed'?'short_video_media_unconfirmed':'short_video_interrupted';
       persist(w);
@@ -154,7 +161,17 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
   function prepare(w,b,library){
     const {action}=b;
     if(w.status==='running')throw Error('short_video_busy');
+    if(action==='releaseFrame'){
+      const job=w.job,hold=job?.frameHold;
+      ensure(w.status==='failed'&&hold&&hold.image===b.image&&job.queue[job.position]===hold.index&&!job.outputId&&!job.receipt, 'short_video_changed');
+      ensure(b.confirmed===true,'short_video_confirmation');
+      const asset=library.get(b.image);
+      job.acceptedFrame=digest([hold.index,asset.id,asset.sha256]);
+      delete job.frameHold;delete w.error;
+      w.status='paused';return;
+    }
     if(action==='resume'){
+      if(b.expectedVisualModel!==undefined&&w.job?.visual)ensure(b.expectedVisualModel===visual.modelKey(),'short_video_analysis_permission');
       ensure(['paused','failed','unconfirmed'].includes(w.status)&&w.job);
       ensure(w.status!=='unconfirmed'||w.job.receipt,'short_video_media_unconfirmed');
       // A previous build could pause a reserved item on a later frame.
@@ -164,6 +181,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       if(mediaWork.has(w.job.kind))ensure(b.allowGeneration===true,'short_video_confirmation');
       if(pendingModel(w,'happywan'))ensure(b.allowCloud===true,'short_video_cloud_confirmation');
       if(pendingModel(w,'seedance'))ensure(b.allowSeedance===true,'short_video_seedance_confirmation');
+      ensure(w.job.kind!=='visualReview');
       if(w.job.kind==='inspect')ensure(b.allowAnalysis===true,'short_video_confirmation');
       if(w.job.musicAction)w.job.resumeMusic=true;
       w.status='running';w.job.stop=false;delete w.job.reason;delete w.error;return;
@@ -179,6 +197,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       delete w.job;delete w.error;w.status='ready';return;
     }
     ensure(w.status==='ready','short_video_busy');
+    if(visual.prepare(w,b,library))return;
     if(w.candidate)ensure(['discard','accept','regenerate'].includes(action));
     if(w.lastCheck?.status==='inspect'&&['compose','edit','planRepair','confirmPickups'].includes(action))
       ensure(!w.lastCheck.indices.some(i=>{
@@ -189,7 +208,9 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     if(w.proposal)ensure(['discard','compose','edit','confirmPickups','planRepair'].includes(action));
     if(['replace','regenerate','confirm'].includes(action)&&b.looks){
       for(const [key,v] of Object.entries(b.looks)){
-        const look=requireLook(w,key);look.name=text(v.name,64);look.description=text(v.description,2600);
+        const look=requireLook(w,key);
+        if(look.name!==v.name||look.description!==v.description)delete look.visualReview;
+        look.name=text(v.name,64);look.description=text(v.description,2600);
       }
     }
     const authorize=()=>ensure(b.allowGeneration===true,'short_video_confirmation');
@@ -274,7 +295,9 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       case 'accept':{
         const c=w.candidate;
         ensure(c&&c.image===b.image);
-        applyImage(w,c.key,c);delete w.candidate;w.stage='looks';break;
+        applyImage(w,c.key,c);
+        if(c.visualReview)requireLook(w,c.key).visualReview=c.visualReview;
+        delete w.candidate;w.stage='looks';break;
       }
       case 'discard':delete w.candidate;delete w.proposal;break;
       case 'confirm':{
@@ -400,11 +423,12 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       }
       case 'planRepair':{
         ensure(w.stage==='chat'&&w.board?.shots.every(s=>s.media)&&!w.pendingRepair);
-        const request=w.proposal?.request??text(b.request,3000);
-        const selection=b.index===undefined?undefined:{index:b.index,from:b.from,to:b.to};
+        const request=text(b.request===undefined?w.proposal?.request:b.request,3000);
+        const selection=b.index===undefined&&b.from===undefined&&b.to===undefined?undefined:{index:b.index,from:b.from,to:b.to};
+        const feedback=request===w.proposal?.request?w.proposal?.repair?.feedback:undefined;
         const strategy=b.strategy??'auto';
         ensure(['auto','post','local','pickup','redo'].includes(strategy));
-        queue(w,'edit',{request,selection,strategy,repairOnly:true,feedback:w.proposal?.repair?.feedback});
+        queue(w,'edit',{request,selection,strategy,repairOnly:true,feedback});
         break;
       }
       case 'edit':{
@@ -556,7 +580,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
   async function planning(w,lib){
     const j=w.job,stage=j.kind,group=w.groups[j.group];
     if(stage==='edit'&&(j.repairOnly||textIssue(j.request))){
-      const proposal=await repairProposal(w,lib,j,inspectText,signal);
+      const proposal=await repairProposal(w,lib,j,inspectText??visual.inspect(w,lib),signal);
       lib.check();
       if(j.feedback?.frame)proposal.repair.feedback={frame:j.feedback.frame};
       w.proposal=proposal;
@@ -608,25 +632,68 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
   function requireClean(status){
     ensure(status==='clear',status==='unknown'?'short_video_frame_unknown':'short_video_frame_text');
   }
-  async function examine(lib,id){
-    const asset=lib.get(id);
-    const {status}=await inspectText({asset,signal});
-    lib.get(id);
-    return status;
+  async function examine(w,lib,index){
+    const f=selectedShot(w,index).keyframe;
+    if(inspectText){
+      const {status}=await inspectText({asset:lib.get(f.image),signal});
+      lib.get(f.image);f.textStatus=status;return;
+    }
+    await visual.one(w,lib,{kind:'frame',index,image:f.image});
   }
-  async function checkFrame(path){
-    // Frozen private image from the generator. No client path is accepted.
+  async function checkFrame(w,lib,spec,path){
+    // A private still is frozen before the first video reservation. Preserve
+    // the still on a blocked submission so the user can check it without
+    // requesting the same image again.
     const {sha256}=checkedMediaFile(path,32*1024*1024);
-    const {status}=await inspectText({asset:{path,sha256,type:'image/png'},signal});
-    requireClean(status);
+    if(inspectText){
+      const {status}=await inspectText({asset:{path,sha256,type:'image/png'},signal});
+      return requireClean(status);
+    }
+    const j=w.job,index=j.queue[j.position],s=selectedShot(w,index);
+    if(j.kind==='pickups'||!supportsKeyframe(s)){
+      const source=lib.get(spec.references[0]);
+      if(j.acceptedFrame===digest([index,source.id,source.sha256]))return;
+      const result=await visual.request(w,lib,{kind:'frame',asset:source,brief:'核对补拍或视频参考画面的叠加文字。'});
+      if(result.status==='passed'&&result.checked&&result.embeddedText==='clear')return;
+      j.frameHold={index,image:source.id,visualReview:result};
+      return requireClean(result.embeddedText==='present'?'present':'unknown');
+    }
+    if(s.keyframe){
+      await examine(w,lib,index);
+      return requireClean(s.keyframe.textStatus);
+    }
+    if(!j.implicit){
+      // The adapter revalidates the frozen reference and any lossless conversion.
+      let id;
+      if(spec.references.length===1&&!spec.composeFrame)id=lib.get(spec.references[0]).id;
+      else{
+        id=randomUUID();
+        const dest=lib.newFile(id,'.png');
+        copyFileSync(path,dest,constants.COPYFILE_EXCL);
+        lib.record(dest,'image/png',id);
+        ensure(lib.get(id).sha256===sha256,'project_asset_changed');
+      }
+      j.implicit={image:id,source:lib.get(id).upload?'upload':'generated',locked:false,request:'',history:[]};
+    }
+    // Pending generator signatures include the old prompt and reference list.
+    // Do not publish this implicit frame on the board while polling them.
+    const copy={...s,keyframe:j.implicit};
+    const shots=w.board.shots.slice();shots[index]=copy;
+    const temporary={...w,board:{...w.board,shots}};
+    await examine(temporary,lib,index);
+    w.visualCache=temporary.visualCache;
+    if(j.implicit.textStatus!=='clear'){
+      s.keyframe=j.implicit;delete j.implicit;
+      requireClean(s.keyframe.textStatus);
+    }
   }
   async function renderItem(w,lib,spec,kind){
     const job=w.job;
     if(!job.receipt)job.cleanPrompts=true;
     job.itemStartedAt??=Date.now();
     // A resumed job uses the adapter's verified, frozen inputs. The original paths are part of its signature only.
-    if(!job.receipt&&kind==='video'&&spec.references.length===1)
-      requireClean(await examine(lib,spec.references[0]));
+    if(!job.receipt&&kind==='video'&&spec.references.length===1&&inspectText)
+      requireClean((await inspectText({asset:lib.get(spec.references[0]),signal})).status);
     const references=spec.references.map(id=>(job.receipt?w.assets[id]:lib.get(id)).path);
     job.outputId??=randomUUID();
     const output=lib.newFile(job.outputId,kind==='image'?'.png':'.mp4');
@@ -634,7 +701,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     persist(w);
     const result=await generate({home,workspace:w.workspace,projectId:w.projectId,requestId:job.outputId,kind,
       ratio:w.brief.ratio,output,rawOutput,...spec,references,signal,receipt:job.receipt,
-      cleanPrompts:!!job.cleanPrompts,checkFrame,
+      cleanPrompts:!!job.cleanPrompts,checkFrame:path=>checkFrame(w,lib,spec,path),
       ...(kind==='video'&&spec.method==='seedance'?{arkCredential}:{}),
       onReceipt(receipt){job.receipt=structuredClone(receipt);persist(w);}});
     lib.check();ensure(result.path===output,'short_video_media_changed');
@@ -643,6 +710,11 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     if(result.rawPath){
       ensure(rawOutput&&rawOutput===result.rawPath);
       w.assets[id].raw=lib.record(rawOutput,'video/mp4',id+'-raw');
+    }
+    delete job.acceptedFrame;
+    if(job.implicit){
+      selectedShot(w,job.queue[job.position]).keyframe=job.implicit;
+      delete job.implicit;
     }
     const timing=timingRecord(job,job.kind,spec.method??'image',spec.seconds,Date.now(),job.receipt);
     (w.timings??=[]).push({...timing,media:id});
@@ -663,8 +735,8 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
         const s=selectedShot(w,i);
         if(!s.keyframe?.image||s.media)continue;
         job.label='检查首帧 · 镜头 '+(i+1);
-        if(['suspect','present'].includes(s.keyframe.textStatus))requireClean(s.keyframe.textStatus);
-        s.keyframe.textStatus=await examine(lib,s.keyframe.image);
+        await examine(w,lib,i);
+        if(job.stop)return;
         requireClean(s.keyframe.textStatus);
       }
     }
@@ -682,9 +754,15 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       if(job.kind==='frames'){
         const shot=selectedShot(w,i);
         job.label='首帧 '+(i+1)+' · '+shot.title;
-        const id=await renderItem(w,lib,frameSpec(w,i,job.request),'image');
-        changeFrame(shot,id,'generated',job.request);
-        shot.keyframe.textStatus=await examine(lib,id);
+        // A model change or shutdown during the review must never cause a
+        // completed image to be generated a second time on resume.
+        if(!job.reviewImage){
+          const id=await renderItem(w,lib,frameSpec(w,i,job.request),'image');
+          changeFrame(shot,id,'generated',job.request);
+          job.reviewImage=id;persist(w);
+        }
+        ensure(shot.keyframe?.image===job.reviewImage,'short_video_changed');
+        await examine(w,lib,i);
       }else if(job.kind==='pickups'){
         const shot=selectedShot(w,i),item=job.items[job.position];
         job.label='补拍 '+(i+1)+' · '+shot.title;
@@ -703,9 +781,13 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
         const look=requireLook(w,i);
         job.label=look.name;
         const request=job.request||'';
-        const image=await renderItem(w,lib,{prompt:imagePrompt(w,i,request),references:look.image?[look.image]:[]},'image');
-        if(job.kind==='candidate')w.candidate={key:i,image,request};
-        else applyImage(w,i,{image});
+        if(!job.reviewImage){
+          const image=await renderItem(w,lib,{prompt:imagePrompt(w,i,request),references:look.image?[look.image]:[]},'image');
+          if(job.kind==='candidate')w.candidate={key:i,image,request};
+          else applyImage(w,i,{image});
+          job.reviewImage=image;persist(w);
+        }
+        if(visual.enabled(w))await visual.one(w,lib,{kind:'look',key:i,image:job.reviewImage});
       }else{
         const shot=w.board.shots[i];
         job.label='镜头 '+(i+1)+' · '+shot.title;
@@ -725,6 +807,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
           await inspectShot(w,lib,shot,{});
         }
       }
+      delete job.reviewImage;
       job.position++;persist(w);
     }
     if(job.kind==='pickups'&&job.repair)w.pendingRepair={...job.repair,request:job.request};
@@ -733,13 +816,21 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
   }
   async function inspectShot(w,lib,s,job){
     const source=lib.get(s.raw||s.media);
-    let providerRef;
-    if(job.visual)try{providerRef=modelContext.models?.activeRef();}catch{}
+    const withVisual=job.kind==='inspect'?job.visual===true:visual.enabled(w);
     try{
       // A prior automatic trim must not become a manual trim on the next inspection.
       const shot=s.manualOffset?s:{...s,offset:0};
-      const report=await audit({path:source.path,sha256:source.sha256,shot,signal,providerRef,
-        readNative:job.visual?modelContext.readNative:undefined,asr:job.asr===true});
+      const retainAsr=audioSource=>job.kind==='inspect'&&s.audit?.audioSource==='asr'&&audioSource!=='asr';
+      let sampled;
+      let report=await audit({path:source.path,sha256:source.sha256,signature:source.signature,shot,signal,
+        reviewVisual:withVisual?((range,audioSource)=>{
+          // Reinspect what will actually be cut. A fallback VAD estimate
+          // must not move the samples while preserving the previous ASR clock.
+          sampled=retainAsr(audioSource??(job.asr?'asr':undefined))?sourceWindow(s):range;
+          return visual.request(w,lib,{kind:'shot',asset:source,start:sampled.start,end:sampled.end,
+            brief:[s.visual||s.prompt,s.actions?.join('，')].filter(Boolean).join('。').slice(0,3900)},!!job.visual);
+        }):undefined,
+        asr:job.asr===true});
       if(job.visual&&!report.visualChecked)report.warnings.push('未能完成画面检查，请手动核对。');
       if(s.audit&&job.kind==='inspect'){
         const prev=s.audit;
@@ -747,12 +838,22 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
           prev.warnings=[...new Set([...prev.warnings,...report.warnings])];
           return;
         }
-        if(prev.audioSource==='asr'&&report.audioSource!=='asr')
+        const retained=retainAsr(report.audioSource);
+        if(retained)
           for(const k of ['audioSource','timingSource','transcriptMatched','cues','offset','audioStart','audioEnd'])report[k]=prev[k];
-        if(!report.visualChecked&&prev.visualChecked&&
-            prev.offset===report.offset&&prev.audioStart===report.audioStart&&prev.audioEnd===report.audioEnd)
-          for(const k of ['visualChecked','burnIn','missing','repairs','embeddedText','embeddedKinds','physicalText','captionCandidates'])
+        if(sampled){
+          const {start,end}=sourceWindow(s,report);
+          const matches=Math.abs(start-sampled.start)<1e-6&&Math.abs(end-sampled.end)<1e-6;
+          if(!matches||retained)
+            report=mergeShotVisual({...s,audit:report},matches?report.visualReview:undefined);
+        }
+        carryWindowReviews(s,report);
+        if(!withVisual&&!report.visualChecked&&prev.visualReview&&sameReviewWindow(s,report)){
+          report.warnings=[...new Set([...report.warnings.filter(v=>!report.visualWarnings?.includes(v)),...prev.visualWarnings??[]])];
+          report.visualWarnings=prev.visualWarnings;
+          for(const k of ['visualChecked','visualReview','duplicates','burnIn','missing','repairs','embeddedText','embeddedKinds','physicalText','captionCandidates'])
             report[k]=prev[k]??report[k];
+        }
         const regions=r=>[r.offset,r.audioStart,r.audioEnd,r.repairs?.length?r.repairs:r.captionCandidates];
         if(s.textRepair&&digest(regions(report))!==digest(regions(prev)))delete s.textRepair;
         if(s.fixText&&digest(regions(report))!==digest(regions(prev))){
@@ -762,7 +863,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       }
       s.audit=report;
     }catch(e){
-      signal.throwIfAborted();if(e.message==='project_asset_changed')throw e;
+      signal.throwIfAborted();if(['project_asset_changed','project_state_changed','short_video_changed'].includes(e.message))throw e;
       s.audit??={warnings:[],missing:[],cues:[],offset:s.offset||0};
       s.audit.warnings=[...new Set([...s.audit.warnings,'自动审片未完成，请复核原片后再合成。'])];
     }
@@ -869,7 +970,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     validateActions(w,j.check);
     if(j.check?.filesOnly)return reviewFiles(w,lib);
     j.label='核对原片与后期字幕';
-    const indices=await checkOverlaySources(w,lib,inspectText,signal);
+    const indices=await checkOverlaySources(w,lib,inspectText??visual.inspect(w,lib),signal);
     if(indices.length){
       w.lastCheck={status:'inspect',indices};w.stage='chat';return;
     }
@@ -891,7 +992,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       return finishFiles(w,lib,same,output,{...result,path:undefined},started);
     }
     j.label='核对修改时段与镜头边界';persist(w);
-    const verification=await verifyComposition(w,lib,after,j.check,compareFrames,signal,result.decisions);
+    const verification=await verifyComposition(w,lib,after,j.check,compareFrames,signal,result.decisions,visual.enabled(w)?visual.repairReview(w,lib):undefined);
     const subtitles=lib.record(result.subtitlePath,'application/x-subrip');
     const cover=lib.record(result.coverPath,'image/jpeg'),clean=result.cleanPath?lib.record(result.cleanPath,'video/mp4'):undefined;
     w.versions.push({number:w.versions.length+1,verification,video,clean,subtitles,cover,fps,coverAt:w.coverAt,decisions:result.decisions,timings:structuredClone(w.timings||[]),composeMs:Date.now()-started,width:result.width,height:result.height,seconds:result.seconds,
@@ -901,7 +1002,8 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
   }
   async function run(w,lib){
     try{
-      if(mediaWork.has(w.job.kind)||['inspect','insertFile'].includes(w.job.kind))await produce(w,lib);
+      if(w.job.kind==='visualReview')await visual.run(w,lib);
+      else if(mediaWork.has(w.job.kind)||['inspect','insertFile'].includes(w.job.kind))await produce(w,lib);
       else await planning(w,lib);
       signal.throwIfAborted();
       if(w.status==='running'){w.status='ready';delete w.job;}
@@ -919,6 +1021,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       if(['short_video_frame_unknown','short_video_frame_text'].includes(code)&&!w.job.receipt?.video){
         // A generated still may already have its own receipt. It must never
         // turn into a video submission, including when the app restarts.
+        if(w.job.kind!=='pickups'&&!w.job.frameHold)w.stage='shots';
         if(w.job.receipt&&w.job.outputId)w.receipts[w.job.outputId]=w.job.receipt;
         delete w.job.receipt;delete w.job.outputId;delete w.job.itemStartedAt;
         w.status='failed';
@@ -987,15 +1090,29 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       browser.abort();return state({projectId});
     }
     if(b.action==='pause'){
-      ensure(worker&&data.status==='running'&&['looks','shots','frames','pickups','inspect'].includes(data.job?.kind));
+      ensure(worker&&data.status==='running'&&['looks','shots','frames','pickups','inspect','visualReview'].includes(data.job?.kind));
       worker.w.job.stop=true;
+      if(data.job.kind==='visualReview')visual.stop(projectId);
       projects.store.transaction(()=>{persist(worker.w);ops.put(receipt);});
       return state({projectId});
     }
     ensure(!worker,'short_video_busy');
     const lib=materialLibrary(projects,data);
     prepare(data,b,lib);
-    if(data.job?.kind==='compose')data.job.expectedProject=b.expectedProject;
+    if(visual.enabled(data)&&!data.job&&data.board){
+      const targets=[];
+      if(['replace','restoreImage'].includes(b.action)){
+        const item=requireLook(data,b.key);
+        if(item.image&&!item.visualReview)targets.push({kind:'look',key:b.key,image:item.image});
+      }
+      if(['frameUpload','frameRestore'].includes(b.action))
+        targets.push({kind:'frame',index:b.index,image:selectedShot(data,b.index).keyframe.image});
+      if(targets.length)queue(data,'visualReview',{queue:targets,cacheOnly:['restoreImage','frameRestore'].includes(b.action)});
+    }
+    if(data.job){
+      data.job.expectedProject=b.expectedProject;
+      data.job.visualModel=visual.modelKey();
+    }
     projects.store.transaction(()=>{persist(data);ops.put(receipt);});
     if(data.status==='running')start(data,lib);
     return state({projectId});

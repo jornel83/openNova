@@ -4359,6 +4359,130 @@ function videoDraftPage(t,intercept=()=>{}){
   return {...f,view,asks,writes,change,input,button,click,type,paste,image};
 }
 
+// The visual reviewer updates the workflow revision without producing a cut.
+// Exercise the full ProjectPage including the conversation, studio and polling.
+function visualDraftPage(t){
+  enableDialog(t);
+  Object.defineProperty(document,'hidden',{configurable:true,value:false});t.after(()=>delete document.hidden);
+  let w;
+  const next=patch=>w={...structuredClone(w),revision:w.revision+1,updatedAt:w.updatedAt+100,...patch};
+  const page=videoDraftPage(t,(name,args,f)=>{
+    if(name==='short-video-state'){
+      if(!w){
+        w=structuredClone(f.workflow);
+        Object.assign(w,{visualModel:'test',visualModelKey:'test',canReuseScore:true});
+        for(const [i,s] of w.board.shots.entries()){
+          s.keyframe={image:'still'+i,locked:true};
+          w.assets[s.keyframe.image]={type:'image/png'};
+        }
+      }
+      return {workflow:w};
+    }
+    if(name==='short-video-action'){
+      if(args.action==='visualAuto')next({visualAuto:args.enabled});
+      else if(args.action==='acceptVisual'){
+        next();
+        for(const {index,kind} of args.targets){
+          const s=w.board.shots[index];
+          const target=kind==='frame'?s.keyframe:(s.audit??={});
+          target.visualReview={status:'accepted'};
+        }
+      }else if(args.action!=='compose')throw Error(args.action);
+      return {workflow:w};
+    }
+    if(name==='project-detail'&&args.projectId!==f.projectId&&args.projectId)
+      return {project:{...f.project,id:args.projectId}};
+  });
+  const poll=async patch=>act(async()=>{
+    next();
+    patch(w);
+    window.dispatchEvent(new window.Event('focus'));
+  });
+  return {...page,poll};
+}
+
+test('visual permissions and batch confirmations preserve shot, edit settings and staged subtitles on the same cut',async t=>{
+  const {view,button,click,writes,poll}=visualDraftPage(t);
+  await view.findByLabelText('第 1 版');
+  await click('自动搭配');
+  await click('1080p');
+  await click('30 fps');
+  fireEvent.change(view.getByPlaceholderText('自动选择'),{target:{value:'21.45'}});
+  await click('编辑字幕');
+  await click('教学字幕');
+  const field='教学字幕 · 镜头 8 · 第 1 条';
+  fireEvent.click(within(view.getByLabelText('镜头 8 · 教学字幕')).getByText('添加教学字幕'));
+  fireEvent.change(view.getByLabelText(field),{target:{value:'豆腐入锅'}});
+  await poll(w=>{w.status='running';w.job={kind:'visualReview',startedAt:Date.now(),total:1,position:0};});
+  assert.ok(button('停止审阅'));
+  await poll(w=>{w.status='ready';delete w.job;w.board.shots[7].audit={visualReview:{status:'passed'}};});
+  assert.equal(view.getByLabelText(field).value,'豆腐入锅');
+  await click('应用到下次合成');
+  fireEvent.click(view.getByRole('switch',{name:'自动视觉审阅'}));
+  await click('同意并开启');
+  const check=()=>{
+    for(const name of ['自动搭配','1080p','30 fps'])assert.equal(button(name).getAttribute('aria-pressed'),'true');
+    assert.equal(view.getByPlaceholderText('自动选择').value,'21.45');
+    assert.ok(button('已修改字幕'));
+  };
+  check();
+  const shot=within(view.getByLabelText('第 8 镜原片视觉审阅'));
+  fireEvent.click(shot.getByText('确认可用'));
+  await act(async()=>fireEvent.click(shot.getByText('我已核对，确认可用')));
+  check();
+  await click('查看分镜');
+  fireEvent.click(within(view.getByRole('navigation',{name:'镜头列表'})).getByText('场景 8'));
+  await click('批量确认可用');
+  await click(/我已核对，确认可用/);
+  assert.equal(view.getAllByText('已人工确认').length,12);
+  assert.ok(view.getByRole('heading',{name:'镜头 8'}));
+  assert.equal(view.queryByText('保存镜头设置'),null);
+  await poll(w=>{w.status='running';w.job={kind:'visualReview',startedAt:Date.now(),total:1,position:0};});
+  assert.ok(button('停止审阅'));
+  await poll(w=>{w.status='ready';delete w.job;w.board.shots[7].keyframe.visualReview={status:'passed'};});
+  assert.ok(view.getByRole('heading',{name:'镜头 8'}));
+  assert.equal(view.getAllByText('已人工确认').length,11);
+  await click('返回项目对话');
+  check();
+  assert.deepEqual(writes.map(x=>x.args.action),['visualAuto','acceptVisual','acceptVisual']);
+  await click('合成审阅版');
+  const {args}=writes.at(-1);
+  assert.equal(args.action,'compose');
+  assert.equal(args.revision,16);
+  assert.equal(args.overlays[7][0].text,'豆腐入锅');
+  assert.equal(args.fps,30);
+  assert.equal(args.coverAt,21.45);
+  assert.equal(args.quality,1080);
+  assert.equal(args.music,true);
+  assert.equal(args.allowGeneration,undefined);
+});
+
+test('a new cut or replaced clip, still or project cannot reuse a previous visual review draft or navigation',async t=>{
+  const {view,click,button,poll,writes,change}=visualDraftPage(t);
+  await view.findByLabelText('第 1 版');
+  const reset=()=>assert.equal(button('1080p').getAttribute('aria-pressed'),'false');
+  await click('1080p');
+  await poll(w=>{w.currentVersion=2;w.versions.push({...w.versions[0],number:2});});
+  await view.findByLabelText('第 2 版');
+  reset();
+  await click('1080p');
+  await click('查看分镜');
+  await poll(w=>{w.board.shots[7].keyframe.image='still8';});
+  await view.findByLabelText('第 2 版');
+  reset();
+  await click('1080p');
+  await click('编辑字幕');
+  await poll(w=>{w.board.shots[7].media='clip8';});
+  assert.equal(view.queryByRole('dialog'),null);
+  reset();
+  await click('1080p');
+  await poll(w=>{w.projectId='other-video';});
+  await change({id:'other-video',key:'other-video'});
+  await view.findByLabelText('第 2 版');
+  reset();
+  assert.deepEqual(writes,[]);
+});
+
 for(const showInfo of ['info','tasks'])for(const photo of [false,true]){
   test('a linked video draft stays in review in '+showInfo+' with '+(photo?'a photo':'text'),async t=>{
     const {view,click,type,paste,image,uploaded,input,change,asks}=videoDraftPage(t);

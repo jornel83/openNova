@@ -25,8 +25,12 @@ export function shotSeconds(v){
 export function unsavedCut(w){
   if(!w.versions.length)return false;
   const v=w.versions.find(v=>v.number===w.currentVersion);
+  // Reviewing a frame or clip does not edit the cut or invalidate its chat.
+  // Only retain audio alignment, subtitle cues and user-authorized masks.
+  const timing=(a,fix)=>[a?.audioStart??a?.offset??0,a?.audioEnd,a?.cues??[],
+    fix?(a?.repairs?.length?a.repairs:a?.captionCandidates):null];
   const timeline=shots=>shots?.map(({media,seconds,offset,subtitle,dialogue,audit,insert,fixText,useEmbedded,timingPlan,manualOffset,pitchRatio,overlays,textRepair,raw})=>
-    [media,seconds,offset,subtitle??dialogue,audit,insert,fixText,useEmbedded,timingPlan,manualOffset,pitchRatio,overlays,textRepair,raw]);
+    [media,seconds,offset,subtitle??dialogue,timing(audit,fixText),insert,fixText,useEmbedded,timingPlan,manualOffset,pitchRatio,overlays,textRepair,raw]);
   if(!v?.brief||!shotSeconds(v).length)return true;
   return v.branch!==w.branch||digest(timeline(w.board?.shots)??[])!==digest(timeline(v.board.shots))||
     v.music!==w.music||v.captions!==w.captions||v.brief.quality!==w.brief.quality||

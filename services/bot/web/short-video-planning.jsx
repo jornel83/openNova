@@ -187,6 +187,7 @@ export function Directions({w,act,go}){
 }
 
 import {FirstFrames,ProductionNotes,estimate,generated,videoModels,videoJobs,videoApproval} from './short-video-production.jsx';
+import {VisualAuto} from './short-video-visual.jsx';
 const overlayLabels={dialogue:'对白字幕',teaching:'教学字幕',title:'标题标注'};
 function ScriptPreview({shot}){
   const {visual,camera,narration,sound,overlays}=scriptFields(shot),speech=scriptSpeech(shot);
@@ -207,7 +208,10 @@ function invalidOverlays(s){
 }
 export function Board({w,act,go,shoot=false}){
   const [script,showScript]=useState(false),[cloud,showCloud]=useState(false);
-  const [rows,setRows]=useState(w.board.shots),[index,select]=useState(0);
+  // Keep only user edits locally so fresh review badges and warnings appear
+  // without resetting the selected shot or overwriting the subtitle editor.
+  const [edits,setEdits]=useState({}),[index,select]=useState(0);
+  const rows=w.board.shots.map((s,i)=>edits[i]?{...s,...edits[i]}:s);
   const [editLayers,showLayers]=useState(false);
   const shot=rows[index],fields=scriptFields(shot),speech=scriptSpeech(shot);
   const legacy=!generated(shot),original=w.board.shots[index];
@@ -215,17 +219,16 @@ export function Board({w,act,go,shoot=false}){
   const projected=shot.visual!=null||hasOverlayRequest(original.prompt)||
     /(?:运镜|声音|音效|旁白|画外音|台词|对白)[：:]/u.test(original.prompt);
   const source=w.brief.files.find(f=>f.number===null&&/^(image|video)\//.test(f.type));
-  const set=patch=>setRows(rows.map((item,i)=>{
-    if(i!==index)return item;
-    const next={...item,...patch};
-    if(patch.lines&&speech!==item.dialogue)next.dialogue=speech;
+  const set=patch=>{
+    const next={...edits[index],...patch};
+    if(patch.lines&&speech!==shot.dialogue)next.dialogue=speech;
     if(patch.dialogue===''&&speech)next.lines=[];
-    if(patch.dialogue!==undefined&&item.lines){
+    if(patch.dialogue!==undefined&&shot.lines){
       const list=next.dialogue.split('\n').filter(Boolean);
-      next.lines=list.map((text,j)=>({...item.lines[j],text}));
+      next.lines=list.map((text,j)=>({...shot.lines[j],text}));
     }
-    return next;
-  }));
+    setEdits({...edits,[index]:next});
+  };
   // Keep the source trim in the draft so undoing a model change restores it.
   const submission=rows.map((s,i)=>s.method===w.board.shots[i].method?s:{...s,offset:0});
   const dirty=JSON.stringify(w.board.shots)!==JSON.stringify(rows);
@@ -259,6 +262,7 @@ export function Board({w,act,go,shoot=false}){
         <small>{w.brief.ratio} · {w.brief.quality}p{work.seedance?' · Seedance 至少生成 4 秒，短镜头按分镜时长裁切。':''}</small>
       </div>
     </Dialog>}
+    <VisualAuto w={w} act={act} disabled={dirty}/>
     {shoot&&<FirstFrames w={w} act={act} dirty={dirty} shots={rows}/>}
     <section className="sv-board">
       <nav aria-label="镜头列表">{rows.map((s,i)=><button type="button" className={i===index?'is-selected':''} key={i} onClick={()=>select(i)}>

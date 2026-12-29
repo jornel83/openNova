@@ -1,5 +1,6 @@
 import React,{useState} from 'react';
 import {Btn,Dialog,Media,FileButton,images} from './short-video-shared.jsx';
+import {VisualActions,VisualBadge,VisualReview,WindowReview,needsVisualReview} from './short-video-visual.jsx';
 
 export const videoModels=[['h3','MiniMax H3'],['happywan','HappyWan · 阿里云百炼'],['seedance','Seedance']];
 export const generated=s=>videoModels.some(([id])=>s.method===id);
@@ -53,28 +54,39 @@ export function ProductionNotes({shot,looks,set}){
 export function FirstFrames({w,act,dirty,shots=w.board.shots}){
   const [index,show]=useState(null),[request,write]=useState('');
   const s=shots[index],frame=s?.keyframe;
-  const rows=shots.map((s,i)=>({s,i})).filter(({s})=>supportsFrame(s)&&!s.media);
-  if(!rows.length||w.stage!=='shots')return null;
+  const rows=shots.map((s,i)=>({s,i})).filter(({s})=>supportsFrame(s)&&(w.stage==='chat'?s.keyframe:!s.media));
+  if(!rows.length||!['shots','chat'].includes(w.stage))return null;
   const missing=rows.filter(({s})=>!s.keyframe).map(o=>o.i);
+  const ready=rows.filter(({s})=>s.keyframe?.image).map(({s,i})=>({
+    label:'第 '+(i+1)+' 镜首帧',target:{kind:'frame',index:i,image:s.keyframe.image},
+  }));
+  const readOnly=!!s?.media||w.stage==='chat';
   return <section className="sv-card sv-stack">
     <div className="sv-row"><h2 className="sv-grow">分镜首帧</h2><small>已准备 {rows.length-missing.length} / {rows.length}</small>
-      {!!missing.length&&<Btn soft icon="spark" disabled={dirty} onClick={()=>act('frames',{indices:missing,allowGeneration:true})}>Spark 生成 {missing.length} 张首帧</Btn>}</div>
-    <p className="sv-hint">{dirty?'有未保存的分镜修改，请先保存再调整首帧。':'点击单格可改图或上传。生成时沿用已确认的首帧，也可跳过预览。'}
+      {!!missing.length&&w.stage==='shots'&&<Btn soft icon="spark" disabled={dirty} onClick={()=>act('frames',{indices:missing,allowGeneration:true})}>Spark 生成 {missing.length} 张首帧</Btn>}</div>
+    <p className="sv-hint">{dirty?'有未保存的分镜修改，请先保存再调整首帧。':'点击首帧可审阅或人工确认，已锁定的首帧也可复核。'}
       {rows.some(({s})=>s.method==='seedance')&&'Seedance 会沿用首帧画幅，请使用与项目一致的 '+w.brief.ratio+' 图片。'}</p>
+    {w.stage==='shots'&&!w.visualAuto&&<small>自动审阅已关闭。未确认的首帧需手动审阅或确认可用，才能继续生成视频。新生成的首帧会保留供你核对。</small>}
+    {ready.length>1&&<VisualActions key={w.visualModelKey} act={act} items={ready} disabled={dirty} batch="首帧" model={w.visualModel}/>}
     <div className="sv-frame-grid">{rows.map(({s,i})=><button key={i} type="button" disabled={dirty}
       onClick={()=>{write('');show(i);}}>
       <span style={{aspectRatio:w.brief.ratio==='9:16'?'9/14':'16/9'}}>{s.keyframe?<Media w={w} id={s.keyframe.image} alt={s.title}/>:<small>＋ 设定首帧</small>}</span>
       <strong>{i+1} · {s.title}</strong>
-      {s.keyframe?.textStatus&&s.keyframe.textStatus!=='clear'&&<small className="sv-warning">{s.keyframe.textStatus==='unknown'?'文字待核对':'疑似有字，请更换'}</small>}
+      {s.keyframe&&<VisualBadge review={s.keyframe.visualReview} legacy={s.keyframe.textStatus}/>}
       <small>{s.keyframe?.locked?'已锁定':s.keyframe?.source==='upload'?'用户上传':s.keyframe?'AI 生成':s.seconds+' 秒'}</small></button>)}</div>
-    {s&&<Dialog title={'镜头 '+(index+1)+' · '+s.title} close={()=>show(null)} footer={<>
+    {s&&<Dialog title={'镜头 '+(index+1)+' · '+s.title} close={()=>show(null)} footer={readOnly?<Btn onClick={()=>show(null)}>完成</Btn>:<>
       {frame&&<Btn onClick={()=>act('frameLock',{index})}>{frame.locked?'解锁首帧':'锁定首帧'}</Btn>}
       {frame&&!frame.locked&&<Btn onClick={()=>act('frameDrop',{index})}>移除首帧</Btn>}
       <FileButton disabled={frame?.locked} accept={images} choose={([file])=>act('frameUpload',{index},file)}>上传首帧</FileButton>
       <Btn primary icon="spark" disabled={frame?.locked} onClick={()=>act('frames',{indices:[index],request,redo:!!frame,allowGeneration:true})}>Spark 生成 1 张</Btn></>}>
       <div className="sv-stack">{frame&&<div className="sv-full"><Media w={w} id={frame.image} alt={s.title}/></div>}
-        <p>{s.prompt}</p><label>调整要求<textarea rows={2} maxLength={900} disabled={frame?.locked} placeholder="例如拉近镜头，只保留勺子和食物" value={request} onChange={e=>write(e.target.value)}/></label>
-        {frame?.history?.length>0&&<details><summary>历史首帧</summary><div className="sv-clips">{frame.history.map((f,j)=><div key={j}>
+        {frame?.image&&<VisualReview key={w.visualModelKey} act={act} review={frame.visualReview} legacy={frame.textStatus} model={w.visualModel}
+          label={'第 '+(index+1)+' 镜首帧'} target={{kind:'frame',index,image:frame.image}}
+          disabled={dirty||!!request} onSuggest={!readOnly&&!frame.locked?value=>write(value.slice(0,900)):null}/>}
+        <p>{s.prompt}</p>
+        {readOnly?<small>已完成镜头的首帧仅供复核，审阅不会重做镜头。</small>:
+          frame?.locked?<small>要修改图片，请先解锁首帧。</small>:<label>调整要求<textarea rows={2} maxLength={900} placeholder="例如拉近镜头，只保留勺子和食物" value={request} onChange={e=>write(e.target.value)}/></label>}
+        {!readOnly&&frame?.history?.length>0&&<details><summary>历史首帧</summary><div className="sv-clips">{frame.history.map((f,j)=><div key={j}>
           <Media w={w} id={f.image} alt={'首帧 '+(j+1)}/><Btn disabled={frame.locked} onClick={()=>act('frameRestore',{index,item:j})}>恢复此图</Btn></div>)}</div></details>}
       </div>
     </Dialog>}
@@ -130,7 +142,7 @@ function Pickup({w,act,index,close}){
 
 function TextReview({w,act,index,close}){
   const s=w.board.shots[index],a=s.audit;
-  const regions=a.repairs?.length?a.repairs:a.captionCandidates;
+  const regions=a.visualReview?.checked?(a.repairs?.length?a.repairs:a.captionCandidates):[];
   const apply=mode=>act('textMode',{index,mode});
   const [confirmed,verify]=useState(false);
   return <Dialog title={'镜头 '+(index+1)+' · 片内文字'} close={close} footer={<>
@@ -141,6 +153,7 @@ function TextReview({w,act,index,close}){
       <div className="sv-player"><Media w={w} id={s.raw||s.media} alt="未修改的素材"/></div>
       <p>“不重复叠字”只影响本镜的画面，SRT 仍保留。修复优先参考相邻画面，条件不足时用区域周围的像素填补。可能出现重影或模糊，请在审阅版复核。原片保持不变。</p>
       {!!regions?.length&&!s.timingPlan&&!s.insert&&!s.manualOffset&&<>
+        <p>AI 标注范围可能有偏差，请先回看片段，核对位置、时段和需要保留的实物文字。</p>
         {regions.map((r,i)=><small key={i}>本镜 {r.start}–{r.end} 秒 · 横向 {Math.round(100*r.x)}–{Math.round(100*(r.x+r.w))}% · 纵向 {Math.round(100*r.y)}–{Math.round(100*(r.y+r.h))}%</small>)}
         <Btn soft={confirmed} aria-pressed={confirmed} onClick={()=>verify(!confirmed)}>{confirmed?'已确认区域内仅有对白字幕':'确认所列区域仅有生成的对白字幕'}</Btn>
       </>}
@@ -148,30 +161,41 @@ function TextReview({w,act,index,close}){
   </Dialog>;
 }
 
-export function Inspection({w,act,disabled}){
+export function Inspection({w,act,disabled,onSuggest}){
   const [dialog,open]=useState(null),[visual,see]=useState(false),[asr,hear]=useState(false);
   const [pitch,change]=useState(1);
   const rows=w.board.shots.map((s,index)=>({s,index})).filter(({s})=>generated(s)&&s.media);
   const checked=rows.filter(({s})=>s.audit);
-  const todo=checked.filter(({s})=>s.audit.warnings?.length||s.audit.missing?.length);
+  const todo=checked.filter(({s})=>s.audit.warnings?.length||s.audit.missing?.length||needsVisualReview(s)||s.audit.visualReview?.status==='uncertain');
   const available=rows.filter(({s})=>!s.locked);
   const close=()=>open(null);
-  if(!rows.length||!w.timings)return null;
+  if(!rows.length)return null;
+  const targets=rows.map(({s,index})=>({label:'第 '+(index+1)+' 镜原片',target:{kind:'shot',index,image:s.media}}));
   return <section className="sv-card sv-stack">
     <div className="sv-row"><h2 className="sv-grow">镜头检查</h2>
       <small>{checked.length} / {rows.length} 已分析 · {todo.length} 个建议复核</small>
       <Btn soft disabled={disabled||!available.length} onClick={()=>open({type:'inspect'})}>检查画面与台词</Btn></div>
     <small>本地根据语音停顿估算字幕和剪点，未转写时不判定台词是否正确。合成时自动校平响度。抽帧未见的动作请回看确认。</small>
+    {targets.length>1&&<VisualActions act={act} items={targets} disabled={disabled} batch="原片" model={w.visualModel}/>}
     {checked.some(({s})=>s.audit.burnIn&&!s.fixText)&&<p className="sv-tip">检测到片内字幕，默认不再叠加。无新增字幕版仍可能包含原画面的文字。</p>}
-    {rows.map(({s,index:i})=>{
+    {rows.map(({s,index:i},row)=>{
       const a=s.audit,block=disabled||s.locked;
-      return <details key={i} className="sv-inspection" open={!!a?.missing?.length&&!s.insert}>
-        <summary>{i+1} · {s.title}　<small>{s.insert?'已补入画面':s.locked?'已锁定':a?.missing?.length?'待核对动作':a?.warnings?.length?'建议复核':a?'查看剪点':'未分析'}</small></summary>
+      const begin=w.board.shots.slice(0,i).reduce((n,s)=>n+s.seconds,0);
+      const times=a?.visualReview?.checked&&!s.timingPlan&&!s.insert?
+        [...new Set(a.captionCandidates?.map(c=>secondsLabel(begin+c.start)+'–'+secondsLabel(begin+c.end)+' 秒'))]:[];
+      const reviewNeeded=needsVisualReview(s);
+      return <details key={i} className="sv-inspection" open={!!a?.missing?.length&&!s.insert||reviewNeeded||!!a?.windowReview}>
+        <summary>{i+1} · {s.title}　<VisualBadge review={a?.visualReview}/> <small>{s.insert?'已补入画面':s.locked?'已锁定':a?.missing?.length?'待核对动作':reviewNeeded||a?.warnings?.length?'建议复核':a?'查看剪点':''}</small></summary>
         <div className="sv-stack">
+          <VisualReview act={act} {...targets[row]} review={a?.visualReview} model={w.visualModel}
+            disabled={disabled} onSuggest={!block&&onSuggest?value=>onSuggest(i,value):null}/>
+          <WindowReview act={act} model={w.visualModel} disabled={disabled} shot={s} index={i} begin={begin}
+            onSuggest={block?null:onSuggest}/>
+          {times.length>0&&<small>片内文字 · 成片时间 {times.join('、')}</small>}
           <small>取用起点 {Number(s.offset||0).toFixed(2)} 秒 · {s.seconds} 秒 · {s.raw?'保留未裁母片':'使用交付素材'}
           {a?.visualChecked?' · 已抽帧检查':''}{a?.transcriptMatched===true?' · 转写匹配原稿':a?.transcriptMatched===false?' · 转写有差异':' · 未核词'}</small>
           {a?.missing?.length>0&&<p>抽样未见 · {a.missing.join('、')}</p>}
-          {a?.warnings?.map((v,k)=><small key={k}>{v}</small>)}
+          {a?.warnings?.filter(v=>v!==a.visualReview?.reason&&!a.visualReview?.issues?.includes(v)).map((v,k)=><small key={k}>{v}</small>)}
           {s.insert&&<p>从 {secondsLabel(s.insert.at)} 秒起用补充素材替换 {secondsLabel(s.insert.duration)} 秒画面。</p>}
           {!!a?.cues?.length&&!s.manualOffset&&s.subtitle==null&&<div className="sv-cues">{a.cues.map((c,j)=><small key={j}>{c.start.toFixed(2)}–{c.end.toFixed(2)}　{c.speaker&&c.speaker+(c.offscreen?'（画外）':'')+' · '}{c.text}</small>)}</div>}
           <div className="sv-row">
@@ -192,8 +216,8 @@ export function Inspection({w,act,disabled}){
     {dialog?.type==='inspect'&&<Dialog title="检查画面与台词" close={close} footer={<>
       <Btn onClick={close}>取消</Btn><Btn primary disabled={!visual&&!asr} onClick={()=>act('inspect',{visual,asr,allowAnalysis:true})}>确认检查 {available.length} 镜</Btn></>}>
       <div className="sv-stack"><p>仅检查未锁定的主镜素材，不提交视频生成。以下服务可能按量计费，请选择需要的检查。</p>
-        <Btn soft={visual} aria-pressed={visual} onClick={()=>see(!visual)}>画面与动作 · {visual?'已选':'未选'}</Btn>
-        <small>将抽取的画面拼图和分镜说明发给工作台当前视觉模型，检查人物、动作和片内文字。</small>
+        <Btn soft={visual} aria-pressed={visual} disabled={w.visualModel===null} onClick={()=>see(!visual)}>画面与动作 · {visual?'已选':'未选'}</Btn>
+        <small>{w.visualModel===null?'当前模型不支持视觉审阅。':'将抽帧拼图和分镜说明发给当前视觉模型'+(w.visualModel?' '+w.visualModel:'')+'，可能使用云端服务。检查人物、动作和片内文字。'}</small>
         <Btn soft={asr} aria-pressed={asr} onClick={()=>hear(!asr)}>对白核词 · {asr?'已选':'未选'}</Btn>
         <small>将镜头音频发给已配置的豆包语音识别服务，对照原稿。不会自动改写台词。</small>
       </div></Dialog>}

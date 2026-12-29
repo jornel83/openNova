@@ -296,7 +296,8 @@ test('looks distinguish uploaded and generated art, both can be replaced, with n
   assert.ok(view.getByRole('heading',{name:'场景'}));
   assert.equal(view.queryByText(/场景与光线|可选|固定场景/),null);
   assert.equal(view.queryByRole('checkbox'),null);
-  assert.equal(view.queryByRole('switch'),null);
+  assert.equal(view.queryByRole('switch',{name:/场景/}),null);
+  assert.equal(view.getByRole('switch',{name:'自动视觉审阅'}).getAttribute('aria-checked'),'false');
   assert.deepEqual(reads.map(({name,projectId,id})=>[name,projectId,id]),[
     ['short-video-media',base.projectId,'portrait'],['short-video-media',base.projectId,'rooftop'],
   ]);
@@ -678,4 +679,113 @@ test('board: a valid shortened shot still opens the editor to correct overlong c
   await click('应用到分镜',modal);
   await click('保存分镜');
   assert.deepEqual(calls,[['saveBoard',{shots:[{...shots[0],seconds:2,overlays:[{...cue,end:2}]}]}]]);
+});
+
+const lockedBoard={looks,shots:[3,2,3,3,2,3,3,3,2,2,2,2].map((seconds,i)=>({
+  ...shots[0],title:'镜头'+(i+1),seconds,...([3,8].includes(i)?{
+    keyframe:{image:i===3?'pool':'cloud',locked:true,textStatus:'suspect'},
+  }:{media:'previous'}),
+}))};
+test('locked legacy frames can be reviewed on their existing assets with one explicit consent',async t=>{
+  const {view,click,calls,dialog}=await openPage(t,Board,{stage:'shots',board:lockedBoard},{shoot:true});
+  assert.ok(!view.queryByText(/疑似有字，请更换/));
+  assert.equal(view.getAllByText('旧检测待复核').length,2);
+  await click(/4 · 镜头4/);
+  assert.ok(dialog().getByRole('button',{name:'Spark 生成 1 张'}).disabled);
+  await click('AI 重新审阅',dialog());
+  assert.ok(dialog().getByText(/定妆参考或原版对比.*云端.*计费/));
+  assert.deepEqual(calls,[]);
+  await click('同意并审阅',dialog());
+  assert.deepEqual(calls,[['visualReview',{targets:[{kind:'frame',index:3,image:'pool'}],allowAnalysis:true}]]);
+  assert.ok(lockedBoard.shots[3].keyframe.locked);
+});
+
+test('manual bulk acceptance does not send images for review or generate, and respects unselected frames',async t=>{
+  const {view,click,calls}=await openPage(t,Board,{stage:'shots',board:lockedBoard},{shoot:true});
+  await click('批量确认可用');
+  fireEvent.click(view.getByLabelText('第 4 镜首帧'));
+  assert.deepEqual(calls,[]);
+  await click('我已核对，确认可用（1 项）');
+  assert.deepEqual(calls,[['acceptVisual',{targets:[{kind:'frame',index:8,image:'cloud'}],confirmed:true}]]);
+  await click('批量审阅首帧');
+  await click('同意并审阅（2 项）');
+  assert.deepEqual(calls[1],['visualReview',{targets:[{kind:'frame',index:3,image:'pool'},{kind:'frame',index:8,image:'cloud'}],allowAnalysis:true}]);
+});
+
+test('frame suggestions open a draft only, previous local flag cannot overwrite AI or human verdicts',async t=>{
+  const board=structuredClone(lockedBoard);
+  Object.assign(board.shots[3].keyframe,{locked:false,visualReview:{status:'failed',reason:'角落有标题',suggestion:'移除角落标题，保留实物字样。'}});
+  board.shots[8].keyframe.visualReview={status:'accepted'};
+  const {view,click,calls,dialog}=await openPage(t,Board,{stage:'shots',board},{shoot:true});
+  assert.ok(view.getByText('已人工确认'));
+  assert.ok(!view.queryByText('旧检测待复核'));
+  await click(/4 · 镜头4/);
+  await click('按建议修改',dialog());
+  assert.equal(dialog().getByLabelText('调整要求').value,'移除角落标题，保留实物字样。');
+  assert.deepEqual(calls,[]);
+});
+
+test('role and scene use their own review key; visual suggestions are editable before generation',async t=>{
+  const role0={...looks.role0,visualReview:{status:'failed',reason:'发型不符',suggestion:'将发型改成马尾。',issues:['刘海遮眼']}};
+  const scene={...looks.scene,visualReview:{status:'uncertain',reason:'审阅超时。'}};
+  const {view,click,calls,dialog}=await openPage(t,Looks,{board:{looks:{role0,scene},shots}});
+  const [person,room]=view.getAllByRole('article').map(v=>within(v));
+  assert.ok(room.getByText('无法判断'));
+  assert.ok(room.getByText('审阅超时。'));
+  assert.ok(person.getByText('刘海遮眼'));
+  await click('按建议修改',person);
+  assert.equal(dialog().getByLabelText('修改要求').value,'将发型改成马尾。');
+  await click('取消',dialog());
+  assert.deepEqual(calls,[]);
+  await click('AI 重新审阅',room);
+  await click('同意并审阅',room);
+  await click('确认可用',person);
+  await click('我已核对，确认可用',person);
+  assert.deepEqual(calls,[['visualReview',{targets:[{kind:'look',key:'scene',image:'rooftop'}],allowAnalysis:true}],
+    ['acceptVisual',{targets:[{kind:'look',key:'role0',image:'portrait'}],confirmed:true}]]);
+});
+
+test('model unavailable keeps human approval open; a supported model is named before transmitting',async t=>{
+  const {view,click,dialog,button,calls}=await openPage(t,Board,{stage:'shots',board:lockedBoard,visualModel:null},{shoot:true});
+  assert.ok(view.getByRole('switch').disabled);
+  assert.ok(button('批量审阅首帧').disabled);
+  assert.ok(view.getByText(/未确认的首帧需手动审阅/));
+  await click(/4 · 镜头4/);
+  assert.ok(button('AI 重新审阅',dialog()).disabled);
+  await click('确认可用',dialog());
+  await click('我已核对，确认可用',dialog());
+  assert.deepEqual(calls,[['acceptVisual',{confirmed:true,targets:[{kind:'frame',index:3,image:'pool'}]}]]);
+});
+
+test('batch model consent names the selected model and requires at least one target',async t=>{
+  const {view,click,button,calls}=await openPage(t,Board,{stage:'shots',board:lockedBoard,visualModel:'mock-vision'},{shoot:true});
+  await click('批量审阅首帧');
+  assert.ok(view.getByText('本次审阅模型 · mock-vision'));
+  for(const i of [4,9])fireEvent.click(view.getByLabelText('第 '+i+' 镜首帧'));
+  assert.ok(button('同意并审阅（0 项）').disabled);
+  assert.deepEqual(calls,[]);
+});
+
+test('text-only is explicit for stills, applies to selected targets only and cannot leak into manual approval',async t=>{
+  const board=structuredClone(lockedBoard);
+  board.shots[8].keyframe.visualReview={textOnly:true,status:'passed',reason:'没有叠字'};
+  const {view,click,calls,dialog}=await openPage(t,Board,{stage:'shots',board},{shoot:true});
+  const toggle='仅检查画面文字，不附定妆参考';
+  assert.ok(view.getByText('文字检查通过'));
+  await click('批量审阅首帧');
+  assert.equal(view.getByLabelText(toggle).checked,false);
+  fireEvent.click(view.getByLabelText(toggle));
+  await click('同意并审阅（2 项）');
+  const targets=[{kind:'frame',index:3,image:'pool'},{kind:'frame',index:8,image:'cloud'}];
+  assert.deepEqual(calls,[['visualReview',{targets:targets.map(t=>({...t,textOnly:true})),allowAnalysis:true}]]);
+  await click('批量确认可用');
+  assert.ok(!view.queryByLabelText(toggle));
+  await click('我已核对，确认可用（2 项）');
+  assert.deepEqual(calls[1],['acceptVisual',{targets,confirmed:true}]);
+  await click(/9 · 镜头9/);
+  assert.ok(dialog().getByText('仅检查文字'));
+  await click('AI 重新审阅',dialog());
+  fireEvent.click(dialog().getByLabelText(toggle));
+  await click('同意并审阅',dialog());
+  assert.deepEqual(calls[2],['visualReview',{targets:[{...targets[1],textOnly:true}],allowAnalysis:true}]);
 });

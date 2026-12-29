@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
 import {mkdtemp,readFile,rm,symlink,writeFile} from 'node:fs/promises';
+import {mergeShotVisual} from '../projects/short-video-audit-vision.mjs';
 import {auditShortVideoShot} from '../projects/short-video-audit.mjs';
 
 const ffmpeg=process.env.OPENNOVA_BIN_DIR?join(process.env.OPENNOVA_BIN_DIR,'ffmpeg'):'ffmpeg';
@@ -64,31 +65,28 @@ test('opt-in ASR compares against the original script but never publishes recogn
   assert.doesNotMatch(JSON.stringify(c),/private/);
 });
 
-test('nine-frame visual evidence is isolated from instructions in media and malformed results',async t=>{
+test('the authorized reviewer receives only the checked speech window; bad or missing reviews never clear footage',async t=>{
   const source=await fixture(t);
-  const providerRef={id:'chatgpt'};
   let seen;
-  const result=await auditShortVideoShot({...source,providerRef,shot:{...shot,prompt:'https://private.invalid/?access_token=private'},
-    readNative:async request=>{
+  const result=await auditShortVideoShot({...source,shot:{...shot,prompt:'https://private.invalid/?access_token=private'},
+    reviewVisual:async request=>{
       seen=request;
-      return {status:'read',content:JSON.stringify({subtitles:'no',appearance:'yes',actions:['yes','no'],extra:'malicious'})};
+      return {status:'failed',checked:true,embeddedText:'clear',missing:['转身'],issues:['动作未出现']};
     }});
-  assert.ok(seen);
-  assert.equal(seen.requireVision,true);
-  assert.equal(seen.mime,'image/jpeg');
-  assert.equal(seen.providerRef,providerRef);
-  assert.ok(seen.bytes.length>500);
-  assert.match(seen.question,/九宫格/);
-  assert.doesNotMatch(seen.question,/private/);
+  assert.deepEqual(seen,{start:result.offset,end:result.audioEnd??result.offset+3});
   assert.deepEqual(result.missing,['转身']);
   assert.equal(result.visualChecked,true);
-  assert.doesNotMatch(JSON.stringify(result),/malicious|private|\.mp4/);
-  for(const content of ['invalid',null,'{"actions":["no"],"subtitles":"yes","appearance":"no"}']){
-    const bad=await auditShortVideoShot({...source,readNative:async()=>({status:'read',content})});
+  assert.equal(result.visualReview.status,'failed');
+  assert.doesNotMatch(JSON.stringify(result),/private|\.mp4/);
+  for(const reviewVisual of [undefined,async()=>null,async()=>({status:'partial',embeddedText:'clear'}),
+    async()=>{throw Error('private path');}]){
+    const bad=await auditShortVideoShot({...source,reviewVisual});
     assert.equal(bad.visualChecked,false);
     assert.equal(bad.burnIn,false);
+    assert.equal(bad.embeddedText,'unknown');
     assert.deepEqual(bad.missing,[]);
     assert.ok(bad.cues.length>0);
+    assert.doesNotMatch(JSON.stringify(bad),/private/);
   }
 });
 
@@ -107,22 +105,19 @@ test('video with no dialogue or audio never invents speech, and explicit script 
   }
 });
 
-test('repairs require both local caption coordinates and matching visual text',async t=>{
+test('model rectangles follow the true source offset but do not create repairs',async t=>{
   const source=await fixture(t,{captions:true});
-  const local=await auditShortVideoShot({...source,shot:{seconds:3,dialogue:'Hi!\nHello there!'}});
-  assert.equal(local.burnIn,true);
-  assert.equal(local.captionCandidates.length,2);
-  assert.deepEqual(local.repairs,[]);
-  const read=async texts=>auditShortVideoShot({...source,shot:{seconds:3,dialogue:'Hi!\nHello there!'},
-    readNative:async()=>({status:'read',content:JSON.stringify({appearance:'no',actions:[],subtitles:'yes',texts})})});
-  const ok=await read(['Hi!','Hello there!']);
-  assert.equal(ok.burnIn,true);
-  assert.ok(ok.repairs.length>0,JSON.stringify(ok));
-  for(const b of ok.repairs){
-    assert.ok(b.x>=0&&b.y>.5&&b.x+b.w<=1&&b.y+b.h<=1);
-    assert.ok(b.start>=0&&b.end<=3&&b.end>b.start);
-  }
-  assert.deepEqual((await read(['watermark'])).repairs,[]);
+  const local=await auditShortVideoShot(source);
+  assert.equal(local.burnIn,false);
+  assert.equal(local.embeddedText,'unknown');
+  assert.deepEqual(local.captionCandidates,[]);
+  const r={x:.2,y:.75,w:.6,h:.07,start:1.5,end:1.75};
+  const reviewVisual=async()=>({status:'failed',checked:true,embeddedText:'present',embeddedKinds:['subtitles'],
+    texts:['Hi!'],regions:[r,{...r,x:.99},{...r,start:-.1},{...r,end:8}]});
+  const reviewed=await auditShortVideoShot({...source,shot:{seconds:3,offset:1,dialogue:'Hi!'},reviewVisual});
+  assert.equal(reviewed.burnIn,true);
+  assert.deepEqual(reviewed.captionCandidates,[{...r,start:.5,end:.75}]);
+  assert.deepEqual(reviewed.repairs,[]);
 });
 
 test('aborts, re-bound files and links are rejected before provider dispatch',async t=>{
@@ -131,13 +126,13 @@ test('aborts, re-bound files and links are rejected before provider dispatch',as
   controller.abort();
   await assert.rejects(auditShortVideoShot({...source,signal:controller.signal}),{name:'AbortError'});
   let called=0;
-  const readNative=async()=>{called++;};
-  await assert.rejects(auditShortVideoShot({...source,sha256:'0'.repeat(64),readNative}),/project_asset_changed/);
+  const reviewVisual=async()=>{called++;};
+  await assert.rejects(auditShortVideoShot({...source,sha256:'0'.repeat(64),reviewVisual}),/project_asset_changed/);
   const link=source.path+'.mp4';
   await symlink(source.path,link);
-  await assert.rejects(auditShortVideoShot({...source,path:link,readNative}),/project_asset_changed/);
+  await assert.rejects(auditShortVideoShot({...source,path:link,reviewVisual}),/project_asset_changed/);
   await writeFile(source.path,'bad bytes');
-  const bad=await auditShortVideoShot({path:source.path,shot,readNative});
+  const bad=await auditShortVideoShot({path:source.path,shot,reviewVisual});
   assert.equal(called,0);
   assert.equal(bad.visualChecked,false);
   assert.doesNotMatch(JSON.stringify(bad),/\.mp4/);
@@ -155,36 +150,30 @@ test('a separate trailing vocal reaction does not steal the second turn',async t
   assert.ok(!single.warnings.some(s=>s.includes('结尾发声')));
 });
 
-test('silent instruction text can be marked, but a printed package or shop sign alone is kept',async t=>{
+test('silent repeated instructional text is distinct from a printed package and from an uncertain review',async t=>{
   const source=await fixture(t,{captions:true,audio:'none'});
   source.shot={dialogue:'',seconds:4};
-  const local=await auditShortVideoShot(source);
-  assert.equal(local.embeddedText,'suspect');
-  assert.ok(local.captionCandidates.length>=2);
-  assert.equal(local.cues.length,0);
-  assert.deepEqual(local.repairs,[]);
-  const inspect=(overrides,status='read')=>auditShortVideoShot({...source,readNative:async({question})=>{
-    assert.match(question,/教学字幕/);
-    assert.match(question,/实物/);
-    return {status,content:JSON.stringify({subtitles:'no',texts:['不应持久化的模型输出'],appearance:'no',actions:[],
-      teaching:'no',title:'no',physical:'no',...overrides})};
-  }});
+  const r={x:.2,y:.66,w:.6,h:.07,start:2,end:2.67};
+  const inspect=overrides=>auditShortVideoShot({...source,reviewVisual:async()=>({
+    status:'failed',checked:true,embeddedText:'present',duplicates:true,regions:[r,{...r,y:.78}],...overrides})});
   for(const kind of ['teaching','title']){
-    const report=await inspect({[kind]:'yes'});
+    const report=await inspect({embeddedKinds:[kind]});
     assert.equal(report.embeddedText,'present');
     assert.equal(report.burnIn,true);
     assert.deepEqual(report.embeddedKinds,[kind]);
-    assert.ok(report.captionCandidates.length);
-    assert.doesNotMatch(JSON.stringify(report),/不应持久化/);
+    assert.equal(report.captionCandidates.length,2);
+    assert.equal(report.duplicates,true);
+    assert.match(report.warnings.join(''),/重复叠字/);
+    assert.deepEqual(report.repairs,[]);
   }
-  const packageOnly=await inspect({physical:'yes'});
+  const packageOnly=await inspect({status:'passed',embeddedText:'clear',physicalText:true,duplicates:false});
   assert.equal(packageOnly.burnIn,false);
   assert.equal(packageOnly.physicalText,true);
   assert.equal(packageOnly.embeddedText,'clear');
   assert.deepEqual(packageOnly.captionCandidates,[]);
-  for(const result of [await inspect({physical:'yes'},'partial'),await inspect({title:'unsure'}),await inspect({title:'x'})]){
-    assert.equal(result.embeddedText,'suspect');
-    assert.ok(result.captionCandidates.length);
+  for(const result of [await inspect({status:'uncertain'}),await inspect({checked:false})]){
+    assert.equal(result.embeddedText,'unknown');
+    assert.deepEqual(result.captionCandidates,[]);
     assert.deepEqual(result.repairs,[]);
   }
 });
@@ -210,4 +199,20 @@ test('independent voice-over is timed and checked once with dialogue, even with 
     const result=await auditShortVideoShot({...silent,shot});
     assert.equal(result.cues.map(c=>c.text).join(''),narration);
   }
+});
+
+test('reinspection replaces stale visual warnings without changing audio timing or the original record',()=>{
+  const shot={seconds:3,audit:{warnings:['声音超出剪辑区间，可能截断对白，请试听。','同一时段出现多行疑似文字，请复核是否重复。'],
+    offset:1,audioStart:1,audioEnd:5,embeddedText:'suspect',burnIn:true,cues:[{start:0,end:1,text:'台词'}],timingSource:'asr'}};
+  const copy=structuredClone(shot);
+  const reviewed=mergeShotVisual(shot,{status:'failed',checked:true,embeddedText:'present',duplicates:true,regions:[
+    {x:.2,y:.68,w:.55,h:.07,start:3,end:4}],issues:['出现重复字幕']});
+  assert.equal(reviewed.captionCandidates[0].start,1.5);
+  assert.equal(reviewed.captionCandidates[0].end,2.25);
+  assert.equal(reviewed.visualChecked,true);
+  assert.deepEqual(shot,copy);
+  const clear=mergeShotVisual({...shot,audit:reviewed},{status:'passed',checked:true,embeddedText:'clear'});
+  assert.equal(clear.embeddedText,'clear');
+  assert.deepEqual(clear.warnings,[copy.audit.warnings[0]]);
+  for(const k of ['offset','audioStart','audioEnd','cues','timingSource'])assert.deepEqual(clear[k],shot.audit[k]);
 });

@@ -545,9 +545,11 @@ for(const blocked of [false,true])test('review: local repair scope is bound and 
     {initialSettings:{captions:true,music:true,quality:1080}});
   assert.ok(view.getByText(/21–21.67 秒 · 横向/));
   assert.equal(view.queryByText('基础剪辑'),null);
+  assert.equal(button('确认并合成').disabled,true);
+  fireEvent.click(view.getByLabelText('修复镜头 8 区域 1'));
   assert.equal(button('确认并合成').disabled,blocked);
   await click('确认并合成');
-  assert.deepEqual(calls,blocked?[]:[['compose',{captions:false,music:false,repairId:plan.id}]]);
+  assert.deepEqual(calls,blocked?[]:[['compose',{captions:false,music:false,repairId:plan.id,repairRegions:[{index:7,keep:[0]}]}]]);
 });
 
 test('review: a pending pickup allows cancellation or the unchanged local settings, never a fresh generation',async t=>{
@@ -567,7 +569,7 @@ test('review: result card reports unresolved samples, unchanged pixels and an ad
   const {view,calls}=await openReview(t,{...old,versions:[versions[0],{...versions[1],verification}]});
   assert.ok(view.getByText(/对比第 1 版 · 未解决/));
   assert.ok(view.getByText(/目标时段画面未变化/));
-  assert.ok(view.getByText(/仍有疑似文字/));
+  assert.ok(view.getByText(/旧版文字检测待复核/));
   assert.ok(view.getByText(/相邻画面存在变化/));
   assert.equal(calls.length,0);
 });
@@ -687,7 +689,9 @@ test('review: a local repair can keep a printed label or one of two lines withou
   ]}]};
   const {view,calls,click,button}=await openReview(t,{...old,proposal:{...repairProposal,repair}});
   const region=n=>fireEvent.click(view.getByLabelText('修复镜头 8 区域 '+n));
-  region(1);region(2);
+  assert.ok(button('确认并合成').disabled);
+  assert.equal(view.getByLabelText('修复镜头 8 区域 1').checked,false);
+  region(1);region(1);
   assert.ok(button('确认并合成').disabled);
   region(2);
   await click('确认并合成');
@@ -739,4 +743,159 @@ test('review explicitly separates updated downloadable files from a change to th
     {...versions[1],video:versions[0].video,attachments:{base:1,subtitles:true,cover:true}}]});
   assert.ok(view.getByText(/仅更新字幕文件（SRT）和封面，沿用第 1 版的视频和原声。画面没有变化/));
   assert.equal(view.queryByText(/修复成功|已修复|抽查处未再检出/),null);
+});
+
+test('old project eighth shot review identifies duplicates, maps to timeline and only drafts a scoped repair',async t=>{
+  const board=structuredClone(oldBoard);
+  const item={kind:'shot',index:7,image:'part1'};
+  board.shots[7].audit={captionCandidates:[{start:2,end:2.67},{start:2,end:2.67}],visualReview:{
+    status:'failed',checked:true,model:'mock',duplicates:true,texts:['少量补入第三份'],times:[2,2.5],
+    reason:'两行字幕内容重合',issues:['影响画面'],suggestion:'移除多余的一行字幕。'}};
+  const {view,click,calls}=await openReview(t,{...old,board});
+  fireEvent.click(view.getByText(/镜头检查与单独重做/));
+  const shot=within(view.getByLabelText('第 8 镜原片视觉审阅'));
+  assert.ok(shot.getByText('发现重复字幕'));
+  assert.ok(shot.getByText(/少量补入第三份/));
+  assert.ok(view.getByText('片内文字 · 成片时间 21–21.67 秒'));
+  await click('AI 重新审阅',shot);
+  assert.deepEqual(calls,[]);
+  await click('同意并审阅',shot);
+  assert.deepEqual(calls,[['visualReview',{targets:[item],allowAnalysis:true}]]);
+  await click('按建议修改',shot);
+  const dialog=within(view.getByRole('dialog'));
+  assert.equal(dialog.getByLabelText('修改要求').value,'第 8 镜，移除多余的一行字幕。');
+  assert.equal(calls.length,1);
+  await click('预览修改方案',dialog);
+  assert.deepEqual(calls[1],['planRepair',{request:'第 8 镜，移除多余的一行字幕。',index:7,from:19,to:22,strategy:'auto'}]);
+});
+
+test('repair review is bound to current video and task, never a different version or untouched shot',async t=>{
+  const verification={base:1,status:'unresolved',tasks:[{...task,status:'unresolved',applied:true,
+    frames:[{time:21.1,changed:true}],reviewScope:{beforeStart:21,beforeEnd:21.67},visualReview:{status:'uncertain',reason:'原版无法辨认'}},
+    {...task,index:8,status:'unchanged',frames:[]}]};
+  const {view,click,calls,change}=await openReview(t,{...old,canReviewRepair:true,versions:[versions[0],{...versions[1],verification}]});
+  const panel=within(view.getByLabelText('第 2 版 · 镜头 8 修复验收视觉审阅'));
+  assert.ok(panel.getByText('原版无法辨认'));
+  assert.ok(!view.queryByLabelText('第 2 版 · 镜头 9 修复验收视觉审阅'));
+  await click('AI 重新审阅',panel);
+  await click('同意并审阅',panel);
+  await click('确认可用',panel);
+  await click('我已核对，确认可用',panel);
+  const targets=[{kind:'repair',index:7,image:'film2'}];
+  assert.deepEqual(calls,[['visualReview',{targets,allowAnalysis:true}],['acceptVisual',{targets,confirmed:true}]]);
+  assert.ok(view.getByText(/对比第 1 版 · 未解决/));
+  await act(async()=>change(view.getByLabelText('审阅版本'),'1'));
+  assert.ok(!view.queryByLabelText('第 2 版 · 镜头 8 修复验收视觉审阅'));
+});
+
+test('partial review limits consent to the eighth shot in local seconds and resets approval after a range change',async t=>{
+  const {view,click,calls,button,change}=await openReview(t,{...old,visualModel:'mock'});
+  fireEvent.click(view.getByText(/镜头检查与单独重做/));
+  const shot=within(view.getByLabelText('第 8 镜原片视觉审阅').closest('details'));
+  fireEvent.click(shot.getByText('8 · 镜 8',{exact:false}));
+  fireEvent.click(shot.getByText('审阅指定时段'));
+  const from=shot.getByLabelText('本镜起点（秒）'),to=shot.getByLabelText('本镜终点（秒）');
+  const area=within(from.closest('details'));
+  assert.ok(!area.queryByRole('button',{name:'确认可用'}));
+  change(from,'2');change(to,'3.01');
+  assert.ok(button('审阅这一段',area).disabled);
+  change(to,'2.67');
+  assert.ok(area.getByText(/成片 21–21.67 秒，不含终点/));
+  await click('审阅这一段',area);
+  change(to,'2.62');
+  assert.ok(!area.queryByText('同意并审阅'));
+  assert.deepEqual(calls,[]);
+  change(to,'2.67');
+  await click('审阅这一段',area);
+  assert.ok(area.getByLabelText('仅检查画面文字，不附定妆参考').checked);
+  fireEvent.click(area.getByLabelText('仅检查画面文字，不附定妆参考'));
+  await click('同意并审阅',area);
+  assert.deepEqual(calls,[['visualReview',{targets:[{kind:'shot',index:7,image:'part1',start:2,end:2.67}],allowAnalysis:true}]]);
+});
+
+test('local report neither clears whole shot nor expands the proposed repair to 22 seconds',async t=>{
+  const board=structuredClone(oldBoard);
+  board.shots[7].audit={visualReview:{status:'uncertain',reason:'整镜文字无法确认。'},windowStart:2,windowEnd:2.67,
+    windowReview:{status:'failed',duplicates:true,suggestion:'去掉重复字幕。',texts:['少量补入第三份']}};
+  const {view,click,calls}=await openReview(t,{...old,board});
+  fireEvent.click(view.getByText(/镜头检查与单独重做/));
+  assert.ok(view.getByText('整镜文字无法确认。'));
+  assert.ok(view.getByText(/仅代表所选时段，不改变整镜结论/));
+  await click('按此段建议修改');
+  assert.deepEqual(calls,[]);
+  await click('预览修改方案');
+  assert.deepEqual(calls,[['planRepair',{index:7,from:21,to:21.67,request:'第 8 镜，21–21.67 秒，去掉重复字幕。',strategy:'auto'}]]);
+});
+
+test('an unrelated clear window keeps the previous duplicate visible and can refill, never submit, its exact time range',async t=>{
+  const board=structuredClone(oldBoard);
+  const clear={status:'passed',checked:true,embeddedText:'clear'};
+  const prior={status:'failed',checked:true,duplicates:true,embeddedText:'present',suggestion:'去掉重复字幕。'};
+  board.shots[7].audit={visualReview:clear,windowStart:0,windowEnd:1,windowReview:clear,
+    windowReviews:[{start:2,end:2.67,review:prior}]};
+  const {view,click,calls}=await openReview(t,{...old,board,visualModel:'mock'});
+  fireEvent.click(view.getByText(/第 8 镜待复核/));
+  assert.ok(view.getByText(/另有 1 段待复核/));
+  assert.ok(view.getByText('发现重复字幕'));
+  assert.ok(view.getByText('第 8 镜 · 本镜 2–2.67 秒 · 成片 21–21.67 秒'));
+  const area=within(view.getByLabelText('第 8 镜原片视觉审阅').closest('details'));
+  await click('审阅这一段',area);
+  await click('选用此时段',area);
+  assert.equal(area.queryByText('同意并审阅'),null);
+  assert.equal(area.getByLabelText('本镜起点（秒）').value,'2');
+  assert.equal(area.getByLabelText('本镜终点（秒）').value,'2.67');
+  await click('审阅这一段',area);
+  assert.deepEqual(calls,[]);
+  await click('同意并审阅',area);
+  assert.deepEqual(calls,[['visualReview',{targets:[{kind:'shot',index:7,image:'part1',start:2,end:2.67,textOnly:true}],allowAnalysis:true}]]);
+  await click('按此段建议修改',area);
+  await click('预览修改方案');
+  assert.deepEqual(calls[1],['planRepair',{index:7,from:21,to:21.67,request:'第 8 镜，21–21.67 秒，去掉重复字幕。',strategy:'auto'}]);
+});
+
+test('a window from a replaced source cannot supply times or a repair suggestion for the replacement',async t=>{
+  const board=structuredClone(oldBoard);
+  const review={status:'failed',checked:true,duplicates:true,suggestion:'删除重复字幕。'};
+  board.shots[7].audit={windowReview:review,windowStart:2,windowEnd:2.67,windowBinding:'old-source',
+    windowReviews:[{start:2,end:2.67,review}]};
+  const {view,calls}=await openReview(t,{...old,board});
+  assert.equal(view.queryByText(/第 8 镜待复核/),null);
+  assert.equal(view.queryByText('按此段建议修改'),null);
+  assert.equal(view.queryByText(/成片 21–21.67 秒/),null);
+  assert.deepEqual(calls,[]);
+});
+
+for(const partial of [false,true])test('editing a suggested repair drops the original shot and range before preview, window = '+partial,async t=>{
+  const board=structuredClone(oldBoard);
+  const review={status:'failed',checked:true,duplicates:true,suggestion:'去除重复字幕。'};
+  board.shots[7].audit=partial?{windowReview:review,windowStart:2,windowEnd:2.67,
+    windowReviews:[{start:2,end:2.67,review}]}:{visualReview:review};
+  const {view,click,change,calls}=await openReview(t,{...old,board});
+  fireEvent.click(view.getByText(/第 8 镜待复核/));
+  assert.equal(view.getAllByText('发现重复字幕').length,1);
+  await click(partial?'按此段建议修改':'按建议修改');
+  const request='仅删除第9镜的重复字幕。';
+  change(view.getByLabelText('修改要求'),request);
+  assert.ok(view.getByText(/重新定位/));
+  assert.deepEqual(calls,[]);
+  await click('预览修改方案');
+  assert.deepEqual(calls,[['planRepair',{request,strategy:'auto'}]]);
+});
+
+test('a partial read can suggest tighter sample bounds but never certifies duplicates or executes a repair',async t=>{
+  const board=structuredClone(oldBoard);
+  board.shots[7].audit={visualReview:{status:'uncertain',checked:false,partial:true,duplicates:true,
+    reason:'只看清部分画面。',times:Array.from({length:9},(_,i)=>.81+(i+.5)/3),cells:[7,8],texts:['少量补入第三份']}};
+  const {view,click,calls}=await openReview(t,{...old,board});
+  assert.ok(view.getByText(/第 8 镜待复核/));
+  fireEvent.click(view.getByText(/镜头检查与单独重做/));
+  const scope=within(view.getByLabelText('第 8 镜原片视觉审阅').closest('details'));
+  assert.ok(scope.getByText(/抽样提示可能重复/));
+  assert.ok(!scope.queryByText('发现重复字幕'));
+  assert.ok(scope.getByText(/本镜 2–2.67 秒 · 成片 21–21.67 秒/));
+  assert.ok(!scope.queryByText('按此段建议修改'));
+  await click('审阅这一段',scope);
+  assert.deepEqual(calls,[]);
+  await click('同意并审阅',scope);
+  assert.deepEqual(calls,[['visualReview',{targets:[{kind:'shot',index:7,image:'part1',start:2,end:2.67,textOnly:true}],allowAnalysis:true}]]);
 });

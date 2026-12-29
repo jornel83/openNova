@@ -153,6 +153,7 @@ export function requireLook(w,key){
 export function applyImage(w,key,entry){
   const look=requireLook(w,key);
   if(look.image)look.history.push({image:look.image,request:look.request,number:look.number});
+  delete look.visualReview;
   look.image=entry.image;
   look.request=entry.request;
   look.number=entry.number;

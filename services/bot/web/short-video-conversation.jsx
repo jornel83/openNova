@@ -5,14 +5,18 @@ import {Review} from './short-video-review.jsx';
 import {feedbackLabel} from './short-video-discussion.mjs';
 
 // This is a native conversation card, never markup supplied by the model.
-export function ShortVideoCard({session,read,onFrame,onOpen,initialSettings,onSettingsChange,blocked}) {
+export function ShortVideoCard({session,read,onFrame,onOpen,draft,onSettingsChange,blocked}) {
   const {w,act,waiting,error,warn}=session;
+  const ready=w.status==='ready';
   return <section className="sv sv-inline" aria-label="短视频审阅">
     {(error||read.error)&&<div role="alert" className="sv-warning sv-row"><span className="sv-grow">{error||read.error}</span>
       <Btn onClick={()=>{warn('');read.reload();}}>刷新状态</Btn></div>}
     <fieldset disabled={waiting || blocked}>
-      {w.status==='ready' ? <Review key={w.revision} w={w} act={act} go={onOpen} onFrame={onFrame}
-        initialSettings={initialSettings} onSettingsChange={onSettingsChange}/> : <Progress w={w} act={act}/>}
+      {(ready||['visualReview','inspect'].includes(w.job?.kind))&&<React.Activity mode={ready?'visible':'hidden'}>
+        <Review key={session.editScope} w={w} act={act} go={onOpen} onFrame={onFrame}
+          initialSettings={draft?.settings} initialOutput={draft?.output} onSettingsChange={onSettingsChange}/>
+      </React.Activity>}
+      {!ready&&<Progress w={w} act={act}/>}
     </fieldset>
   </section>;
 }

@@ -16,6 +16,7 @@ import {ProjectService} from '../projects/service.mjs';
 import {ProjectStore} from '../projects/store.mjs';
 import {digest} from '../projects/music-spark.mjs';
 import {createShortVideoService} from '../projects/short-video.mjs';
+import {pendingWindowReviews,reviewedWindows} from '../projects/short-video-overlays.mjs';
 import {materialLibrary} from '../projects/short-video-files.mjs';
 import {loadResearchConfig,publicResearchConfig} from '../research/config.mjs';
 import {createContentFetcher} from '../../agent/web-fetch-content.mjs';
@@ -26,7 +27,8 @@ const clip=Buffer.from('000000146674797069736f6d0000020069736f6d','hex');
 const shots=()=>[1,2,3].map(i=>({title:'镜头 '+i,prompt:'第 '+i+' 个画面',dialogue:'对白 '+i,seconds:4}));
 const brief={topic:'图1是阿简，图3是厨房。阿简和小蓝讨论煎蛋粘锅。',ratio:'9:16',quality:720,seconds:null};
 
-async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,arkCredential,documents,inspectText=async()=>({status:'clear',regions:[]}),compareFrames}={}){
+async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,arkCredential,documents,
+  inspectText=async()=>({status:'clear',regions:[]}),compareFrames,reviewMedia,visualContext}={}){
   const home=realpathSync(mkdtempSync(join(tmpdir(),'nova-short-video-'))),workspace=join(home,'default');
   const ops=new Operations({home,workspace}),store=new ProjectStore({ops,home,workspace});
   const projects=new ProjectService({store,ops,sessions:{activate:async()=>({sessionId:'test'}),capture:()=>({sessionId:'old'})},
@@ -100,7 +102,8 @@ async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,a
   let service,handle;
   async function restart(){
     await service?.close();
-    service=createShortVideoService({home,ops,projects,music,modelContext,audit,arkCredential,inspectText,compareFrames,plan:planner??(modelContext?undefined:plan),generate,compose:realCut?undefined:compose});
+    service=createShortVideoService({home,ops,projects,music,modelContext:visualContext??modelContext,audit,arkCredential,
+      inspectText:inspectText??undefined,compareFrames,reviewMedia,plan:planner??(modelContext?undefined:plan),generate,compose:realCut?undefined:compose});
     handle=createControls({home,ops,projects,shortVideo:service,documents,requests:{exclusive:fn=>fn(),
       submit:(id,text,source,entry)=>ops.submit(id,text,source,undefined,projects.admit(entry))}});
     service.recover();
@@ -738,6 +741,7 @@ test('short video: first-frame lock and history, cast isolation, repeat audit an
   const audit=async({shot,asr})=>{
     audits.push([shot.offset,asr]);
     return {sourceDuration:5,audioStart:.25,audioEnd:4.45,offset:.25,missing:[],warnings:[],cues:[],burnIn:true,
+      visualChecked:true,embeddedText:'present',visualReview:{status:'failed',checked:true,embeddedText:'present'},
       audioSource:asr?'asr':'vad',captionCandidates:[{x:.2,y:.76,w:.6,h:.08,start:1,end:2}]};
   };
   const {act,board,upload,renders,cuts,restart,state}=await fixture(t,{audit});
@@ -1632,11 +1636,10 @@ test('short video remount: shutdown cancels a pending scan before any action com
 
 // Build 26.1227.94, reconstructed from the reported timings and labels only.
 // No installed database, task ID, prompt dump, account or actual recording.
-async function mapo94(t,{real=false,inspectText,compareFrames}={}){
-  const {inspectVideoText}=await import('../projects/short-video-proof.mjs');
+async function mapo94(t,{real=false,inspectText,compareFrames,reviewMedia,visualContext}={}){
   const {hasOverlayRequest}=await import('../projects/short-video-script.mjs');
   const {existsSync}=await import('node:fs');
-  const f=await fixture(t,{realCut:real,inspectText:inspectText??(real?inspectVideoText:undefined),compareFrames});
+  const f=await fixture(t,{realCut:real,inspectText,compareFrames,reviewMedia,visualContext});
   const {ops,projects,hooks,upload,act}=f;
   const ffmpeg=(...args)=>execFileSync(process.env.OPENNOVA_BIN_DIR?join(process.env.OPENNOVA_BIN_DIR,'ffmpeg'):'ffmpeg',
     ['-nostdin','-v','error',...args]);
@@ -1646,7 +1649,8 @@ async function mapo94(t,{real=false,inspectText,compareFrames}={}){
   hooks.shots=time.map((seconds,i)=>({seconds,title:'分镜 '+(i+1),dialogue:label(i+1),
     prompt:'拍摄锅中豆腐，推近。'+(conflicted.includes(i+1)?'屏幕下方叠加教学字幕「'+label(i+1)+'」。禁止生成字幕。':'')}));
   const refs=[];
-  for(const number of [1,2])refs.push({number,id:(await upload('参考'+number+'.png',picture)).reference.id});
+  const image=real?ffmpeg('-f','lavfi','-i','color=green:s=96x96','-frames:v','1','-f','image2pipe','-c:v','png','pipe:1'):picture;
+  for(const number of [1,2])refs.push({number,id:(await upload('参考'+number+'.png',image)).reference.id});
   await f.board({...brief,topic:'麻婆豆腐',seconds:30,refs});
   const w=ops.list('short_video')[0],lib=materialLibrary(projects,w);
   const font='/System/Library/Fonts/STHeiti Light.ttc';
@@ -1699,14 +1703,44 @@ async function mapo94(t,{real=false,inspectText,compareFrames}={}){
   return {...f,previous:ops.list('short_video')[0],marked,clean};
 }
 
-test('26.1227.94: local-only repair of a 30s legacy cut protects source audio, references, locked scope and four historic versions',async t=>{
-  const {act,state,projects,ops,previous,projectId,call,plans,renders,media,restart}=await mapo94(t,{real:true});
+test('26.1227.94: reviewed repair of a 30s legacy cut protects source audio, references, scope and four historic versions',async t=>{
+  // Render the real synthetic MP4s and review their actual JPEG sheets. Only
+  // the reader is simulated, using known ground truth from the generated clip.
+  const {reviewVisualMedia}=await import('../images/visual-review.mjs');
+  const visualContext={models:{activeRef:()=>({id:'chatgpt',model:'gpt-6.3-astra'})}};
+  const subjects=new Map(),seen=[];
+  const reviewMedia=async input=>{
+    const {kind,asset,start,end,refs=[],brief}=input;
+    const subject=subjects.get(asset.id);
+    const proof=kind==='repair';
+    const partial=proof&&brief.includes('保留未选区域');
+    const frames=kind==='frame'&&subject===8;
+    const stacked=kind==='shot'&&(subject===4||subject===8&&start<2.667&&end>2);
+    const visible=frames||stacked||partial;
+    const regions=stacked?[.59375,.71094].map(y=>({x:.15,y,w:.7,h:.083,start:subject===8?2:0,end:subject===8?2.667:3})):[];
+    const reply={status:frames||stacked?'failed':'passed',reason:stacked?'同一画面出现重复两行。':frames?'有标题。':'画面符合要求。',
+      issues:[],suggestion:'',embeddedText:visible?'present':'clear',embeddedKinds:visible?['teaching']:[],duplicates:!!stacked,
+      texts:visible?[frames||subject===4?'加入调料':'少量补入第三份']:[],physicalText:false,missing:[],regions,
+      ...(kind==='shot'&&!stacked?{cells:[]}:{}),
+      ...(proof?{beforePresent:true,resolved:true,preserved:true}:{})};
+    return reviewVisualMedia({...input,readNative:async({bytes,referenceImages})=>{
+      seen.push({kind,start,end,prior:refs[0]?.id,jpeg:bytes[0]===255&&bytes[1]===216,
+        paired:referenceImages?.length===1&&referenceImages[0].bytes[0]===255});
+      return {status:'read',content:JSON.stringify(reply)};
+    }});
+  };
+  const {act,state,projects,ops,previous,projectId,call,plans,renders,media,restart,marked}=await mapo94(t,
+    {real:true,inspectText:null,reviewMedia,visualContext});
+  subjects.set(marked,8);
+  for(const n of [4,8])subjects.set(previous.board.shots[n-1].media,n);
+  assert.equal(seen.length,0);
+  await act('visualAuto',{enabled:true,allowAnalysis:true});
   assert.deepEqual(state().duplicates,[{number:3,sameAs:2},{number:4,sameAs:2}]);
   assert.equal(state().currentVersion,4);assert.equal(state().final,2);
   await assert.rejects(act('compose',{captions:false,music:false}),/short_video_no_change/);
   const four=await act('edit',{request:'第4镜的调料字幕重复了'});
   const [a]=four.proposal.repair.tasks;
-  assert.deepEqual([a.index,a.from,a.to,a.frame,a.source,a.method],[3,8,11,'clear','suspect','local']);
+  assert.deepEqual([a.index,a.from,a.to,a.frame,a.source,a.method],[3,8,11,'clear','present','local']);
   assert.ok(a.regions.length>=2);
   await act('discard');
   const id=randomUUID(),expectedProject=projects.state(),ref={version:4,revision:state().revision};
@@ -1717,7 +1751,7 @@ test('26.1227.94: local-only repair of a 30s legacy cut protects source audio, r
   const w=await act('edit',{feedbackId:id,captions:false});
   const task=w.proposal.repair.tasks[0],repairId=w.proposal.repair.id;
   assert.deepEqual([task.index,task.start,task.end,task.from,task.to,task.method],[7,19,22,21,22,'local']);
-  assert.equal(task.frame,'suspect');assert.equal(task.source,'suspect');
+  assert.equal(task.frame,'present');assert.equal(task.source,'present');
   assert.ok(task.regions.length>=2);
   assert.ok(task.regions.every(r=>r.start>=2&&r.end<=2.81));
   assert.deepEqual(task.post,[]);
@@ -1726,8 +1760,10 @@ test('26.1227.94: local-only repair of a 30s legacy cut protects source audio, r
   assert.equal(plans.length,count);assert.equal(renders.length,0);
   assert.deepEqual(ops.list('short_video')[0].board,previous.board);
   await assert.rejects(act('compose',{allowGeneration:true}),/short_video_confirmation/);
-  await assert.rejects(act('compose',{repairId,captions:true}),/short_video_repair_scope/);
-  const approved=await act('compose',{repairId,captions:false,music:false});
+  await assert.rejects(act('compose',{repairId}),/short_video_confirmation/);
+  const repairRegions=[{index:7,keep:[0,1]}];
+  await assert.rejects(act('compose',{repairId,repairRegions,captions:true}),/short_video_repair_scope/);
+  const approved=await act('compose',{repairId,repairRegions,captions:false,music:false});
   assert.equal(approved.currentVersion,5);assert.equal(approved.final,2);
   assert.equal(approved.versions[4].seconds,30);
   const check=approved.versions[4].verification;
@@ -1736,13 +1772,19 @@ test('26.1227.94: local-only repair of a 30s legacy cut protects source audio, r
   assert.equal(result.index,7);
   assert.equal(result.applied,true);
   assert.ok(result.frames.some(f=>f.time===22&&f.edge&&f.changed===false),JSON.stringify(result.frames));
-  assert.ok(result.frames.some(f=>f.time>=21&&f.time<21.67&&f.changed===true&&f.beforeText>0));
+  assert.ok(result.frames.some(f=>f.time>=21&&f.time<21.67&&f.changed===true));
+  assert.equal(check.status,'cleared',JSON.stringify(result));
+  assert.equal(result.visualReview.beforePresent,true);
+  assert.equal(result.visualReview.embeddedText,'clear');
+  assert.ok(seen.every(item=>item.jpeg));
+  assert.deepEqual(seen.filter(item=>item.kind==='repair'),[
+    {kind:'repair',start:21,end:22,prior:previous.versions[3].video,jpeg:true,paired:true}]);
   const after=ops.list('short_video')[0];
   assert.ok(['spatial','temporal'].includes(after.versions[4].decisions[7].repair));
   assert.deepEqual(after.versions[4].decisions.map(d=>d.voice),previous.versions[3].decisions.map(d=>d.voice));
   t.diagnostic(JSON.stringify({base:check.base,version:approved.currentVersion,final:approved.final,
     status:check.status,shot:result.index+1,action:after.versions[4].decisions[7].repair,
-    frames:result.frames.map(f=>[f.time,f.changed,f.beforeText,f.afterText])}));
+    frames:result.frames.map(f=>[f.time,f.changed])}));
   assert.deepEqual(after.versions.slice(0,4),previous.versions);
   assert.deepEqual(after.receipts,previous.receipts);
   for(const [key,value] of Object.entries(previous.assets))assert.deepEqual(after.assets[key],value);
@@ -1766,18 +1808,33 @@ test('26.1227.94: local-only repair of a 30s legacy cut protects source audio, r
   assert.equal(partial.currentVersion,6);assert.equal(partial.final,2);
   const oneLine=partial.versions.at(-1).verification;
   t.diagnostic(JSON.stringify({version:6,status:oneLine.status,
-    frames:oneLine.tasks[0].frames.map(f=>[f.time,f.changed,f.beforeText,f.afterText])}));
-  assert.equal(oneLine.status,'review');
-  assert.ok(oneLine.tasks[0].frames.some(f=>f.time>=21&&f.time<21.67&&f.beforeText===2&&f.afterText===1));
+    frames:oneLine.tasks[0].frames.map(f=>[f.time,f.changed])}));
+  assert.equal(oneLine.status,'cleared',JSON.stringify(oneLine));
+  assert.equal(oneLine.tasks[0].visualReview.embeddedText,'present');
+  assert.equal(oneLine.tasks[0].visualReview.duplicates,false);
+  assert.ok(oneLine.tasks[0].frames.some(f=>f.time>=21&&f.time<21.67&&f.changed));
   assert.ok(oneLine.tasks[0].frames.some(f=>f.time===22&&!f.changed));
+  // Verify the chosen rectangles against the actual encoded pictures, independently
+  // of the simulated model. The known fixture coordinates are never used to
+  // infer whether the source contains words.
+  const pictureAt=async version=>execFileSync(join(process.env.OPENNOVA_BIN_DIR??'','ffmpeg'),[
+    '-v','error','-ss','21.25','-i',(await media(version.video)).path,'-map','0:V:0','-frames:v','1','-pix_fmt','gray','-f','rawvideo','-']);
+  const [original,both,one]=await Promise.all([previous.versions[3],after.versions[4],ops.list('short_video')[0].versions[5]].map(pictureAt));
+  const differences=bytes=>[.59375,.71094].map(y=>{
+    let changed=0;
+    for(let i=Math.floor(y*1280)*720;i<Math.floor((y+.083)*1280)*720;i++)
+      if(Math.abs(bytes[i]-original[i])>32)changed++;
+    return changed;
+  });
+  const [first,second]=differences(both),[selected,retained]=differences(one);
+  assert.ok(first>150&&second>150&&selected>150&&retained<second*.05,
+    JSON.stringify({first,second,selected,retained}));
   assert.deepEqual(await audio(ops.list('short_video')[0].versions[5]),await audio(previous.versions[3]));
   assert.equal(renders.length,0);
 });
 
 const repeatedRegion={x:.15,y:.7,w:.7,h:.08};
-const mockCheck=changed=>async({samples})=>({results:samples.map(()=>({
-  changed,beforeRegions:[repeatedRegion],afterRegions:changed?[]:[repeatedRegion],
-}))});
+const mockCheck=changed=>async({samples})=>({results:samples.map(()=>({changed}))});
 const target8={index:7,from:21,to:21.67,request:'少量补入第三份字幕重复，去掉多余字'};
 const cues8=rows=>Array.from({length:12},(_,i)=>i===7?rows:null);
 const stepCue={kind:'teaching',text:'少量补入第三份',start:2,end:2.67,position:'middle',enabled:true};
@@ -1829,7 +1886,7 @@ for(const changed of [false,null])test('26.1227.94: local post edit avoids gener
   assert.equal(renders.length,0);
 });
 
-for(const status of ['unknown','suspect'])test('26.1227.94: stop before unsafe frame reuse and double burn on legacy footage ('+status+')',async t=>{
+for(const status of ['unknown','present'])test('26.1227.94: stop before unsafe frame reuse and double burn on legacy footage ('+status+')',async t=>{
   const inspectText=async()=>({status,regions:status==='unknown'?[]:[repeatedRegion]});
   const {act,scores,renders,cuts,state}=await mapo94(t,{inspectText});
   const held=await act('compose',{overlays:cues8([stepCue]),allowGeneration:true,music:true});
@@ -1852,7 +1909,7 @@ for(const status of ['unknown','suspect'])test('26.1227.94: stop before unsafe f
 
 test('26.1227.94: plan a single redone shot, replace the marked frame, require approval and check returned proof',async t=>{
   let bad;
-  const inspectText=async({asset})=>({status:asset.id===bad?'suspect':'clear',regions:[]});
+  const inspectText=async({asset})=>({status:asset.id===bad?'present':'clear',regions:[]});
   const {act,renders,hooks,ops,previous,marked,media}=await mapo94(t,{inspectText,compareFrames:mockCheck(false)});
   bad=marked;
   const preview=await act('planRepair',{...target8,strategy:'redo'});
@@ -1909,7 +1966,7 @@ test('26.1227.94: confirmed pickup preserves the main shot, requires fresh media
 
 test('26.1227.94: local review accepts only a subset of proposed bands, never client coordinates or adjacent shots',async t=>{
   const regions=[repeatedRegion,{...repeatedRegion,y:.82}];
-  const inspectText=async()=>({status:'suspect',regions});
+  const inspectText=async()=>({status:'present',regions});
   const {act,renders,cuts}=await mapo94(t,{inspectText,compareFrames:mockCheck(true)});
   const w=await act('planRepair',{...target8,strategy:'local'});
   const repairId=w.proposal.repair.id;
@@ -1942,7 +1999,7 @@ test('26.1227.94: a previous physical-only classification cannot be turned into 
   assert.equal(renders.length,0);
 });
 
-for(const phase of ['image','video'])for(const risk of ['suspect','unknown'])
+for(const phase of ['image','video'])for(const risk of ['present','unknown'])
 test('legacy queue resumes the frozen '+phase+' receipt before scanning a later '+risk+' frame',async t=>{
   let secondFrame,block=false;
   const order=[];
@@ -2006,7 +2063,7 @@ test('a partial inpaint never authorizes a new burn over the remaining line',asy
   const inspectText=async({asset})=>{
     if(asset.type.startsWith('image/'))return {status:'clear',regions:[]};
     probes++;
-    return {status:'suspect',regions:[repeatedRegion,{...repeatedRegion,y:.82}]};
+    return {status:'present',regions:[repeatedRegion,{...repeatedRegion,y:.82}]};
   };
   const {activeOverlays}=await import('../projects/short-video-overlays.mjs');
   const {act,restart,state,cuts,renders}=await mapo94(t,{inspectText,compareFrames:mockCheck(true)});
@@ -2094,4 +2151,432 @@ test('a full render with duplicate MP4 bytes preserves new requested sidecars wi
   assert.equal(noChange.versions.length,5);
   assert.equal(noChange.currentVersion,4);
   assert.equal(noChange.lastCheck.status,'duplicate');
+});
+
+const visionModel=()=>({id:'chatgpt',model:'gpt-6.3-astra'});
+const visionPass={status:'passed',reason:'无叠字',issues:[],suggestion:'',checked:true,physicalText:true,
+  embeddedText:'clear',duplicates:false,missing:[],regions:[],texts:[],model:visionModel().model};
+const reviewScenario=reviewMedia=>({inspectText:null,visualContext:{models:{activeRef:visionModel}},reviewMedia});
+const reviewFrame=(w,index)=>({kind:'frame',image:w.board.shots[index].keyframe.image,index});
+
+test('visual workflow: locked legacy frames and partial duplicate, immutable exports and no video submission',async t=>{
+  const requests=[];
+  const f=await mapo94(t,reviewScenario(async input=>{
+    requests.push(input);
+    if(input.kind==='frame')return visionPass;
+    if(input.start===0)return {status:'uncertain',reason:'部分画面欠清晰',checked:false,embeddedText:'unknown'};
+    return {...visionPass,status:'failed',reason:'两行相同',duplicates:true,texts:['少量补入第三份！'],embeddedKinds:['teaching'],
+      embeddedText:'present',regions:[.88,.92].map(y=>({x:.1,y,w:.5,h:.04,start:2,end:2.67}))};
+  }));
+  const {act,restart,state,ops,call,body,wait,renders,previous}=f;
+  const row=ops.list('short_video')[0];
+  for(const index of [3,8])Object.assign(row.board.shots[index].keyframe,{locked:true,textStatus:'suspect'});
+  row.board.shots[7].locked=true;ops.put(row);
+  const frames=[3,8].map(i=>reviewFrame(state(),i));
+  const shot={kind:'shot',image:state().board.shots[7].media,index:7};
+  const scoped={...shot,start:2,end:2.67};
+  await assert.rejects(act('visualReview',{targets:frames}),/permission/);
+  await assert.rejects(act('visualReview',{targets:frames,allowAnalysis:true,expectedVisualModel:'changed'}),/permission/);
+  await assert.rejects(act('visualReview',{targets:[frames[0],frames[0]],allowAnalysis:true}),/invalid/);
+  await assert.rejects(act('visualReview',{targets:[{...frames[0],image:shot.image}],allowAnalysis:true}),/changed/);
+  await assert.rejects(act('visualReview',{targets:[{...scoped,end:3.001}],allowAnalysis:true}),/invalid/);
+  await assert.rejects(act('acceptVisual',{targets:[scoped],confirmed:true}),/invalid/);
+  assert.equal(requests.length,0);
+  const action=body('visualReview',{targets:[...frames,shot],allowAnalysis:true});
+  await call('short-video-action',action);await wait();
+  await call('short-video-action',action);
+  assert.deepEqual(requests.map(r=>r.kind),['frame','frame','shot']);
+  for(const {index} of frames){
+    const frame=state().board.shots[index].keyframe;
+    assert.equal(frame.visualReview.status,'passed');assert.equal(frame.textStatus,'clear');assert(frame.locked);
+  }
+  const w=await act('visualReview',{targets:[scoped],allowAnalysis:true});
+  assert.equal(w.stage,'chat');assert.equal(w.unsavedCut,false);
+  const a=w.board.shots[7].audit;
+  assert.equal(a.visualReview.status,'uncertain');assert.equal(a.windowReview.status,'failed');
+  assert.equal(a.windowReview.duplicates,true);assert.equal(a.windowReview.regions.length,2);
+  assert.deepEqual([a.windowStart,a.windowEnd,requests.at(-1).start,requests.at(-1).end],[2,2.67,2,2.67]);
+  assert.equal(w.board.shots[8].audit,undefined);
+  assert.equal(w.visualCache,undefined);
+  await restart();
+  assert.deepEqual(state().board.shots[7].audit,a);
+  assert.equal(requests.length,4);assert.equal(renders.length,0);
+  const saved=ops.list('short_video')[0];
+  for(const key of ['versions','assets','receipts','final','currentVersion'])assert.deepEqual(saved[key],previous[key]);
+  assert.equal((await act('acceptVisual',{targets:frames,confirmed:true})).board.shots[8].keyframe.visualReview.status,'accepted');
+  assert.equal(requests.length,4);
+});
+
+test('visual workflow: automatic review is bound to the provider, looks, frame revision and exact references',async t=>{
+  const seen=[];
+  const config=reviewScenario(async input=>{seen.push(input);return visionPass;});
+  const {act,board,upload,restart,state}=await fixture(t,{...config,plain:true});
+  let w=await board();
+  assert.equal(w.visualAuto,false);
+  await assert.rejects(act('visualAuto',{enabled:true}),/permission/);
+  await act('visualAuto',{enabled:true,allowAnalysis:true});
+  w=await act('looks',{shots:w.board.shots,allowGeneration:true});
+  assert(seen.length>0);assert(seen.every(v=>v.kind==='look'));
+  assert(Object.values(w.board.looks).every(l=>l.visualReview.status==='passed'));
+  w=await act('confirm',{looks:w.board.looks});
+  w=await act('frames',{indices:[0],allowGeneration:true});
+  assert.equal(seen.at(-1).kind,'frame');
+  const f=w.board.shots[0].keyframe;
+  assert.equal(f.visualReview.status,'passed');assert.equal(f.textStatus,'clear');
+  assert(seen.at(-1).refs.length);assert(seen.at(-1).allowVision);
+  const firstCount=seen.length;
+  await restart();assert.equal(state().visualAuto,true);
+  const asset=(await upload('复核.png',picture)).reference.id;
+  w=await act('frameUpload',{index:0,asset});
+  assert.equal(seen.length,firstCount+1);
+  assert.equal(seen.at(-1).asset.id,asset);
+  w=await act('frameRestore',{index:0,item:0});
+  assert.equal(seen.length,firstCount+1);
+  assert.equal(w.board.shots[0].keyframe.image,f.image);
+  assert.equal(w.board.shots[0].keyframe.visualReview.status,'passed');
+  config.visualContext.models.activeRef=()=>({...visionModel(),model:'alternate'});
+  assert.equal(state().visualAuto,false);
+  await act('frames',{indices:[1],allowGeneration:true});
+  assert.equal(seen.length,firstCount+1);
+  assert.equal(state().board.shots[1].keyframe.textStatus,'unknown');
+});
+
+test('visual workflow: manual approval only covers exact reviewed frames, never a later replacement',async t=>{
+  const calls=[];
+  const {act,board,renders,upload}=await fixture(t,{...reviewScenario(async r=>calls.push(r)),plain:true});
+  let w=await board();
+  await act('looks',{shots:w.board.shots,allowGeneration:true});
+  await act('confirm');
+  w=await act('frames',{indices:[0,1],allowGeneration:true});
+  const targets=[0,1].map(i=>reviewFrame(w,i));
+  await assert.rejects(act('acceptVisual',{targets}),/confirmation/);
+  await act('acceptVisual',{targets,confirmed:true});
+  const asset=(await upload('不同内容.png',picture)).reference.id;
+  w=await act('frameUpload',{asset,index:1});
+  assert(!w.board.shots[1].keyframe.visualReview);
+  await assert.rejects(act('acceptVisual',{targets,confirmed:true}),/changed/);
+  const count=renders.length;
+  const failed=await act('render',{shots:w.board.shots,allowGeneration:true},'failed');
+  assert.equal(failed.error,'short_video_frame_unknown');assert.equal(renders.length,count);
+  await act('dismiss');
+  await act('acceptVisual',{targets:[reviewFrame(w,1)],confirmed:true});
+  w=await act('render',{shots:w.board.shots,allowGeneration:true});
+  assert.equal(w.stage,'chat');assert.equal(calls.length,0);
+});
+
+test('visual workflow: a stopped batch discards late results and never resumes silently',async t=>{
+  const started=Promise.withResolvers(),pending=Promise.withResolvers();
+  let calls=0;
+  const {body,call,state,wait,restart}=await mapo94(t,reviewScenario(async input=>{
+    calls++;started.resolve(input);await pending.promise;return visionPass;
+  }));
+  const targets=[3,8].map(i=>reviewFrame(state(),i));
+  await call('short-video-action',body('visualReview',{targets,allowAnalysis:true}));
+  const request=await started.promise;
+  await call('short-video-action',body('pause'));
+  assert(request.signal.aborted);pending.resolve();await wait();
+  await restart();assert.equal(calls,1);assert(!state().board.shots[3].keyframe.visualReview);
+  assert.equal(state().status,'ready');assert(!state().job);
+});
+
+test('visual workflow: text-only review is scoped and does not transmit looks or storyboard text',async t=>{
+  const seen=[];
+  const {state,act,ops,renders,restart}=await mapo94(t,reviewScenario(async r=>{seen.push(r);return visionPass;}));
+  const old=ops.list('short_video')[0];
+  old.board.shots[3].keyframe.textStatus='suspect';ops.put(old);
+  const targets=[{...reviewFrame(state(),3),textOnly:true},{kind:'shot',index:7,image:state().board.shots[7].media,
+    start:2,end:2.67,textOnly:true}];
+  const w=await act('visualReview',{targets,allowAnalysis:true});
+  assert.equal(seen.length,2);
+  assert(seen.every(r=>!r.refs?.length&&!r.brief.includes('调料')&&!r.brief.includes('少量补入')));
+  assert(w.board.shots[3].keyframe.visualReview.textOnly);
+  assert(w.board.shots[7].audit.windowReview.textOnly);
+  assert(!w.board.shots[7].audit.visualReview);
+  await restart();
+  assert.equal(state().board.shots[3].keyframe.textStatus,'clear');
+  assert.equal(renders.length,0);
+});
+
+test('visual workflow: switching projects or models while reading discards the response',async t=>{
+  for(const mode of ['model','project']){
+    const started=Promise.withResolvers(),pending=Promise.withResolvers();
+    const config=reviewScenario(async()=>{started.resolve();await pending.promise;return visionPass;});
+    const {state,body,call,wait,create,ops}=await mapo94(t,config);
+    await call('short-video-action',body('visualReview',{targets:[reviewFrame(state(),8)],allowAnalysis:true}));
+    await started.promise;
+    if(mode==='model')config.visualContext.models.activeRef=()=>({...visionModel(),endpointKey:'another'});
+    else await create();
+    pending.resolve();
+    const w=await wait('failed');
+    assert(!w.board.shots[8].keyframe.visualReview);
+    assert(!ops.list('short_video')[0].visualCache);
+    assert.match(w.error,/changed/);
+  }
+});
+
+test('visual workflow: a cloud reference requires separate approval and generation after a hold',async t=>{
+  const {act,board,hooks,renders,restart}=await fixture(t,{...reviewScenario(async()=>visionPass),plain:true});
+  const w=await board();
+  await act('looks',{shots:w.board.shots,allowGeneration:true});await act('confirm');
+  const shots=w.board.shots.map((s,i)=>({...s,method:i===0?'happywan':'still'}));
+  let submitted=0;
+  hooks.generate=async input=>{
+    assert.equal(input.references.length,1);
+    await input.checkFrame(input.references[0]);submitted++;
+  };
+  const stopped=await act('render',{shots,allowGeneration:true,allowCloud:true},'failed');
+  assert.equal(stopped.error,'short_video_frame_unknown');
+  const {image}=stopped.job.frameHold;
+  assert.equal(submitted,0);
+  await assert.rejects(act('releaseFrame',{image:'wrong',confirmed:true}),/changed/);
+  await assert.rejects(act('releaseFrame',{image}),/confirmation/);
+  const before=renders.length;
+  await act('releaseFrame',{image,confirmed:true},'paused');
+  await restart();
+  assert.equal(renders.length,before);
+  await assert.rejects(act('resume',{allowGeneration:true}),/cloud_confirmation/);
+  await act('resume',{allowCloud:true,allowGeneration:true});
+  assert.equal(submitted,1);
+});
+
+test('visual workflow: generated implicit frame survives a stop and cannot rewrite a pending video signature',async t=>{
+  const {act,board,state,hooks,restart,renders,ops}=await fixture(t,reviewScenario(async()=>visionPass));
+  const w=await board();await act('looks',{shots:w.board.shots,allowGeneration:true});await act('confirm');
+  const shots=w.board.shots.map((s,i)=>({...s,method:i===0?'h3':'still'}));
+  const calls=[];let submitted=0;
+  hooks.generate=async input=>{
+    calls.push([input.references,input.prompt]);
+    if(input.receipt)return;
+    input.onReceipt({phase:'frame',image:{taskId:'generated-still'}});
+    await input.checkFrame(input.references[0]);
+    submitted++;
+    input.onReceipt({phase:'video',video:{taskId:'pending-video'}});
+    throw Error('short_video_media_pending');
+  };
+  await act('visualAuto',{enabled:true,allowAnalysis:true});
+  const paused=await act('render',{shots,allowGeneration:true},'paused');
+  assert(!paused.board.shots[0].keyframe);
+  await restart();
+  assert.equal(ops.list('short_video')[0].job.receipt.video.taskId,'pending-video');
+  const count=renders.length;
+  await act('resume',{allowGeneration:true});
+  assert.equal(renders.length,count+1);
+  assert.deepEqual(calls[0],calls[1]);
+  assert.equal(submitted,1);
+  assert.equal(state().board.shots[0].keyframe.visualReview.status,'passed');
+});
+
+for(const kind of ['looks','candidate','frames'])test('visual workflow: resume '+kind+' after a switch without a second generation',async t=>{
+  const started=Promise.withResolvers(),pending=Promise.withResolvers();
+  let first=true;
+  const {board,body,call,create,act,projectId,projects,ops,restart,renders,wait}=await fixture(t,{
+    ...reviewScenario(async input=>{
+      if(first){first=false;started.resolve(input);await pending.promise;}
+      return visionPass;
+    }),plain:true});
+  let w=await board();
+  if(kind!=='looks')w=await act('looks',{shots:w.board.shots,allowGeneration:true});
+  if(kind==='frames')w=await act('confirm');
+  await act('visualAuto',{enabled:true,allowAnalysis:true});
+  const before=renders.length;
+  const [action,options]=kind==='looks'?['looks',{shots:w.board.shots}]:
+    kind==='frames'?['frames',{indices:[0]}]:['regenerate',{key:'frame0',request:'改成柔和的晨光'}];
+  await call('short-video-action',body(action,{...options,allowGeneration:true}));
+  const input=await started.promise;
+  assert.equal(ops.list('short_video')[0].job.reviewImage,input.asset.id);
+  await create();pending.resolve();
+  assert.equal((await wait('failed')).error,'project_state_changed');
+  await projects.action({action:'select',actionId:randomUUID(),projectId,revision:projects.state().revision,focus:'work'});
+  await restart();
+  const done=await act('resume',{allowGeneration:true});
+  assert.equal(renders.length-before,kind==='looks'?3:1);
+  const image=kind==='candidate'?done.candidate:kind==='frames'?done.board.shots[0].keyframe:done.board.looks.frame0;
+  assert.equal(image.image,input.asset.id);assert.equal(image.visualReview.status,'passed');
+  if(kind==='candidate'){
+    assert.equal(input.refs[0].id,w.board.looks.frame0.image);
+    const adopted=await act('accept',{image:image.image});
+    assert.deepEqual(adopted.board.looks.frame0.visualReview,image.visualReview);
+  }
+});
+
+test('visual workflow: no unrelated look upload and no video analysis for audio-only requests',async t=>{
+  const seen=[];
+  let withVisual;
+  const {board,act,upload}=await fixture(t,{...reviewScenario(async input=>{seen.push(input);return visionPass;}),
+    audit:async({asr,reviewVisual})=>{
+      if(asr)withVisual=!!reviewVisual;
+      return {warnings:[],sourceDuration:4,offset:0,cues:[],missing:[]};
+    }});
+  const w=await board();
+  await act('looks',{shots:w.board.shots,allowGeneration:true});
+  await act('visualAuto',{enabled:true,allowAnalysis:true});
+  const asset=(await upload('仅换场景.png',picture)).reference.id;
+  const changed=await act('replace',{key:'scene',asset});
+  assert.deepEqual(seen.map(r=>r.asset.id),[asset]);
+  assert(!changed.board.looks.role0.visualReview);
+  await act('confirm');
+  await act('render',{shots:changed.board.shots,allowGeneration:true});
+  await act('inspect',{asr:true,visual:false,allowAnalysis:true});
+  assert.equal(withVisual,false);assert.equal(seen.length,1);
+});
+
+test('visual workflow: reuse the exact local window for repair after restart, not the next shot',async t=>{
+  const seen=[];
+  const {act,state,renders,restart,ops}=await mapo94(t,reviewScenario(async input=>{
+    seen.push(input);
+    if(input.kind==='frame')return visionPass;
+    assert.equal(input.textOnly,true);
+    if(input.start===0)return visionPass;
+    return {...visionPass,physicalText:false,status:'failed',reason:'下方有重复行。',duplicates:true,texts:['少量补入第三份！'],
+      embeddedKinds:['teaching'],embeddedText:'present',regions:[.883,.924].map(y=>({x:.098,y,w:.495,h:.041,start:2,end:2.67}))};
+  }));
+  const image=state().board.shots[7].media;
+  const targets=[{kind:'shot',index:7,image,start:2,end:2.67,textOnly:true}];
+  const row=ops.list('short_video')[0];
+  row.board.shots[7].audit={offset:0,cues:[],sourceDuration:3,physicalText:true,embeddedText:'clear',visualChecked:true};
+  ops.put(row);
+  await act('visualReview',{targets,allowAnalysis:true});
+  await act('visualReview',{targets:[{...targets[0],start:0,end:1}],allowAnalysis:true});
+  await act('visualReview',{targets:[{kind:'shot',index:7,image,textOnly:true}],allowAnalysis:true});
+  await restart();
+  assert.equal(state().board.shots[7].audit.windowReview.status,'passed');
+  assert.equal(pendingWindowReviews(state().board.shots[7])[0].review.duplicates,true);
+  const plan=await act('planRepair',{request:'移除画面左下方的两层重复叠字。',index:7,from:21,to:21.67,strategy:'auto'});
+  const {tasks,blocked}=plan.proposal.repair;
+  assert.equal(blocked,false);
+  assert.deepEqual(tasks.map(t=>[t.index,t.method,t.regions.length]),[[7,'local',2]]);
+  assert.deepEqual(tasks[0].regions.map(r=>[r.start,r.end]),[[2,2.67],[2,2.67]]);
+  assert.deepEqual(seen.map(r=>[r.start,r.end]),[[2,2.67],[0,1],[0,3]]);
+  assert.equal(renders.length,0);
+  await assert.rejects(act('compose',{repairId:plan.proposal.repair.id}),/short_video_confirmation/);
+});
+
+for(const [action,at] of [['looks',1],['frames',1],['inspect',1],['inspect',3]])
+  test('visual workflow: finish the current '+action+' review before pausing at '+at+' and resume once',async t=>{
+    const started=Promise.withResolvers(),release=Promise.withResolvers(),seen=[];
+    const config=reviewScenario(async({asset,signal})=>{
+      seen.push(asset.id);
+      if(seen.length===at){started.resolve(signal);await release.promise;signal.throwIfAborted();}
+      return visionPass;
+    });
+    const {board,act,body,call,wait,state,ops,restart,renders}=await fixture(t,{...config,
+      audit:async({reviewVisual})=>{
+        const visualReview=await reviewVisual?.({start:0,end:4});
+        return {visualReview,visualChecked:!!visualReview?.checked,offset:0,sourceDuration:4,warnings:[],missing:[],cues:[]};
+      }});
+    let w=await board();
+    if(action!=='looks'){
+      w=await act('looks',{shots:w.board.shots,allowGeneration:true});
+      await act('confirm');
+    }
+    if(action==='inspect')await act('render',{shots:w.board.shots,allowGeneration:true});
+    else await act('visualAuto',{enabled:true,allowAnalysis:true});
+    const before=renders.length;
+    const fields=action==='inspect'?{allowAnalysis:true,visual:true}:action==='frames'?
+      {indices:[0,1],allowGeneration:true}:{shots:w.board.shots,allowGeneration:true};
+    await call('short-video-action',body(action,fields));
+    const signal=await started.promise;
+    await call('short-video-action',body('pause'));
+    release.resolve();
+    assert.equal(signal.aborted,false);
+    const items=w=>action==='inspect'?w.board.shots.map(s=>[s.media,s.audit.visualReview?.status]):
+      (action==='frames'?w.board.shots.slice(0,2).map(s=>s.keyframe):Object.values(w.board.looks))
+        .map(v=>[v?.image,v?.visualReview?.status]);
+    const paused=await wait(at===3?'ready':'paused');
+    assert.deepEqual(items(paused)[at-1],[seen[at-1],'passed']);
+    assert.equal(seen.length,at);
+    if(at!==3)assert.equal(paused.job.position,at);
+    const receipts=structuredClone(ops.list('short_video')[0].receipts);
+    await restart();
+    assert.deepEqual(ops.list('short_video')[0].receipts,receipts);
+    assert.equal(seen.length,at);
+    const final=at===3?state():await act('resume',action==='inspect'?{allowAnalysis:true}:{allowGeneration:true});
+    assert.equal(final.status,'ready');
+    assert.deepEqual(new Map(items(final)),new Map(seen.map(id=>[id,'passed'])));
+    assert.equal(seen.length,items(final).length);
+    assert.equal(renders.length-before,action==='inspect'?0:items(final).length);
+    for(const [id,receipt] of Object.entries(receipts))assert.deepEqual(ops.list('short_video')[0].receipts[id],receipt);
+  });
+
+test('visual workflow: hold multiple localized risks across ASR and visual reinspection on the actual cut',async t=>{
+  let offset=1;
+  const reads=[];
+  const config=reviewScenario(async({asset,start,end,textOnly})=>{
+    reads.push([asset.id,start,end]);
+    return textOnly?{...visionPass,status:'failed',duplicates:true,embeddedText:'present',texts:['重复字幕']}:
+      {...visionPass,times:[start,end]};
+  });
+  const {board,act,state,restart}=await fixture(t,{...config,audit:async({asr,reviewVisual})=>{
+    const start=asr?offset:0,end=start+4;
+    const visualReview=await reviewVisual?.({start,end});
+    return {offset:start,audioStart:start,audioEnd:end,audioSource:asr?'asr':'vad',sourceDuration:6,
+      visualReview,visualChecked:!!visualReview,embeddedText:visualReview?.embeddedText??'unknown',cues:[],warnings:[],missing:[]};
+  }});
+  const w=await board();
+  const looks=await act('looks',{shots:w.board.shots,allowGeneration:true});
+  await act('confirm');
+  await act('render',{shots:looks.board.shots,allowGeneration:true});
+  const s=()=>state().board.shots[0],image=s().media;
+  const analyze=visual=>act('inspect',{asr:!visual,visual,allowAnalysis:true});
+  const narrow=(start,end)=>act('visualReview',{targets:[{kind:'shot',index:0,image,start,end,textOnly:true}],allowAnalysis:true});
+  await analyze(false);
+  await narrow(3,3.5);
+  await narrow(0,.5);
+  await restart();
+  await analyze(false);
+  assert.deepEqual(reviewedWindows(s()),[{start:3,end:3.5},{start:0,end:.5}]);
+  assert.equal(reads.length,2);
+  await analyze(true);
+  assert.deepEqual(reads.filter(r=>r[0]===image).map(r=>r.slice(1)),[[4,4.5],[1,1.5],[1,5]]);
+  assert.deepEqual(s().audit.visualReview.times,[1,5]);
+  assert.equal(pendingWindowReviews(s()).length,2);
+  await analyze(false);
+  assert.equal(s().audit.visualChecked,true);
+  assert.equal(s().audit.windowReview.status,'failed');
+  offset=1.5;
+  await analyze(false);
+  assert.equal(s().audit.audioStart,1.5);
+  assert.deepEqual(reviewedWindows(s()),[]);
+  assert(!s().audit.visualChecked&&!s().audit.windowReview);
+  assert.equal(reads.length,5);
+});
+
+test('visual workflow: edited advice cannot implicitly retain the previous shot and interval',async t=>{
+  const {act,renders,cuts}=await mapo94(t,{inspectText:async()=>({status:'clear',regions:[]})});
+  const before=cuts.length;
+  const request='仅删除第9镜的重复字幕。';
+  const stale=await act('planRepair',{...target8,request});
+  assert.equal(stale.proposal.repair.blocked,true);
+  assert.deepEqual(stale.proposal.repair.tasks,[]);
+  await act('planRepair',target8);
+  const next=await act('planRepair',{request});
+  assert.deepEqual(next.proposal.repair.tasks.map(t=>[t.index,t.from,t.to]),[[8,22,24]]);
+  assert.equal(next.proposal.request,request);
+  assert.equal(renders.length,0);
+  assert.equal(cuts.length,before);
+});
+
+test('visual workflow: a short take holds its last frame rather than stretching the local review clock',async t=>{
+  const reads=[];
+  const {act,state,ops,renders}=await mapo94(t,reviewScenario(async({start,end})=>{
+    reads.push([start,end]);
+    return {...visionPass,status:'failed',embeddedText:'present',duplicates:true,
+      regions:[.6,.75].map(y=>({x:.1,y,w:.55,h:.08,start:1,end:1.2}))};
+  }));
+  const row=ops.list('short_video')[0];
+  row.board.shots[7].audit={offset:0,cues:[],sourceDuration:2,embeddedText:'clear',visualReview:visionPass,visualChecked:true};
+  ops.put(row);
+  const s=()=>state().board.shots[7];
+  const inspect=(start,end)=>act('visualReview',{allowAnalysis:true,
+    targets:[{kind:'shot',index:7,image:s().media,textOnly:true,start,end}]});
+  await inspect(.9,1.9);
+  assert.deepEqual(reads,[[.9,1.9]]);
+  assert.deepEqual(reviewedWindows(s()).map(r=>[r.start,r.end]),[[1,1.2],[1,1.2]]);
+  assert.deepEqual(reviewedWindows({...s(),audit:{...s().audit,audioStart:0,audioEnd:2}}),[]);
+  await inspect(1.9,2.4);
+  assert.match(s().audit.windowReview.reason,/末帧停留/);
+  assert.equal(s().audit.windowReview.status,'uncertain');
+  assert.deepEqual(reviewedWindows(s()).at(-1),{start:1.9,end:2.4});
+  assert.equal(reads.length,1);
+  assert.equal(renders.length,0);
 });
