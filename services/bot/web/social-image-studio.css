@@ -102,12 +102,31 @@ html[data-theme="dark"] .si-studio {
 .si-controls { margin-top:16px; gap:5px; flex-wrap:wrap; }
 .si-analysis-note { margin-top:6px; font-size:12px; line-height:1.5; color:var(--si-sub); }
 .si-model { display:flex; flex-wrap:wrap; gap:4px 14px; margin-top:6px; }
+.si-model-bar { position:relative; align-items:center; gap:4px 10px; padding-left:6px; font-size:12px; color:var(--si-sub); }
+.si-provider,.si-connection,.si-review-control,.si-review-control label { display:flex; align-items:center; }
+.si-provider { flex:1 1 160px; flex-wrap:wrap; gap:0 10px; min-width:0; line-height:25px; }
+.si-provider strong { color:var(--ink-strong); font-weight:550; }
+.si-connection { gap:5px; white-space:nowrap; }
+.si-connection::before { content:""; height:6px; width:6px; border-radius:50%; background:#d99633; }
+.si-connection[data-ready=true]::before { background:#22af80; }
+.si-review-control { align-self:flex-start; margin-left:auto; color:var(--si-hint); }
+.si-review-control label { gap:6px; cursor:pointer; white-space:nowrap; }
+.si-review-control input { margin:0; width:14px; height:14px; accent-color:var(--accent); }
+.si-connection button,.si-review-control button { display:grid; place-items:center; width:25px; height:25px; border-radius:7px; }
+.si-connection button { color:var(--accent-ink); margin-left:-4px; }
+.si-connection button:hover,.si-review-control button:is(:hover,[aria-expanded=true]) {
+  color:var(--accent-ink); background:var(--surface-hover);
+}
+.si-review-control [role=tooltip] {
+  position:absolute; right:0; bottom:calc(100% + 6px); z-index:3; width:min(290px,100%);
+  padding:11px 13px; border:1px solid var(--line-soft); border-radius:12px; background:var(--surface-elevated);
+  box-shadow:var(--si-shadow); color:var(--ink-strong); line-height:1.65;
+}
 .si-model + .si-controls { margin-top:8px; }
 .si-tool { padding:8px 10px; gap:7px; font-size:13px; white-space:nowrap; font-weight:490; border-radius:9px; }
 .si-tool small { font-size:inherit; }
 .si-unavailable { color:var(--si-sub); }
 .si-canvas-status { display:flex; gap:8px; align-items:center; padding:8px 5px 0; font-size:12px; color:var(--si-hint); }
-.si-canvas-status button { flex:none; color:var(--accent-ink); }
 .si-go { margin-left:auto; border-radius:50%; width:36px; height:36px; display:grid; place-items:center; flex:none; color:white; background:var(--primary-btn); }
 .si-go svg { stroke-width:2.2; }
 .si-go:hover { filter:brightness(1.1); }
