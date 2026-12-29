@@ -36,9 +36,8 @@ export function requestedQuality(text,dimensions=requestedDimensions(text)){
   return tiers.size===1&&(tier==='1K'||tier==='2K')?tier:null;
 }
 
-// Select a concrete, advertised canvas before any vision work. A reference
-// locks aspect, not resolution. Old non-native files (e.g. 888×1184) still
-// get the usual 2K preference. A model hint cannot override the user's size.
+// Prefer the original aspect on an unconstrained edit. Only a separately
+// advertised independent reference may offer the other aspect ratios.
 export function chatFrame(options,{text,refs=[],width,height,size,quality,provider}){
   const dimensions=requestedDimensions(text);
   let tier=requestedQuality(text,dimensions);
@@ -65,7 +64,11 @@ export function chatFrame(options,{text,refs=[],width,height,size,quality,provid
   if(!tier&&provider==='spark'&&(first?.slot||first?.operationId)&&
      h3Quality(first.width+'x'+first.height)==='1K')tier='1K';
   if(tier)allowed=allowed.filter(item=>item.quality===tier);
-  if(first)return allowed[0];
+  if(first){
+    const original=allowed.find(o=>sameRatio(first.width,first.height,o.size));
+    if(original)return original;
+    return allowed.find(o=>o.frame==='3:4'&&o.quality==='1K')??allowed.find(o=>o.frame==='3:4')??allowed[0];
+  }
   return allowed.find(item=>item.frame==='3:4')??allowed[0];
 }
 

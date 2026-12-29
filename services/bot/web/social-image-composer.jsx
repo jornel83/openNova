@@ -1,6 +1,7 @@
 import React,{useEffect,useId,useRef,useState} from 'react';
 import {Icon} from './icons.jsx';
 import {imageAnalysisNote,insertImageMention,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
+  creationPrompt,referenceLabels,referenceNote,referencePrompt,suggestedPrompt,
   moveReference,removeReference,scenes,selectedLooks,referenceOrder} from './social-image-draft.mjs';
 import {Photo} from './social-image-results.jsx';
 import {imageModelName} from '../images/static-image-spec.mjs';
@@ -55,13 +56,13 @@ function LookPicker({draft,tab,setTab,setLook,samples,close}){
 const pixels=option=>option.width+' × '+option.height;
 function RatioMenu({draft,change,canvas:{options,size,preferred,available}}){
   const frames=[...new Set(options.map(item=>item.frame))];
-  const ratios=draft.refs.length||frames.length===1?frames:['auto',...frames];
-  const frame=size?.frame||(draft.refs.length?frames[0]:draft.ratio);
+  const ratios=frames.length===1?frames:['auto',...frames];
+  const frame=size?.frame||(frames.includes(draft.ratio)?draft.ratio:frames[0]);
   const same=options.filter(item=>item.frame===frame);
-  const selected=draft.refs.length?size?.frame:draft.ratio;
+  const selected=frames.length===1?size?.frame:draft.ratio;
   const quality=size?.quality||preferred||draft.quality;
   return <>
-    <h3>{draft.refs.length?'匹配原图比例':'画面比例'}</h3>
+    <h3>{draft.refs.length&&frames.length===1?'匹配原图比例':'画面比例'}</h3>
     {ratios.length>1||!size?<div className="si-options si-ratios">
       {ratios.map(ratio=>{
         const [x,y]=ratio.split(':').map(Number);
@@ -126,10 +127,20 @@ function ReviewControl({checked,onChange,refs}){
   </div>;
 }
 
+function ReferenceModes({modes,value='auto',choose}){
+  if(!modes)return null;
+  return <div className="si-ref-modes" role="group" aria-label="图片用途">
+    {Object.entries(referenceLabels).map(([key,label])=>
+      <button key={key} type="button" aria-pressed={key===value} onClick={()=>choose(key)}
+        title={key==='auto'?'由 AI 根据需求判断图片用途':key==='edit'?'匹配原图比例，保留原构图':'参考主体或风格，可以改变构图'}
+        disabled={key==='auto'?!modes.auto:!modes[key].length}>{label}</button>)}
+  </div>;
+}
+
 const origin=({group,index,uploaded})=>'第 '+group+' 组 · '+(uploaded?'上传图 ':'图 ')+index;
-function HistoryLink({projectId,suggestion,pick,draft,rounds,reconnect}){
+function HistoryLink({projectId,suggestion,pick,draft,rounds,reconnect,children}){
   if(suggestion?.targets?.length)return <div className="si-context" role="status">
-    <strong>自动关联</strong><span>{suggestion.targets.map(origin).join('、')}</span>
+    <strong>自动关联</strong><span>{suggestion.targets.map(origin).join('、')}</span>{children}
   </div>;
   if(suggestion&&!suggestion.target){
     const {choices}=suggestion;
@@ -160,6 +171,7 @@ function HistoryLink({projectId,suggestion,pick,draft,rounds,reconnect}){
     {ref&&<span>{target?'自动关联':'已关联'}{ref.uploaded?'上一版所用的上传图':origin(ref)}</span>}
     {target&&suggestion.choices.length>1&&suggestion.choices.map(item=>item.file.id!==ref.file.id&&
       <button key={item.file.id} onClick={()=>pick(item)}>换成图 {item.index}</button>)}
+    {children}
   </div>;
 }
 
@@ -169,11 +181,16 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
   const dragging=useRef(null);
   const selected=selectedLooks(draft),issue=invalidDraft(resolved,rounds);
   const {size,options}=canvas;
-  const ratioText=size?(resolved.ratio==='auto'&&!resolved.refs.length&&options.length>1?'智能 · '+size.frame:size.frame):
+  const ratioText=size?(resolved.ratio==='auto'&&(!resolved.refs.length||canvas.modes&&resolved.referenceMode!=='edit')&&options.length>1?'智能 · '+size.frame:size.frame):
     options.length?'选择画幅':'画幅不可用';
   const close=()=>setMenu('');
   const finish=patch=>{change({...draft,...patch});close();};
-  const setting=patch=>finish({...patch,chosen:{...draft.chosen,...patch}});
+  const setting=patch=>{
+    const chosen={...draft.chosen,...patch};
+    const autoPrompt=canvas.modes&&[creationPrompt,referencePrompt].includes(resolved.prompt);
+    const prompt=autoPrompt?suggestedPrompt({...resolved,...patch,chosen},route.caps,rounds):draft.prompt;
+    finish({...patch,prompt,chosen});
+  };
   const setLook=(key,value)=>change({...draft,[key]:value});
   const showLooks=key=>{setTab(key);setMenu('style');};
   const mention=position=>{at.current=position;setMenu('mention');setOffset(12);};
@@ -221,7 +238,9 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
     <input type="file" ref={files} accept="image/jpeg,image/png,image/webp" multiple hidden
       onChange={e=>{void addFiles([...e.target.files],addAt.current);addAt.current=null;}}/>
     <fieldset className="si-composer" ref={wrap} disabled={busy}>
-      <HistoryLink {...{projectId,suggestion,pick,draft,rounds,reconnect}}/>
+      <HistoryLink {...{projectId,suggestion,pick,draft,rounds,reconnect}}>
+        <ReferenceModes modes={canvas.modes} value={resolved.referenceMode} choose={referenceMode=>setting({referenceMode})}/>
+      </HistoryLink>
       <div className="si-draft">
         <div className="si-refs">
           {resolved.refs.map((ref,i)=><span className="si-ref" key={ref.id||i}
@@ -289,6 +308,11 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
       </div>
       {!!resolved.refs.length&&!issue&&<div className="si-analysis-note">
         {resolved.refs.length>1&&'本轮按顺序引用'+referenceOrder(resolved)+'。'}{imageAnalysisNote}
+        {canvas.modes?.auto&&resolved.referenceMode==='edit'&&'修改时按原图比例生成，透明区域按白底处理。'}
+        {canvas.modes?.auto&&resolved.referenceMode!=='edit'&&<>
+          {size&&canvas.modes.reference.some(item=>item.size===size.size)&&!canvas.modes.edit.some(item=>item.size===size.size)&&'此画幅仅支持参考创作。'}
+          {referenceNote}
+        </>}
       </div>}
       <div className="si-model si-model-bar">
         <ModelStatus route={route} refs={!!resolved.refs.length} reload={reload} supported={canvas.supported}/>

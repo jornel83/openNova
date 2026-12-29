@@ -16,6 +16,8 @@ export function ReviewPermission({checked,onChange,disabled,model,refs}){
 }
 
 const statuses={pending:'正在审图',passed:'审阅通过',failed:'审阅未通过',uncertain:'无法判断',not_checked:'未审阅'};
+const categories={identity:'主体一致性',action:'动作',framing:'构图边界'};
+const verdicts={passed:'通过',failed:'未通过',uncertain:'待核对'};
 
 // A review is advisory. Only a separate explicit confirmation can pay for a new image.
 export function ImageReview({review,provider,model,allowReview,disabled,onRepair}){
@@ -25,6 +27,8 @@ export function ImageReview({review,provider,model,allowReview,disabled,onRepair
   const canRepair=!!onRepair&&['failed','uncertain'].includes(status);
   return <div className="wb-image-review" data-status={status}>
     <strong>{statuses[status]}</strong>{review.model&&<span> · {review.model}</span>}
+    {review.checks&&<div>{Object.entries(categories).filter(([key])=>Object.hasOwn(verdicts,review.checks[key]))
+      .map(([key,label])=>label+' '+verdicts[review.checks[key]]).join(' · ')}</div>}
     {review.reason&&<div>{review.reason}</div>}
     {!!review.issues?.length&&<ul>{review.issues.map((issue,i)=><li key={i}>{issue}</li>)}</ul>}
     {review.suggestion&&<div>建议 · {review.suggestion}</div>}

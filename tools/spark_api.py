@@ -65,19 +65,30 @@ def check_h3_size(info, mode, size, allowed):
     """Only an explicit, well-formed v1 rollout can authorize a new job."""
     native = isinstance(info, dict) and 'h3ImageNative' in info
     spec = info.get('h3ImageNative' if native else 'h3Image') if isinstance(info, dict) else None
-    if (mode not in allowed or not isinstance(spec, dict) or set(spec) != {'version', *allowed}
-            or type(spec['version']) is not int or spec['version'] != 1):
-        raise ApiError('spark_api_unsupported_h3_size')
-    for name, sizes in allowed.items():
-        if not native:
-            legacy = _LEGACY_H3_CREATE if name == 'create' else _LEGACY_H3_EDIT
-            sizes = legacy.intersection(sizes)
-        enabled = spec[name]
-        if (not isinstance(enabled, list) or len(enabled) > len(sizes)
-                or not all(isinstance(v, str) and v in sizes for v in enabled)
-                or len(set(enabled)) != len(enabled)):
+
+    def validate_capability(capability, keys):
+        if (not isinstance(capability, dict) or set(capability) != {'version', *keys}
+                or type(capability['version']) is not int or capability['version'] != 1):
             raise ApiError('spark_api_unsupported_h3_size')
-    if size not in spec[mode]:
+        for name, sizes in keys.items():
+            if not native:
+                legacy = _LEGACY_H3_CREATE if name == 'create' else _LEGACY_H3_EDIT
+                sizes = legacy.intersection(sizes)
+            enabled = capability[name]
+            if (not isinstance(enabled, list) or len(enabled) > len(sizes)
+                    or not all(isinstance(v, str) and v in sizes for v in enabled)
+                    or len(set(enabled)) != len(enabled)):
+                raise ApiError('spark_api_unsupported_h3_size')
+
+    validate_capability(spec, allowed)
+    # This is a separate permission. An ordinary edit/multi rollout grants
+    # no right to upload references for an independent sampling canvas.
+    if native and 'h3ImageReference' in info:
+        validate_capability(info['h3ImageReference'], {'sizes': allowed['edit']})
+    if mode == 'reference':
+        if not native or size not in info.get('h3ImageReference', {}).get('sizes', []):
+            raise ApiError('spark_api_unsupported_h3_size')
+    elif mode not in allowed or size not in spec[mode]:
         raise ApiError('spark_api_unsupported_h3_size')
 
 

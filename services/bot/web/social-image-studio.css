@@ -68,6 +68,9 @@ html[data-theme="dark"] .si-studio {
 .si-context strong { color:var(--accent-ink); }
 .si-targets .si-small,.si-context button { padding:3px 6px; border-radius:6px; color:var(--accent-ink); }
 .si-context button:hover { background:var(--surface-picked); }
+.si-ref-modes { display:flex; gap:2px; margin-left:auto; padding:2px; border-radius:8px; background:var(--surface-muted); }
+.si-context .si-ref-modes button { color:var(--si-hint); white-space:nowrap; }
+.si-context .si-ref-modes button[aria-pressed=true] { color:var(--accent-ink); background:var(--surface-elevated); box-shadow:0 1px 3px #0001; }
 .si-choices { overflow:auto; padding:2px; gap:6px; scrollbar-width:thin; }
 .si-choices button {
   flex:none; gap:6px; padding:4px 9px 4px 4px; border-radius:9px; background:var(--surface-elevated);

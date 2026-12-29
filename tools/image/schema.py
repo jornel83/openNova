@@ -142,11 +142,14 @@ def absolute_path(path, base_dir):
     return os.path.abspath(os.path.join(str(base_dir), path))
 
 
-def normalize(name, arguments, base_dir, *, spark_edit_frame=False):
+def normalize(name, arguments, base_dir, *, spark_edit_frame=False, spark_reference=False, spark_white=False):
     if name not in SCHEMAS:
         raise ContractError('unknown_media_tool')
     action = arguments.get('action') if name == 'media_export' and isinstance(arguments, dict) else None
     schema = WORKBENCH_EXPORTS.get(action) if isinstance(action, str) else None
+    if (type(spark_reference) is not bool or type(spark_white) is not bool or spark_reference and spark_white
+            or (spark_reference or spark_white) and (name != 'image_generate' or spark_edit_frame is not True)):
+        raise ContractError('invalid_host_context')
     # The host-only workbench editor binds a base and up to 15 additional
     # images. Do not change the public tool or Seedream contracts.
     if name == 'image_generate' and spark_edit_frame is True:
@@ -154,6 +157,12 @@ def normalize(name, arguments, base_dir, *, spark_edit_frame=False):
         props = schema['properties']
         refs = {**props['references'], 'maxItems': SPARK_EDIT_MAX_INPUTS}
         schema = {**schema, 'properties': {**props, 'references': refs}}
+        if spark_reference or spark_white:
+            # Independent references and opaque static edits are host-only.
+            mode = 'reference' if spark_reference else 'edit'
+            schema['properties'].update(mode={'type': 'string', 'enum': [mode]},
+                                        references={**refs, 'minItems': 1, 'maxItems': 4})
+            schema['required'] = [*schema['required'], 'references', 'size', 'width', 'height']
     validate(arguments, schema or SCHEMAS[name])
     result = dict(arguments)
     if ('width' in result) != ('height' in result):
@@ -168,6 +177,8 @@ def normalize(name, arguments, base_dir, *, spark_edit_frame=False):
             model = result.setdefault('model', SPARK_IMAGE_MODEL if provider == 'spark' else SEEDREAM_MODEL)
             if (provider == 'spark') != (model == SPARK_IMAGE_MODEL):
                 raise ContractError('image_provider_model_mismatch')
+            if (spark_reference or spark_white) and provider != 'spark':
+                raise ContractError('invalid_host_context')
         else:
             result.setdefault('provider', 'ark')
         if name == 'gif_generate':

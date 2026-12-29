@@ -35,6 +35,10 @@ export function runImageGenerator(envelope,{home,signal,recoverOnly=false,snapsh
   if(spark&&!recoverOnly&&pin&&!pin.native)throw Error('spark_api_upgrade_required');
   if(legacy&&sparkGuestOnly(home))throw Error('spark_api_legacy_denied');
   const api=spark&&!legacy&&sparkImageConnection(home);
+  if(envelope.tool==='image_generate'&&envelope.arguments.mode==='reference'&&
+     (!api||!pin?.reference||envelope.context?.sparkReference!==true))throw Error('spark_api_upgrade_required');
+  if(envelope.context?.sparkWhite&&(!api||!pin?.reference||envelope.arguments?.mode!=='edit'))
+    throw Error('spark_api_upgrade_required');
   if(api&&!pin?.api)throw Error('spark_api_upgrade_required');
   if(spark&&recoverOnly&&pin&&!pin.native){
     // Old API executors could finish uploading and perform a first PUT even

@@ -39,13 +39,13 @@ async function authorize(verify){
   if(await verify()===false)throw Error('permission_revoked');
 }
 
-export async function staticPreviews(files,signal,verify){
+export async function staticPreviews(files,signal,verify,options){
   const result=[],fingerprint=binding(files),bound=files.map(f=>({...f}));
   for(const file of bound){
     signal.throwIfAborted();
     await authorize(verify);
     signal.throwIfAborted();
-    result.push(jpeg(await imagePreview(imageBytes(file),signal)));
+    result.push(jpeg(await imagePreview(imageBytes(file),signal,options)));
   }
   await authorize(verify);
   signal.throwIfAborted();
@@ -57,7 +57,7 @@ export async function staticPreviews(files,signal,verify){
 // Separate output permission from consent to include any original/reference.
 // The absolute deadline also covers a reader that ignores cancellation.
 export async function requestVisualReview({asset,refs=[],allowReview,allowVision,providerRef,readNative,signal,
-  verify=()=>{},filename,question,parse,uncertain,start,end}){
+  verify=()=>{},filename,question,parse,uncertain,start,end,whiteReferences=false,whiteAsset=false}){
   const model=providerRef?.model,provider=providerRef?.id;
   if(allowReview!==true||!Array.isArray(refs)||refs.length&&allowVision!==true)
     return uncertain('本轮未授权发送审阅预览。');
@@ -89,7 +89,7 @@ export async function requestVisualReview({asset,refs=[],allowReview,allowVision
           checks.push(recheck);
         }else{
           const frozenFile={...file};
-          previews.push(jpeg(await imagePreview(imageBytes(frozenFile),inner)));
+          previews.push(jpeg(await imagePreview(imageBytes(frozenFile),inner,{white:file===asset?whiteAsset:whiteReferences})));
           checks.push(()=>{imageBytes(frozenFile);});
         }
       }

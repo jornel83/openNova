@@ -32,7 +32,7 @@ export function forgetConsent(slot){
   for(const key of ['allowVision','allowReview','expected','report','description','contextId','skillVersion'])delete slot[key];
   slot.planRevision=randomUUID();
   slot.draft=true;
-  slot.sizes=[];slot.editSizes=[];slot.redrawSizes=[];
+  slot.sizes=[];slot.editSizes=[];slot.redrawSizes=[];slot.referenceSizes=[];slot.autoSizes=[];
   delete slot.reason;
 }
 
@@ -59,9 +59,13 @@ export function updateDraftBrief(slot,text){
   const userModel=requestedProvider(slot.text);
   if(userModel||slot.route.provider==='ambiguous')slot.route={provider:userModel??undefined};
 }
-function pick(options,want){
+function pick(options,want,original){
   if(want.invalid)return;
   const found=options.filter(o=>(!want.frame||o.frame===want.frame)&&(!want.quality||o.quality===want.quality));
+  if(original&&!want.frame){
+    const same=found.find(o=>sameRatio(original.width,original.height,o.size));
+    if(same)return same;
+  }
   return found.find(o=>o.frame==='3:4'&&o.quality==='1K')??found.find(o=>o.frame==='3:4')??found[0];
 }
 
@@ -76,37 +80,42 @@ export async function evaluateDraft(slot,pipeline,{signal,guard,input,method,siz
   const caps=ark?arkCanvases:(await pipeline.config()).h3Image;
   guard();signal.throwIfAborted();pipeline.assert(route);
   check(caps,'spark_image_capabilities_unavailable');
-  const edit=refs.length&&refs.every(validSparkSource)?socialOptions(caps,refs):[];
+  const usable=refs.length&&refs.every(validSparkSource);
+  const edit=usable?socialOptions(caps,refs):[];
+  const reference=usable&&!ark?socialOptions(caps,refs,'reference'):[];
+  const auto=reference.length?socialOptions(caps,refs,'auto'):[];
   const create=socialOptions(caps);
-  const redraw=refs.length&&refs.every(validSparkSource)?create:[];
-  const original=refs.length?edit:create;
+  const redraw=usable?create:[];
+  // Explicit choices survive continuations. A proposed edit from the chat
+  // tool is only a request to bind the source, never a trusted mode choice.
+  const choice=method??slot.methodChoice;
+  const fallback=refs.length&&!edit.length&&!reference.length&&!choice;
+  const mode=choice??(!refs.length?'create':auto.length?'auto':fallback?'redraw':'edit');
+  check(refs.length?['edit','auto','reference','redraw'].includes(mode):mode==='create','image_action_invalid');
+  const options={edit,reference,auto,create,redraw}[mode];
+  if(method)check(options.length);
   const want=slot.want??desired(text);
-  const supplied=size&&[...original,...redraw].find(o=>o.size===size);
+  const supplied=size&&options.find(o=>o.size===size);
   if(size){
     check(supplied,'image_plan_changed');
     Object.assign(want,{quality:supplied.quality,frame:supplied.frame,invalid:false});
   }
-  const preferred=method??slot.method??(refs.length?'edit':'create');
-  check(refs.length?['edit','redraw'].includes(preferred):preferred==='create','image_action_invalid');
   let selection;
-  if(input){
+  if(input&&mode!=='redraw'){
     // Keep existing exact-size, historical-source and user-hint precedence.
     const {width,height,size}=input;
-    selection=chatFrame(original,{text,refs,width,height,size,provider:route.provider});
+    selection=chatFrame(options,{text,refs,width,height,size,provider:route.provider});
     if(!selection&&refs.length&&(refs[0].slot||refs[0].operationId)&&!want.quality&&
        h3Quality(refs[0].width+'x'+refs[0].height)==='1K')want.quality='1K';
-  }else selection=pick(original,want);
-  const fallback=refs.length&&!edit.length&&!method;
-  const mode=fallback?'redraw':preferred;
-  const options=mode==='redraw'?redraw:original;
-  if(mode==='redraw')selection=pick(redraw,want);
+  }else selection=pick(options,want,mode==='auto'&&refs[0]);
   if(size)check(selection?.size===size);
-  if(method==='redraw')check(redraw.length);
-  if(method==='edit')check(edit.length);
   forgetConsent(slot);
+  if(method)slot.methodChoice=method;
   slot.method=mode;
   slot.editSizes=sizes(edit);slot.redrawSizes=sizes(redraw);slot.sizes=sizes(options);
+  slot.referenceSizes=sizes(reference);slot.autoSizes=sizes(auto);
   slot.route={...route,...selection};
+  if(mode==='auto'||mode==='reference'||mode==='edit'&&reference.length)slot.route.referenceMode=mode;
   slot.want=selection?{frame:selection.frame,quality:selection.quality}:want;
   const unsupported=ark?'unsupported_seedream_size':'unsupported_spark_image_size';
   if(!selection){
@@ -115,7 +124,7 @@ export async function evaluateDraft(slot,pipeline,{signal,guard,input,method,siz
     return unsupported;
   }
   if(mode==='redraw'){
-    slot.reason=edit.length?'将参考角色特征重新创作，保留原图文件。':roleNote;
+    slot.reason=edit.length||reference.length?'将参考角色特征重新创作，保留原图文件。':roleNote;
     return fallback?unsupported:undefined;
   }
   slot.draft=false;
@@ -150,6 +159,7 @@ export function inheritDraft(slot,base,delta={}){
     invalid:next.invalid||old.invalid&&!delta.ratio&&!delta.quality&&!next.frame&&!next.quality,
   };
   slot.method=slot.refs.length?(changed?'edit':base.method??'edit'):'create';
+  if(!changed&&base.methodChoice)slot.methodChoice=base.methodChoice;
   slot.route={provider:requestedProvider(slot.original)??base.route?.provider};
 }
 

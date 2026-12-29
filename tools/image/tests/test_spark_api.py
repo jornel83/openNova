@@ -1,21 +1,24 @@
 """Offline protocol and restart checks. No credentials, SSH, HTTPS server, or GPU needed."""
 import hashlib
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
 import ssl
 import stat
+import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zlib
 
 from PIL import Image
 from tools import spark_api, spark_transport
+from tools.image.operations import OperationError
 from tools.image.providers import ark_provider, spark_provider
-from tools.image.schema import ContractError
-from tools.image.tool import invoke
+from tools.image.schema import ContractError, SEEDREAM_MODEL
+from tools.image.tool import invoke, main
 
 
 CONFIG = dict(endpoint='https://gpu.example.ts.net:9443', instanceId='1' * 32, userId='test', token='a' * 64)
@@ -23,6 +26,17 @@ CONFIG = dict(endpoint='https://gpu.example.ts.net:9443', instanceId='1' * 32, u
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def keyed_png(bits, colour):
+    """Build real non-palette PNGs without quantizing the key in the fixture."""
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    key = bytes.fromhex('123456789abc') if colour == 2 else bytes(2)
+    row = key*576 if colour == 2 else bytes(576*bits//8)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 576, 576, bits, colour, 0, 0, 0))
+            + chunk(b'tEXt', b'label\0fixture') + chunk(b'tRNS', key)
+            + chunk(b'IDAT', zlib.compress((b'\0'+row)*576)) + chunk(b'IEND', b''))
 
 
 class Reply(BytesIO):
@@ -148,6 +162,281 @@ class SparkApiTest(unittest.TestCase):
         return invoke('image_generate', dict(self.input, outputPath=f'out-{index}.png'),
                       base_dir=self.workspace, state_dir=self.state, operation_id=f'job-{index}',
                       binding=dict(projectId='project', requestId='request'), **opts, **options)
+
+    def independent(self, *refs):
+        if not refs:
+            refs = [self.workspace / 'one.png']
+            Image.new('RGB', (576, 576), 'red').save(refs[0])
+        self.input.update(mode='reference', references=list(map(str, refs)), size='2048x2048', width=2048, height=2048)
+        self.extra = dict(spark_reference=True, spark_edit_frame=True, spark_seed=29,
+                          expected_reference_hashes={str(p): digest(p.read_bytes()) for p in refs})
+        self.capabilities.update(h3ImageNative=dict(version=1, create=[], edit=[], multi=[]),
+                                 h3ImageReference=dict(version=1, sizes=list(spark_provider.NATIVE_SIZES)))
+
+    def opaque_edit(self, *refs):
+        self.independent(*refs)
+        self.input['mode'] = 'edit'
+        del self.extra['spark_reference']
+        self.extra['spark_white'] = True
+        del self.capabilities['h3ImageReference']
+        self.capabilities['h3ImageNative'].update(edit=['2048x2048'], multi=['2048x2048'])
+
+    def test_unrepresentable_keyed_png_is_refused_before_any_upload(self):
+        unsafe, safe = (self.workspace / name for name in ('unsafe.png', 'safe.png'))
+        Image.new('RGB', (576, 576), 'navy').save(safe)
+        index = 0
+        for bits, colour in ((16, 2), (1, 0), (2, 0), (4, 0), (16, 0)):
+            unsafe.write_bytes(keyed_png(bits, colour))
+            for prepare in (self.opaque_edit, self.independent):
+                for refs in ((unsafe,), (safe, unsafe)):
+                    with self.subTest(bits=bits, colour=colour, mode=prepare.__name__, count=len(refs)):
+                        prepare(*refs)
+                        result = self.call(index)
+                        index += 1
+                        self.assertEqual(result['error']['code'], 'unsupported_spark_reference_transparency')
+                        self.assertEqual(result['generation']['remoteCalls'], 0)
+        self.assertFalse(self.requests)
+
+    def test_16_bit_grayscale_keeps_midtones_in_preview_and_all_uploads(self):
+        grey = self.workspace / 'grey.png'
+        row = b''.join(struct.pack('<H', value)*192 for value in (16384, 32768, 49152))
+        source = Image.frombytes('I;16', (576, 576), row*576)
+        source.save(grey)
+
+        def tones(image):
+            return [image.getpixel(((2*i+1)*image.width//6, image.height//2)) for i in range(3)]
+
+        expected = [(n, n, n) for n in (64, 128, 192)]
+        spark_provider.check_reference_transparency(grey.read_bytes())
+        with Image.open(grey) as preview:
+            spark_provider.orient_reference(preview)
+            self.assertEqual(tones(spark_provider.white_reference(preview)), expected)
+        for index, prepare in enumerate((self.independent, self.opaque_edit)):
+            prepare(grey, grey)
+            self.assertEqual(self.call(index)['generation']['status'], 'queued')
+            for key in self.jobs[index]['references']:
+                with Image.open(BytesIO(self.parts[key])) as image:
+                    self.assertEqual(tones(image), expected)
+
+    def test_opaque_edit_whitens_every_role_before_scaling_and_resumes_original_order(self):
+        a, b, c = [self.workspace / (name+'.png') for name in ('a', 'b', 'c')]
+        base = Image.new('RGBA', (576, 576), (255, 0, 255, 0))
+        base.paste((255, 0, 0, 128), (0, 0, 32, 32))
+        exif = Image.Exif()
+        exif[274], exif[315] = 6, 'private'
+        base.save(a, exif=exif)
+        Image.new('RGB', (576, 576), 'yellow').save(b, transparency=(255, 255, 0))
+        palette = Image.new('P', (1152, 1536), 0)
+        palette.putpalette([2, 3, 4, 0, 0, 255])
+        palette.paste(1, (0, 0, 128, 128))
+        palette.save(c, transparency=bytes([0, 128]), bits=1)
+        self.opaque_edit(a, b, c, a)
+        self.lose_upload = True
+        self.assertEqual(self.call()['generation']['status'], 'uploading')
+        for source in (a, b, c):
+            source.unlink()
+        with patch.dict(self.extra, spark_white=False), self.assertRaisesRegex(OperationError, 'operation_id_conflict'):
+            self.call(recover_only=True)
+        self.assertEqual(self.call(recover_only=True)['generation']['status'], 'queued')
+        self.assertEqual(self.jobs[0]['mode'], 'edit')
+        self.assertEqual(self.jobs[0]['seed'], 29)
+        keys = self.jobs[0]['references']
+        self.assertEqual(len(keys), 4)
+        for i, size in enumerate([(1024, 1024), (576, 576), (768, 1024), (576, 576)]):
+            with Image.open(BytesIO(self.parts[keys[i]])) as image:
+                self.assertEqual((image.size, image.mode, image.info), (size, 'RGB', {}))
+                self.assertEqual(image.getpixel((100, 100)), (255, 255, 255))
+                if i in (0, 3):
+                    self.assertEqual(image.getpixel((size[0]-1, 0)), (255, 127, 127))
+                if i == 2:
+                    self.assertEqual(image.getpixel((0, 0)), (127, 127, 255))
+        self.capabilities['h3ImageNative'].update(multi=[])
+        self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
+        result = self.call(recover_only=True)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(result, self.call())
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_opaque_edit_is_separately_granted_and_cannot_rebind_old_operations(self):
+        self.opaque_edit()
+        for change in (dict(spark_white=1), dict(spark_reference=True), dict(spark_seed=...),
+                       dict(spark_edit_frame=False), dict(expected_reference_hashes={}), dict(spark_series={})):
+            with self.subTest(change=change), patch.dict(self.extra, change), self.assertRaises(ContractError):
+                self.call()
+        with patch.dict(self.input, mode='reference'), self.assertRaises(ContractError):
+            self.call()
+        self.assertFalse(self.requests)
+        with patch.dict(self.extra, spark_white=False):
+            self.assertEqual(self.call()['generation']['status'], 'queued')
+        with self.assertRaisesRegex(OperationError, 'operation_id_conflict'):
+            self.call(recover_only=True)
+        with patch.dict(self.extra, spark_white=False):
+            self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
+            self.assertEqual(self.call(recover_only=True)['status'], 'completed')
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_independent_reference_uses_only_explicit_native_canvas_and_verified_bytes(self):
+        self.independent()
+        for i, (size, (w, h)) in enumerate(spark_provider.NATIVE_SIZES.items()):
+            with self.subTest(size=size):
+                self.input.update(size=size, width=w, height=h)
+                self.assertEqual(self.call(i)['generation']['status'], 'queued')
+                self.assertEqual(self.jobs[-1], dict(model=self.input['model'], prompt=self.input['prompt'],
+                                                     mode='reference', size=size, seed=29, references=list(self.parts)))
+                out = BytesIO()
+                image = Image.new('RGB', (w, h), 'blue')
+                image.paste('red', (0, 0, 64, 64))
+                image.save(out, 'PNG')
+                self.png = out.getvalue()
+                self.receipt.update(status='succeeded', samplingSize=size, bytes=len(self.png), sha256=digest(self.png))
+                result = self.call(i, recover_only=True)
+                self.assertEqual(result['status'], 'completed', result)
+                self.assertEqual((result['artifact']['width'], result['artifact']['height']), (w, h))
+                self.assertEqual(result['generation']['samplingSize'], size)
+                self.assertEqual(result['generation']['mode'], 'reference')
+                self.assertEqual(result['generation']['frameIntegrity'], 'nonuniform')
+                self.assertEqual(self.call(i), result)
+        self.assertEqual(len(self.jobs), 10)
+        self.assertEqual(len(self.parts), 1)
+
+    def test_independent_host_envelope_and_immutable_identity(self):
+        self.independent()
+        context = dict(workspace=str(self.workspace), stateDir=str(self.state), operationId='job-0',
+                       binding=dict(projectId='project', requestId='request'), sparkEditFrame=True, sparkSeed=29,
+                       expectedReferenceHashes=self.extra['expected_reference_hashes'])
+        arguments = dict(self.input, outputPath='out-0.png')
+
+        def send():
+            envelope = dict(tool='image_generate', arguments=arguments, context=context)
+            source = SimpleNamespace(buffer=BytesIO(json.dumps(envelope).encode()))
+            with patch('sys.argv', ['tool.py', '--request', '-']), patch('sys.stdin', source), \
+                    patch('sys.stdout', new_callable=StringIO) as out:
+                main()
+                return json.loads(out.getvalue())
+
+        self.assertEqual(send()['error']['code'], 'invalid_arguments')
+        arguments['sparkReference'] = True
+        self.assertEqual(send()['error']['code'], 'invalid_arguments')
+        del arguments['sparkReference']
+        context['sparkReference'] = 1
+        self.assertEqual(send()['error']['code'], 'invalid_host_context')
+        self.assertFalse(self.requests)
+        context['sparkReference'] = True
+        self.assertEqual(send()['result']['generation']['status'], 'queued')
+        for obj, key, value in ((context, 'sparkSeed', 30), (context['binding'], 'projectId', 'other'),
+                                (arguments, 'prompt', 'changed')):
+            with self.subTest(key=key), patch.dict(obj, {key: value}):
+                self.assertEqual(send()['error']['code'], 'operation_id_conflict')
+        with patch.dict(arguments, mode='edit'), patch.dict(context):
+            del context['sparkReference']
+            self.assertEqual(send()['error']['code'], 'operation_id_conflict')
+        self.assertEqual(len(self.jobs), 1)
+        context['sparkWhite'] = True
+        self.assertEqual(send()['error']['code'], 'invalid_host_context')
+        del context['sparkReference']
+        context['operationId'] = 'job-1'
+        arguments.update(mode='edit', outputPath='out-1.png')
+        self.capabilities['h3ImageNative'].update(edit=['2048x2048'])
+        self.assertEqual(send()['result']['generation']['status'], 'queued')
+        self.assertEqual(self.jobs[-1]['mode'], 'edit')
+        self.assertEqual(len(self.jobs), 2)
+
+    def test_independent_cancellation_after_upload_never_dispatches_or_replays(self):
+        self.independent()
+        result = self.call(cancel_check=lambda: bool(self.parts))
+        self.assertEqual(result['status'], 'cancelled')
+        self.assertEqual(result['generation']['remoteCalls'], 0)
+        self.assertEqual(result, self.call(recover_only=True))
+        self.assertFalse(self.jobs)
+
+    def test_independent_reference_routes_original_order_and_recovers_only_same_receipt(self):
+        a, b, c = [self.workspace / (name+'.png') for name in ('a', 'b', 'c')]
+        Image.new('RGBA', (567, 800), (255, 0, 0, 128)).save(a)
+        Image.new('RGB', (576, 576), 'blue').save(b)
+        Image.new('RGB', (1024, 768), 'yellow').save(c)
+        self.independent(a, b, c, b)
+        self.lose_upload = True
+        self.assertEqual(self.call()['generation']['status'], 'uploading')
+        for path in (a, b, c):
+            self.assertEqual(digest(path.read_bytes()), self.extra['expected_reference_hashes'][str(path)])
+            path.unlink()
+        self.lose_submit = True
+        self.assertEqual(self.call(recover_only=True)['error']['code'], 'spark_image_submit_unconfirmed')
+        self.assertEqual(len(self.parts), 3)
+        first, second, third = self.parts
+        self.assertEqual(self.jobs[0]['references'], [first, second, third, second])
+        self.assertEqual(self.jobs[0]['mode'], 'reference')
+        with Image.open(BytesIO(self.parts[first])) as image:
+            self.assertEqual((image.mode, image.size, image.info), ('RGB', (544, 768), {}))
+            self.assertEqual(image.getpixel((543, 767)), (255, 127, 127))
+        self.capabilities.pop('h3ImageReference')
+        original = dict(self.receipt, status='succeeded', samplingSize='2048x2048', **self.output)
+        for changes in (dict(mode='edit'), dict(size='1024x1024'), dict(samplingSize=None),
+                        dict(samplingSize='1536x2048'), dict(seed=30), dict(referenceSha256=second),
+                        dict(additionalReferenceSha256=[third, second, second])):
+            self.receipt = {**original, **changes}
+            with self.subTest(changes=changes):
+                self.assertEqual(self.call(recover_only=True)['error']['code'], 'spark_image_receipt_mismatch')
+        self.assertFalse(self.ranges)
+        self.receipt = original
+        self.assertEqual(self.call(recover_only=True)['status'], 'completed')
+        self.assertEqual(len(self.jobs), 1)
+        self.assertEqual(self.requests.count(('PUT', f'/v1/uploads/{first}/parts/0')), 1)
+
+    def test_independent_requires_host_grant_order_hashes_seed_and_exact_native_target(self):
+        self.independent()
+        args, extra = self.input, self.extra
+        for changes in (dict(references=[]), dict(references=args['references']*5), dict(mode='edit'),
+                        dict(width=1024, height=1024), dict(size='2K'), dict(model=SEEDREAM_MODEL)):
+            self.input = {**args, **changes}
+            with self.subTest(changes=changes), self.assertRaises((ContractError, OperationError)):
+                self.call()
+        self.input = args
+        for changes in (dict(spark_reference=False), dict(spark_edit_frame=False), dict(spark_reference=1),
+                        dict(spark_seed=...), dict(spark_seed=True), dict(spark_series={}),
+                        dict(expected_reference_hashes={})):
+            self.extra = {**extra, **changes}
+            with self.subTest(changes=changes), self.assertRaises((ContractError, OperationError)):
+                self.call()
+        self.extra = extra
+        with self.assertRaises(OperationError):
+            invoke('image_generate', dict(args, outputPath='invalid.png'), base_dir=self.workspace,
+                   state_dir=self.state, operation_id='no_binding', **extra)
+        with patch.dict(os.environ):
+            del os.environ['OPENNOVA_SPARK_API_FD']
+            self.assertEqual(self.call()['error']['code'], 'spark_api_disconnected')
+        Image.new('RGB', (576, 576), 'yellow').save(args['references'][0])
+        self.assertEqual(self.call(1)['error']['code'], 'reference_version_changed')
+        self.assertFalse(self.requests)
+
+    def test_independent_never_inferred_from_edit_or_multi_and_rechecked_after_upload(self):
+        self.independent()
+        self.capabilities['h3ImageNative'].update(edit=['2048x2048'], multi=['2048x2048'])
+        valid = self.capabilities.pop('h3ImageReference')
+        self.assertEqual(self.call()['error']['code'], 'unsupported_spark_image_size')
+        for i, value in enumerate((None, {}, dict(valid, version=True), dict(valid, sizes=[]),
+                                   dict(valid, sizes=['2048x2048']*2), dict(valid, extra=True),
+                                   dict(valid, sizes=[{}]), dict(valid, sizes=['2048x2048','960X1280'])), 1):
+            with self.subTest(value=value):
+                self.capabilities['h3ImageReference'] = value
+                self.assertEqual(self.call(i)['error']['code'], 'unsupported_spark_image_size')
+        native = self.capabilities.pop('h3ImageNative')
+        self.capabilities['h3ImageReference'] = valid
+        self.assertEqual(self.call(9)['error']['code'], 'unsupported_spark_image_size')
+        self.assertFalse(self.parts)
+        self.capabilities['h3ImageNative'] = native
+        original = self.dispatch
+
+        def revoke(method, path, body, headers):
+            reply = original(method, path, body, headers)
+            if path.startswith('/v1/uploads/') and method == 'PUT':
+                self.capabilities.pop('h3ImageReference')
+            return reply
+
+        self.dispatch = revoke
+        self.assertEqual(self.call(10)['error']['code'], 'unsupported_spark_image_size')
+        self.assertEqual(len(self.parts), 1)
+        self.assertFalse(self.jobs)
 
     def test_funnel_guest_accepts_only_activated_identity_then_recovers_original_image(self):
         self.port = 8443

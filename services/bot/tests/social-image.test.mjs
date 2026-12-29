@@ -21,6 +21,7 @@ import {staticModels} from '../images/static-image-spec.mjs';
 import {createSocialImageRunner} from '../images/social-image-runner.mjs';
 import {socialFrame,socialSizes,socialOptions} from '../images/social-image-spec.mjs';
 import {legacyImagePython} from '../images/runtime.mjs';
+import {h3ReferenceGrid} from '../images/h3-native.mjs';
 
 const python=legacyImagePython(),local={skip:existsSync(python)?false:'需本地图片运行环境'};
 const png=(w=160,h=120)=>execFileSync(python,['-I','-B','-c',
@@ -64,7 +65,9 @@ async function fixture(t,plan,{models,readNative,analyze,clientFactory}={}){
     const generation=tool==='image_generate';
     const taskId='h3-image-'+sha(operationId).slice(0,32);
     if(generation){
-      calls.push({operationId,args,seed,recoverOnly:options.recoverOnly,taskId,staticImage:context.staticImage});
+      calls.push({operationId,args,seed,recoverOnly:options.recoverOnly,taskId,staticImage:context.staticImage,
+        ...context.sparkReference&&{sparkReference:context.sparkReference,sparkEditFrame:context.sparkEditFrame},
+        ...context.sparkWhite&&{sparkWhite:context.sparkWhite}});
       await settings.before?.({taskId,operationId,options});
     }
     const failed=generation&&settings.fail?.(calls.length);
@@ -1011,7 +1014,7 @@ test('one approved vision request sees only the actual source for follow-ups and
   }
   assert.deepEqual(f.seen[0].bytes,f.seen[1].bytes);
   const current=f.ops.list('social_image')[0].rounds.at(-1);
-  assert.deepEqual(current.promptGuide,{model:'minimax-h3-image',revision:3,input:'vision'});
+  assert.deepEqual(current.promptGuide,{model:'minimax-h3-image',revision:4,input:'vision'});
   assert.equal(f.state().rounds.at(-1).report.channel,'vision');
   assert.doesNotMatch(JSON.stringify(current),/private-key|base64|referenceImages/);
 });
@@ -2363,4 +2366,161 @@ test('native 1K edit and multi grants stay separate for historical aspect, order
   assert.equal((await f.wait()).candidates[0].status,'ready');
   assert.equal(f.calls[2].args.prompt,f.calls[3].args.prompt);
   assert.deepEqual(f.calls.map(({args})=>[args.mode,args.size]),Array(4).fill(['edit','960x1280']));
+});
+
+const referenceCaps={...allCaps,reference:allSizes};
+const archerPlan={intent:'reference',textMode:'none',roles:['角色和服饰参考'],
+  prompts:['紫发精灵侧身张弓，拉弦手贴脸。全身、弓身和箭尖完整入镜，四周留出自然空间。']};
+const archerRequest=(ref,values={})=>editFrom(ref,'参考图片里的角色，生成一个射箭的动作',
+  {referenceMode:'auto',ratio:'3:4',quality:'1K',...values});
+const referenceChecks={identity:'passed',action:'passed',framing:'passed'};
+
+test('independent H3 grid preserves a common scale, filters every selected image and allows only advertised canvases',()=>{
+  const archer={width:567,height:800};
+  assert.deepEqual(h3ReferenceGrid(567,800),[544,768]);
+  assert.deepEqual(h3ReferenceGrid(800,567),[768,544]);
+  for(const dims of [[0,500],[14,15],[500,520],[1000,3000],[8000,6000],[567.5,800]])
+    assert.equal(h3ReferenceGrid(...dims),null,String(dims));
+  for(const mode of ['auto','reference']){
+    const options=socialOptions(referenceCaps,[archer],mode);
+    assert.deepEqual(new Set(options.map(f=>f.size)),new Set(allSizes));
+    for(const {frame,quality,size} of options){
+      assert.equal(socialFrame({referenceMode:mode,ratio:frame,quality},archer,referenceCaps).size,size);
+    }
+    assert.deepEqual(socialOptions(allCaps,[archer],mode),[]);
+    assert.deepEqual(socialOptions(referenceCaps,[archer,{width:500,height:520}],mode),[]);
+  }
+  assert.deepEqual(socialOptions(referenceCaps,[archer],'edit'),[]);
+  assert.deepEqual(socialOptions(referenceCaps,[],'reference'),[]);
+  assert.equal(socialOptions(referenceCaps,[{width:888,height:1184}],'edit').length,2);
+  assert.equal(socialOptions({...referenceCaps,reference:['1536x864']},[archer],'auto')[0].size,'1536x864');
+});
+
+test('reference creation classifies one real upload, uses white previews and a native canvas, checks edges once and survives restart',local,async t=>{
+  const review={status:'failed',reason:'弓的最上端出框。',issues:['弓梢被截断'],suggestion:'拉远，保持整弓入镜。',
+    checks:{...referenceChecks,framing:'failed'}};
+  const f=await visualFixture(t,req=>reading(req.filename==='result.jpg'?review:archerPlan));
+  f.settings.caps=referenceCaps;
+  const original=execFileSync(python,['-I','-B','-c',
+    'import sys;from PIL import Image;im=Image.new("RGBA",(567,800),(255,0,125,0));im.paste((0,0,200,255),(50,50,500,750));im.save(sys.stdout.buffer,"PNG")']);
+  const a=await f.upload(original);
+  f.settings.image=()=>png(960,1280);
+  const body=archerRequest(a.reference,{...enabled,actionId:id(),revision:0});
+  await f.submit('generate',body);
+  const r=await f.wait();
+  assert.equal(r.report.state,'submitted',JSON.stringify(r.report));
+  assert.deepEqual([r.referenceMode,r.imageMode,r.frame,r.width,r.height],['auto','reference','3:4',960,1280]);
+  assert.equal(f.seen.length,2);
+  assert.match(f.seen[0].question,/5% 到 8%/);
+  assert.match(f.seen[0].question,/自动判断用途/);
+  assert.match(f.seen[1].question,/identity.*action.*framing/);
+  const preview=f.seen[0].bytes;
+  assert.deepEqual(f.seen[1].referenceImages[0].bytes,preview);
+  execFileSync(python,['-I','-B','-c','import sys,io;from PIL import Image;im=Image.open(io.BytesIO(sys.stdin.buffer.read())).convert("RGB");assert im.size==(567,800) and min(im.getpixel((0,0)))>245 and im.getpixel((200,200))[0]<10'],{input:preview});
+  assert.deepEqual(readFileSync(a.path),original);
+  assert.equal(f.calls.length,1);
+  const call=f.calls[0];
+  assert.deepEqual([call.args.mode,call.args.prompt,call.args.references,call.args.size,call.sparkReference,call.sparkEditFrame],
+    ['reference',archerPlan.prompts[0],[a.path],'960x1280',true,true]);
+  assert.ok(call.seed>0);
+  assert.equal(f.ops.get(call.operationId).generation.mode,'reference');
+  assert.equal(r.candidates[0].status,'ready');
+  assert.equal(r.candidates[0].canRepair,true);
+  assert.deepEqual(r.candidates[0].visualReview.checks,review.checks);
+  await f.restart();
+  await f.submit('generate',body);
+  assert.deepEqual(await f.wait(),r);
+  assert.equal(f.calls.length,1);
+  assert.equal(f.seen.length,2);
+});
+
+test('reference creation preserves @ order for different input shapes, rejects out-of-scope modes before planning',local,async t=>{
+  const plan={...archerPlan,roles:['人物','风格'],prompts:['<Picture 1> 主体拉弓，全身入镜，采用 <Picture 2> 的风格。']};
+  const f=await visualFixture(t,()=>reading(plan));
+  const a=await f.upload(png(320,240)),b=await f.upload(png(567,800));
+  const body=archerRequest(a.reference,{referenceMode:'reference',ratio:'16:9',prompt:'用@图2的角色射箭，参考@图1的风格',
+    refs:[a.reference.id,b.reference.id]});
+  await assert.rejects(f.submit('generate',body),/unsupported_spark_image_size/);
+  f.settings.caps=referenceCaps;
+  await assert.rejects(f.submit('generate',{...body,referenceMode:'edit'}),/unsupported_spark_image_size/);
+  await assert.rejects(f.submit('generate',{...body,referenceMode:'invalid'}),/social_image_invalid/);
+  assert.deepEqual([f.seen.length,f.calls.length],[0,0]);
+  f.settings.image=()=>png(1536,864);
+  await f.submit('generate',body);
+  const r=await f.wait();
+  assert.equal(r.report.state,'submitted',JSON.stringify(r.report));
+  assert.deepEqual(r.order,[1,0]);
+  assert.equal(f.seen.length,1);
+  assert.equal(f.seen[0].referenceImages.length,1);
+  assert.deepEqual(f.calls[0].args.references,[b.path,a.path]);
+  assert.equal(f.calls[0].args.size,'1536x864');
+  assert.equal(f.calls[0].args.prompt,plan.prompts[0]);
+});
+
+test('reference creation never turns an edit into a redraw, reanalysis and grant withdrawal cannot auto-submit',local,async t=>{
+  const f=await visualFixture(t,(_,n)=>reading(n===1?{...archerPlan,intent:'edit'}:archerPlan));
+  f.settings.caps=referenceCaps;
+  const a=await f.upload(png(567,800));
+  const body=archerRequest(a.reference,{ratio:'9:16'});
+  await f.submit('generate',body);
+  const r=await f.wait(),roundId=r.id;
+  assert.equal(r.report.code,'image_mode');
+  assert.equal(r.report.canDirect,false);
+  await assert.rejects(f.submit('direct',{roundId,confirmed:true}),/social_image_invalid/);
+  await f.restart();
+  await f.submit('reanalyze',{roundId,allowVision:true});
+  const plan=await f.wait();
+  assert.equal(plan.report.state,'planned');
+  assert.equal(plan.imageMode,'reference');
+  f.settings.caps=allCaps;
+  await assert.rejects(f.submit('confirmPlan',{roundId}),/unsupported_spark_image_size/);
+  assert.equal(f.calls.length,0);
+  f.settings.caps=referenceCaps;
+  f.settings.image=()=>png(864,1536);
+  await f.submit('confirmPlan',{roundId});
+  assert.equal((await f.wait()).candidates[0].status,'ready');
+  assert.equal(f.calls.length,1);
+  assert.equal(f.calls[0].args.mode,'reference');
+  assert.equal(f.calls[0].args.size,'864x1536');
+  assert.equal(f.seen.length,2);
+});
+
+test('reference creation rejects a mode conflict even if both canvases fit, keeps same-aspect edits unchanged',local,async t=>{
+  const f=await visualFixture(t,()=>reading({...archerPlan,intent:'edit'}));
+  f.settings.caps=referenceCaps;
+  const a=await f.upload(png(888,1184));
+  f.settings.image=()=>png(960,1280);
+  await f.submit('generate',archerRequest(a.reference,{referenceMode:'reference'}));
+  assert.equal((await f.wait()).report.code,'image_mode');
+  assert.equal(f.calls.length,0);
+  await f.submit('generate',archerRequest(a.reference));
+  assert.equal((await f.wait()).imageMode,'edit');
+  assert.equal(f.calls[0].args.mode,'edit');
+  assert.equal(f.calls[0].sparkReference,undefined);
+  assert.equal(f.calls[0].sparkWhite,true);
+});
+
+test('unsafe keyed PNGs stop before either preview or generation, with no option to bypass',local,async t=>{
+  const f=await visualFixture(t,()=>reading(archerPlan));
+  f.settings.caps=referenceCaps;
+  for(const [index,mode] of ['auto','reference','edit'].entries()){
+    const data=execFileSync(python,['-I','-B','-c',`
+import sys,zlib,struct
+def chunk(kind,data):
+    return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
+rgb=int(sys.argv[1])!=1
+header=struct.pack('>IIBBBBB',576,576,16 if rgb else 1,2 if rgb else 0,0,0,0)
+key=struct.pack('>HHH',3903,60090,64944) if rgb else bytes(2)
+row=bytes(1)+(key*576 if rgb else bytes(72))
+sys.stdout.buffer.write(bytes.fromhex("89504e470d0a1a0a")+chunk(b'IHDR',header)+chunk(b'tRNS',key)+chunk(b'IDAT',zlib.compress(row*576))+chunk(b'IEND',b''))
+`,String(index)]);
+    const a=await f.upload(data);
+    await f.submit('generate',archerRequest(a.reference,{ratio:'1:1',referenceMode:mode}));
+    const r=await f.wait();
+    assert.equal(r.report.code,'transparency',JSON.stringify(r.report));
+    assert.match(r.report.reason,/透明/);
+    assert.equal(r.report.canDirect,false);
+    await assert.rejects(f.submit('direct',{roundId:r.id,confirmed:true}),/social_image_invalid/);
+  }
+  assert.deepEqual([f.seen.length,f.calls.length],[0,0]);
 });

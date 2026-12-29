@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
+import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {Readable} from 'node:stream';
 import {chmodSync,existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,statSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -184,6 +186,22 @@ runpy.run_path(sys.argv[0],run_name='__main__')
   assert.equal(existsSync(join(f.home,'forbidden')),false);
   assert.equal(readFileSync(join(stateDir,'image-test','operation.json'),'utf8').includes(token),false);
   assert.equal(JSON.stringify([first,again,envelope]).includes(token),false);
+  const src=join(workspace,'transparent.png');
+  execFileSync(python,['-I','-B','-c',
+    'import sys;from PIL import Image;Image.new("RGBA",(120,160),(90,10,245,0)).save(sys.argv[1])',src]);
+  const hash=createHash('sha256').update(readFileSync(src)).digest('hex');
+  for(const [mode,flag] of [['edit','sparkWhite'],['reference','sparkReference']]){
+    const job={tool:envelope.tool,arguments:{...envelope.arguments,mode,provider:'spark',references:[src],
+      size:'960x1280',width:960,height:1280,outputPath:mode+'.png'},
+      context:{...envelope.context,operationId:mode+'-test',sparkEditFrame:true,sparkSeed:31,[flag]:true,
+        expectedReferenceHashes:{[src]:hash}}};
+    const result=await runImageGenerator(job,opts);
+    assert.equal(result.status,'pending');
+    assert.equal(result.error.code,'spark_api_unavailable');
+    assert.equal(result.generation.mode,mode);
+    assert.equal((await runImageGenerator(job,{...opts,recoverOnly:true})).generation.taskId,result.generation.taskId);
+    assert.equal(existsSync(join(f.home,'forbidden')),false);
+  }
 });
 
 test('H3 rollout grants are bound to the model and current identity, filtered by mode, and never cached',async t=>{
@@ -197,6 +215,16 @@ test('H3 rollout grants are bound to the model and current identity, filtered by
   const h3ImageNative={version:1,create:['960x1280','864x1536'],edit:['1536x864'],multi:['1280x960']};
   assert.deepEqual(await read({h3ImageNative}),h3ImageNative);
   assert.deepEqual(await read({h3ImageNative,h3Image:null}),h3ImageNative);
+  const reference={version:1,sizes:['1536x864','960x1280']};
+  assert.deepEqual(await read({h3ImageReference:reference}),h3Image);
+  assert.deepEqual(await read({h3ImageNative,h3ImageReference:reference}),
+    {...h3ImageNative,reference:['960x1280','1536x864']});
+  assert.deepEqual(await read({h3ImageNative,h3ImageReference:{version:1,sizes:[]}}),{...h3ImageNative,reference:[]});
+  for(const grant of [null,{},[],{...reference,version:2},{...reference,extra:1},
+     {version:1,sizes:['960x1280','960x1280']},{version:1,sizes:['567x800']}]){
+    await assert.rejects(read({h3ImageNative,h3ImageReference:grant}),/spark_image_capabilities_unavailable/);
+  }
+  await assert.rejects(read({h3ImageNative:{...h3ImageNative,reference:reference.sizes}}),/spark_image_capabilities_unavailable/);
   const denied={version:1,create:[],edit:[],multi:[]};
   assert.deepEqual(await read({h3ImageNative:denied}),denied);
   assert.deepEqual((await f.call('-check',{},f.reply({...info,h3Image,h3ImageNative}))).h3Image,h3ImageNative);
@@ -221,4 +249,24 @@ test('H3 rollout grants are bound to the model and current identity, filtered by
   };
   await assert.rejects(sparkH3Image(f.home,{request}),/spark_api_settings_changed/);
   assert.ok(f.calls.every(c=>c.options.method==='GET'&&c.url===endpoint+'/v1/capabilities'));
+});
+
+test('the host never hands independent references to pre-reference archives or SSH-only executors',async t=>{
+  const f=fixture(t);
+  const current=snapshot(f.home);
+  assert.equal(pinImageRuntime(current,{spark:true}).reference,true);
+  const envelope={tool:'image_generate',arguments:{model:'minimax-h3-image',provider:'spark',mode:'reference'},
+    context:{sparkReference:true,sparkEditFrame:true}};
+  assert.throws(()=>runImageGenerator(envelope,{home:f.home,snapshot:current}),/spark_api_upgrade_required/);
+  await f.save();
+  const bundle=captureBundle(join(ROOT,'skills/image-production'),{root:ROOT,source:'bundled'});
+  bundle.files.set(SPARK_API_RESOURCE,Buffer.from(bundle.files.get(SPARK_API_RESOURCE).toString().replaceAll('h3ImageReference','absent')));
+  const prior=archiveBundle(f.home,bundle);
+  const {native,reference}=pinImageRuntime(prior,{spark:true});
+  assert.equal(native,true);
+  assert.equal(reference,false);
+  assert.throws(()=>runImageGenerator(envelope,{home:f.home,snapshot:prior}),/spark_api_upgrade_required/);
+  assert.throws(()=>runImageGenerator({...envelope,context:{}},{home:f.home,snapshot:current}),/spark_api_upgrade_required/);
+  assert.throws(()=>runImageGenerator({...envelope,arguments:{...envelope.arguments,mode:'edit'},context:{sparkWhite:true}},
+    {home:f.home,snapshot:prior}),/spark_api_upgrade_required/);
 });

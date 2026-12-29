@@ -6,6 +6,7 @@ import {existsSync,mkdtempSync,readFileSync,realpathSync,rmSync,symlinkSync,writ
 import {tmpdir} from 'node:os';
 import {basename,join} from 'node:path';
 import {legacyImagePython} from '../images/runtime.mjs';
+import {ROOT} from '../../runtime/sources.mjs';
 import {reviewStaticImage,staticPreviews} from '../images/static-image-review.mjs';
 
 const python=legacyImagePython();
@@ -236,4 +237,96 @@ test('cancellation prevents dispatch and discards late responses even if the rea
   assert.equal(cancelled.suggestion,'');
   assert.equal((await review()).status,'uncertain');
   assert.equal(calls.length,1);
+});
+
+test('independent references require three coherent checks and separate original consent',local,async t=>{
+  const {review,calls}=fixture(t);
+  const route={frame:'16:9',imageMode:'reference'};
+  const checks={identity:'passed',action:'passed',framing:'passed'};
+  const positive=()=>read({...passed,checks});
+  for(const data of [{refs:[]},{allowVision:false},{allowReview:false}]){
+    assert.equal((await review({route,...data},positive)).status,'uncertain');
+  }
+  assert.equal(calls.length,0);
+  for(const result of [undefined,{...checks,framing:'failed'},{...checks,action:'uncertain'},
+    {...checks,identity:'maybe'},{...checks,extra:'passed'}]){
+    assert.equal((await review({route},()=>read({...passed,checks:result}))).status,'uncertain');
+  }
+  assert.equal((await review({route},positive)).status,'passed');
+  assert.equal(calls.length,6);
+});
+
+test('planning and review see the same upright white-matted pixels as the H3 client for PNG, WebP and JPEG',local,async t=>{
+  const {dir,review,options,calls}=fixture(t);
+  const route={frame:'3:4',referenceMode:'reference'};
+  const checks={identity:'passed',action:'passed',framing:'passed'};
+  for(const orientation of [6,2]){
+    const refs=['png','webp','jpg'].map(ext=>{
+      const path=join(dir,'turn.'+ext);
+      execFileSync(python,['-I','-B','-c',`
+from PIL import Image
+import sys
+image=Image.new('RGBA',(800,567),(20,20,40,0))
+image.paste('red',(0,0,240,180))
+if sys.argv[1].endswith('.jpg'):
+    rgb=Image.new('RGB',image.size,'white')
+    rgb.paste(image,mask=image.getchannel('A'))
+    image=rgb
+tags=Image.Exif()
+tags[274]=int(sys.argv[2])
+tags[270]='private-original-metadata'
+image.save(sys.argv[1],exif=tags,lossless=True)
+`,path,String(orientation)]);
+      return {path,sha256:sha(readFileSync(path))};
+    });
+    const previews=await staticPreviews(refs,options.signal,options.verify,{white:true});
+    const outcome=await review({refs,route},()=>read({...passed,checks}));
+    assert.equal(outcome.status,'passed',outcome.reason);
+    assert.deepEqual(calls.at(-1).referenceImages,previews);
+    for(const [i,ref] of refs.entries()){
+      const {bytes}=previews[i];
+      assert.ok(!bytes.includes('private-original-metadata'));
+      execFileSync(python,['-I','-B','-c',`
+from PIL import Image
+from io import BytesIO
+import sys
+sys.path.insert(0,sys.argv[1])
+from tools.image.providers.spark_provider import prepare_independent_reference
+source,orientation=sys.argv[2],int(sys.argv[3])
+preview=Image.open(BytesIO(sys.stdin.buffer.read()))
+actual=Image.open(BytesIO(prepare_independent_reference(source)))
+assert not preview.getexif() and not actual.getexif()
+assert preview.size==((567,800) if orientation==6 else (800,567))
+assert actual.size==((544,768) if orientation==6 else (768,544))
+for image in (preview,actual):
+    r,g,b=image.getpixel((image.width-40,40))
+    assert r>240 and max(g,b)<15
+    assert min(image.getpixel((40,40)))>245
+`,ROOT,ref.path,String(orientation)],{input:bytes});
+      assert.equal(sha(readFileSync(ref.path)),ref.sha256);
+    }
+  }
+});
+
+test('16-bit grayscale survives auto edit analysis and review at the same exposure',local,async t=>{
+  const {dir,review,options,calls}=fixture(t);
+  const path=join(dir,'gray.png');
+  execFileSync(python,['-I','-B','-c',`
+import sys,struct
+from PIL import Image
+row=b''.join(struct.pack('<H',v)*192 for v in (16384,32768,49152))
+Image.frombytes('I;16',(576,576),row*576).save(sys.argv[1])
+`,path]);
+  const refs=[{path,sha256:sha(readFileSync(path))}];
+  const previews=await staticPreviews(refs,options.signal,options.verify,{white:true});
+  const result=await review({refs,route:{referenceMode:'auto',imageMode:'edit',frame:'1:1'}});
+  assert.equal(result.status,'passed');
+  assert.deepEqual(calls[0].referenceImages,previews);
+  execFileSync(python,['-I','-B','-c',`
+import sys,io
+from PIL import Image
+im=Image.open(io.BytesIO(sys.stdin.buffer.read()))
+for x,expected in [(96,64),(288,128),(480,192)]:
+    assert all(abs(v-expected)<=1 for v in im.getpixel((x,288)))
+`],{input:previews[0].bytes});
 });

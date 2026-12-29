@@ -4955,6 +4955,36 @@ test('project image draft valid same-ratio replacement preserves the requested e
   assert.equal(actions[1].allowVision,true);
 });
 
+test('project image draft native reference lets the user verify background and choose an independent canvas before consent',async t=>{
+  const {actions,page}=mockDraftActions(t);
+  const direct={method:'auto',draft:false,sizes:['960x1280','2048x1152'],autoSizes:['960x1280','2048x1152'],
+    referenceSizes:['960x1280','2048x1152'],description:undefined,prompts:undefined,reason:undefined};
+  const view=render(page(redrawReady(direct)));
+  assert.match(view.container.textContent,/智能判断.*透明区域按白底处理/);
+  assert.doesNotMatch(view.container.textContent,/上传其他图片/);
+  const menu=view.getByRole('combobox',{name:'生成方式'});
+  const sizes=view.getByRole('combobox',{name:'原生画幅'});
+  assert.equal(menu.value,'auto');
+  assert.equal(view.getByRole('option',{name:'原图修改'}).disabled,true);
+  assert.equal(view.getByRole('option',{name:'参考创作'}).disabled,false);
+  assert.match(sizes.textContent,/16:9 · 2K · 2048 × 1152/);
+  fireEvent.change(menu,{target:{value:'reference'}});
+  fireEvent.change(sizes,{target:{value:'2048x1152'}});
+  assert.equal(view.queryByText('确认分析并生成'),null);
+  assert.equal(actions.length,0);
+  await clickImageButton(view,'更新方案');
+  assert.equal(actions[0].action,'configure');
+  assert.equal(actions[0].method,'reference');
+  assert.equal(actions[0].size,'2048x1152');
+  assert.equal(actions[0].allowGeneration,undefined);
+  view.rerender(page(redrawReady({...direct,method:'reference',size:'2048x1152',frame:'16:9',quality:'2K',planRevision:'p3'})));
+  await clickImageButton(view,'确认分析并生成');
+  assert.equal(actions[1].action,'confirm');
+  assert.equal(actions[1].planRevision,'p3');
+  assert.equal(actions[1].allowGeneration,true);
+  assert.equal(actions[1].allowVision,true);
+});
+
 test('project image draft changing modes keeps the chosen size or waits for a supported size',async t=>{
   const {actions,page}=mockDraftActions(t);
   const view=render(page(redrawReady({editSizes:['960x1280']})));

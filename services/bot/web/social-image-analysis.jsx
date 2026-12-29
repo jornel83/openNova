@@ -1,6 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {api} from './workbench-data.mjs';
-import {imageAnalysisNote,referenceOrder} from './social-image-draft.mjs';
+import {imageAnalysisNote,referenceLabels,referenceNote,referenceOrder} from './social-image-draft.mjs';
 import {imageModelName} from '../images/static-image-spec.mjs';
 
 const dispatchNames={submitted:'已发送',unconfirmed:'发送待核对',pending:'排队中，尚未发送',not_sent:'未发送'};
@@ -64,6 +64,7 @@ function PlanDetails({report,items,order}){
     ['调用耗时',duration(timing?.requestElapsedMs)],
     ['处理阶段',report.stage],
     ['引用顺序',order&&order+'（方案按此顺序重新编号）'],
+    ['生成方式',referenceLabels[report.imageMode]],
     ['需求理解',report.summary],
     ['画面内容',report.visible],
     ['图片用途',report.roles?.join('\n')],
@@ -99,7 +100,7 @@ export function ImageAnalysis({round,items,context,latest}){
   const waiting=failed||planned;
   const order=round.order?.length&&refs.length>1?referenceOrder(round):'';
   const blocked=busy||!!live||uncertain||!context.canGenerate;
-  const canDirect=failed&&report.canDirect&&report.prompts?.length===round.count;
+  const canDirect=failed&&round.referenceMode!=='auto'&&report.canDirect&&report.prompts?.length===round.count;
   const confirmDirect=latest&&canDirect&&confirming;
   return <section className={'si-plan'+(waiting?' si-plan-waiting':'')} aria-label="本轮分析">
     {waiting&&<strong className={failed&&!retrying?'si-error':''}>{retrying?'正在重新分析':report.code==='cancelled'?'分析已取消':failed?'分析未通过':'方案已就绪'} · 尚未提交生成</strong>}
@@ -107,6 +108,8 @@ export function ImageAnalysis({round,items,context,latest}){
     {(report.reason||legacyCheck)&&<div className="si-plan-note">
       {legacyCheck?'上次分析未通过旧版校验。':retrying&&'上次结果 · '}{report.reason}
     </div>}
+    {waiting&&!round.imageMode&&['auto','reference'].includes(round.referenceMode)&&
+      <div className="si-plan-note">图片用途 · {referenceLabels[round.referenceMode]}。{referenceNote}</div>}
     {confirmDirect?<div className="si-plan-check" role="group" aria-label="核对直接生成">
       <div>将以下提示词{refs.length?'和引用图片':''}直接提交给 {imageModelName(provider)} 生成 {round.count} 张图片，可能产生费用。跳过分析后，画面和文字可能与预期不符。</div>
       {order&&<div className="si-plan-note">本轮按顺序引用{order}。</div>}

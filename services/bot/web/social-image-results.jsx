@@ -5,7 +5,7 @@ import {ImageAnalysis} from './social-image-analysis.jsx';
 import {ImageReview,ImageRoute,ReviewPermission} from './image-review.jsx';
 import {imageModelName} from '../images/static-image-spec.mjs';
 import {Icon} from './icons.jsx';
-import {imageAnalysisNote,looks,ratioLabel,scenes,selectedLooks,reviewing,running} from './social-image-draft.mjs';
+import {imageAnalysisNote,looks,ratioLabel,referenceLabels,referenceNote,scenes,selectedLooks,reviewing,running} from './social-image-draft.mjs';
 
 const statusText={pending:'等待生成',running:'正在生成',failed:'生成失败',unknown:'等待核对原任务',cancelled:'已取消'};
 const ready=item=>item.status==='ready' && !!item.file?.id;
@@ -197,7 +197,8 @@ export function ImageRound({round,group,context,latest}){
   const slots=round.order??refs.map((_,i)=>i);
   const textLabel=round.textMode==='remove'&&items.some(ready)?'去字效果请核对':textModes[round.textMode];
   const analysis=round.report?'':round.analysis==='vision'?'已分析参考图':round.analysis==='fallback'?'旧版降级记录':'';
-  const meta=['第 '+group+' 组',intentNames[round.intent],scenes[scene]?.title,textLabel,analysis,imageModelName(provider),
+  const mode=referenceLabels[round.imageMode]||intentNames[round.intent];
+  const meta=['第 '+group+' 组',mode,scenes[scene]?.title,textLabel,analysis,imageModelName(provider),
     ratioLabel(round.frame||ratio),quality,pixels(round),count+' 张',...styles].filter(Boolean).join(' · ');
   return <article className="si-round" data-round-id={id}>
     <p>{prompt}</p>
@@ -207,6 +208,7 @@ export function ImageRound({round,group,context,latest}){
       </span>)}
       <span>{meta}</span>
     </div>
+    {!!refs.length&&round.imageMode==='reference'&&<div className="si-analysis-note">{referenceNote}</div>}
     {!!items.length&&<div className="si-grid" style={{'--cols':Math.min(2,items.length),'--crop':aspects}}>
       {items.map(item=><div key={item.index} className={'si-tile'+(round.selected===item.index?' si-chosen':'')}>
         {ready(item)?<>

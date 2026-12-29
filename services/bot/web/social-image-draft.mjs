@@ -1,5 +1,5 @@
 import {sensitiveBrief,socialConfig,socialMentions,socialScenes,socialSceneRatio,socialOptions,socialFrame} from '../images/social-image-spec.mjs';
-import {h3Capabilities,h3NativeSizes,h3Quality,sameRatio} from '../images/h3-native.mjs';
+import {h3Capabilities,h3NativeSizes,h3Quality,h3ReferenceGrid,sameRatio} from '../images/h3-native.mjs';
 import {arkCanvases,requestedDimensions,requestedProvider,requestedQuality} from '../images/static-image-spec.mjs';
 import {ambiguousSocialSources,excludedSocialSource,missingSocialSlot,socialEditRequest,suggestSocialTarget} from '../images/social-image-target.mjs';
 export const {maxRefs,maxPrompt,looks}=socialConfig;
@@ -18,6 +18,9 @@ export const lookTitles={camera:'相机',tone:'配色',style:'风格'};
 export const ratioLabel=value=>value==='auto'?'智能比例':value;
 export const promptHint='上传参考图、输入文字或 @ 主体，描述你想生成的图片。';
 export const referencePrompt='保留参考图主体与主要构图，优化画面细节和光影。';
+export const creationPrompt='参考图片中的主体和风格，按所选画幅重新构图。';
+export const referenceLabels={auto:'AI 判断',edit:'原图修改',reference:'参考创作'};
+export const referenceNote='参考创作会重新构图，透明区域按白底处理。';
 export const imageAnalysisNote='会将所选图片的预览发给当前模型分析，用于规划画面，可能使用云端服务。预览会压缩并移除元数据。';
 export const lookKeys=Object.keys(looks);
 export const selectedLooks=draft=>lookKeys.filter(key=>draft[key] && looks[key][draft[key]]);
@@ -31,7 +34,7 @@ export function newDraft(mode){
 
 export function useExample(draft,scene){
   const item=scenes[scene];
-  const custom=draft.prompt.trim() && draft.prompt!==referencePrompt && !scenes.some(s=>s.prompt===draft.prompt);
+  const custom=draft.prompt.trim() && ![referencePrompt,creationPrompt].includes(draft.prompt) && !scenes.some(s=>s.prompt===draft.prompt);
   if(!item || (draft.scene===scene && draft.prompt===item.prompt)){
     return {...draft,scene:-1,ratio:'auto',prompt:custom?draft.prompt:''};
   }
@@ -41,6 +44,7 @@ export function useExample(draft,scene){
 export function restoredDraft(round){
   const {scene,prompt,refs,ratio,quality,count,camera,tone,style}=round;
   return {scene,prompt,refs:[...refs],ratio:round.frame||ratio,quality,count:count===1?1:2,camera,tone,style,
+    ...refs.length&&{referenceMode:round.referenceMode??round.imageMode??'edit'},
     chosen:{ratio:round.frame||ratio,quality},detached:!refs.length,allowReview:round.allowReview===true};
 }
 
@@ -91,7 +95,9 @@ export function removeReference(draft,index){
   const prompt=draft.prompt.replace(/@图(\d+)/g,(token,n)=>
     Number(n)===index+1?'':Number(n)>index+1 && n<=draft.refs.length?'@图'+(n-1):token);
   const originalId=draft.refs[index]?.id===draft.originalId?undefined:draft.originalId;
-  return {...draft,refs,originalId,detached:!refs.length,prompt:!refs.length && prompt===referencePrompt?'':prompt};
+  return {...draft,refs,originalId,detached:!refs.length,
+    ...!refs.length&&{referenceMode:undefined,chosen:draft.chosen&&{...draft.chosen,referenceMode:undefined}},
+    prompt:!refs.length&&[referencePrompt,creationPrompt].includes(prompt)?'':prompt};
 }
 
 // Preserve the original numbers for editing. The service resolves the same
@@ -100,15 +106,28 @@ export function effectiveReferences({prompt,refs},rounds){
   return socialMentions(prompt,refs,rounds).order.map(i=>refs[i]);
 }
 
+// Old servers never receive an extra field. A user's explicit reference
+// request, however, must not turn into a same-aspect edit when support drops.
+function modeFor(draft,caps){
+  if(!draft.refs.length)return;
+  if(draft.referenceMode==='reference')return 'reference';
+  if(caps?.reference?.length)return draft.referenceMode||'auto';
+}
+
 // An explicit selection (including one restored from history) must never
 // silently move to another canvas. Auto uses only the service's verified list.
 export function nativeSelection(draft,h3Image,rounds){
   let refs;
   try{refs=effectiveReferences(draft,rounds);}
   catch{return {options:[],issue:'请先核对图片编号。'};}
-  const options=socialOptions(h3Image,refs);
+  const referenceMode=modeFor(draft,h3Image);
+  const options=socialOptions(h3Image,refs,referenceMode);
   if(!options.length){
-    const issue=refs.length?'当前服务不支持这组参考图的原始比例，请更换图片或移除参考图。':
+    const issue=referenceMode==='reference'&&h3Image===arkCanvases?'当前模型未开放独立参考创作，请切回 Spark 或改用原图修改。':
+      referenceMode==='edit'?'原图修改需要匹配首图比例，请改用参考创作或更换图片。':
+      referenceMode&&refs.some(f=>!h3ReferenceGrid(f.width,f.height))?'当前参考图无法完整编码，请更换图片。':
+      referenceMode==='reference'?'当前服务未开放可用的参考创作画幅。':
+      refs.length?'当前服务不支持这组参考图的原始比例，请更换图片或移除参考图。':
       '当前服务没有已验证的文生图尺寸。';
     return {options,issue};
   }
@@ -120,7 +139,7 @@ export function nativeSelection(draft,h3Image,rounds){
   const tier=draft.chosen?.quality||requestedQuality(draft.prompt,dims);
   if(tier===null)return {options,issue:'请在「比例与清晰度」中明确选择一个可用档位。'};
   const resolve=quality=>{
-    const match=socialFrame({...draft,ratio,quality},refs[0],h3Image,refs.length);
+    const match=socialFrame({...draft,ratio,quality,referenceMode},refs[0],h3Image,refs.length,refs);
     return options.find(item=>item.size===match?.size&&item.quality===quality);
   };
   // A follow-up to an actual native 1K result inherits its tier. Legacy
@@ -133,30 +152,53 @@ export function nativeSelection(draft,h3Image,rounds){
   let size=resolve(preferred);
   // Only an untouched default can adapt to a 1K-only service. Keep an
   // explicit selection (including a restored draft) through config changes.
-  if(!size&&!inherited&&!tier&&draft.quality==='2K')size=resolve('1K');
+  if(!inherited&&!tier&&draft.quality==='2K'){
+    const fallback=resolve('1K');
+    if(!size||ratio==='auto'&&first&&fallback&&sameRatio(first.width,first.height,fallback.size)&&
+      !sameRatio(first.width,first.height,size.size))size=fallback;
+  }
   const issue=size?'':'当前比例的 '+preferred+' 尺寸不可用，请重新选择原生画幅。';
   return {options,size,issue,preferred};
+}
+
+export function suggestedPrompt(draft,caps,rounds){
+  const mode=modeFor(draft,caps);
+  if(mode==='reference')return creationPrompt;
+  if(mode!=='auto')return referencePrompt;
+  const target=nativeSelection(draft,caps,rounds).size;
+  return target&&!socialOptions(caps,effectiveReferences(draft,rounds)).some(o=>o.size===target.size)?creationPrompt:referencePrompt;
 }
 
 // The picker is local. Neither this catalogue nor a previous successful
 // read may authorize generation, including retries of saved rounds.
 const sparkMenu=Object.freeze({version:1,create:h3NativeSizes,edit:h3NativeSizes,multi:h3NativeSizes});
+const referenceMenu=Object.freeze({...sparkMenu,reference:h3NativeSizes});
 export function composerCanvas(draft,route,rounds,previous){
-  const menu=route.provider==='spark'?sparkMenu:route.provider==='ark'?arkCanvases:null;
+  const prior=previous?.provider===route.provider&&previous.modelRevision===route.modelRevision?previous.caps:null;
+  const useReference=draft.refs.length&&
+    (draft.referenceMode==='reference'||route.provider==='spark'&&(route.caps??prior)?.reference?.length);
+  const menu=route.provider==='spark'?(useReference?referenceMenu:sparkMenu):route.provider==='ark'?arkCanvases:null;
   if(!menu)return {options:[],supported:false};
   const local=nativeSelection(draft,menu,rounds);
   const live=route.caps&&nativeSelection(draft,route.caps,rounds);
-  const cached=!live&&previous?.provider===route.provider&&previous.modelRevision===route.modelRevision
-    &&nativeSelection(draft,previous.caps,rounds);
+  const cached=!live&&prior&&nativeSelection(draft,prior,rounds);
   // Preserve the smart default on a limited service through a failed
   // refresh. Explicit choices stay visible even when support disappears.
   const size=live?.size||cached?.size||local.size;
   // Offline drafts can use the catalogue. A verified empty mode, however,
   // has no selectable size until the service advertises one.
   const available=live?new Set(live.options.map(o=>o.size)):null;
-  const issue=local.issue||(live&&!available.size?'当前服务暂无匹配的画幅，请稍后刷新连接。':
+  const issue=local.issue||(live&&!available.size?(useReference?live.issue:'当前服务暂无匹配的画幅，请稍后刷新连接。'):
     live&&!live.size?'当前服务不支持所选尺寸，请重新选择画幅。':'');
-  return {...local,size,issue,available,supported:!!live?.size};
+  let modes;
+  if(useReference){
+    try{
+      const refs=effectiveReferences(draft,rounds);
+      const caps=route.caps||menu;
+      modes={auto:!!caps.reference?.length,edit:socialOptions(caps,refs,'edit'),reference:socialOptions(caps,refs,'reference')};
+    }catch{/* A missing @ slot is reported above. */}
+  }
+  return {...local,size,issue,available,supported:!!live?.size,modes};
 }
 
 export function imageRoute(config,prompt,frozen){
@@ -205,7 +247,7 @@ export function imageSession(projectId){
 export async function submitImageAction({api,session,selectProject,revision,fields,draft,progress,planning,active,rounds,requested,route}){
   if(draft && invalidDraft(draft,rounds))throw Error('social_image_invalid');
   const resumes=fields&&['retry','direct','confirmPlan','reanalyze','repair'].includes(fields.action);
-  let canvas,authorization;
+  let canvas,authorization,referenceMode;
   if(draft||resumes){
     progress('正在核对图片模型和原生画幅…');
     let config;
@@ -218,6 +260,8 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
     if(error)throw Error(error);
     authorization={provider,modelRevision,allowReview:draft?draft.allowReview!==false:(fields.allowReview??round?.allowReview)===true};
     if(draft){
+      referenceMode=modeFor(draft,caps);
+      if(route&&modeFor(draft,route.caps)!==referenceMode)throw Error('unsupported_spark_image_size');
       // Pin the pixels displayed before the await. Even an auto selection
       // must not silently follow a service change during the click.
       const pinned=requested?{...draft,ratio:requested.frame,quality:requested.quality,chosen:requested}:draft;
@@ -234,7 +278,8 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
       }
       // Repairs are edits of the reviewed result; retries use the initial
       // ordered references. Recovering a receipt bypasses this new-job path.
-      canvas=socialOptions(caps,refs).find(o=>o.frame===(round.frame||round.ratio)&&o.quality===round.quality);
+      const mode=fields.action==='repair'?'edit':fields.action==='reanalyze'?round.referenceMode:round.imageMode??round.referenceMode;
+      canvas=socialOptions(caps,refs,mode).find(o=>o.frame===(round.frame||round.ratio)&&o.quality===round.quality);
       if(!canvas)throw Error(provider==='ark'?'unsupported_seedream_size':'unsupported_spark_image_size');
     }
   }
@@ -270,16 +315,16 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
       }
       ids.push(upload.id);
     }
-    payload={action:'generate',scene,prompt:prompt.trim()?prompt:referencePrompt,refs:ids,ratio,quality,count,camera,tone,style,
-      ...ids.length&&{allowVision:true},...draft.detached&&!ids.length&&{detached:true}};
+    payload={action:'generate',scene,prompt:prompt.trim()?prompt:suggestedPrompt(draft,route?.caps,rounds),refs:ids,ratio,quality,count,camera,tone,style,
+      ...ids.length&&{allowVision:true},...referenceMode&&{referenceMode},...draft.detached&&!ids.length&&{detached:true}};
   }
   // When polling advanced after a lost receipt, never convert a repeated click
   // into a fresh paid request. Leave the draft intact for manual confirmation.
   // An auto and an explicit pick may describe the same pixels. Compare the
   // resolved canvas below, so neither a config refresh nor choosing the
   // displayed tier again can turn a lost reply into a second job.
-  const key=JSON.stringify(draft?{...payload,ratio:undefined,quality:undefined}:{...payload,allowReview:undefined});
-  const prior=session.pending.get(key),modelKey=JSON.stringify(authorization);
+  const key=JSON.stringify(draft?{...payload,ratio:undefined,quality:undefined,referenceMode:undefined}:{...payload,allowReview:undefined});
+  const prior=session.pending.get(key),modelKey=JSON.stringify([authorization,referenceMode]);
   if(prior&&(revision!==prior.revision||canvas?.size!==prior.size||prior.modelKey!==modelKey)){
     session.pending.delete(key);
     throw Error('social_image_recheck');

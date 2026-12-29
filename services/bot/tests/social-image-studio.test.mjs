@@ -2012,3 +2012,179 @@ test('editing retains a withdrawn manual size and offers only the source aspect 
   await click(view,'生成图片');
   assert.deepEqual(requests.map(r=>[r.refs,r.ratio,r.quality,r.allowVision]),[[['photo-0'],'3:4','1K',true]]);
 });
+
+const referenceConfig=()=>({...nativeConfig(),reference:nativeSizes});
+const elf={id:'archer',width:567,height:800,name:'elf.png'};
+const archerRequest='参考图片里的角色，生成一个射箭的动作';
+async function uploadElf(t,view){
+  globalThis.Image=class{naturalWidth=elf.width;naturalHeight=elf.height;async decode(){}};
+  t.after(()=>{delete globalThis.Image;});
+  const uploads=[];
+  t.mock.method(api,'uploadProjectAsset',async request=>{
+    uploads.push(request);
+    return {reference:{id:elf.id}};
+  });
+  await act(async()=>fireEvent.change(view.container.querySelector('input[type=file]'),{
+    target:{files:[new File(['sample'],elf.name,{type:'image/png'})]}}));
+  return uploads;
+}
+
+test('new project lets the planner decide the use of a 567×800 reference and forwards an explicit native canvas',async t=>{
+  const actions=[],created=[];
+  t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-config')return config(referenceConfig());
+    if(method==='social-image-state')return {workflow:null};
+    if(method==='project-action')return {result:{id:projectId}};
+    if(method==='projects')return {state:binding};
+    assert.equal(method,'social-image-action');
+    actions.push(body);
+    return {workflow:workflow(['ready'])};
+  });
+  const view=await mount(SocialImageStudio,{selectProject,onCreated:id=>created.push(id)});
+  await typePrompt(view,archerRequest);
+  const uploads=await uploadElf(t,view);
+  assert.equal(view.getByRole('button',{name:'AI 判断'}).getAttribute('aria-pressed'),'true');
+  assert.ok(view.getByRole('button',{name:'原图修改'}).disabled);
+  assert.match(view.container.textContent,/此画幅仅支持参考创作。.*透明区域按白底处理/);
+  assert.match(view.container.textContent,/预览发给当前模型分析/);
+  assert.equal(ratioText(view),'智能 · 3:4 · 2K · 1536×2048');
+  await click(view,'比例与清晰度');
+  await click(view,'1K 960 × 1280 px');
+  await click(view,'比例与清晰度');
+  await click(view,'16:9');
+  assert.equal(ratioText(view),'16:9 · 1K · 1536×864');
+  assert.equal(uploads.length,0);
+  await click(view,'生成图片');
+  assert.deepEqual(created,[projectId]);
+  assert.deepEqual(uploads.map(r=>[r.projectId,r.file.name]),[[projectId,elf.name]]);
+  assert.deepEqual(actions.map(r=>[r.referenceMode,r.prompt,r.ratio,r.quality,r.refs,r.allowVision]),
+    [['auto',archerRequest,'16:9','1K',[elf.id],true]]);
+});
+
+test('all native H3 reference frames use the ordered active slots and independent grant, not edit or create',()=>{
+  const caps={version:1,create:[],edit:[],multi:[],reference:nativeSizes};
+  const unrelated={...file(2),width:9000,height:400};
+  for(const referenceMode of ['auto','reference'])for(const size of nativeSizes){
+    const [w,h]=size.split('x').map(Number);
+    const ratio=Object.keys(smallSizes).find(r=>{
+      const [x,y]=r.split(':').map(Number);return x*h===y*w;
+    });
+    const quality=smallSizes[ratio]===size?'1K':'2K';
+    const draft={...newDraft(),refs:[file(0),elf,unrelated],prompt:'以 @图2 为人物，风格参考 @图1',referenceMode,ratio,quality,chosen:{ratio,quality}};
+    assert.equal(nativeSelection(draft,caps).size?.size,size);
+    assert.equal(nativeSelection({...draft,prompt:'参考 @图2 和 @图3'},caps).size,undefined);
+    assert.equal(nativeSelection({...draft,referenceMode:'edit'},caps).size,undefined);
+    assert.equal(nativeSelection(draft,nativeConfig()).size,undefined);
+  }
+});
+
+test('explicit edit restricts a previous result to its own aspect, independent reference preserves the user’s frame and words',async t=>{
+  const {settings,requests}=modelService(t);
+  settings.h3Image=referenceConfig();
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(workflow(['ready']))});
+  await click(view,'用作参考');
+  await typePrompt(view,archerRequest);
+  await click(view,'参考创作');
+  await click(view,'比例与清晰度');
+  await click(view,'9:16');
+  await click(view,'原图修改');
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  await click(view,'比例与清晰度');
+  assert.equal(view.queryByRole('button',{name:'9:16'}),null);
+  assert.ok(view.getByRole('button',{name:'3:4'}));
+  await click(view,'参考创作');
+  assert.equal(ratioText(view),'9:16 · 2K · 1152×2048');
+  await click(view,'生成图片');
+  assert.deepEqual(requests.map(r=>[r.referenceMode,r.prompt,r.ratio,r.quality,r.refs]),
+    [['reference',archerRequest,'9:16','2K',['photo-0']]]);
+});
+
+test('a withdrawn reference grant blocks upload before the click arrives, retaining the bound draft across reopens',async t=>{
+  const {settings,requests}=modelService(t);
+  settings.h3Image=referenceConfig();
+  const props={projectId,selectProject,read:read(null),drafts:new Map()};
+  const view=await mount(SocialImageProject,props);
+  const uploads=await uploadElf(t,view);
+  await click(view,'参考创作');
+  await typePrompt(view,archerRequest);
+  await click(view,'比例与清晰度');
+  await click(view,'1K 960 × 1280 px');
+  settings.h3Image=nativeConfig();
+  await click(view,'生成图片');
+  assert.deepEqual([uploads.length,requests.length],[0,0]);
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  view.unmount();
+  settings.h3Image=referenceConfig();
+  const reopened=await mount(SocialImageProject,props);
+  assert.equal(reopened.getByRole('textbox').value,archerRequest);
+  assert.equal(reopened.getByRole('button',{name:'参考创作'}).getAttribute('aria-pressed'),'true');
+  assert.equal(ratioText(reopened),'3:4 · 1K · 960×1280');
+  await click(reopened,'生成图片');
+  assert.deepEqual([uploads.length,requests.length],[1,1]);
+  assert.equal(requests[0].referenceMode,'reference');
+});
+
+test('failed AI decisions retry only analysis and a completed reference round exposes actual checks and mode',async t=>{
+  const history=workflow([]);
+  const [round]=history.rounds;
+  Object.assign(round,{refs:[elf],prompt:archerRequest,ratio:'16:9',quality:'1K',referenceMode:'auto',
+    width:1536,height:864,count:1,report:{state:'failed',reason:'请先指定图片用途。',canDirect:true,prompts:['test']}});
+  const {settings,requests}=modelService(t,{history});
+  settings.h3Image={...referenceConfig(),create:[],edit:[],multi:[]};
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(history)});
+  assert.equal(view.queryByRole('button',{name:'直接生成'}),null);
+  await click(view,'重试分析');
+  assert.deepEqual(requests.map(r=>[r.action,r.allowVision]),[['reanalyze',true]]);
+  const complete=structuredClone(history);
+  complete.revision+=3;
+  Object.assign(complete.rounds[0],{imageMode:'reference',report:{state:'applied',imageMode:'reference'},
+    candidates:[{index:0,status:'ready',file:file(0),visualReview:{status:'failed',
+      checks:{identity:'passed',action:'uncertain',framing:'failed'}}}]});
+  await updateProject(view,{read:read(complete)});
+  assert.match(view.container.textContent,/第 1 组 · 参考创作/);
+  assert.match(view.container.textContent,/主体一致性 通过 · 动作 待核对 · 构图边界 未通过/);
+  assert.equal(requests.length,1);
+});
+
+test('changing model cannot turn a chosen independent reference into a same-ratio edit without a new selection',async t=>{
+  const {settings,requests}=modelService(t);
+  settings.h3Image=referenceConfig();
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(workflow(['ready']))});
+  await click(view,'用作参考');
+  await click(view,'参考创作');
+  assert.match(view.getByRole('textbox').value,/重新构图/);
+  Object.assign(settings,{provider:'ark',revision:'r2'});
+  await refreshModel();
+  assert.match(view.container.textContent,/当前模型未开放独立参考创作/);
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  assert.ok(view.getByRole('button',{name:'AI 判断'}).disabled);
+  await click(view,'原图修改');
+  assert.equal(view.getByRole('textbox').value,referencePrompt);
+  await click(view,'生成图片');
+  assert.deepEqual(requests.map(r=>[r.provider,r.ratio,r.refs,Object.hasOwn(r,'referenceMode')]),
+    [['ark','3:4',['photo-0'],false]]);
+});
+
+test('changing the permission or actual route on a lost reply never replays a second independent image job',async t=>{
+  const calls=[];
+  const caps=referenceConfig();
+  t.mock.method(api,'call',async(method,body)=>{
+    if(method==='social-image-config')return config(caps);
+    if(method==='projects')return {state:binding};
+    assert.equal(method,'social-image-action');
+    calls.push(body);
+    throw Error('response_lost');
+  });
+  const task={api,session:imageSession(projectId),revision:2,selectProject,progress(){},active:()=>true};
+  const draft={...newDraft(),prompt:archerRequest,refs:[file(0)],ratio:'3:4',referenceMode:'auto'};
+  await assert.rejects(submitImageAction({...task,draft}),/response_lost/);
+  await assert.rejects(submitImageAction({...task,draft:{...draft,referenceMode:'reference'}}),/social_image_recheck/);
+  assert.equal(calls.length,1);
+  const round={...draft,id:'previous',imageMode:'reference',ratio:'3:4',quality:'2K'};
+  const retry={...task,rounds:[round],fields:{action:'retry',roundId:round.id,index:0}};
+  caps.reference=[];
+  await assert.rejects(submitImageAction(retry),/unsupported_spark_image_size/);
+  assert.equal(calls.length,1);
+  await assert.rejects(submitImageAction({...retry,fields:{...retry.fields,action:'recover'}}),/response_lost/);
+  assert.deepEqual(calls.map(c=>c.action),['generate','recover']);
+});

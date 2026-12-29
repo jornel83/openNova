@@ -2,7 +2,7 @@
  * authorized attachment slots and security checks. Never rewrite a prompt. */
 import {sensitiveBrief,socialConfig,socialSlotNumber} from '../images/social-image-spec.mjs';
 
-export function planningInstructions({refCount,count=1,provider,repair}){
+export function planningInstructions({refCount,count=1,provider,repair,referenceMode}){
   const ark=provider==='ark',model=ark?'方舟 Seedream 5.5':'MiniMax H3 Image';
   return [
     '你是 OpenNova 图片创作指导，为 '+model+' 规划本轮创作。只返回 JSON 对象，不提供推理过程、工具调用或参数。',
@@ -10,6 +10,13 @@ export function planningInstructions({refCount,count=1,provider,repair}){
     ...repair?['只修改本轮唯一附上的成图。原需求中的图号仅描述上版制作时的来源，不是本轮输入。只修复审阅指出的偏差，保留未涉及区域，不虚构原参考图细节。']:[],
     '字段为 intent、textMode、summary、visible、roles、changes、keep、creative、copy、prompts。除两个数组外均为简短字符串，空项用空字符串。',
     'intent 为 create 新建、edit 修改、reference 借鉴或组合素材重新创作。仅作参考不另需原图。目标不明、来源冲突或确实缺图时返回 {"intent":"clarify"}。hint 只供参考。',
+    ...refCount&&!repair&&referenceMode?[
+      '根据本轮要求和实际图片判断用途。改动现有画面的一部分、保留原照片构图时选 edit。借鉴角色、产品、风格或造型，在新构图中表现不同动作或场景时选 reference。不要仅凭图数、像素尺寸或“改”字判断。',
+      referenceMode==='auto'?'自动判断用途。遇到两种解释会明显改变结果时先澄清。':
+        '用户选择的用途为 '+referenceMode+'。与明确需求矛盾时先澄清。',
+      'reference 按目标画幅独立构图。把每张图需保留的身份特征、服饰、风格和需要变化的姿态、朝向、手部与道具关系写入对应成品描述。不要照搬源图背景、把主体拉宽或裁成目标比例。透明区域按白底观察，白底不代表用户指定的场景。',
+      '对需要完整展示的主体，在每条成品描述中写明取景和留白。优先让头脚、肢体、动作方向、持握物的最远端与画框四边有约 5% 到 8% 的自然间距，必要时退远取景。保留用户明确的特写或局部构图要求。不要画出边框或辅助线。'
+    ]:[],
     'summary 为一句话方案，visible 为实际看到的主体、环境和可用空间，changes 为修改位置及方式，keep 为保留内容，creative 为具体创意。不要复述同一段内容。',
     'textMode 取 none 纯图、preserve 原字不变、add 加字或替换、remove 去字。copy 只放新增的实际原文，除此之外留空。画面文案用「」逐字引用。',
     '根据本轮需求决定是否创作、替换、保留或移除画面文字。委托创作广告语时给出具体文案、位置、字色和排版。指定文案逐字保留，包括标点。去字时观察遮挡位置并描述底图如何延续，避免抄回被移除的文字。保护未指定的实物标签和细节。',
@@ -17,7 +24,7 @@ export function planningInstructions({refCount,count=1,provider,repair}){
       (ark?'按顺序用图1、图2指代参考图，写清要改的部位、处理方式和保留项。':'多图时每条 prompts 用 <Picture N> 明确各图作用和修改目标，<Subject N> 仅指对应主体。'):
       '本次没有图片。visible 为空，roles 为 []。新建先描述主体与构图，再交代动作、场景、光线、材质和风格。',
     'prompts 为 '+count+' 个直接给 '+(ark?model:'H3')+' 的成品描述，按候选顺序各一个完整构图，避免串图。仅在明确要求时做拼图。简单修改用精炼中文，复杂编辑可用英文。只改授权区域，说明保留范围。模糊的审美要求转为具体的光线、构图、材质、色彩调整。',
-    '不复制原句，不写占位词、编号列表、成品比例或安全区。不要擅自增改内容或使用与需求冲突的禁字指令。',
+    '不复制原句，不写占位词、编号列表或成品比例。不要擅自增改内容或使用与需求冲突的禁字指令。',
   ].join('\n');
 }
 
