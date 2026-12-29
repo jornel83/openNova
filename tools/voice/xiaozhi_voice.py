@@ -41,6 +41,19 @@ def echo_pcm(pcm):
     return np.interp(np.arange(len(data) * 3 // 2) * (2/3), np.arange(len(data)), data).astype('<i2').tobytes()
 
 
+async def run_stage(operation, seconds):
+    # Python 3.11 wait_for can return a finished child's result despite a concurrent
+    # cancellation. Keep the deadline on this turn and await the child directly.
+    async with asyncio.timeout(seconds) as deadline:
+        result = await asyncio.create_task(operation)
+    # A service may itself catch cancellation and return a stale value.
+    if asyncio.current_task().cancelling():
+        raise asyncio.CancelledError
+    if deadline.expired():
+        raise TimeoutError
+    return result
+
+
 class Session:
     def __init__(self, frame_ms, mode, detector, emit, agent):
         self.frame_ms, self.mode, self.detector = frame_ms, mode, detector
@@ -100,18 +113,18 @@ class Session:
                 stage = 'asr'
                 self.emit('status', '正在识别')
                 start = time.monotonic()
-                question = await asyncio.wait_for(recognize(pcm), 12)
+                question = await run_stage(recognize(pcm), 12)
                 if not question:
                     raise ValueError('没有识别到有效语音')
                 self.emit('asr-ms', round(1000 * (time.monotonic() - start)))
                 stage = 'codex'
                 self.emit('status', 'Codex 思考中')
                 start = time.monotonic()
-                answer = await asyncio.wait_for(self.agent.ask(self.history, question), 45)
+                answer = await run_stage(self.agent.ask(self.history, question), 45)
                 self.emit('codex-ms', round(1000 * (time.monotonic() - start)))
                 stage = 'tts'
                 start = time.monotonic()
-                output = await asyncio.wait_for(asyncio.to_thread(synthesize, answer), 22)
+                output = await run_stage(asyncio.to_thread(synthesize, answer), 22)
                 self.emit('tts-ms', round(1000 * (time.monotonic() - start)))
                 self.emit('status', 'Codex 正在回答')
             else:

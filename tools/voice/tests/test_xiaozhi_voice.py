@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from contextlib import nullcontext
 import json
 import os
@@ -147,6 +148,140 @@ print(json.dumps({'type': 'turn.completed'}))
         voice.synthesize.assert_not_called()
         self.assertEqual(self.session.history, [])
         self.assertEqual(self.events.count(('stop',)), 1)
+
+    def interrupt_at_completion(self, stage, interrupt):
+        def complete(name, value):
+            if stage == name:
+                interrupt()  # Queue the interruption before the parent consumes the result.
+            return value
+
+        async def tts(func, text):
+            return complete('tts', func(text))
+
+        self.recognize.side_effect = lambda _: complete('asr', '临时问题')
+        self.agent.ask.side_effect = lambda *_: complete('codex', '测试回复')
+        return patch.object(asyncio, 'to_thread', tts)
+
+    async def check_boundary_abort(self, stage):
+        done = asyncio.Event()
+        self.session.mode = 'codex'
+        prior = [{'user': '上一句', 'assistant': '上个回答'}]
+        self.session.history = prior.copy()
+        with self.interrupt_at_completion(stage, done.set):
+            self.start_speech()
+            self.session.finish()
+            task = self.session.current
+            async with asyncio.timeout(2):
+                await done.wait()
+                boundary = len(self.events)
+                await self.session.abort()
+        self.assertEqual(self.events[boundary:], [('stop',), ('aborted',)])
+        self.assertTrue(task.cancelled())
+        self.assertEqual(self.agent.ask.await_count, int(stage != 'asr'))
+        self.assertEqual(voice.synthesize.call_count, int(stage == 'tts'))
+        self.play.assert_not_awaited()
+        self.assertEqual(self.session.history, prior)
+        self.start_speech()
+        self.session.finish()
+        await self.session.current
+        self.play.assert_awaited_once_with(b'pcm')
+        self.assertEqual(self.session.history, prior + [{'user': '临时问题', 'assistant': '测试回复'}])
+
+    async def test_abort_at_asr_completion(self):
+        await self.check_boundary_abort('asr')
+
+    async def test_abort_at_codex_completion(self):
+        await self.check_boundary_abort('codex')
+
+    async def test_abort_at_tts_completion(self):
+        await self.check_boundary_abort('tts')
+
+    async def test_service_catching_cancellation_cannot_reinstate_a_turn(self):
+        entered = asyncio.Event()
+
+        async def late_answer(*_):
+            entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                return '迟到的答复'
+
+        self.session.mode = 'codex'
+        self.agent.ask.side_effect = late_answer
+        self.start_speech()
+        self.session.finish()
+        async with asyncio.timeout(2):
+            await entered.wait()
+            await self.session.abort()
+        self.assertEqual(self.events[-2:], [('stop',), ('aborted',)])
+        voice.synthesize.assert_not_called()
+        self.assertFalse(self.session.history)
+
+    async def test_stage_deadline_still_times_out_and_next_turn_works(self):
+        async def blocked(_):
+            await asyncio.Future()
+
+        self.session.mode = 'codex'
+        self.recognize.side_effect = blocked
+        run_stage = voice.run_stage
+        with patch.object(voice, 'run_stage', lambda op, seconds: run_stage(op, 0)):
+            self.start_speech()
+            self.session.finish()
+            async with asyncio.timeout(2):
+                await self.session.current
+        self.assertIn(('asr-failed',), self.events)
+        self.assertEqual(self.events[-1], ('stop',))
+        self.agent.ask.assert_not_awaited()
+        self.assertFalse(self.session.history)
+        self.recognize.side_effect = None
+        self.start_speech()
+        self.session.finish()
+        await self.session.current
+        self.assertEqual(self.events[-2:], [('answered', 1), ('stop',)])
+
+    async def test_late_result_after_expired_deadline_is_not_success(self):
+        async def delayed():
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                return '迟到'
+
+        with self.assertRaises(TimeoutError):
+            await voice.run_stage(delayed(), 0.01)
+
+    async def check_worker_eof(self, stage):
+        loop = asyncio.get_running_loop()
+        transport = Mock()
+        packet = b'+' + base64.b64encode(b'x' * 1920) + b'\n'
+
+        async def connect(factory, _):
+            protocol = factory()
+            protocol.data_received(b'start\n' + packet * 4 + b'stop\n')
+            self.disconnect = protocol.eof_received
+            return transport, protocol
+
+        with (patch.object(loop, 'connect_read_pipe', connect), patch.object(sys, 'stdin'),
+              patch.object(voice, 'Codex', return_value=self.agent),
+              self.interrupt_at_completion(stage, lambda: self.disconnect()),
+              patch.object(voice.Session, 'play') as play):
+            async with asyncio.timeout(2):
+                await voice.run(60, 'codex', self.detector, lambda *event: self.events.append(event))
+        self.assertEqual(self.agent.ask.await_count, int(stage != 'asr'))
+        self.assertEqual(voice.synthesize.call_count, int(stage == 'tts'))
+        play.assert_not_awaited()
+        self.assertEqual(self.events[-2:], [('stop',), ('aborted',)])
+        self.assertNotIn(('answered', 1), self.events)
+        transport.close.assert_called_once()
+        self.agent.close.assert_awaited_once()
+
+    async def test_worker_eof_at_asr_completion(self):
+        await self.check_worker_eof('asr')
+
+    async def test_worker_eof_at_codex_completion(self):
+        await self.check_worker_eof('codex')
+
+    async def test_worker_eof_at_tts_completion(self):
+        await self.check_worker_eof('tts')
 
 
 class CodecTests(TestCase):

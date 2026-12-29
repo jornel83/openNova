@@ -230,3 +230,60 @@ test('realtime mode accepts the next utterance without a second listen/start', {
   await once(ws, 'pong');
   assert.deepEqual(input, ['start\n', 'start\n', '+bmV4dA==\n']);
 });
+
+for (const mode of ['auto', 'realtime']) {
+  test('abort suppresses queued playback until the worker acknowledges it in ' + mode, {timeout:5000}, async t => {
+    const child = fakeWorker(), heard = [], input = [];
+    child.stdin.on('data', data => input.push(data.toString().trim()));
+    const {connect, events} = await setup(t, opts => startVoice({...opts, mode:'codex', launch:() => child}));
+    const ws = await connect();
+    const flush = async () => {
+      const pong = once(ws, 'pong');
+      ws.ping();
+      await pong;
+    };
+    ws.send(JSON.stringify(hello));
+    const {session_id} = JSON.parse((await once(ws, 'message'))[0]);
+    const listen = () => ws.send(JSON.stringify({type:'listen', state:'start', mode, session_id}));
+    const abort = sid => ws.send(JSON.stringify({type:'abort', session_id:sid}));
+    const packet = label => child.emitReply('packet', Buffer.from(label).toString('base64'));
+    ws.on('message', (raw, binary) => {
+      const msg = binary ? null : JSON.parse(raw);
+      heard.push(binary ? raw.toString() : msg.text ?? msg.state);
+    });
+    listen();
+    await flush();
+    child.emitReply('start');
+    abort('unrelated');
+    await flush();
+    packet('before');
+    await flush();
+    abort(session_id);
+    abort(session_id);
+    await flush();
+    assert.deepEqual(input, ['start', 'abort', 'abort']);
+    child.emitReply('status', 'stale');
+    packet('buffered');
+    child.emitReply('answered', 1);
+    child.emitReply('stop');
+    child.emitReply('stop');
+    child.emitReply('aborted');
+    child.emitReply('start');
+    packet('late');
+    child.emitReply('aborted');
+    packet('outside-playback');
+    await flush();
+    assert.deepEqual(heard, ['start', 'before', 'stop']);
+    assert.equal(events.some(([event]) => event === 'answered'), false);
+    if (mode === 'auto') listen();
+    ws.send(Buffer.from('next'));
+    await flush();
+    assert.deepEqual(input.slice(3), ['start', '+bmV4dA==']);
+    child.emitReply('start');
+    child.emitReply('status', 'new');
+    packet('fresh');
+    child.emitReply('stop');
+    await flush();
+    assert.deepEqual(heard, ['start', 'before', 'stop', 'start', 'new', 'fresh', 'stop']);
+  });
+}

@@ -33,13 +33,20 @@ export function startVoice({host, resumeUrl, mode, report = () => {}, launch = w
       idle = setTimeout(() => ws.terminate(), ms);
     }
     arm();
-    let receiving = true;
+    let receiving = true, playing = false, pendingAborts = 0;
     function input(line) {
       if (child.stdin.destroyed || child.stdin.writableLength > 65536) return ws.terminate();
       child.stdin.write(line + '\n');
     }
     function send(state, text) {
       ws.send(JSON.stringify({type:'tts', session_id:session, state, text}));
+    }
+    function resumeRealtime() {
+      // 1.9.4 keeps the audio processor on in realtime mode and omits listen/start.
+      if (realtime && !pendingAborts && !receiving) {
+        receiving = true;
+        input('start');
+      }
     }
     child.stdin.on('error', () => ws.terminate());
     child.on('error', () => ws.terminate());
@@ -62,7 +69,11 @@ export function startVoice({host, resumeUrl, mode, report = () => {}, launch = w
       try { msg = JSON.parse(raw.toString()); }
       catch { return ws.terminate(); }
       if (msg?.session_id !== session) return;
-      if (msg.type === 'abort') input('abort');
+      if (msg.type === 'abort') {
+        receiving = false;
+        pendingAborts++;
+        input('abort');
+      }
       if (msg.type === 'listen' && ['start', 'stop'].includes(msg.state)) {
         receiving = msg.state === 'start';
         realtime = receiving && msg.mode === 'realtime';
@@ -75,20 +86,27 @@ export function startVoice({host, resumeUrl, mode, report = () => {}, launch = w
       let event, value;
       try { [event, value] = JSON.parse(line); }
       catch { return ws.terminate(); }
-      if (event === 'packet') return ws.send(Buffer.from(value, 'base64'));
-      if (event === 'status') return send('sentence_start', value);
+      // Worker replies are FIFO. Discard even already-buffered output from the
+      // moment a valid abort arrives, through its matching acknowledgement.
+      if (event === 'aborted') {
+        if (!pendingAborts) return;
+        pendingAborts--;
+        resumeRealtime();
+      } else if (pendingAborts && event !== 'stop') return;
+      if (event === 'packet') return playing && ws.send(Buffer.from(value, 'base64'));
+      if (event === 'status') return playing && send('sentence_start', value);
       if (event === 'start') {
+        if (playing) return;
+        playing = true;
         receiving = false;
         arm(100000);
         send('start');
       } else if (event === 'stop') {
+        if (!playing) return;
+        playing = false;
         send('stop');
         arm();
-        // 1.9.4 keeps the audio processor on in realtime mode and omits the next listen/start.
-        if (realtime) {
-          receiving = true;
-          input('start');
-        }
+        resumeRealtime();
       } else if (event === 'listening') {
         receiving = true;
         arm();
