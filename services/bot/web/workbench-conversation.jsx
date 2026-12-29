@@ -117,7 +117,7 @@ function PlanReference({projectId,file}) {
 function renderImagePlan(record,controls){
   if(record?.operation!=='image_generate'||record.imagePlan?.version!==1||
       !controls?.projectId||record.projectId!==controls.projectId)return null;
-  return <ProjectImagePlan key={JSON.stringify([record.projectId,record.id,record.status,record.finishedAt,record.imagePlan.modelRevision,
+  return <ProjectImagePlan key={JSON.stringify([record.projectId,record.id,record.status,record.finishedAt,record.imagePlan.modelRevision,record.imagePlan.planRevision,
     record.imagePlan.repairId,record.imagePlan.canRecover,record.imagePlan.canRetry,record.visualReview])}
     record={record} Reference={PlanReference} {...controls}/>;
 }

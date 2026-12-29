@@ -220,12 +220,27 @@ export function filmReviewKey({taskId, shotId, sha256}) {
   return JSON.stringify([taskId, shotId ?? null, sha256]);
 }
 
+function imageStatusLabel(record){
+  const {imagePlan:plan,phase,status}=record;
+  if(plan?.version!==1)return operationStatus(record);
+  if(status==='running'&&phase==='describing')return '正在提取角色描述';
+  if(status==='running'&&phase==='planning')return '正在分析图片';
+  if(phase==='reviewing')return '正在审图';
+  if(status==='awaiting_confirmation'||status==='failed'&&plan.draft){
+    if(plan.method==='choose')return '待选择任务';
+    if(plan.draft)return '待完善方案';
+    return '待确认生成';
+  }
+  return operationStatus(record);
+}
+
 export function imageGenerationCard(record, { repeated = false } = {}) {
   const { generation, status } = record;
   const spark = (generation?.provider??record.imagePlan?.provider) === 'spark';
   const savedPath = status === 'completed' && record.artifact?.path;
   const path = savedPath || record.targetPath;
   const code = record.error?.code || record.error;
+  const explained=(record.imagePlan?.draft||record.imagePlan?.revoked)&&record.imagePlan?.reason;
   const diagnostics = [
     `操作编号　${record.id}`,
     generation?.taskId && `${spark ? 'Spark ' : ''}任务编号　${generation.taskId}`,
@@ -240,12 +255,10 @@ export function imageGenerationCard(record, { repeated = false } = {}) {
       ...(repeated ? { repeated: true } : {}),
       title: spark ? 'Spark 图片生成' : '图片生成',
       status,
-      statusLabel: record.imagePlan?.version===1&&status==='awaiting_confirmation'?'待确认生成':
-        record.imagePlan?.version===1&&status==='running'&&record.phase==='planning'?'正在分析图片':
-        record.imagePlan?.version===1&&record.phase==='reviewing'?'正在审图':operationStatus(record),
+      statusLabel: imageStatusLabel(record),
       ...(savedPath && record.projectId ? { projectId: record.projectId } : {}),
       ...(path ? { path, saved: Boolean(savedPath) } : {}),
-      ...(code ? { notice: errorText({ message: code }) } : {}),
+      ...(code&&!explained ? { notice: errorText({ message: code }) } : {}),
       diagnostics,
     },
   };
@@ -912,7 +925,8 @@ export function buildConversationSpec({
       if (deliveredOperations.has(record.id) || record.requestId === lastMessage.id) continue;
       // One actionable host card per image, even when a follow-up arrived.
       if(record.imagePlan&&elements['image-'+record.id])continue;
-      const active = ['running', 'pending','awaiting_confirmation'].includes(record.status);
+      const active = ['running', 'pending','awaiting_confirmation'].includes(record.status)||
+        record.status==='failed'&&(record.imagePlan?.draft||record.imagePlan?.canRetry);
       if (!active && (!previousId || record.requestId !== previousId || currentHasImage)) continue;
       const nodeId = `recent-image-${record.id}`;
       elements[nodeId] = imageGenerationCard(record, { repeated: true });

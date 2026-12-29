@@ -10,6 +10,7 @@ import {ambiguousSocialSources} from './social-image-target.mjs';
 import {analyzeImageRound} from '../projects/social-image-analysis.mjs';
 import {withinImageBudget,imageAnalysisTimeoutMs} from '../projects/social-image-timing.mjs';
 import {staticPreviews,reviewStaticImage,uncertainReview} from './static-image-review.mjs';
+import {chatImageUnderstanding} from './chat-image-understanding.mjs';
 
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 function profile(home){
@@ -21,7 +22,7 @@ function profile(home){
 const changed=()=>{throw Error('image_model_changed');};
 const unavailable=()=>{throw Error('image_model_unavailable');};
 
-export function createStaticImagePipeline({home,ops,models,readNative,clientFactory,plan,analyze=analyzeImageRound,
+export function createStaticImagePipeline({home,ops,models,readNative,clientFactory,plan,completeDelta,analyze=analyzeImageRound,
   sparkIdentity=()=>profile(home),arkIdentity=()=>arkImageIdentity(),
   readH3Image=signal=>sparkH3Image(home,{signal})}){
   const db=ops.db;
@@ -130,5 +131,9 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
       return await reviewStaticImage({...options,verify:check,providerRef:active(),readNative});
     }catch{return uncertainReview('已保留成图，当前账号、设置或项目已变化，请人工核对。');}
   }
-  return {settings,config,bind,resolve,identity,assert,verify,plan:planRound,review};
+  // An injected planner is an isolated pipeline. Do not fall through to a
+  // production model for follow-ups when it has no delta implementation.
+  const understanding=chatImageUnderstanding({home,models,clientFactory,readNative,active,assert,
+    completeDelta:completeDelta??(plan?async()=>null:undefined)});
+  return {settings,config,bind,resolve,identity,assert,verify,plan:planRound,review,...understanding};
 }

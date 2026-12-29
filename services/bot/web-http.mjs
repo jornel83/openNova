@@ -216,9 +216,10 @@ export function browserHandler({assets,events,computerUse,computerSummary,comput
       }
       const activation=name==='media-credential-save'&&body?.provider==='spark'&&Object.hasOwn(body,'inviteCode');
       const sparkControl=name==='spark-access'||name==='spark-quick'||activation;
-      if(sparkControl)res.setHeader('Cache-Control','no-store');
+      const uploadDraft=name==='project-detail'&&body?.uploadDraft===true;
+      if(sparkControl||uploadDraft)res.setHeader('Cache-Control','no-store');
       const interactive=sparkControl||name==='media-image-model'||name==='project-image-action'||name.startsWith('social-image-')||name==='short-video-state'||name==='short-video-action'||name==='ask'||name==='music-state'||name==='music-action'||name==='background-task-feature-upgrade'||
-        (name==='project-action'&&['prepare-delete','delete'].includes(body?.action));
+        uploadDraft||(name==='project-action'&&['prepare-delete','delete'].includes(body?.action));
       const result=await handle('/'+name,body,interactive);
       if(['delivery-preview','background-video-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview','project-chat-image-preview','background-film-production-preview'].includes(name))sendArtifactBytes(res,result);
       else json(res,200,result);

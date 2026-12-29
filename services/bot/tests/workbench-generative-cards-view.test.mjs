@@ -4828,3 +4828,274 @@ for(const scenario of ['switch','review-toggle','recover-switch']){
     assert.equal(view.queryByRole('alert'),null);
   });
 }
+
+function archeryImagePlan(overrides={}){
+  return proposedImage({status:'failed',phase:'preparing',error:'unsupported_spark_image_size',...overrides,
+    imagePlan:{planRevision:'p1',method:'redraw',draft:true,text:'参考上传的精灵改成射箭的动作',
+      refs:[{id:'elf',name:'透明人物.png',role:'修改目标',width:567,height:800}],
+      quality:'1K',size:'960x1280',width:960,height:1280,sizes:['960x1280','1536x2048'],
+      editSizes:[],redrawSizes:['960x1280','1536x2048'],reason:'请核对角色参考方式。',...overrides.imagePlan}});
+}
+function mockDraftActions(t,options={}){
+  const actions=[],previews=[],state={focus:'work',projectId:'design-test',revision:12};
+  const drafts=new Map();
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='project-chat-image-preview'){
+      previews.push(body);
+      return new Blob(['synthetic'],{type:'image/png'});
+    }
+    if(name==='projects')return options.projects?options.projects():{state};
+    assert.equal(name,'project-image-action');
+    actions.push(body);
+    if(options.submit)return options.submit(body,actions.length);
+    return {ok:true,operationId:imageOperationId};
+  });
+  const page=(record,extra={})=>imageConversation(record,{cardDrafts:drafts,...extra});
+  return {actions,previews,page,state};
+}
+const clickImageButton=(view,name)=>act(async()=>fireEvent.click(view.getByRole('button',{name})));
+const redrawReady=(fields={})=>archeryImagePlan({status:'awaiting_confirmation',phase:'confirmation',error:undefined,
+  imagePlan:{draft:false,planRevision:'p2',description:'精灵，身着绿色轻甲。',prompts:['绿甲精灵侧身拉弓瞄准。'],...fields}});
+
+test('project image draft authorizes description and text-only redraw separately without resending the source',async t=>{
+  const {actions,previews,page,state}=mockDraftActions(t);
+  const source=archeryImagePlan({imagePlan:{sameImage:true}});
+  const view=render(page(source));
+  const card=await view.findByRole('region',{name:'Spark 图片生成'});
+  assert.match(card.textContent,/待完善方案.*MiniMax H3 Image.*按描述重绘.*3:4 · 1K · 960 × 1280.*射箭.*透明人物.png.*567 × 800.*与原图内容相同/);
+  assert.match(card.textContent,/可能不同.*透明背景.*原图不会发给生成模型.*项目对话中上传其他图片/);
+  assert.match(card.textContent,/压缩预览发给vision-demo.*核对后再确认生成/);
+  assert.doesNotMatch(card.textContent,/提示词和引用图发往|确认分析并生成|确认按描述生成/);
+  assert.ok(card.querySelector('details pre').textContent.includes('unsupported_spark_image_size'));
+  await waitFor(()=>assert.deepEqual(previews,[{projectId:'design-test',id:'elf'}]));
+  const methods=view.getByRole('combobox',{name:'生成方式'});
+  assert.equal(methods.querySelector('option[value=edit]').disabled,true);
+  assert.equal(methods.value,'redraw');
+  assert.equal(actions.length,0);
+  await clickImageButton(view,'授权看图并提取描述');
+  const {actionId,...attested}=actions[0];
+  assert.ok(actionId);
+  assert.deepEqual(attested,{action:'describe',planRevision:'p1',modelRevision:'m1',operationId:imageOperationId,
+    expectedProject:state,allowVision:true});
+  assert.ok(view.getByRole('button',{name:'授权看图并提取描述'}).disabled);
+  assert.equal(view.queryByText('确认按描述生成'),null);
+  view.rerender(page(redrawReady()));
+  assert.equal(actions.length,1);
+  assert.equal(view.queryByText('授权看图并提取描述'),null);
+  assert.match(card.textContent,/精灵，身着绿色轻甲。.*绿甲精灵侧身拉弓瞄准。.*原图不参与生成/);
+  assert.doesNotMatch(card.textContent,/成图和引用图|确认分析并生成/);
+  fireEvent.click(view.getByRole('checkbox',{name:'成图审阅'}));
+  await clickImageButton(view,'确认按描述生成');
+  assert.equal(actions.length,2);
+  const {actionId:second,...generation}=actions[1];
+  assert.notEqual(second,actionId);
+  assert.deepEqual(generation,{action:'confirm',operationId:imageOperationId,expectedProject:state,
+    modelRevision:'m1',planRevision:'p2',allowGeneration:true,allowVision:false,allowReview:false});
+  assert.ok(view.getByRole('button',{name:'确认按描述生成'}).disabled);
+});
+
+test('project image draft outlives truncated history and its old approval note cannot mask later failures',async t=>{
+  const {actions,page}=mockDraftActions(t);
+  const view=render(page(archeryImagePlan(),{messages:[{id:'later',input:'继续讨论',status:'completed',text:'好的。'}]}));
+  assert.equal(view.getAllByRole('button',{name:'授权看图并提取描述'}).length,1);
+  view.rerender(page({...redrawReady(),status:'unknown',phase:'generating',error:'image_recovery_requires_review'}));
+  assert.equal(view.queryByText('请核对角色参考方式。'),null);
+  assert.ok(view.getByText(/上次操作已中断/));
+  assert.equal(view.queryByText('确认按描述生成'),null);
+  assert.deepEqual(actions,[]);
+});
+
+test('project image draft changing size and action hides obsolete prompts and waits for a fresh analysis',async t=>{
+  const {actions,page}=mockDraftActions(t);
+  const view=render(page(redrawReady()));
+  const menu=view.getByRole('combobox',{name:'原生画幅'});
+  assert.deepEqual([...menu.options].map(o=>o.value),['960x1280','1536x2048']);
+  await clickImageButton(view,'修改需求');
+  fireEvent.change(view.getByLabelText('完整创作要求'),{target:{value:'精灵侧身射箭，神情放松'}});
+  fireEvent.change(menu,{target:{value:'1536x2048'}});
+  assert.equal(view.queryByText('确认按描述生成'),null);
+  assert.equal(view.queryByText('绿甲精灵侧身拉弓瞄准。'),null);
+  assert.deepEqual(actions,[]);
+  await clickImageButton(view,'更新方案');
+  const {actionId,expectedProject,...payload}=actions[0];
+  assert.ok(actionId);
+  assert.equal(expectedProject.projectId,'design-test');
+  assert.deepEqual(payload,{action:'configure',operationId:imageOperationId,planRevision:'p2',size:'1536x2048',text:'精灵侧身射箭，神情放松'});
+  assert.equal(view.queryByText('确认按描述生成'),null);
+  view.rerender(page(archeryImagePlan({imagePlan:{planRevision:'p3',text:payload.text,quality:'2K',size:payload.size}})));
+  assert.equal(view.getByRole('combobox',{name:'原生画幅'}).value,payload.size);
+  assert.match(view.container.textContent,/3:4 · 2K · 1536 × 2048.*精灵侧身射箭，神情放松/);
+  await clickImageButton(view,'授权看图并提取描述');
+  assert.equal(actions[1].planRevision,'p3');
+  assert.ok(actions.every(a=>!Object.hasOwn(a,'allowGeneration')));
+});
+
+test('project image draft valid same-ratio replacement preserves the requested edit and supports a real edit or redraw',async t=>{
+  const {actions,page}=mockDraftActions(t);
+  const edit={method:'edit',draft:false,editSizes:['960x1280'],sizes:['960x1280'],description:undefined,
+    prompts:undefined,refs:[{id:'elf2',name:'竖图.png',role:'修改目标',width:768,height:1024}]};
+  const view=render(page(redrawReady(edit)));
+  assert.match(view.container.textContent,/提示词和引用图发往已连接的 Spark.*原图修改.*射箭.*768 × 1024.*仅等比缩放/);
+  const menu=view.getByRole('combobox',{name:'生成方式'});
+  assert.equal(view.getByRole('combobox',{name:'原生画幅'}).options.length,1);
+  fireEvent.change(menu,{target:{value:'redraw'}});
+  assert.equal(view.getByRole('combobox',{name:'原生画幅'}).options.length,2);
+  assert.equal(view.queryByText('确认分析并生成'),null);
+  assert.equal(view.queryByText('授权看图并提取描述'),null);
+  await clickImageButton(view,'更新方案');
+  assert.equal(actions[0].action,'configure');
+  assert.equal(actions[0].method,'redraw');
+  assert.equal(actions[0].allowVision,undefined);
+  assert.equal(actions[0].allowGeneration,undefined);
+  view.rerender(page(redrawReady({...edit,planRevision:'p3'})));
+  await clickImageButton(view,'确认分析并生成');
+  assert.equal(actions[1].action,'confirm');
+  assert.equal(actions[1].planRevision,'p3');
+  assert.equal(actions[1].allowGeneration,true);
+  assert.equal(actions[1].allowVision,true);
+});
+
+test('project image draft changing modes keeps the chosen size or waits for a supported size',async t=>{
+  const {actions,page}=mockDraftActions(t);
+  const view=render(page(redrawReady({editSizes:['960x1280']})));
+  const menu=view.getByRole('combobox',{name:'生成方式'});
+  const sizes=view.getByRole('combobox',{name:'原生画幅'});
+  fireEvent.change(sizes,{target:{value:'1536x2048'}});
+  fireEvent.change(menu,{target:{value:'edit'}});
+  assert.equal(sizes.value,'');
+  assert.equal(view.getByRole('button',{name:'更新方案'}).disabled,true);
+  assert.equal(view.queryByText('确认按描述生成'),null);
+  fireEvent.change(menu,{target:{value:'redraw'}});
+  assert.equal(sizes.value,'1536x2048');
+  await clickImageButton(view,'更新方案');
+  assert.equal(actions.length,1);
+  assert.equal(actions[0].size,'1536x2048');
+  assert.equal(actions[0].allowVision,undefined);
+  assert.equal(actions[0].allowGeneration,undefined);
+});
+
+test('project image draft a text-only proposal uses create sizes and cannot enable vision',async t=>{
+  const {actions,previews,page}=mockDraftActions(t);
+  const view=render(page(redrawReady({method:'create',refs:[],redrawSizes:[],description:undefined,prompts:undefined})));
+  assert.equal(view.queryByRole('combobox',{name:'生成方式'}),null);
+  assert.equal(view.getByRole('combobox',{name:'原生画幅'}).value,'960x1280');
+  assert.equal(view.queryByText('授权看图并提取描述'),null);
+  await clickImageButton(view,'修改需求');
+  assert.equal(view.queryByText('确认分析并生成'),null);
+  await clickImageButton(view,'收起编辑');
+  await clickImageButton(view,'撤销草稿');
+  assert.equal(view.queryByText('确认分析并生成'),null);
+  await clickImageButton(view,'保留草稿');
+  await clickImageButton(view,'确认分析并生成');
+  assert.equal(actions.length,1);
+  assert.equal(actions[0].allowVision,false);
+  assert.equal(actions[0].allowGeneration,true);
+  assert.deepEqual(previews,[]);
+});
+
+test('project image draft an ambiguous continuation always requires an explicit source choice',async t=>{
+  const {actions,page}=mockDraftActions(t);
+  const record=archeryImagePlan({imagePlan:{method:'choose',refs:[],size:undefined,modelRevision:undefined,
+    choices:[{operationId:'first',text:'射箭',size:'960x1280'},{operationId:'second',text:'击剑',size:'1024x1024'}]}});
+  const view=render(page(record));
+  assert.ok(view.getByRole('group',{name:'选择要继续的图片任务'}));
+  assert.equal(view.queryByRole('combobox'),null);
+  assert.equal(view.queryByText('授权看图并提取描述'),null);
+  assert.equal(view.queryByText('确认分析并生成'),null);
+  assert.deepEqual(actions,[]);
+  await clickImageButton(view,/2\. 击剑.*1:1 · 1K/);
+  const {actionId,expectedProject,...payload}=actions[0];
+  assert.ok(actionId&&expectedProject);
+  assert.deepEqual(payload,{action:'choose',operationId:imageOperationId,planRevision:'p1',sourceId:'second'});
+});
+
+for(const action of ['configure','discard']){
+  test('project image draft incomplete offline records allow only local recovery or discard '+action,async t=>{
+    const {actions,page}=mockDraftActions(t);
+    const record=archeryImagePlan({imagePlan:{size:undefined,modelRevision:undefined,sizes:[],redrawSizes:[]}});
+    const view=render(page(record));
+    assert.ok(view.getByRole('combobox',{name:'原生画幅'}).disabled);
+    assert.equal(view.queryByText('授权看图并提取描述'),null);
+    assert.equal(view.queryByText('确认按描述生成'),null);
+    if(action==='discard'){
+      await clickImageButton(view,'撤销草稿');
+      assert.deepEqual(actions,[]);
+      await clickImageButton(view,'确认撤销');
+    }else await clickImageButton(view,'重新检查');
+    const {actionId,expectedProject,...payload}=actions[0];
+    assert.ok(actionId&&expectedProject);
+    assert.deepEqual(payload,{action,planRevision:'p1',operationId:imageOperationId});
+    assert.equal(actions.length,1);
+  });
+}
+
+test('project image draft a revision update while checking the active project cancels the previous approval',async t=>{
+  const deferred=Promise.withResolvers();
+  const {actions,page,state}=mockDraftActions(t,{projects:()=>deferred.promise});
+  const view=render(page(redrawReady()));
+  const button=view.getByRole('button',{name:'确认按描述生成'});
+  fireEvent.click(button);
+  fireEvent.click(button);
+  view.rerender(page(redrawReady({planRevision:'p3',description:'新角色',prompts:['新提示词']})));
+  await act(async()=>deferred.resolve({state}));
+  assert.deepEqual(actions,[]);
+  assert.equal(view.queryByText('绿甲精灵侧身拉弓瞄准。'),null);
+  await clickImageButton(view,'确认按描述生成');
+  assert.equal(actions.length,1);
+  assert.equal(actions[0].planRevision,'p3');
+});
+
+test('project image draft a dropped description reply does not authorize generation or trigger automatic retries on reopen',async t=>{
+  const {actions,page,state}=mockDraftActions(t,{submit:(_,count)=>{
+    if(count===1)throw Error('network');
+    return {ok:true,operationId:imageOperationId};
+  }});
+  const record=archeryImagePlan();
+  let view=render(page(record));
+  await clickImageButton(view,'授权看图并提取描述');
+  assert.ok(view.getByRole('alert'));
+  view.unmount();
+  state.revision+=2;
+  view=render(page(record));
+  assert.equal(actions.length,1);
+  await clickImageButton(view,'授权看图并提取描述');
+  assert.equal(actions[1].actionId,actions[0].actionId);
+  assert.equal(actions[1].expectedProject.revision,state.revision);
+  assert.equal(actions[1].allowGeneration,undefined);
+  assert.equal(actions[1].allowVision,true);
+  assert.equal(actions.length,2);
+});
+
+test('project image draft discard interrupts a pending description without a stale response reactivating generation',async t=>{
+  const description=Promise.withResolvers();
+  const {actions,page}=mockDraftActions(t,{submit:body=>body.action==='describe'?description.promise:{ok:true,operationId:body.operationId}});
+  const view=render(page(archeryImagePlan()));
+  await clickImageButton(view,'授权看图并提取描述');
+  assert.equal(actions.length,1);
+  assert.ok(view.getByText('正在提取角色描述…'));
+  assert.ok(view.getByRole('button',{name:'授权看图并提取描述'}).disabled);
+  await clickImageButton(view,'撤销草稿');
+  await clickImageButton(view,'确认撤销');
+  assert.deepEqual(actions.map(r=>r.action),['describe','discard']);
+  assert.ok(actions.every(r=>r.allowGeneration===undefined));
+  view.rerender(page(archeryImagePlan({status:'cancelled',phase:'cancelled',imagePlan:{reason:'草稿已撤销。',revoked:true,planRevision:'p3'}})));
+  await act(async()=>description.reject(Error('image_plan_changed')));
+  assert.equal(view.queryByText('授权看图并提取描述'),null);
+  assert.equal(view.queryByText('确认按描述生成'),null);
+  assert.equal(view.queryByRole('alert'),null);
+  assert.equal(actions.length,2);
+});
+
+test('project image draft no confirmation is possible with a missing prompt, stale size, missing model, or disconnected project',async t=>{
+  const {actions,page}=mockDraftActions(t);
+  const view=render(page(redrawReady(),{online:false}));
+  assert.ok(view.getByRole('button',{name:'确认按描述生成'}).disabled);
+  for(const missing of [{prompts:[]},{description:' '},{redrawSizes:['1024x1024']},{sizes:[]},{refs:[]},{modelRevision:undefined},{size:undefined}]){
+    view.rerender(page(redrawReady(missing)));
+    assert.equal(view.queryByText('确认按描述生成'),null);
+    assert.equal(view.queryByText('授权看图并提取描述'),null);
+    assert.equal(view.queryByText('确认分析并生成'),null);
+    assert.equal(view.getByRole('button',{name:'重新检查'}).disabled,false);
+  }
+  assert.deepEqual(actions,[]);
+});

@@ -1,56 +1,186 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {api} from './workbench-data.mjs';
 import {errorText} from './api.mjs';
+import {imageModelName} from '../images/static-image-spec.mjs';
+import {socialSizes} from '../images/social-image-spec.mjs';
+import {h3Quality} from '../images/h3-native.mjs';
 import {ImageReview,ImageRoute,ReviewPermission} from './image-review.jsx';
 
-// Approval stays bound to the visible project and operation. There is no
-// project selection, automatic retry or chat-message replay in this path.
+const methods={edit:'原图修改',redraw:'按描述重绘',create:'文字生成'};
+const pixels=size=>size?.replace('x',' × ');
+function sizeLabel(size){
+  const frame=Object.keys(socialSizes).find(key=>socialSizes[key].some(pair=>pair.join('x')===size));
+  return [frame,h3Quality(size),pixels(size)].filter(Boolean).join(' · ');
+}
+
+function SourceImages({Reference,projectId,refs,redraw}){
+  if(!refs.length)return null;
+  return <div className="wb-image-refs">
+    {refs.map((file,index)=><figure key={JSON.stringify([file.id,file.path,file.sha256,index])}>
+      <Reference projectId={projectId} file={file}/>
+      <figcaption>图 {index+1} · {redraw?'角色参考':file.role||'参考图'}<br/>{file.name}
+        {file.width&&file.height&&<div>{file.width} × {file.height} px</div>}
+      </figcaption>
+    </figure>)}
+  </div>;
+}
+
+function ConfirmGeneration({plan,check,setCheck,retry,locked,run}){
+  const redraw=plan.method==='redraw';
+  const usesImages=!redraw&&!!plan.refs?.length;
+  return <>
+    {redraw?<div>仅将核对后的提示词发给图片模型，原图不参与生成。生成可能产生费用。</div>:
+      <div>确认后将需求{usesImages?'和以上图片的压缩预览':''}发给{plan.analysisModel||'当前分析模型'}规划，可能使用云端服务。随后生成图片，可能产生费用。</div>}
+    <ReviewPermission checked={check} onChange={setCheck} disabled={locked} model={plan.analysisModel} refs={usesImages}/>
+    <div className="wb-image-buttons">
+      <button type="button" className="wb-btn-primary" disabled={locked}
+        onClick={()=>run('confirm',{allowReview:check})}>{redraw?'确认按描述生成':retry?'重新分析并生成':'确认分析并生成'}</button>
+    </div>
+  </>;
+}
+
+// Only the host can bind a saved source to a plan or offer a native size.
+// A changed control removes the old approval buttons until a new version arrives.
+function EditablePlan({plan,locked,run,canDiscard,children}){
+  const {method,text='',size='',sizes=[],editSizes,redrawSizes,refs=[]}=plan;
+  const [changes,change]=useState({});
+  const [editing,setEditing]=useState(false);
+  const [discard,setDiscard]=useState(false);
+  const chosen=changes.method??method;
+  const allowed=chosen==='edit'?editSizes:chosen==='redraw'?redrawSizes:sizes;
+  const options=chosen===method?sizes.filter(item=>!allowed||allowed.includes(item)):allowed??[];
+  const selected=changes.size??size;
+  const updated=changes.text??text;
+  const changed=chosen!==method||selected!==size||updated!==text;
+  const choosing=method==='choose';
+  const redraw=method==='redraw';
+  const ready=!!plan.modelRevision&&['spark','ark'].includes(plan.provider)&&!!size&&options.includes(size)&&
+    (method==='create'?!refs.length:(redraw||method==='edit')&&!!refs.length);
+  const canDescribe=redraw&&plan.draft&&!plan.description&&ready;
+  const canConfirm=!plan.draft&&ready&&(!redraw||!!plan.description?.trim()&&plan.prompts?.length===1&&!!plan.prompts[0]?.trim());
+  const settings={
+    ...(chosen!==method&&{method:chosen}),
+    ...(selected!==size&&{size:selected}),
+    ...(updated!==text&&{text:updated}),
+  };
+  return <>
+    {choosing?<div className="wb-image-choices" role="group" aria-label="选择要继续的图片任务">
+      <strong>要继续哪一项？</strong>
+      {plan.choices?.map((choice,i)=><button className="wb-btn-secondary" type="button" key={choice.operationId}
+        disabled={locked} onClick={()=>run('choose',{sourceId:choice.operationId})}>
+        {i+1}. {choice.text} {choice.size&&' · '+sizeLabel(choice.size)}
+      </button>)}
+    </div>:<>
+      <div className="wb-image-settings">
+        {!!refs.length&&<label>生成方式
+          <select aria-label="生成方式" disabled={locked} value={chosen} onChange={e=>{
+            const method=e.target.value;
+            change({...changes,method});
+          }}>
+            {['edit','redraw'].map(value=><option key={value} value={value}
+              disabled={!(value==='edit'?editSizes:redrawSizes)?.length}>{methods[value]}</option>)}
+          </select>
+        </label>}
+        <label>原生画幅
+          <select aria-label="原生画幅" disabled={locked||!options.length}
+            value={options.includes(selected)?selected:''} onChange={e=>change({...changes,size:e.target.value})}>
+            {!options.includes(selected)&&<option disabled value="">{options.length?'请选择尺寸':'暂无可用尺寸'}</option>}
+            {options.map(item=><option key={item} value={item}>{sizeLabel(item)}</option>)}
+          </select>
+        </label>
+      </div>
+      {editing&&<label className="wb-image-requirements">完整创作要求
+        <textarea value={updated} rows="3" disabled={locked} maxLength={4000}
+          onChange={e=>change({...changes,text:e.target.value})}/>
+      </label>}
+      {changed?<div className="wb-image-buttons">
+        <button type="button" className="wb-btn-primary" disabled={locked||!updated.trim()||!!options.length&&!options.includes(selected)}
+          onClick={()=>run('configure',settings)}>更新方案</button>
+        <button type="button" className="wb-btn-secondary" disabled={locked} onClick={()=>{change({});setEditing(false);}}>取消修改</button>
+        <span>更新后需重新确认，本次不会生成图片。</span>
+      </div>:<>
+        {redraw&&<div className="wb-image-warning">
+          根据角色描述重新构图，人物细节可能不同，无法保证透明背景。原图不会发给生成模型。
+        </div>}
+        {method==='edit'&&!!refs.length&&<div>原图修改仅等比缩放，保持原图比例。</div>}
+        {!!refs.length&&editSizes?.length===0&&<div>当前无法直接修改原图。可在项目对话中上传其他图片。</div>}
+        {redraw&&plan.description&&<div className="wb-image-description">
+          <strong>角色描述</strong><p>{plan.description}</p>
+          {!!plan.prompts?.length&&<><strong>生成提示词</strong>{plan.prompts.map((p,i)=><p key={i}>{p}</p>)}</>}
+        </div>}
+        {canDescribe&&!editing&&!discard&&<>
+          <div>仅将创作要求和原图的压缩预览发给{plan.analysisModel||'当前分析模型'}提取角色描述，可能使用云端服务并产生费用。核对后再确认生成。</div>
+          <div className="wb-image-buttons">
+            <button type="button" className="wb-btn-primary" disabled={locked}
+              onClick={()=>run('describe',{modelRevision:plan.modelRevision,allowVision:true})}>授权看图并提取描述</button>
+          </div>
+        </>}
+        {canConfirm&&!editing&&!discard&&children}
+      </>}
+    </>}
+    <div className="wb-image-buttons wb-image-draft-tools">
+      {!choosing&&!changed&&<button type="button" className="wb-btn-secondary" disabled={locked}
+        onClick={()=>setEditing(!editing)}>{editing?'收起编辑':'修改需求'}</button>}
+      {!choosing&&!changed&&<button type="button" className="wb-btn-secondary" disabled={locked}
+        onClick={()=>run('configure')}>重新检查</button>}
+      {discard?<><span>撤销后保留原图和历史记录。</span>
+        <button type="button" className="wb-btn-secondary" disabled={!canDiscard} onClick={()=>setDiscard(false)}>保留草稿</button>
+        <button type="button" className="wb-btn-secondary" disabled={!canDiscard} onClick={()=>run('discard')}>确认撤销</button>
+      </>:<button type="button" className="wb-btn-secondary" disabled={!canDiscard} onClick={()=>setDiscard(true)}>撤销草稿</button>}
+    </div>
+  </>;
+}
+
+// Approval stays bound to the visible project, operation and draft revision.
+// No automatic generation, project selection or chat replay occurs here.
 export function ProjectImagePlan({record,Reference,projectId,drafts,disabled,onRefresh}){
   const {imagePlan:plan,id:operationId,visualReview,status}=record;
-  const {provider,refs=[],frame,size,modelRevision,analysisModel}=plan;
-  const retry=plan.canRetry===true;
+  const {provider,refs=[],frame,size,modelRevision,planRevision,method}=plan;
+  const retry=status==='failed'&&plan.canRetry===true;
   const recover=plan.canRecover===true;
-  const confirm=!recover&&(status==='awaiting_confirmation'||retry);
+  const open=!recover&&(status==='awaiting_confirmation'||retry||status==='failed'&&plan.draft);
   const repair=status==='completed'&&plan.canRepair===true&&!plan.repairId;
-  const key=JSON.stringify([projectId,'project-image-action',operationId,modelRevision,
-    recover?'recover':retry?'retry':confirm?'confirm':'repair',record.finishedAt]);
-  const active=useRef(false),pending=useRef(false),local=useRef(null);
+  const key=JSON.stringify([projectId,'project-image-action',operationId,modelRevision,planRevision,
+    recover?'recover':retry?'retry':open?'confirm':'repair',record.finishedAt]);
+  const active=useRef(false),pending=useRef(null),local=useRef(null);
   const [entry,remember]=useState(()=>drafts?.get(key));
   const [check,setCheck]=useState(entry?.body?.allowReview??true);
-  const [waiting,setWaiting]=useState(false),[error,setError]=useState('');
-  const locked=disabled||waiting||entry?.accepted||(!recover&&(!modelRevision||!['spark','ark'].includes(provider)));
+  const [waiting,setWaiting]=useState(''),[error,setError]=useState('');
+  const locked=disabled||!!waiting||entry?.accepted;
+  const canDiscard=!locked||!disabled&&!entry?.accepted&&waiting==='describe';
+  const unavailable=!modelRevision||!size||!['spark','ark'].includes(provider);
   useEffect(()=>{
     active.current=true;
     return ()=>{active.current=false;};
   },[]);
-  async function run(action,allowReview){
-    if(locked||pending.current||!active.current)return;
-    pending.current=true;
-    setWaiting(true);
+  async function run(action,options={}){
+    const interrupt=action==='discard'&&canDiscard&&pending.current?.action==='describe';
+    if(!active.current||!interrupt&&(locked||pending.current))return;
+    const ticket={action};
+    pending.current=ticket;
+    setWaiting(action);
     setError('');
     const prior=drafts?.get(key)??local.current;
     let request;
     try{
       if(prior?.accepted){remember(prior);return;}
-      if(prior?.pending)throw Error('image_plan_changed');
+      if(prior?.pending&&!(action==='discard'&&prior.body?.action==='describe'))throw Error('image_plan_changed');
       const {state}=await api.call('projects',{});
-      if(!active.current)return;
+      if(!active.current||pending.current!==ticket)return;
       if(state?.focus!=='work'||state.projectId!==projectId||!Number.isSafeInteger(state.revision))
         throw Error('project_state_changed');
-      // A project switch advances the workspace revision, not the saved
-      // image operation. Rebind only after this explicit click. Consent is
-      // part of the server signature, so a changed choice needs a new action
-      // ID but still targets the same guarded operation.
-      const previous=prior?.body;
-      const allowVision=action==='repair'||!!refs.length;
-      if(previous&&(previous.operationId!==operationId||previous.action!==action||
-          previous.expectedProject.projectId!==projectId||action!=='recover'&&
-          (previous.modelRevision!==modelRevision||previous.allowVision!==allowVision)))throw Error('image_plan_changed');
-      const actionId=previous&&previous.allowReview===allowReview?previous.actionId:crypto.randomUUID();
-      const body={action,operationId,actionId,
-        expectedProject:{focus:'work',projectId,revision:state.revision},
-        ...action!=='recover'&&{modelRevision,allowGeneration:true,allowVision,allowReview}};
-      request={body,pending:true};
+      const generation=action==='confirm'||action==='repair';
+      const args={action,operationId,
+        ...planRevision&&action!=='recover'&&action!=='repair'&&{planRevision},
+        ...generation&&{modelRevision,allowGeneration:true,allowVision:action==='repair'||method!=='redraw'&&!!refs.length},
+        ...options};
+      // An explicit retry after a lost response may only reuse an action
+      // ID for the very same payload. Returning to the project may change
+      // the workbench revision, but never the draft or consent.
+      const signature=JSON.stringify(args);
+      const actionId=prior?.signature===signature?prior.body.actionId:crypto.randomUUID();
+      const body={...args,actionId,expectedProject:{focus:'work',projectId,revision:state.revision}};
+      request={body,signature,pending:true};
       local.current=request;
       drafts?.set(key,request);
       const result=await api.call('project-image-action',body);
@@ -61,49 +191,43 @@ export function ProjectImagePlan({record,Reference,projectId,drafts,disabled,onR
         local.current=null;
       }else{
         request.accepted=true;
-        if(active.current)remember(request);
+        if(active.current&&pending.current===ticket)remember(request);
       }
     }catch(cause){
-      if(active.current)setError(errorText(cause));
+      if(active.current&&pending.current===ticket)setError(errorText(cause));
     }finally{
       if(request)request.pending=false;
-      pending.current=false;
-      if(active.current){
-        setWaiting(false);
+      if(pending.current===ticket)pending.current=null;
+      if(active.current&&!pending.current){
+        setWaiting('');
         onRefresh?.();
       }
     }
   }
+  const approval=<ConfirmGeneration {...{plan,check,setCheck,retry,run}} locked={locked||unavailable}/>;
   return <div className="wb-image-plan">
-    <ImageRoute provider={provider} refs={!!refs.length}/>
-    <div>{[frame,plan.quality,size?.replace('x',' × '),plan.sourceId&&'基于上版修改'].filter(Boolean).join(' · ')}</div>
-    {plan.reason&&<div>{plan.reason}</div>}
+    {method==='choose'?null:unavailable?<strong>{imageModelName(provider)}</strong>:
+      <ImageRoute provider={provider} refs={method!=='redraw'&&!!refs.length}/>}
+    <div>{[methods[method],frame,plan.quality,pixels(size),plan.sourceId&&'基于上版修改'].filter(Boolean).join(' · ')}</div>
+    {plan.reason&&(method!=='redraw'||open||plan.revoked)&&<div>{plan.reason}</div>}
     {recover&&<div className="wb-image-buttons">
       <button type="button" className="wb-btn-secondary" disabled={locked} onClick={()=>run('recover')}>仅取回原结果</button>
       <span>沿用原任务编号，不会重新生成。</span>
     </div>}
-    {confirm&&<>
+    {open&&<>
       {plan.text&&<strong>{plan.text}</strong>}
-      {!!refs.length&&<div className="wb-image-refs">
-        {refs.map((file,index)=><figure key={JSON.stringify([file.id,file.path,file.sha256,index])}>
-          <Reference projectId={projectId} file={file}/>
-          <figcaption>图 {index+1} · {file.role||'参考图'}<br/>{file.name}</figcaption>
-        </figure>)}
-      </div>}
-      <div>确认后将需求{refs.length?'和以上图片的压缩预览':''}发给{analysisModel||'当前分析模型'}规划，可能使用云端服务。随后生成图片，可能产生费用。</div>
-      <ReviewPermission checked={check} onChange={setCheck} disabled={locked} model={analysisModel} refs={!!refs.length}/>
-      <div className="wb-image-buttons">
-        <button type="button" className="wb-btn-primary" disabled={locked}
-          onClick={()=>run('confirm',check)}>{retry?'重新分析并生成':'确认分析并生成'}</button>
-      </div>
+      <SourceImages {...{Reference,projectId,refs}} redraw={method==='redraw'}/>
+      {plan.sameImage&&<div>这次上传与原图内容相同，已保留原来的创作要求。</div>}
+      {planRevision?<EditablePlan {...{plan,locked,run,canDiscard}}>{approval}</EditablePlan>:
+        !plan.draft&&method!=='redraw'&&method!=='choose'&&approval}
     </>}
-    {!!plan.prompts?.length&&<details><summary>查看图片提示词</summary>
+    {!!plan.prompts?.length&&!(open&&planRevision&&method==='redraw')&&<details><summary>查看图片提示词</summary>
       {plan.prompts.map((prompt,i)=><p key={i}>{prompt}</p>)}</details>}
-    <ImageReview review={visualReview} provider={provider} model={analysisModel} allowReview={plan.allowReview}
-      disabled={locked} onRepair={repair?value=>run('repair',value):null}/>
+    <ImageReview review={visualReview} provider={provider} model={plan.analysisModel} allowReview={plan.allowReview}
+      disabled={locked||unavailable} onRepair={repair?value=>run('repair',{allowReview:value}):null}/>
     {plan.repairId&&<span>已提交修改，原图保留。</span>}
-    {waiting&&<span role="status">正在核对项目和任务…</span>}
-    {entry?.accepted&&<span role="status">已确认，等待项目更新。</span>}
+    {waiting&&<span role="status">{waiting==='describe'?'正在提取角色描述…':'正在核对项目和任务…'}</span>}
+    {entry?.accepted&&<span role="status">操作已提交，等待项目更新。</span>}
     {error&&<div className="wb-error" role="alert">{error}</div>}
   </div>;
 }
