@@ -1,5 +1,6 @@
-import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
+import React,{useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {api} from './workbench-data.mjs';
+import {videoEditScope} from './short-video-discussion.mjs';
 import {Btn,Dialog,Steps,explain,upload,Media,MediaSource} from './short-video-shared.jsx';
 import {VisualBadge,VisualResult} from './short-video-visual.jsx';
 import {ShortVideoStudio} from './short-video-brief.jsx';
@@ -148,14 +149,15 @@ export function useShortVideoActions({read,selectProject,onChange}){
       if(active.current===page){wait(false);reload();}
     }
   }
-  return {w,error,warn,waiting,act};
+  const editScope=useMemo(()=>videoEditScope(w),[w]);
+  return {w,error,warn,waiting,act,editScope};
 }
 
 export function ShortVideoProject({read,selectProject,onChange,onChat,initialPage}){
-  const {w,error,warn,waiting,act:submit}=useShortVideoActions({read,selectProject,onChange});
+  const {w,error,warn,waiting,act:submit,editScope}=useShortVideoActions({read,selectProject,onChange});
   const [local,navigate]=useState(initialPage),[menu,show]=useState(false),scroll=useRef(null);
-  const page=local?.revision===w.revision||local?.reviewProject===w.projectId&&local?.stage===w.stage?local.page:w.stage;
-  const go=p=>{navigate({page:p,revision:w.revision});show(false);warn('');};
+  const page=local?.scope===editScope?local.page:w.stage;
+  const go=p=>{navigate({page:p,scope:editScope});show(false);warn('');};
   const ready=w.status==='ready',disabled=!ready||!!w.candidate||!!w.proposal||waiting;
   const {reload}=read;
   useEffect(()=>{if(scroll.current)scroll.current.scrollTop=0;},[page,w.status]);
@@ -163,7 +165,7 @@ export function ShortVideoProject({read,selectProject,onChange,onChat,initialPag
   async function act(...args){
     if(await submit(...args)){
       const keep=['visualAuto','acceptVisual','visualReview'].includes(args[0])||w.job?.kind==='visualReview';
-      navigate(keep?{page,reviewProject:w.projectId,stage:w.stage}:null);show(false);
+      navigate(keep?{page,scope:editScope}:null);show(false);
     }
   }
   if(page==='chat')return null;
@@ -181,7 +183,10 @@ export function ShortVideoProject({read,selectProject,onChange,onChat,initialPag
     {(error||read.error)&&<div role="alert" className="sv-warning sv-row"><span className="sv-grow">{error||read.error}</span>
       <Btn onClick={()=>{warn('');reload();}}>刷新状态</Btn></div>}
     <fieldset disabled={waiting} className="sv-stack">
-      {ready?<Page key={page+'-'+w.revision} w={w} act={act} go={go} shoot={page==='shots'}/>:<Progress w={w} act={act}/>}
+      {(ready||w.job?.kind==='visualReview')&&<React.Activity mode={ready?'visible':'hidden'}>
+        <Page key={page+'-'+(Page===Board?editScope:w.revision)} w={w} act={act} go={go} shoot={page==='shots'}/>
+      </React.Activity>}
+      {!ready&&<Progress w={w} act={act}/>}
     </fieldset>
     {menu&&<Dialog title="全部步骤" close={()=>show(false)}>
       <div className="sv-stack">{Object.entries(titles).map(([id,title])=>

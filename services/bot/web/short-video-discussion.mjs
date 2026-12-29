@@ -1,5 +1,20 @@
 import { CHAT_IMAGE_MAX_BYTES, CHAT_IMAGE_MAX_COUNT, CHAT_IMAGE_TOTAL_BYTES } from '../chat-image-spec.mjs';
 
+// A workflow revision guards writes. A draft belongs to the actual cut and its
+// source material, which can survive many visual reviews and consent changes.
+export function videoEditScope(w) {
+  if (!w) return null;
+  if (!w.board || w.proposal || w.pendingRepair || w.candidate ||
+      (w.job && !['visualReview','inspect'].includes(w.job.kind)))
+    return JSON.stringify([w.projectId,w.revision]);
+  const cut=w.versions?.find(v=>v.number===w.currentVersion);
+  const shots=w.board.shots.map(({audit,keyframe,fixText,useEmbedded,...shot})=>
+    [shot,keyframe?.image,keyframe?.locked]);
+  const looks=Object.entries(w.board.looks).map(([key,l])=>[key,l.image,l.name,l.description]);
+  return JSON.stringify([w.projectId,w.stage,w.currentVersion,cut?.video,cut?.createdAt,
+    w.brief.ratio,w.brief.quality,w.fps,w.coverAt,w.captions,w.music,shots,looks]);
+}
+
 export function feedbackLabel(ref) {
   const version = ref.version == null ? '分镜' : '第 ' + ref.version + ' 版';
   if (!Number.isInteger(ref.shotIndex) || !Number.isFinite(ref.time)) return version;

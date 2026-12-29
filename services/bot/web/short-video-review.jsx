@@ -6,7 +6,7 @@ import {activeOverlays,embeddedWindows,sidecarOverlays} from '../projects/short-
 import {RepairDetails,RepairResult,inspectionTargets} from './short-video-repair.jsx';
 import {captureFrame} from './short-video-frame.mjs';
 import {Inspection,Timings,estimate,generated,videoJobs,videoApproval} from './short-video-production.jsx';
-import {VisualAuto} from './short-video-visual.jsx';
+import {VisualAuto,needsVisualReview} from './short-video-visual.jsx';
 
 function ReviewPlayer({version,url,fail,onFrame}){
   const ref=useRef(null),receive=useRef(onFrame);
@@ -70,13 +70,15 @@ function Version({w,act,disabled,onFrame,onSuggest}){
   </article>;
 }
 
-export function Review({w,act,go,onFrame,initialSettings,onSettingsChange}){
+export function Review({w,act,go,onFrame,initialSettings,initialOutput,onSettingsChange}){
   const {proposal:p,board,pendingRepair}=w,shots=p?.shots??board.shots;
   const repairing=!!(p?.repair||pendingRepair),frozen=!!(p||pendingRepair);
   const [index,select]=useState(null),[change,edit]=useState('');
   const [suggestion,draft]=useState(null);
-  const suggest=(i,value,scope)=>draft({index:i,scope,
-    text:('第 '+(i+1)+' 镜，'+(scope?scope.from+'–'+scope.to+' 秒，':'')+value).slice(0,3000)});
+  const suggest=(i,value,scope)=>{
+    const text=('第 '+(i+1)+' 镜，'+(scope?scope.from+'–'+scope.to+' 秒，':'')+value).slice(0,3000);
+    draft({index:i,scope,text,original:text});
+  };
   const [settings,set]=useState(()=>(repairing?null:initialSettings)??({
     captions:p?.captions??w.captions,music:p?.music??w.music,quality:p?.quality??w.brief.quality,
     ...(p?.subtitles?{subtitles:p.subtitles}:{}),...(p?.overlays?{overlays:p.overlays}:{}),
@@ -95,13 +97,15 @@ export function Review({w,act,go,onFrame,initialSettings,onSettingsChange}){
     }catch{invalid.push(i+1);}
   }
   const count=kind=>layers.filter(row=>row.kind===kind).length;
-  function configure(patch){
+  const [dialog,open]=useState(false);
+  const [output,setOutput]=useState(()=>(repairing?null:initialOutput)??{fps:w.fps??24,cover:w.coverAt??''});
+  const {fps,cover}=output;
+  function configure(patch,format=output){
     const next={...settings,...patch};
     set(next);
-    onSettingsChange?.(next);
+    setOutput(format);
+    onSettingsChange?.(next,format);
   }
-  const [dialog,open]=useState(false);
-  const [fps,changeFps]=useState(w.fps??24),[cover,changeCover]=useState(w.coverAt??'');
   const missingScore=music&&!w.canReuseScore;
   const blockedMusic=repairing&&missingScore;
   const paid=p?.changed.length||missingScore;
@@ -126,8 +130,7 @@ export function Review({w,act,go,onFrame,initialSettings,onSettingsChange}){
   const history=w.history??[];
   const previous=p&&history.at(-1)?.request===p.request?history.slice(0,-1):history;
   const inspection=board.shots.some(s=>generated(s)&&s.media);
-  const needsReview=board.shots.flatMap((s,i)=>[s.audit?.visualReview,s.audit?.windowReview].some(v=>
-    v?.status==='failed'||v?.partial)?[i+1]:[]);
+  const needsReview=board.shots.flatMap((s,i)=>needsVisualReview(s)?[i+1]:[]);
   const review=<Version key={w.currentVersion} w={w} act={act} disabled={frozen} onFrame={onFrame} onSuggest={suggest}/>;
   return <div className="sv-review sv-stack">
     <RepairDetails w={w} act={act} onScopeChange={markEdited} regions={regions} chooseRegions={chooseRegions}/>
@@ -180,8 +183,8 @@ export function Review({w,act,go,onFrame,initialSettings,onSettingsChange}){
           <div className="sv-row"><b className="sv-grow">配乐</b><Segment label="配乐" value={music} onChange={music=>configure({music})} choices={[[false,'不添加'],[true,'自动搭配']]}/></div>
           {w.fps&&<details className="sv-plan-notes"><summary>成片与封面 · {fps} fps{captions||layers.length?' · 同步导出无新增字幕版':''}</summary>
             <div className="sv-stack">
-              <div className="sv-row"><b className="sv-grow">帧率</b><Segment label="帧率" value={fps} onChange={changeFps} choices={[[24,'24 fps'],[30,'30 fps']]}/></div>
-              <label>封面取帧位置（秒）<input type="number" min="0" max={total(shots)-.01} step=".01" value={cover} placeholder="自动选择" onChange={e=>changeCover(e.target.value)}/></label>
+              <div className="sv-row"><b className="sv-grow">帧率</b><Segment label="帧率" value={fps} onChange={fps=>configure({},{...output,fps})} choices={[[24,'24 fps'],[30,'30 fps']]}/></div>
+              <label>封面取帧位置（秒）<input type="number" min="0" max={total(shots)-.01} step=".01" value={cover} placeholder="自动选择" onChange={e=>configure({},{...output,cover:e.target.value})}/></label>
               <small>可在审阅版找到喜欢的画面，填入秒数重新合成。不会额外生成视频。</small>
             </div>
           </details>}
@@ -209,7 +212,7 @@ export function Review({w,act,go,onFrame,initialSettings,onSettingsChange}){
     <details className="sv-card sv-more">
       <summary>镜头检查与单独重做{!frozen&&needsReview.length>0?' · 第 '+needsReview.join('、')+' 镜待复核':''}{w.versions.length>1?' · 版本对比':''}{previous.length?' · 历史剪辑意见':''}</summary>
       <div className="sv-stack">
-        {inspection&&!frozen&&<Inspection key={w.visualModelKey} w={w} act={act} disabled={false} onSuggest={suggest}/>}
+        {inspection&&!frozen&&<Inspection key={w.revision+'-'+w.visualModelKey} w={w} act={act} disabled={false} onSuggest={suggest}/>}
         <Timings w={w}/>
         <details className="sv-plan-notes" onToggle={e=>showClips(e.currentTarget.open)}>
           <summary>镜头预览与单独重做</summary>
@@ -237,12 +240,16 @@ export function Review({w,act,go,onFrame,initialSettings,onSettingsChange}){
         const {index:i,scope}=suggestion;
         if((scope?scope.duplicates:board.shots[i].audit?.visualReview?.duplicates)&&w.currentVersion){
           const from=scope?.from??total(board.shots.slice(0,i));
-          act('planRepair',{request,index:i,from,to:scope?.to??from+board.shots[i].seconds,strategy:'auto'});
+          // Only the original suggestion can carry its coordinates.
+          // Edited text needs a fresh target before it can be confirmed.
+          const target=request===suggestion.original.trim()?{index:i,from,to:scope?.to??from+board.shots[i].seconds}:{};
+          act('planRepair',{request,...target,strategy:'auto'});
         }else act('edit',{...settings,request});
         draft(null);
       }}>预览修改方案</Btn></>}>
       <label>修改要求<textarea rows={4} maxLength={3000} value={suggestion.text}
         onChange={e=>draft({...suggestion,text:e.target.value})}/></label>
+      {suggestion.text.trim()!==suggestion.original.trim()&&<small>将根据修改后的要求重新定位，请写清镜号或时间范围。</small>}
       <small>请核对镜号和要求。预览只制定方案，确认方案后才能修改或生成素材。</small>
     </Dialog>}
     {index!==null&&<Dialog title={'重做镜头 '+(index+1)} close={()=>select(null)} footer={<>

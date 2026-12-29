@@ -92,12 +92,17 @@ function repairScope(shots,request,frame,selection){
   const positive=[],excluded=[],keepKinds=[];
   const blocked={targets:[],intent:''};
   let chosen;
-  if(selection){
+  if(selection!==undefined){
+    ensure(selection&&typeof selection==='object'&&!Array.isArray(selection));
     const {index,from,to}=selection;
-    const span=spans[index];
-    ensure(Number.isInteger(index)&&span&&Number.isFinite(from)&&Number.isFinite(to)&&
-      from>=span.start&&to<=span.end&&to-from>=.04-1e-6);
-    chosen=[{...span,from:round(from),to:round(to)}];
+    // An edited suggestion may carry only request and strategy. As soon as
+    // any coordinate is supplied, all three must form a valid shot window.
+    if(index!==undefined||from!==undefined||to!==undefined){
+      const span=spans[index];
+      ensure(Number.isInteger(index)&&span&&Number.isFinite(from)&&Number.isFinite(to)&&
+        from>=span.start&&to<=span.end&&to-from>=.04-1e-6);
+      chosen={...span,from:round(from),to:round(to)};
+    }
   }
   for(const part of clauses(request)){
     if(!preserve.test(part)){positive.push(part);continue;}
@@ -111,7 +116,13 @@ function repairScope(shots,request,frame,selection){
   }
   const intent=positive.join(',');
   if(!intent)return blocked;
-  const targets=chosen??ranges(intent,spans,total,false,frame);
+  // A selection can narrow a named target or resolve alternatives, never
+  // override an edited shot number or a contradictory time in the request.
+  const named=chosen?intent.replace(/或者?|还是(?=第|镜头|\d)|不确定|可能是/gu,'、'):intent;
+  const requested=ranges(named,spans,total,false,chosen?undefined:frame);
+  if(!requested)return blocked;
+  if(chosen&&requested.length&&!requested.some(t=>t.index===chosen.index&&t.from<=chosen.from&&chosen.to<=t.to))return blocked;
+  const targets=chosen?[chosen]:requested;
   if(!targets?.length||targets.length>6||new Set(targets.map(t=>t.index)).size!==targets.length)return blocked;
   if(targets.some(t=>excluded.some(r=>r.from<t.to&&r.to>t.from)))return blocked;
   if(keepKinds.length&&(!cueKind(intent)||keepKinds.includes(cueKind(intent))))return blocked;
@@ -136,7 +147,8 @@ const cueKind=request=>/教学|步骤|调料|配方|用量/.test(request)?'teach
   /对白|对话|台词|旁白/.test(request)?'dialogue':null;
 const cleanFrame=s=>s.keyframe?.image;
 const sameSource=s=>!s.insert&&!s.timingPlan&&!s.manualOffset;
-const physicalOnly=s=>sameSource(s)&&s.audit?.embeddedText==='clear'&&s.audit?.physicalText===true&&s.audit.visualChecked&&!reviewedWindows(s).length;
+const physicalOnly=s=>sameSource(s)&&s.audit?.embeddedText==='clear'&&s.audit?.physicalText===true&&s.audit.visualChecked&&
+  (!s.audit.visualReview||reviewedText(s.audit.visualReview)==='clear')&&!reviewedWindows(s).length;
 
 // Walk the actual selected source segments (including inserts and speed changes).
 // The result always uses shot-local output seconds, never raw file offsets.
@@ -191,7 +203,7 @@ export async function checkOverlaySources(w,lib,inspect,signal){
   for(const [i,s] of shots.entries()){
     if(s.useEmbedded!==undefined&&!s.fixText)continue;
     const windows=reviewedWindows(s);
-    if(windows.length&&!s.fixText&&activeOverlays({...s,useEmbedded:false},w.captions)
+    if(windows.length&&activeOverlays({...s,fixText:false,useEmbedded:false},w.captions)
       .some(c=>windows.some(r=>intersects(r,c)))){
       indices.push(i);
       continue;
@@ -540,14 +552,21 @@ function summarize(check){
 async function applyReview(task,before,after,signal,reviewVisual){
   const {beforeStart,beforeEnd,retained,regions,removed}=task.reviewScope;
   const brief='对照原版和新版画面，确认原版确有目标叠字、新版仅修复该问题，周边画面和实物文字保持不变。'+
-    (retained?'只删除指定重复行，保留未选区域和正确字幕，不应再有重复。':'移除目标时段叠加的文字。')+
+    (retained?'只删除指定重复行，保留未选区域和正确字幕，不应再有重复。请摘录修改后保留的字幕片段。':'移除目标时段叠加的文字。')+
     '如不能可靠判断，请返回无法确认。'+JSON.stringify({regions,removed});
   const review=await visualEvidence(reviewVisual,{before,after,task,signal,start:task.from,end:task.to,beforeStart,beforeEnd,brief},signal);
   task.visualReview=review;
   task.status=review?.status==='failed'&&review.checked===true?'unresolved':'review';
-  if(review?.status==='passed'&&review.checked===true&&review.duplicates===false&&
-     review.beforePresent===true&&review.resolved===true&&review.preserved===true&&
-     (reviewedText(review)==='clear'||retained&&reviewedText(review)==='present'))task.status='cleared';
+  if(review?.status!=='passed'||review.checked!==true)return;
+  const expected=retained?'present':'clear';
+  const matches=review.embeddedText===expected&&reviewedText(review)===expected&&
+    (retained?Array.isArray(review.texts)&&review.texts.some(text=>typeof text==='string'&&text.trim()):!review.texts?.length);
+  if(matches&&review.duplicates===false&&review.beforePresent===true&&review.resolved===true&&review.preserved===true){
+    task.status='cleared';
+  }else{
+    task.visualReview={...review,status:'uncertain',checked:false,
+      reason:(retained&&!matches?'未确认修改后仍有要求保留的字幕。':'修复证据不足或与要求矛盾。')+'请人工复核。'};
+  }
 }
 
 export async function recheckRepair({verification,index,before,after,signal,reviewVisual}){

@@ -16,6 +16,7 @@ import {ProjectService} from '../projects/service.mjs';
 import {ProjectStore} from '../projects/store.mjs';
 import {digest} from '../projects/music-spark.mjs';
 import {createShortVideoService} from '../projects/short-video.mjs';
+import {pendingWindowReviews,reviewedWindows} from '../projects/short-video-overlays.mjs';
 import {materialLibrary} from '../projects/short-video-files.mjs';
 import {loadResearchConfig,publicResearchConfig} from '../research/config.mjs';
 import {createContentFetcher} from '../../agent/web-fetch-content.mjs';
@@ -1720,6 +1721,7 @@ test('26.1227.94: reviewed repair of a 30s legacy cut protects source audio, ref
     const reply={status:frames||stacked?'failed':'passed',reason:stacked?'同一画面出现重复两行。':frames?'有标题。':'画面符合要求。',
       issues:[],suggestion:'',embeddedText:visible?'present':'clear',embeddedKinds:visible?['teaching']:[],duplicates:!!stacked,
       texts:visible?[frames||subject===4?'加入调料':'少量补入第三份']:[],physicalText:false,missing:[],regions,
+      ...(kind==='shot'&&!stacked?{cells:[]}:{}),
       ...(proof?{beforePresent:true,resolved:true,preserved:true}:{})};
     return reviewVisualMedia({...input,readNative:async({bytes,referenceImages})=>{
       seen.push({kind,start,end,prior:refs[0]?.id,jpeg:bytes[0]===255&&bytes[1]===216,
@@ -2424,6 +2426,7 @@ test('visual workflow: reuse the exact local window for repair after restart, no
     seen.push(input);
     if(input.kind==='frame')return visionPass;
     assert.equal(input.textOnly,true);
+    if(input.start===0)return visionPass;
     return {...visionPass,physicalText:false,status:'failed',reason:'下方有重复行。',duplicates:true,texts:['少量补入第三份！'],
       embeddedKinds:['teaching'],embeddedText:'present',regions:[.883,.924].map(y=>({x:.098,y,w:.495,h:.041,start:2,end:2.67}))};
   }));
@@ -2433,12 +2436,147 @@ test('visual workflow: reuse the exact local window for repair after restart, no
   row.board.shots[7].audit={offset:0,cues:[],sourceDuration:3,physicalText:true,embeddedText:'clear',visualChecked:true};
   ops.put(row);
   await act('visualReview',{targets,allowAnalysis:true});
+  await act('visualReview',{targets:[{...targets[0],start:0,end:1}],allowAnalysis:true});
+  await act('visualReview',{targets:[{kind:'shot',index:7,image,textOnly:true}],allowAnalysis:true});
   await restart();
+  assert.equal(state().board.shots[7].audit.windowReview.status,'passed');
+  assert.equal(pendingWindowReviews(state().board.shots[7])[0].review.duplicates,true);
   const plan=await act('planRepair',{request:'移除画面左下方的两层重复叠字。',index:7,from:21,to:21.67,strategy:'auto'});
   const {tasks,blocked}=plan.proposal.repair;
   assert.equal(blocked,false);
   assert.deepEqual(tasks.map(t=>[t.index,t.method,t.regions.length]),[[7,'local',2]]);
   assert.deepEqual(tasks[0].regions.map(r=>[r.start,r.end]),[[2,2.67],[2,2.67]]);
-  assert.equal(seen.length,1);assert.equal(renders.length,0);
+  assert.deepEqual(seen.map(r=>[r.start,r.end]),[[2,2.67],[0,1],[0,3]]);
+  assert.equal(renders.length,0);
   await assert.rejects(act('compose',{repairId:plan.proposal.repair.id}),/short_video_confirmation/);
+});
+
+for(const [action,at] of [['looks',1],['frames',1],['inspect',1],['inspect',3]])
+  test('visual workflow: finish the current '+action+' review before pausing at '+at+' and resume once',async t=>{
+    const started=Promise.withResolvers(),release=Promise.withResolvers(),seen=[];
+    const config=reviewScenario(async({asset,signal})=>{
+      seen.push(asset.id);
+      if(seen.length===at){started.resolve(signal);await release.promise;signal.throwIfAborted();}
+      return visionPass;
+    });
+    const {board,act,body,call,wait,state,ops,restart,renders}=await fixture(t,{...config,
+      audit:async({reviewVisual})=>{
+        const visualReview=await reviewVisual?.({start:0,end:4});
+        return {visualReview,visualChecked:!!visualReview?.checked,offset:0,sourceDuration:4,warnings:[],missing:[],cues:[]};
+      }});
+    let w=await board();
+    if(action!=='looks'){
+      w=await act('looks',{shots:w.board.shots,allowGeneration:true});
+      await act('confirm');
+    }
+    if(action==='inspect')await act('render',{shots:w.board.shots,allowGeneration:true});
+    else await act('visualAuto',{enabled:true,allowAnalysis:true});
+    const before=renders.length;
+    const fields=action==='inspect'?{allowAnalysis:true,visual:true}:action==='frames'?
+      {indices:[0,1],allowGeneration:true}:{shots:w.board.shots,allowGeneration:true};
+    await call('short-video-action',body(action,fields));
+    const signal=await started.promise;
+    await call('short-video-action',body('pause'));
+    release.resolve();
+    assert.equal(signal.aborted,false);
+    const items=w=>action==='inspect'?w.board.shots.map(s=>[s.media,s.audit.visualReview?.status]):
+      (action==='frames'?w.board.shots.slice(0,2).map(s=>s.keyframe):Object.values(w.board.looks))
+        .map(v=>[v?.image,v?.visualReview?.status]);
+    const paused=await wait(at===3?'ready':'paused');
+    assert.deepEqual(items(paused)[at-1],[seen[at-1],'passed']);
+    assert.equal(seen.length,at);
+    if(at!==3)assert.equal(paused.job.position,at);
+    const receipts=structuredClone(ops.list('short_video')[0].receipts);
+    await restart();
+    assert.deepEqual(ops.list('short_video')[0].receipts,receipts);
+    assert.equal(seen.length,at);
+    const final=at===3?state():await act('resume',action==='inspect'?{allowAnalysis:true}:{allowGeneration:true});
+    assert.equal(final.status,'ready');
+    assert.deepEqual(new Map(items(final)),new Map(seen.map(id=>[id,'passed'])));
+    assert.equal(seen.length,items(final).length);
+    assert.equal(renders.length-before,action==='inspect'?0:items(final).length);
+    for(const [id,receipt] of Object.entries(receipts))assert.deepEqual(ops.list('short_video')[0].receipts[id],receipt);
+  });
+
+test('visual workflow: hold multiple localized risks across ASR and visual reinspection on the actual cut',async t=>{
+  let offset=1;
+  const reads=[];
+  const config=reviewScenario(async({asset,start,end,textOnly})=>{
+    reads.push([asset.id,start,end]);
+    return textOnly?{...visionPass,status:'failed',duplicates:true,embeddedText:'present',texts:['重复字幕']}:
+      {...visionPass,times:[start,end]};
+  });
+  const {board,act,state,restart}=await fixture(t,{...config,audit:async({asr,reviewVisual})=>{
+    const start=asr?offset:0,end=start+4;
+    const visualReview=await reviewVisual?.({start,end});
+    return {offset:start,audioStart:start,audioEnd:end,audioSource:asr?'asr':'vad',sourceDuration:6,
+      visualReview,visualChecked:!!visualReview,embeddedText:visualReview?.embeddedText??'unknown',cues:[],warnings:[],missing:[]};
+  }});
+  const w=await board();
+  const looks=await act('looks',{shots:w.board.shots,allowGeneration:true});
+  await act('confirm');
+  await act('render',{shots:looks.board.shots,allowGeneration:true});
+  const s=()=>state().board.shots[0],image=s().media;
+  const analyze=visual=>act('inspect',{asr:!visual,visual,allowAnalysis:true});
+  const narrow=(start,end)=>act('visualReview',{targets:[{kind:'shot',index:0,image,start,end,textOnly:true}],allowAnalysis:true});
+  await analyze(false);
+  await narrow(3,3.5);
+  await narrow(0,.5);
+  await restart();
+  await analyze(false);
+  assert.deepEqual(reviewedWindows(s()),[{start:3,end:3.5},{start:0,end:.5}]);
+  assert.equal(reads.length,2);
+  await analyze(true);
+  assert.deepEqual(reads.filter(r=>r[0]===image).map(r=>r.slice(1)),[[4,4.5],[1,1.5],[1,5]]);
+  assert.deepEqual(s().audit.visualReview.times,[1,5]);
+  assert.equal(pendingWindowReviews(s()).length,2);
+  await analyze(false);
+  assert.equal(s().audit.visualChecked,true);
+  assert.equal(s().audit.windowReview.status,'failed');
+  offset=1.5;
+  await analyze(false);
+  assert.equal(s().audit.audioStart,1.5);
+  assert.deepEqual(reviewedWindows(s()),[]);
+  assert(!s().audit.visualChecked&&!s().audit.windowReview);
+  assert.equal(reads.length,5);
+});
+
+test('visual workflow: edited advice cannot implicitly retain the previous shot and interval',async t=>{
+  const {act,renders,cuts}=await mapo94(t,{inspectText:async()=>({status:'clear',regions:[]})});
+  const before=cuts.length;
+  const request='仅删除第9镜的重复字幕。';
+  const stale=await act('planRepair',{...target8,request});
+  assert.equal(stale.proposal.repair.blocked,true);
+  assert.deepEqual(stale.proposal.repair.tasks,[]);
+  await act('planRepair',target8);
+  const next=await act('planRepair',{request});
+  assert.deepEqual(next.proposal.repair.tasks.map(t=>[t.index,t.from,t.to]),[[8,22,24]]);
+  assert.equal(next.proposal.request,request);
+  assert.equal(renders.length,0);
+  assert.equal(cuts.length,before);
+});
+
+test('visual workflow: a short take holds its last frame rather than stretching the local review clock',async t=>{
+  const reads=[];
+  const {act,state,ops,renders}=await mapo94(t,reviewScenario(async({start,end})=>{
+    reads.push([start,end]);
+    return {...visionPass,status:'failed',embeddedText:'present',duplicates:true,
+      regions:[.6,.75].map(y=>({x:.1,y,w:.55,h:.08,start:1,end:1.2}))};
+  }));
+  const row=ops.list('short_video')[0];
+  row.board.shots[7].audit={offset:0,cues:[],sourceDuration:2,embeddedText:'clear',visualReview:visionPass,visualChecked:true};
+  ops.put(row);
+  const s=()=>state().board.shots[7];
+  const inspect=(start,end)=>act('visualReview',{allowAnalysis:true,
+    targets:[{kind:'shot',index:7,image:s().media,textOnly:true,start,end}]});
+  await inspect(.9,1.9);
+  assert.deepEqual(reads,[[.9,1.9]]);
+  assert.deepEqual(reviewedWindows(s()).map(r=>[r.start,r.end]),[[1,1.2],[1,1.2]]);
+  assert.deepEqual(reviewedWindows({...s(),audit:{...s().audit,audioStart:0,audioEnd:2}}),[]);
+  await inspect(1.9,2.4);
+  assert.match(s().audit.windowReview.reason,/末帧停留/);
+  assert.equal(s().audit.windowReview.status,'uncertain');
+  assert.deepEqual(reviewedWindows(s()).at(-1),{start:1.9,end:2.4});
+  assert.equal(reads.length,1);
+  assert.equal(renders.length,0);
 });

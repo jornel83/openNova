@@ -18,7 +18,13 @@ export async function visualEvidence(reviewVisual,options,signal){
   }
 }
 
+// Pre-upgrade cached reports sometimes said "passed" while also naming
+// problem cells. Missing cells in older reports do not imply a contradiction.
+export const contradictoryCells=r=>r?.status==='passed'&&r.cells!==undefined&&
+  (!Array.isArray(r.cells)||r.cells.length>0);
+
 export function reviewedText(review){
+  if(contradictoryCells(review))return 'unknown';
   if(review?.checked!==true||review.partial||!['passed','failed'].includes(review.status))return 'unknown';
   if(review.embeddedText==='present'||review.duplicates===true||review.embeddedKinds?.length)return 'present';
   return review.embeddedText==='clear'?'clear':'unknown';

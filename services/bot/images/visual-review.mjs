@@ -182,7 +182,7 @@ function reviewQuestion(kind,brief,previews){
     kind==='shot'?'cells 数组只列能确认问题的格号（1到9的整数），有重复时优先列同帧重复的格号。没有则留空。':'',
     video?'regions 只给出确有依据的叠字区域，每行单独一项 {x,y,w,h,first,last}，前四值为相对单格左上角的归一化坐标和宽高，后两值为首次和末次看到该行的格号（1到9，含两端）。无法定位留空数组。':'regions 返回空数组。',
     'status 取 passed、failed 或 uncertain。'+(kind==='repair'?
-      '另给三个布尔字段 beforePresent（修改前确实可见目标问题）、resolved（已解决该问题）、preserved（无额外破坏），三项均确认方可通过。只要求去重时可保留正常单行原文。':
+      '另给三个布尔字段 beforePresent（修改前确实可见目标问题）、resolved（已解决该问题）、preserved（无额外破坏），三项均确认方可通过。要求保留字幕时须确认修改后仍有对应叠字，embeddedText 为 present，texts 摘录实际保留的片段。':
       '出现叠加文字、重复或明确偏离需求即 failed。')+
       '不确定则 uncertain。只判断给出的视觉目标。missing 数组仅列未观察到的明确要求的要素。'+
       'reason 为简短具体依据，issues 为最多五项具体问题的字符串数组，suggestion 为一条简短处理建议。通过时 issues 和 missing 为空数组，suggestion 为空字符串。',
@@ -218,11 +218,13 @@ function strings(values,max){
   return values.map(v=>safeImageField(v,200).trim()||invalid());
 }
 
-function locatedCells({cells,regions}){
+function locatedCells({cells,regions,status}){
   const valid=n=>Number.isInteger(n)&&n>=1&&n<=9;
-  if(cells===undefined&&Array.isArray(regions)&&regions.length<=18)
+  // A reported problem can be located from its rectangles. Never infer a
+  // clean sheet from missing or malformed evidence.
+  if(cells===undefined&&status==='failed'&&Array.isArray(regions)&&regions.length<=18){
     cells=regions.flatMap(r=>valid(r?.first)&&valid(r?.last)&&r.first<=r.last?[r.first,r.last]:[]);
-  if(!Array.isArray(cells)||cells.some(n=>!valid(n)))return [];
+  }else if(!Array.isArray(cells)||cells.some(n=>!valid(n))||new Set(cells).size!==cells.length)return null;
   return [...new Set(cells)].sort((a,b)=>a-b);
 }
 
@@ -240,6 +242,8 @@ function parseVisual(kind,reading,model,preview){
     typeof duplicates!=='boolean'||!['clear','present','unknown'].includes(embeddedText)||
     embeddedKinds.some(k=>!['subtitles','teaching','title'].includes(k)))invalid();
   const cells=kind==='shot'?locatedCells(data):[];
+  if(kind==='shot'&&(cells===null||status==='passed'&&(cells.length||!Array.isArray(data.regions))))
+    return uncertain('画面审阅的问题格号或区域证据无效，或与通过结论矛盾。',model);
   // A partial read may point the reviewer to evidence. Never promote it to
   // a verified overlay, a usable rectangle or an executable repair.
   if(partial){

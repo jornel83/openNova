@@ -93,6 +93,32 @@ test('a visual change with the wrong encoder decision or changed adjacent frame 
     await assert.rejects(recheck(async()=>{throw Error(code);}),{message:code});
 });
 
+test('a retained line needs positive, readable evidence after the repair and a complete removal needs none',async()=>{
+  const verification={base:4,tasks:[{index:7,applied:true,from:21,to:21.67,frames:[{changed:true,time:21.3,edge:false}],
+    reviewScope:{beforeStart:21,beforeEnd:21.67,retained:true}}]};
+  const clear={status:'passed',checked:true,embeddedText:'clear',physicalText:true,duplicates:false,texts:[],
+    beforePresent:true,resolved:true,preserved:true};
+  const oneLine={...clear,embeddedText:'present',embeddedKinds:['teaching'],texts:['少量补入第三份']};
+  const recheck=report=>recheckRepair({verification,index:7,reviewVisual:async()=>report});
+  for(const report of [clear,{...oneLine,texts:[]},{...oneLine,texts:undefined},{...oneLine,texts:[' ']},
+    {...oneLine,embeddedText:'clear'},{...oneLine,duplicates:true},{...oneLine,partial:true},{...oneLine,preserved:false}]){
+    const result=await recheck(report);
+    assert.equal(result.status,'review',JSON.stringify(report));
+    const task=result.tasks[0];
+    assert.equal(task.status,'review');
+    assert.equal(task.visualReview.status,'uncertain');
+    assert.equal(task.visualReview.checked,false);
+    assert.match(task.visualReview.reason,/人工复核/);
+  }
+  const good=await recheck(oneLine);
+  assert.equal(good.status,'cleared');
+  assert.deepEqual(good.tasks[0].visualReview,oneLine);
+  assert.equal(verification.tasks[0].visualReview,undefined);
+  verification.tasks[0].reviewScope.retained=false;
+  assert.equal((await recheck(oneLine)).status,'review');
+  assert.equal((await recheck(clear)).status,'cleared');
+});
+
 // Valid bands on every inspected shot make unsafe targets immediately executable.
 // Neighbouring shots may be sampled for comparison but must never acquire repairs.
 async function reviewedPlan(request,options={}){
@@ -247,4 +273,21 @@ test('conflicting full and narrow evidence pauses only the actual target before 
     s.overlays[0].start=0;s.overlays[0].end=2;
     assert.deepEqual(await checkOverlaySources(w,lib,full?inspect:async()=>({status:'clear'})),[]);
   }
+});
+
+test('legacy contradictory problem cells and partial windows remain on hold even with an unrelated repair',async()=>{
+  const {w}=sample(),s=w.board.shots[7];
+  const contradictory={status:'passed',checked:true,embeddedText:'clear',physicalText:true,cells:[3,4]};
+  s.overlays=[{kind:'teaching',text:'第三份',start:2,end:2.67}];
+  s.audit={visualReview:contradictory,visualChecked:true,physicalText:true,embeddedText:'clear',warnings:[]};
+  const lib={get:id=>({id,path:id})};
+  const held=()=>checkOverlaySources(w,lib,async()=>({status:'clear',visualReview:contradictory}));
+  assert.deepEqual(await held(),[7]);
+  s.audit={...s.audit,visualReview:{...contradictory,cells:[]},embeddedText:'clear',physicalText:true,visualChecked:true,
+    windowStart:2,windowEnd:2.67,windowReview:contradictory};
+  assert.deepEqual(await held(),[7]);
+  s.audit.windowReview={status:'uncertain',partial:true,duplicates:true,cells:[2,3],checked:false};
+  s.fixText=true;
+  s.audit.captionCandidates=[{start:0,end:1,x:.1,y:.7,w:.5,h:.05}];
+  assert.deepEqual(await held(),[7]);
 });

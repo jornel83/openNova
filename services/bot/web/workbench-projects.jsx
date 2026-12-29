@@ -1217,8 +1217,13 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
   const shortVideo = otherMedia && videoSession.w?.projectId === id ? videoSession.w : null;
   const [videoGuide,setVideoGuide] = useState(null);
   const [videoSettings,setVideoSettings] = useState(null);
-  const reviewSettings = videoSettings?.id===id && videoSettings.revision===shortVideo?.revision ? videoSettings.settings : null;
-  const guided = shortVideo && videoGuide?.id === id && videoGuide.revision === shortVideo.revision;
+  const scope = shortVideo && videoSession.editScope;
+  const videoDraft = scope && videoSettings?.scope===scope ? videoSettings : null;
+  const guided = scope && videoGuide?.scope===scope;
+  useEffect(()=>{
+    if (videoSettings && !videoDraft) setVideoSettings(null);
+    if (videoGuide && !guided) setVideoGuide(null);
+  },[videoSettings,videoDraft,videoGuide,guided]);
   // The info/task drawers and delivery links change the view, never the
   // authority of a message. Only a dedicated feedback target has another draft.
   const projectChat = !deliveryTarget && !activeShot;
@@ -1595,15 +1600,15 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
   const shortVideoReview = videoReview ? {
     workflow:shortVideo, waiting:videoSession.waiting,
     card:<ShortVideoCard session={videoSession} read={videoRead} blocked={busy || sending}
-      onOpen={page=>{setRegularChat(null);setVideoGuide({id,page,revision:shortVideo.revision});}}
-      onFrame={attachVideoFrame} initialSettings={reviewSettings}
-      onSettingsChange={settings=>setVideoSettings({id,revision:shortVideo.revision,settings})}/>,
+      onOpen={page=>{setRegularChat(null);setVideoGuide({page,scope});}}
+      onFrame={attachVideoFrame} draft={videoDraft}
+      onSettingsChange={(settings,output)=>setVideoSettings({scope,settings,output})}/>,
     plan(feedbackId) {
       const message=messages.findLast(m=>m.kind!=='task_notification');
       if (sendingRequest.current || busy || videoPending || !conv.online || message?.status!=='completed' ||
           message.id!==feedbackId || message.projectId!==id || !canPlanFromFeedback(shortVideo,message.shortVideoRef)) return;
       const p=shortVideo.proposal;
-      const settings=reviewSettings ??
+      const settings=videoDraft?.settings ??
         {captions:p?.captions??shortVideo.captions,music:p?.music??shortVideo.music,
           ...(p?.quality ? {quality:p.quality} : {}),...(p?.subtitles ? {subtitles:p.subtitles} : {}),
           ...(p?.overlays ? {overlays:p.overlays} : {})};

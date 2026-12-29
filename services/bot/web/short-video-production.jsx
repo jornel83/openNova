@@ -1,6 +1,6 @@
 import React,{useState} from 'react';
 import {Btn,Dialog,Media,FileButton,images} from './short-video-shared.jsx';
-import {VisualActions,VisualBadge,VisualReview,WindowReview} from './short-video-visual.jsx';
+import {VisualActions,VisualBadge,VisualReview,WindowReview,needsVisualReview} from './short-video-visual.jsx';
 
 export const videoModels=[['h3','MiniMax H3'],['happywan','HappyWan · 阿里云百炼'],['seedance','Seedance']];
 export const generated=s=>videoModels.some(([id])=>s.method===id);
@@ -166,7 +166,7 @@ export function Inspection({w,act,disabled,onSuggest}){
   const [pitch,change]=useState(1);
   const rows=w.board.shots.map((s,index)=>({s,index})).filter(({s})=>generated(s)&&s.media);
   const checked=rows.filter(({s})=>s.audit);
-  const todo=checked.filter(({s})=>s.audit.warnings?.length||s.audit.missing?.length||['failed','uncertain'].includes(s.audit.visualReview?.status));
+  const todo=checked.filter(({s})=>s.audit.warnings?.length||s.audit.missing?.length||needsVisualReview(s)||s.audit.visualReview?.status==='uncertain');
   const available=rows.filter(({s})=>!s.locked);
   const close=()=>open(null);
   if(!rows.length)return null;
@@ -183,8 +183,9 @@ export function Inspection({w,act,disabled,onSuggest}){
       const begin=w.board.shots.slice(0,i).reduce((n,s)=>n+s.seconds,0);
       const times=a?.visualReview?.checked&&!s.timingPlan&&!s.insert?
         [...new Set(a.captionCandidates?.map(c=>secondsLabel(begin+c.start)+'–'+secondsLabel(begin+c.end)+' 秒'))]:[];
-      return <details key={i} className="sv-inspection" open={!!a?.missing?.length&&!s.insert||a?.visualReview?.status==='failed'||!!a?.visualReview?.partial||!!a?.windowReview}>
-        <summary>{i+1} · {s.title}　<VisualBadge review={a?.visualReview}/> <small>{s.insert?'已补入画面':s.locked?'已锁定':a?.missing?.length?'待核对动作':a?.warnings?.length?'建议复核':a?'查看剪点':''}</small></summary>
+      const reviewNeeded=needsVisualReview(s);
+      return <details key={i} className="sv-inspection" open={!!a?.missing?.length&&!s.insert||reviewNeeded||!!a?.windowReview}>
+        <summary>{i+1} · {s.title}　<VisualBadge review={a?.visualReview}/> <small>{s.insert?'已补入画面':s.locked?'已锁定':a?.missing?.length?'待核对动作':reviewNeeded||a?.warnings?.length?'建议复核':a?'查看剪点':''}</small></summary>
         <div className="sv-stack">
           <VisualReview act={act} {...targets[row]} review={a?.visualReview} model={w.visualModel}
             disabled={disabled} onSuggest={!block&&onSuggest?value=>onSuggest(i,value):null}/>

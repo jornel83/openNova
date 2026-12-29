@@ -4,7 +4,7 @@ import {reviewVisualMedia} from '../images/visual-review.mjs';
 import {digest,ensure,requireLook,shotLooks} from './short-video-model.mjs';
 import {selectedShot} from './short-video-assembly.mjs';
 import {mergeShotVisual,reviewedText} from './short-video-audit-vision.mjs';
-import {reviewedWindows} from './short-video-overlays.mjs';
+import {pendingWindowReviews,recordWindowReview,reviewedWindows,sourceWindow} from './short-video-overlays.mjs';
 import {recheckRepair} from './short-video-repair.mjs';
 import {cleanVisual} from './short-video-script.mjs';
 
@@ -20,10 +20,13 @@ const textCheck=({kind,asset,start,end})=>({kind,asset,start,end,textOnly:true,
 const linked=({status,checked,embeddedText})=>status==='accepted'||(status==='passed'&&checked===true&&embeddedText==='clear');
 const consent='short_video_analysis_permission';
 const changed='short_video_changed';
+// Explicit review has a stop button. Production pauses only between items:
+// its current image/clip and the review belong to one checkpoint.
+const stopped=w=>w.job?.kind==='visualReview'&&w.job.stop;
 
 function inputFor(w,lib,target){
   const input=targetMedia(w,lib,target);
-  return target.textOnly?textCheck(input):input;
+  return target.textOnly&&!input.held?textCheck(input):input;
 }
 function lookSlot(w,key,image){
   if(w.candidate?.key===key&&w.candidate.image===image)return w.candidate;
@@ -47,12 +50,12 @@ function targetMedia(w,lib,{kind,index,key,image,start:from,end:to,textOnly}){
   const refs=frame&&!textOnly?[...new Set(shotLooks(w.board,index).map(l=>l.image).filter(id=>id&&id!==image))].map(lib.get):[];
   const brief=[cleanVisual(s.visual||s.prompt||''),frame?s.keyframe.request:s.actions?.join('，')].filter(Boolean).join('。').slice(0,3900);
   if(frame)return {kind,asset,refs,brief};
-  const start=s.manualOffset?s.offset??0:s.audit?.audioStart??s.audit?.offset??s.offset??0;
-  const end=Math.min(s.audit?.sourceDuration??Infinity,(!s.manualOffset&&s.audit?.audioEnd)||start+s.seconds);
+  const {start,end,limit}=sourceWindow(s);
   if(from!==undefined||to!==undefined){
     ensure(Number.isFinite(from)&&Number.isFinite(to)&&from>=0&&to-from>=.04&&to<=s.seconds);
-    const span=(end-start)/s.seconds;
-    return {kind,asset,brief,start:start+span*from,end:start+span*to};
+    const span=(limit-start)/s.seconds;
+    if(clock(start+span*to)>clock(end))return {kind,asset,held:true};
+    return {kind,asset,brief,start:start+span*from,end:Math.min(end,start+span*to)};
   }
   return {kind,asset,brief,start,end};
 }
@@ -96,24 +99,22 @@ function assign(w,target,result){
   }else if(kind==='shot'){
     const s=selectedShot(w,index);
     if(target.start!==undefined){
-      const audit=s.audit??={offset:s.offset??0,cues:[],warnings:[],embeddedText:'unknown'};
-      audit.windowReview=result;
-      audit.windowStart=target.start;audit.windowEnd=target.end;
-      return;
-    }
-    if(result.status==='accepted'){
+      s.audit??={offset:s.offset??0,cues:[],warnings:[],embeddedText:'unknown'};
+      recordWindowReview(s,target,result);
+    }else if(result.status==='accepted'){
       // Approval to keep this clip is not permission to burn in more text.
       s.audit??={offset:s.offset??0,cues:[],warnings:[],embeddedText:'unknown'};
       s.audit.visualReview={...s.audit.visualReview,...result,embeddedText:s.audit.embeddedText??'unknown'};
       return;
+    }else{
+      const next=mergeShotVisual(s,result);
+      if(s.fixText&&digest(next.captionCandidates)!==digest(s.audit?.captionCandidates)){
+        delete s.fixText;delete s.useEmbedded;
+        next.warnings.push('文字位置已变化，请重新核对修复区域。');
+      }
+      s.audit=next;
     }
-    const next=mergeShotVisual(s,result);
-    if(s.fixText&&digest(next.captionCandidates)!==digest(s.audit?.captionCandidates)){
-      delete s.fixText;delete s.useEmbedded;
-      next.warnings.push('文字位置已变化，请重新核对修复区域。');
-    }
-    s.audit=next;
-    if(w.lastCheck?.status==='inspect'&&reviewedText(result)==='clear'&&!s.insert&&!s.timingPlan&&!reviewedWindows(s).length){
+    if(w.lastCheck?.status==='inspect'&&reviewedText(s.audit.visualReview)==='clear'&&!s.insert&&!s.timingPlan&&!reviewedWindows(s).length){
       w.lastCheck.indices=w.lastCheck.indices.filter(i=>i!==index);
       if(!w.lastCheck.indices.length)delete w.lastCheck;
     }
@@ -163,7 +164,7 @@ export function createVisualWorkflow({modelContext,projects,signal,persist,queue
   function validate(w,lib){
     signal.throwIfAborted();
     lib.check();
-    ensure(w.job&&!w.job.stop&&w.job.visualModel===modelKey(),changed);
+    ensure(w.job&&!stopped(w)&&w.job.visualModel===modelKey(),changed);
     const state=projects.validateExpected(w.job.expectedProject);
     ensure(state.projectId===w.projectId&&state.focus==='work','project_state_changed');
   }
@@ -192,7 +193,7 @@ export function createVisualWorkflow({modelContext,projects,signal,persist,queue
     }catch(e){
       if(e.message==='project_asset_changed')throw e;
     }finally{pending.delete(w.projectId);}
-    if(w.job.stop)return missing('审阅已停止。');
+    if(stopped(w))return missing('审阅已停止。');
     verify();
     if(!['passed','failed','uncertain'].includes(result?.status))result=missing('未能完成模型审阅，请人工复核。');
     const value={...result,binding,modelBinding:modelKey(),...(input.textOnly?{textOnly:true}:{})};
@@ -211,16 +212,22 @@ export function createVisualWorkflow({modelContext,projects,signal,persist,queue
       const {active,before,after}=repairPair(w,lib,t);
       const updated=await recheckRepair({verification:active.verification,index:t.index,before,after,signal,
         reviewVisual:repairReview(w,lib,force)});
-      if(!w.job.stop){validate(w,lib);active.verification=updated;}
+      if(!stopped(w)){validate(w,lib);active.verification=updated;}
       return;
     }
     const input=inputFor(w,lib,t),binding=scope(input);
+    if(input.held){
+      validate(w,lib);
+      const result=missing('所选时段包含末帧停留，无法直接核对原片。请回看成片或缩小范围。');
+      assign(w,t,result);
+      return result;
+    }
     const old=t.kind==='frame'?selectedShot(w,t.index).keyframe.visualReview:
       t.kind==='look'?lookSlot(w,t.key,t.image).visualReview:undefined;
     if(!force&&old?.textOnly&&old.binding===scope(textCheck(input))&&old.modelBinding===modelKey())return old;
     if(!force&&old?.binding===binding&&(old.status==='accepted'||old.checked&&old.modelBinding===modelKey()))return old;
     const review=await request(w,lib,input,force);
-    if(!w.job.stop){
+    if(!stopped(w)){
       ensure(binding===scope(inputFor(w,lib,t)),changed);
       assign(w,t,review);
     }
@@ -240,15 +247,19 @@ export function createVisualWorkflow({modelContext,projects,signal,persist,queue
       const frame=asset.type.startsWith('image/');
       const t={kind:frame?'frame':'shot',index,image:frame?asset.id:shot.media};
       const main=frame?shot.keyframe?.image===asset.id:(shot.raw||shot.media)===asset.id;
+      if(!frame&&main&&end>(shot.audit?.sourceDuration??Infinity)+1e-6)
+        return {status:'unknown',regions:[],visualReview:missing('所选时段超出原片时长，请人工复核末帧停留。')};
       const input=main?inputFor(w,lib,t):{kind:t.kind,asset,brief:''};
       if(!frame)Object.assign(input,{start,end});
       const prev=frame?shot.keyframe?.visualReview:shot.audit?.visualReview;
       if(frame&&main&&prev?.status==='accepted'&&prev.binding===scope(input))return {status:'clear',regions:[]};
       const text=textCheck(input);
-      const last=frame?prev:shot.audit?.windowReview?.binding===scope(text)?shot.audit.windowReview:prev;
-      const result=last?.textOnly&&last.binding===scope(text)&&last.modelBinding===modelKey()?
-        last:await request(w,lib,input);
-      return {status:reviewedText(result),regions:result.regions??[],visualReview:result};
+      const keys=[scope(text),scope(input)];
+      const reports=frame?[prev]:[shot.audit?.windowReview,...pendingWindowReviews(shot).map(e=>e.review),prev];
+      const last=reports.find(r=>r&&keys.includes(r.binding)&&r.modelBinding===modelKey());
+      const result=last??await request(w,lib,input);
+      const status=reviewedText(result);
+      return {status,regions:status==='present'?result.regions??[]:[],visualReview:result};
     };
   }
   return {enabled,name,prepare,modelKey,one,request,run,repairReview,inspect,stop:id=>pending.get(id)?.abort()};

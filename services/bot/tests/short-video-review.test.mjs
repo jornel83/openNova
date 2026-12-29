@@ -784,7 +784,7 @@ test('repair review is bound to current video and task, never a different versio
   const targets=[{kind:'repair',index:7,image:'film2'}];
   assert.deepEqual(calls,[['visualReview',{targets,allowAnalysis:true}],['acceptVisual',{targets,confirmed:true}]]);
   assert.ok(view.getByText(/对比第 1 版 · 未解决/));
-  change(view.getByLabelText('审阅版本'),'1');
+  await act(async()=>change(view.getByLabelText('审阅版本'),'1'));
   assert.ok(!view.queryByLabelText('第 2 版 · 镜头 8 修复验收视觉审阅'));
 });
 
@@ -825,6 +825,61 @@ test('local report neither clears whole shot nor expands the proposed repair to 
   assert.deepEqual(calls,[]);
   await click('预览修改方案');
   assert.deepEqual(calls,[['planRepair',{index:7,from:21,to:21.67,request:'第 8 镜，21–21.67 秒，去掉重复字幕。',strategy:'auto'}]]);
+});
+
+test('an unrelated clear window keeps the previous duplicate visible and can refill, never submit, its exact time range',async t=>{
+  const board=structuredClone(oldBoard);
+  const clear={status:'passed',checked:true,embeddedText:'clear'};
+  const prior={status:'failed',checked:true,duplicates:true,embeddedText:'present',suggestion:'去掉重复字幕。'};
+  board.shots[7].audit={visualReview:clear,windowStart:0,windowEnd:1,windowReview:clear,
+    windowReviews:[{start:2,end:2.67,review:prior}]};
+  const {view,click,calls}=await openReview(t,{...old,board,visualModel:'mock'});
+  fireEvent.click(view.getByText(/第 8 镜待复核/));
+  assert.ok(view.getByText(/另有 1 段待复核/));
+  assert.ok(view.getByText('发现重复字幕'));
+  assert.ok(view.getByText('第 8 镜 · 本镜 2–2.67 秒 · 成片 21–21.67 秒'));
+  const area=within(view.getByLabelText('第 8 镜原片视觉审阅').closest('details'));
+  await click('审阅这一段',area);
+  await click('选用此时段',area);
+  assert.equal(area.queryByText('同意并审阅'),null);
+  assert.equal(area.getByLabelText('本镜起点（秒）').value,'2');
+  assert.equal(area.getByLabelText('本镜终点（秒）').value,'2.67');
+  await click('审阅这一段',area);
+  assert.deepEqual(calls,[]);
+  await click('同意并审阅',area);
+  assert.deepEqual(calls,[['visualReview',{targets:[{kind:'shot',index:7,image:'part1',start:2,end:2.67,textOnly:true}],allowAnalysis:true}]]);
+  await click('按此段建议修改',area);
+  await click('预览修改方案');
+  assert.deepEqual(calls[1],['planRepair',{index:7,from:21,to:21.67,request:'第 8 镜，21–21.67 秒，去掉重复字幕。',strategy:'auto'}]);
+});
+
+test('a window from a replaced source cannot supply times or a repair suggestion for the replacement',async t=>{
+  const board=structuredClone(oldBoard);
+  const review={status:'failed',checked:true,duplicates:true,suggestion:'删除重复字幕。'};
+  board.shots[7].audit={windowReview:review,windowStart:2,windowEnd:2.67,windowBinding:'old-source',
+    windowReviews:[{start:2,end:2.67,review}]};
+  const {view,calls}=await openReview(t,{...old,board});
+  assert.equal(view.queryByText(/第 8 镜待复核/),null);
+  assert.equal(view.queryByText('按此段建议修改'),null);
+  assert.equal(view.queryByText(/成片 21–21.67 秒/),null);
+  assert.deepEqual(calls,[]);
+});
+
+for(const partial of [false,true])test('editing a suggested repair drops the original shot and range before preview, window = '+partial,async t=>{
+  const board=structuredClone(oldBoard);
+  const review={status:'failed',checked:true,duplicates:true,suggestion:'去除重复字幕。'};
+  board.shots[7].audit=partial?{windowReview:review,windowStart:2,windowEnd:2.67,
+    windowReviews:[{start:2,end:2.67,review}]}:{visualReview:review};
+  const {view,click,change,calls}=await openReview(t,{...old,board});
+  fireEvent.click(view.getByText(/第 8 镜待复核/));
+  assert.equal(view.getAllByText('发现重复字幕').length,1);
+  await click(partial?'按此段建议修改':'按建议修改');
+  const request='仅删除第9镜的重复字幕。';
+  change(view.getByLabelText('修改要求'),request);
+  assert.ok(view.getByText(/重新定位/));
+  assert.deepEqual(calls,[]);
+  await click('预览修改方案');
+  assert.deepEqual(calls,[['planRepair',{request,strategy:'auto'}]]);
 });
 
 test('a partial read can suggest tighter sample bounds but never certifies duplicates or executes a repair',async t=>{

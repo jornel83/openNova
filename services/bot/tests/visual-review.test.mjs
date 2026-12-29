@@ -109,6 +109,33 @@ test('a single nine-cell shot preview samples both transient rows and excludes t
   assert.ok(selected.times.every(time=>time>=21.2&&time<21.4));
 });
 
+test('a clean shot requires explicit empty problem cells and regions, not contradictory or invalid locations',local,async t=>{
+  const {review}=fixture(t,true);
+  const report={...clear,cells:[],physicalText:true};
+  const inspect=fields=>review({},()=>read({...report,...fields}));
+  const clean=await inspect({});
+  assert.equal(clean.status,'passed');
+  assert.equal(clean.checked,true);
+  assert.equal(clean.physicalText,true);
+  for(const fields of [
+    {cells:[3,4]},{cells:[0,10]},{cells:[2.5]},{cells:'3'},{cells:null},{cells:undefined},
+    {regions:undefined},{regions:{}},{regions:[band]},
+    {...repeated,cells:[0,7]},{...repeated,cells:[7,7]},
+  ]){
+    const result=await inspect(fields);
+    assert.equal(result.status,'uncertain',JSON.stringify(fields));
+    assert.equal(result.checked,false);
+    assert.equal(result.embeddedText,'unknown');
+    assert.equal(result.cells,undefined);
+    assert.deepEqual(result.regions,[]);
+    assert.match(result.reason,/人工复核/);
+  }
+  const problem=await inspect({...repeated,cells:[8,7]});
+  assert.equal(problem.status,'failed');
+  assert.equal(problem.checked,true);
+  assert.deepEqual(problem.cells,[7,8]);
+});
+
 test('repair compares after against before, with independent ranges and affirmative evidence for each requirement',local,async t=>{
   const {review,asset,calls}=fixture(t,true);
   const input={kind:'repair',allowVision:true,start:22,end:23,refs:[{...asset,start:19,end:22}]};

@@ -1,11 +1,13 @@
 import React,{useState} from 'react';
 import {Btn} from './short-video-shared.jsx';
+import {pendingWindowReviews,sameReviewWindow,sourceWindow} from '../projects/short-video-overlays.mjs';
+import {contradictoryCells} from '../projects/short-video-audit-vision.mjs';
 
 const names={passed:'审阅通过',failed:'发现问题',uncertain:'无法判断',accepted:'已人工确认'};
 const disclosure='仅向当前视觉模型发送本项目相关缩略图、视频抽帧和必要说明，按需附带定妆参考或原版对比。模型可能在云端运行并计费。审阅不会生成或替换素材。';
 const textDisclosure='仅向当前视觉模型发送所选画面预览及文字检查要求，不检查角色或动作。模型可能在云端运行并计费。审阅不会生成或替换素材。';
 export function VisualBadge({review,legacy}){
-  const status=review?.status;
+  const status=contradictoryCells(review)?'uncertain':review?.status;
   const label=review?.textOnly&&status==='passed'?'文字检查通过':names[status]??(legacy?'旧检测待复核':'未审阅');
   return <small className={'sv-verdict sv-verdict-'+(status||'pending')}>{label}</small>;
 }
@@ -26,7 +28,7 @@ export function VisualAuto({w,act,disabled}){
       <p>仅对本项目生效。自动审阅新生成或上传的素材，也会在制作、修复和合成时核对相关首帧、原片和修复前后画面。{disclosure}</p>
       <div className="sv-row">
         <Btn onClick={()=>ask(null)}>取消</Btn>
-        <Btn soft disabled={disabled} onClick={()=>act('visualAuto',{enabled:true,allowAnalysis:true})}>同意并开启</Btn>
+        <Btn soft disabled={disabled} onClick={()=>{ask(null);act('visualAuto',{enabled:true,allowAnalysis:true});}}>同意并开启</Btn>
       </div>
     </div>}
   </div>;
@@ -70,6 +72,7 @@ export function VisualActions({act,items,disabled,review,legacy,onSuggest,batch,
 
 export function VisualResult({review}){
   if(!review)return null;
+  if(contradictoryCells(review))return <p>旧审阅结论与问题格号矛盾，请重新审阅或人工复核。</p>;
   const {reason,model,texts,duplicates,suggestion,issues,physicalText,times}=review;
   return <>
     {review.textOnly&&<small>仅检查文字</small>}
@@ -95,6 +98,10 @@ export function VisualReview({label,target,review,legacy,act,disabled,onSuggest,
 }
 
 const time=n=>Number(n.toFixed(3));
+export function needsVisualReview(shot){
+  const report=shot.audit?.visualReview;
+  return report?.status==='failed'||report?.partial||contradictoryCells(report)||pendingWindowReviews(shot).length>0;
+}
 // The nine cells are equally spaced over the selected shot, even when its
 // source has a trim or a different playback rate. Only suggest a review window.
 function suggestedRange(shot){
@@ -102,32 +109,40 @@ function suggestedRange(shot){
   if(evidence?.times?.length!==9||!evidence.cells?.length||shot.timingPlan||shot.insert)return;
   const cells=evidence.cells.filter(n=>Number.isInteger(n)&&n>=1&&n<=9);
   if(!cells.length)return;
-  const at=n=>Number((shot.seconds*n/9).toFixed(2));
+  const {start,end,limit}=sourceWindow(shot);
+  const at=n=>Number((shot.seconds*(end-start)/(limit-start)*n/9).toFixed(2));
   const from=at(Math.min(...cells)-1),to=at(Math.max(...cells));
   if(from>0||to<shot.seconds)return {from,to};
 }
 export function WindowReview({shot,index,begin,act,disabled,model,onSuggest}){
   const {windowReview:review,windowStart,windowEnd}=shot.audit??{};
-  const hasRange=review&&Number.isFinite(windowStart)&&Number.isFinite(windowEnd)&&
+  const hasRange=review&&sameReviewWindow(shot,shot.audit)&&Number.isFinite(windowStart)&&Number.isFinite(windowEnd)&&
     windowStart>=0&&windowEnd<=shot.seconds&&windowEnd>windowStart;
+  const pending=pendingWindowReviews(shot).filter(r=>!hasRange||r.start!==windowStart||r.end!==windowEnd);
   const suggested=!hasRange&&suggestedRange(shot);
   const [from,start]=useState(hasRange?windowStart:suggested?.from??0),[to,end]=useState(hasRange?windowEnd:suggested?.to??shot.seconds);
   const valid=from!==''&&to!==''&&+from>=0&&+to<=shot.seconds&&+to- +from>=.04&&
     (+from>0||+to<shot.seconds);
   const range=(a,b)=>'第 '+(index+1)+' 镜 · 本镜 '+a+'–'+b+' 秒 · 成片 '+time(begin+a)+'–'+time(begin+b)+' 秒';
   const target={kind:'shot',index,image:shot.media,start:+from,end:+to};
-  return <details className="sv-plan-notes" open={!!hasRange||!!suggested}>
-    <summary>审阅指定时段{hasRange&&<> · <VisualBadge review={review}/></>}</summary>
-    <div className="sv-stack">
-      {hasRange&&<div className="sv-vision">
-        <b>{range(windowStart,windowEnd)}</b>
-        <small>仅代表所选时段，不改变整镜结论。</small>
-        <VisualResult review={review}/>
-        {onSuggest&&review.suggestion&&review.status!=='passed'&&<div className="sv-row">
-          <Btn onClick={()=>onSuggest(index,review.suggestion,{from:time(begin+windowStart),to:time(begin+windowEnd),duplicates:review.duplicates})}>
-            按此段建议修改</Btn>
-        </div>}
+  function result({start:a,end:b,review:r},prior){
+    return <div className="sv-vision" key={'report/'+a+'/'+b}>
+      <b>{range(a,b)}</b>
+      {prior?<div className="sv-row"><span>此段仍待复核</span><VisualBadge review={r}/>
+        <Btn disabled={disabled} onClick={()=>{start(a);end(b);}}>选用此时段</Btn>
+      </div>:<small>仅代表所选时段，不改变整镜结论。</small>}
+      <VisualResult review={r}/>
+      {onSuggest&&r.suggestion&&r.status!=='passed'&&<div className="sv-row">
+        <Btn onClick={()=>onSuggest(index,r.suggestion,{from:time(begin+a),to:time(begin+b),duplicates:r.duplicates})}>
+          按此段建议修改</Btn>
       </div>}
+    </div>;
+  }
+  return <details className="sv-plan-notes" open={!!hasRange||!!suggested||pending.length>0}>
+    <summary>审阅指定时段{hasRange&&<> · <VisualBadge review={review}/></>}{pending.length>0&&' · 另有 '+pending.length+' 段待复核'}</summary>
+    <div className="sv-stack">
+      {hasRange&&result({start:windowStart,end:windowEnd,review},false)}
+      {pending.map(r=>result(r,true))}
       {suggested&&<small>已根据抽帧位置建议本镜 {suggested.from}–{suggested.to} 秒，可调整后再审阅。</small>}
       {(shot.insert||shot.timingPlan)&&<small>此处只核对主镜原片，不包含后期剪辑或补充画面。</small>}
       <div className="sv-row">

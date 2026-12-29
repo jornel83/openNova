@@ -58,7 +58,8 @@ async function inspect({file,shot,signal,check,reviewVisual,asr,transcribe}){
   await check();
   const audio=await inspectSpeech({pcm,shot,duration,signal,asr,transcribe});
   await check();
-  const visual=await inspectFrames({shot,signal,reviewVisual,audio,duration});
+  const visual=await inspectFrames({shot,signal,audio,duration,
+    reviewVisual:reviewVisual&&(range=>reviewVisual(range,audio.audioSource))});
   await check();
   const warnings=[...audio.warnings,...visual.warnings];
   if(duration-audio.offset<shot.seconds-.045)warnings.push('可用画面短于计划时长，请检查末帧停留。');

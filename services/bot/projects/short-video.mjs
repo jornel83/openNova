@@ -16,8 +16,9 @@ import {generateShortVideoMedia} from './short-video-media.mjs';
 import {selectedShot,changeFrame,preparePickups,normalizeInsert,durationOf,anchorFor,pickupSpec,timelineShot,timingRecord} from './short-video-assembly.mjs';
 import {clearClip,frameSpec,isGeneratedShot,retakeMethod,supportsKeyframe} from './short-video-model.mjs';
 import {auditShortVideoShot} from './short-video-audit.mjs';
+import {mergeShotVisual} from './short-video-audit-vision.mjs';
 import {composeShortVideo,subtitleDocument} from './short-video-cut.mjs';
-import {hasOverlays} from './short-video-overlays.mjs';
+import {carryWindowReviews,hasOverlays,sameReviewWindow,sourceWindow} from './short-video-overlays.mjs';
 import {createVisualWorkflow} from './short-video-visual.mjs';
 import {compareVideoFrames} from './short-video-proof.mjs';
 import {checkOverlaySources,compositionCheck,confirmRepair,duplicateVersions,overlayChanges,repairProposal,textIssue,
@@ -422,11 +423,12 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       }
       case 'planRepair':{
         ensure(w.stage==='chat'&&w.board?.shots.every(s=>s.media)&&!w.pendingRepair);
-        const request=w.proposal?.request??text(b.request,3000);
-        const selection=b.index===undefined?undefined:{index:b.index,from:b.from,to:b.to};
+        const request=text(b.request===undefined?w.proposal?.request:b.request,3000);
+        const selection=b.index===undefined&&b.from===undefined&&b.to===undefined?undefined:{index:b.index,from:b.from,to:b.to};
+        const feedback=request===w.proposal?.request?w.proposal?.repair?.feedback:undefined;
         const strategy=b.strategy??'auto';
         ensure(['auto','post','local','pickup','redo'].includes(strategy));
-        queue(w,'edit',{request,selection,strategy,repairOnly:true,feedback:w.proposal?.repair?.feedback});
+        queue(w,'edit',{request,selection,strategy,repairOnly:true,feedback});
         break;
       }
       case 'edit':{
@@ -785,7 +787,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
           else applyImage(w,i,{image});
           job.reviewImage=image;persist(w);
         }
-        if(visual.enabled(w)&&!job.stop)await visual.one(w,lib,{kind:'look',key:i,image:job.reviewImage});
+        if(visual.enabled(w))await visual.one(w,lib,{kind:'look',key:i,image:job.reviewImage});
       }else{
         const shot=w.board.shots[i];
         job.label='镜头 '+(i+1)+' · '+shot.title;
@@ -818,11 +820,17 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     try{
       // A prior automatic trim must not become a manual trim on the next inspection.
       const shot=s.manualOffset?s:{...s,offset:0};
-      const report=await audit({path:source.path,sha256:source.sha256,signature:source.signature,shot,signal,
-        reviewVisual:withVisual?({start,end})=>visual.request(w,lib,{kind:'shot',asset:source,start,end,
-          brief:[s.visual||s.prompt,s.actions?.join('，')].filter(Boolean).join('。').slice(0,3900)},!!job.visual):undefined,
+      const retainAsr=audioSource=>job.kind==='inspect'&&s.audit?.audioSource==='asr'&&audioSource!=='asr';
+      let sampled;
+      let report=await audit({path:source.path,sha256:source.sha256,signature:source.signature,shot,signal,
+        reviewVisual:withVisual?((range,audioSource)=>{
+          // Reinspect what will actually be cut. A fallback VAD estimate
+          // must not move the samples while preserving the previous ASR clock.
+          sampled=retainAsr(audioSource??(job.asr?'asr':undefined))?sourceWindow(s):range;
+          return visual.request(w,lib,{kind:'shot',asset:source,start:sampled.start,end:sampled.end,
+            brief:[s.visual||s.prompt,s.actions?.join('，')].filter(Boolean).join('。').slice(0,3900)},!!job.visual);
+        }):undefined,
         asr:job.asr===true});
-      if(w.job.stop&&job.kind==='inspect')return;
       if(job.visual&&!report.visualChecked)report.warnings.push('未能完成画面检查，请手动核对。');
       if(s.audit&&job.kind==='inspect'){
         const prev=s.audit;
@@ -830,10 +838,17 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
           prev.warnings=[...new Set([...prev.warnings,...report.warnings])];
           return;
         }
-        if(prev.audioSource==='asr'&&report.audioSource!=='asr')
+        const retained=retainAsr(report.audioSource);
+        if(retained)
           for(const k of ['audioSource','timingSource','transcriptMatched','cues','offset','audioStart','audioEnd'])report[k]=prev[k];
-        if(!withVisual&&!report.visualChecked&&prev.visualReview&&
-            prev.offset===report.offset&&prev.audioStart===report.audioStart&&prev.audioEnd===report.audioEnd){
+        if(sampled){
+          const {start,end}=sourceWindow(s,report);
+          const matches=Math.abs(start-sampled.start)<1e-6&&Math.abs(end-sampled.end)<1e-6;
+          if(!matches||retained)
+            report=mergeShotVisual({...s,audit:report},matches?report.visualReview:undefined);
+        }
+        carryWindowReviews(s,report);
+        if(!withVisual&&!report.visualChecked&&prev.visualReview&&sameReviewWindow(s,report)){
           report.warnings=[...new Set([...report.warnings.filter(v=>!report.visualWarnings?.includes(v)),...prev.visualWarnings??[]])];
           report.visualWarnings=prev.visualWarnings;
           for(const k of ['visualChecked','visualReview','duplicates','burnIn','missing','repairs','embeddedText','embeddedKinds','physicalText','captionCandidates'])
@@ -1077,7 +1092,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     if(b.action==='pause'){
       ensure(worker&&data.status==='running'&&['looks','shots','frames','pickups','inspect','visualReview'].includes(data.job?.kind));
       worker.w.job.stop=true;
-      visual.stop(projectId);
+      if(data.job.kind==='visualReview')visual.stop(projectId);
       projects.store.transaction(()=>{persist(worker.w);ops.put(receipt);});
       return state({projectId});
     }
