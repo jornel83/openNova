@@ -3,6 +3,7 @@ import {spawn, spawnSync} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {fileURLToPath} from 'node:url';
 import {startEndpoint} from './xiaozhi-probe.mjs';
+import {startPanel} from './xiaozhi-panel.mjs';
 
 const runtime = '/Applications/OpenNova.app/Contents/Resources/runtime';
 const python = runtime + '/bin/python3.11';
@@ -22,17 +23,56 @@ function worker(frameMs, mode) {
   });
 }
 
-export function startVoice({host, resumeUrl, mode, report = () => {}, launch = worker}) {
+export async function startVoice({host, resumeUrl, mode, muted = false, report = () => {}, launch = worker}) {
   if (!['echo', 'echo-first', 'codex'].includes(mode)) throw Error('请明确选择联调模式');
+  let current, configured = false;
+  function onConnect(ws) {
+    // Include sockets still waiting for hello/listen, even if unmuted immediately.
+    const connection = current = {phase:'connecting', finish};
+    function finish(reason) {
+      if (ws.readyState !== ws.OPEN) return;
+      connection.phase = 'closing';
+      connection.cancel?.();
+      ws.close(1000);
+      const timeout = setTimeout(() => ws.terminate(), 1000);
+      ws.once('close', () => clearTimeout(timeout));
+      report(reason);
+    }
+    ws.once('close', () => {
+      if (current === connection) current = undefined;
+    });
+  }
+  function control(action) {
+    if (action === 'mute') {
+      muted = true;
+      current?.finish('ended');
+      report('muted');
+    } else if (action === 'unmute') {
+      muted = false;
+      report('unmuted');
+    } else if (action === 'end') {
+      current?.finish('ended');
+    } else throw Error('未知操作');
+    return status();
+  }
+  function status() {
+    const phase = muted ? 'muted' : current?.phase ?? (configured ? 'standby' : 'waiting');
+    return {phase, expiresAt:endpoint.expiresAt};
+  }
   function onListen(ws, {session, frameMs, realtime}) {
+    const connection = current;
+    connection.phase = 'listening';
     const child = launch(frameMs, mode);
     const output = createInterface({input:child.stdout});
-    let idle;
-    function arm(ms = 35000) {
+    let idle, followUp = false, failures = 0;
+    function arm(ms, reason = 'timeout') {
       clearTimeout(idle);
-      idle = setTimeout(() => ws.terminate(), ms);
+      idle = setTimeout(() => connection.finish(reason), ms);
     }
-    arm();
+    function awaitSpeech() {
+      arm(mode === 'codex' ? (followUp ? 8000 : 15000) : 35000, 'silence');
+    }
+    awaitSpeech();
     let receiving = true, playing = false, pendingAborts = 0;
     function input(line) {
       if (child.stdin.destroyed || child.stdin.writableLength > 65536) return ws.terminate();
@@ -41,6 +81,12 @@ export function startVoice({host, resumeUrl, mode, report = () => {}, launch = w
     function send(state, text) {
       ws.send(JSON.stringify({type:'tts', session_id:session, state, text}));
     }
+    connection.cancel = () => {
+      clearTimeout(idle);
+      receiving = false;
+      if (playing) send('stop');
+      child.stdin.end(); // EOF cancels ASR, model generation and paced playback.
+    };
     function resumeRealtime() {
       // 1.9.4 keeps the audio processor on in realtime mode and omits listen/start.
       if (realtime && !pendingAborts && !receiving) {
@@ -56,7 +102,7 @@ export function startVoice({host, resumeUrl, mode, report = () => {}, launch = w
     });
     ws.once('close', () => {
       clearTimeout(idle);
-      child.stdin.end(); // EOF cancels ASR, model generation and paced playback.
+      if (!child.stdin.writableEnded) child.stdin.end();
       report('disconnected');
     });
     ws.on('message', (raw, binary) => {
@@ -72,6 +118,7 @@ export function startVoice({host, resumeUrl, mode, report = () => {}, launch = w
       if (msg.type === 'abort') {
         receiving = false;
         pendingAborts++;
+        if (msg.reason === 'wake_word_detected') report('wake-interrupt');
         input('abort');
       }
       if (msg.type === 'listen' && ['start', 'stop'].includes(msg.state)) {
@@ -93,34 +140,60 @@ export function startVoice({host, resumeUrl, mode, report = () => {}, launch = w
         pendingAborts--;
         resumeRealtime();
       } else if (pendingAborts && event !== 'stop') return;
-      if (event === 'packet') return playing && ws.send(Buffer.from(value, 'base64'));
+      if (event === 'control') {
+        if (playing && (value === 'mute' || value === 'end')) control(value);
+        return;
+      }
+      if (event === 'packet') {
+        if (playing) {
+          connection.phase = 'playing';
+          ws.send(Buffer.from(value, 'base64'));
+        }
+        return;
+      }
       if (event === 'status') return playing && send('sentence_start', value);
       if (event === 'start') {
         if (playing) return;
         playing = true;
         receiving = false;
+        connection.phase = 'thinking';
         arm(100000);
         send('start');
       } else if (event === 'stop') {
         if (!playing) return;
+        if (failures >= 2) return connection.finish('retry-limit');
         playing = false;
         send('stop');
-        arm();
+        followUp = true;
+        connection.phase = 'resuming';
+        awaitSpeech();
         resumeRealtime();
       } else if (event === 'listening') {
         receiving = true;
-        arm();
+        connection.phase = 'listening';
+        awaitSpeech();
+      } else if (event === 'speech') {
+        arm(25000);
+      } else if (event === 'asr-failed') {
+        failures++;
+      } else if (event === 'asr-ms') {
+        failures = 0;
       } else if (event === 'echoed' && mode === 'echo-first') {
         mode = 'codex';
       } else if (event === 'empty') {
-        ws.close(1000);
+        return connection.finish('empty');
       }
-      if (event === 'speech' || event.endsWith('-ms')) idle.refresh();
+      if (event.endsWith('-ms')) idle.refresh();
       report(event, Number.isInteger(value) ? value : undefined);
     });
     input('start');
   }
-  return startEndpoint({host, resumeUrl, report, onListen});
+  const endpoint = await startEndpoint({host, resumeUrl, onListen, onConnect, isMuted:() => muted,
+    report:(event, ...args) => {
+      if (event === 'ota') configured = true;
+      report(event, ...args);
+    }});
+  return {...endpoint, status, control};
 }
 
 if (import.meta.main) {
@@ -131,11 +204,24 @@ if (import.meta.main) {
   const mode = option.slice(2);
   const check = spawnSync(python, [...args, 'check', mode], {env:workerEnv(), timeout:15000});
   if (check.status !== 0) throw Error('启动检查失败，请核对正式版运行环境、libopus、语音配置及 Codex CLI');
-  const service = await startVoice({host, mode, resumeUrl:process.env.OPENNOVA_M0_RESUME,
+  const service = await startVoice({host, mode, muted:true, resumeUrl:process.env.OPENNOVA_M0_RESUME,
     report:(event, value) => console.log(new Date().toLocaleTimeString('zh-CN'), event, value ?? '')});
+  const panel = await startPanel(service).catch(error => { service.close(); throw error; });
   if (!process.env.OPENNOVA_M0_RESUME) console.log('临时配置地址', service.otaUrl);
   console.log('小智联调已就绪，模式', mode, '，仅在可信局域网有效，60 分钟后关闭。');
+  console.log('启动时已闭麦。请在 Mac 上打开控制页，点「解除闭麦」后再唤醒。', panel);
   console.log('停止测试不会改动设备保存的配置。');
+  if (process.stdin.isTTY) {
+    console.log('操作 /mute 闭麦 · /unmute 解除闭麦 · /end 结束对话 · /status 查看状态 · /quit 退出');
+    const terminal = createInterface({input:process.stdin, terminal:false});
+    terminal.on('line', line => {
+      const command = line.trim();
+      if (command === '/quit') return service.close();
+      if (command === '/status') console.log(service.status().phase);
+      if (['/mute', '/unmute', '/end'].includes(command)) service.control(command.slice(1));
+    });
+    service.signal.addEventListener('abort', () => terminal.close(), {once:true});
+  }
   process.once('SIGINT', service.close);
   process.once('SIGTERM', service.close);
 }

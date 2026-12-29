@@ -5,6 +5,7 @@ from contextlib import closing, ExitStack
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import time
@@ -18,12 +19,24 @@ from tools.voice import xiaozhi_opus as opus
 from tools.voice.xiaozhi_codex import Codex
 
 
+def voice_control(text):
+    # Only a complete instruction can change the session. There is no spoken unlock.
+    phrase = re.sub(r'[\s，。！、,.!]', '', text.strip())
+    match = re.fullmatch(
+        r'(?:(?:你好)?小智)?(?:请)?(?:帮我)?'
+        r'(闭麦|关闭麦克风|关掉麦克风|麦克风静音|结束对话|结束本次对话|结束聊天|回到待机|再见|先这样)'
+        r'(?:吧|了)?', phrase)
+    if match:
+        return 'mute' if match[1] in ('闭麦', '关闭麦克风', '关掉麦克风', '麦克风静音') else 'end'
+
+
 async def recognize(pcm):
     queue = asyncio.Queue()
     queue.put_nowait((pcm, True))
     result = await doubao_asr.recognize(
         None, doubao_asr.load_key(), 'volc.seedasr.sauc.duration',
-        audio_source=vad.packet_stream(queue), audio_seconds_limit=22)
+        audio_source=vad.packet_stream(queue), audio_seconds_limit=22,
+        hotwords=('小智', '闭麦', '关闭麦克风', '结束对话'))
     return result['text'].strip()[:500]
 
 
@@ -61,11 +74,12 @@ class Session:
         self.history = []
         self.decoder = ExitStack()
         self.listening = False
+        self.ended = False
         self.current = None
         self.pcm, self.partial = bytearray(), bytearray()
 
     def listen(self):
-        if self.listening or self.current is not None:
+        if self.ended or self.listening or self.current is not None:
             return
         self.detector.reset()
         self.gate = vad.SpeechGate(silence_ms=704, max_speech_seconds=21)
@@ -117,6 +131,13 @@ class Session:
                 if not question:
                     raise ValueError('没有识别到有效语音')
                 self.emit('asr-ms', round(1000 * (time.monotonic() - start)))
+                action = voice_control(question)
+                if action:
+                    self.ended = True
+                    self.history.clear()
+                    self.emit('voice-' + action)
+                    self.emit('control', action)
+                    return
                 stage = 'codex'
                 self.emit('status', 'Codex 思考中')
                 start = time.monotonic()
@@ -161,6 +182,9 @@ class Session:
 
     async def abort(self):
         self.reset_input()
+        # A concurrent abort may have suppressed an in-flight control message
+        # in the bridge. Only the bridge can keep this connection alive.
+        self.ended = False
         if self.current is not None:
             task = self.current
             task.cancel()

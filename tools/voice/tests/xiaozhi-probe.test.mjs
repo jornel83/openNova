@@ -5,6 +5,7 @@ import {PassThrough} from 'node:stream';
 import {WebSocket} from '../../../services/bot/desktop/node_modules/ws/wrapper.mjs';
 import {startProbe} from '../xiaozhi-probe.mjs';
 import {startVoice} from '../xiaozhi-voice.mjs';
+import {startPanel} from '../xiaozhi-panel.mjs';
 
 const headers = {'Device-Id':'test-board', 'Client-Id':'test-client', 'Content-Type':'application/json'};
 const fixture = {application:{version:'1.9.4'}, board:{type:'bread-compact-wifi', ssid:'not-for-logs'}};
@@ -268,6 +269,7 @@ for (const mode of ['auto', 'realtime']) {
     await flush();
     assert.deepEqual(input, ['start', 'abort', 'abort']);
     child.emitReply('status', 'stale');
+    child.emitReply('control', 'mute');
     packet('buffered');
     child.emitReply('answered', 1);
     child.emitReply('stop');
@@ -292,3 +294,179 @@ for (const mode of ['auto', 'realtime']) {
     assert.deepEqual(heard, ['start', 'before', 'stop', 'start', 'new', 'fresh', 'stop']);
   });
 }
+
+async function voiceFixture(t, muted = false) {
+  const workers = [];
+  const fixture = await setup(t, opts => startVoice({...opts, mode:'codex', muted, launch:() => {
+    const child = fakeWorker();
+    workers.push(child);
+    return child;
+  }}));
+  async function wake() {
+    const ws = await fixture.connect();
+    ws.send(JSON.stringify(hello));
+    const {session_id} = JSON.parse((await once(ws, 'message'))[0]);
+    ws.send(Buffer.from('wakeword'));
+    ws.send(JSON.stringify({type:'listen', state:'detect', text:'sensitive', session_id}));
+    ws.send(JSON.stringify({type:'listen', state:'start', session_id}));
+    ws.ping();
+    await once(ws, 'pong');
+    const child = workers.at(-1);
+    assert.equal(child.stdin.read().toString(), 'start\n');
+    child.emitReply('listening');
+    assert.equal(fixture.probe.status().phase, 'listening');
+    return {ws, child, session_id};
+  }
+  return {...fixture, workers, wake};
+}
+
+test('mute covers a pending handshake and a new OTA cannot unlock it', {timeout:5000}, async t => {
+  const {probe, workers, events, connect, wake} = await voiceFixture(t);
+  assert.equal(probe.status().phase, 'waiting');
+  const ws = await connect();
+  assert.equal(probe.status().phase, 'connecting');
+  const closed = once(ws, 'close');
+  probe.control('mute');
+  probe.control('end');
+  await closed;
+  assert.equal(probe.status().phase, 'muted');
+  await assert.rejects(connect(), /403/);
+  assert.deepEqual(events.at(-1), ['upgrade-rejected', {reason:'muted'}]);
+  assert.equal(workers.length, 0);
+  probe.control('unmute');
+  assert.equal(probe.status().phase, 'standby');
+  await wake();
+  assert.equal(workers.length, 1);
+});
+
+for (const action of ['mute', 'end']) {
+  test('spoken ' + action + ' ends the worker and only unmuted fresh wake can start again', {timeout:5000}, async t => {
+    const {wake, connect, probe, events, workers} = await voiceFixture(t);
+    const {ws, child, session_id} = await wake();
+    const states = [];
+    ws.on('message', raw => states.push(JSON.parse(raw).state));
+    const closed = once(ws, 'close');
+    child.emitReply('start');
+    child.emitReply('control', action);
+    child.emitReply('stop');
+    child.emitReply('listening');
+    child.emitReply('packet', 'AQID');
+    child.emitReply('answered', 1);
+    assert.ok(child.stdin.writableEnded);
+    assert.equal((await closed)[0], 1000);
+    assert.deepEqual(states, ['start', 'stop']);
+    assert.doesNotMatch(JSON.stringify(events), /sensitive|answered|AQID/);
+    if (action === 'mute') {
+      await assert.rejects(connect(), /403/);
+      assert.equal(workers.length, 1);
+      probe.control('unmute');
+    }
+    const next = await wake();
+    assert.notEqual(next.session_id, session_id);
+    assert.equal(workers.length, 2);
+  });
+}
+
+test('only a local mute can stop playback, a late worker cannot unlock or resume it', {timeout:5000}, async t => {
+  const {wake, probe, connect} = await voiceFixture(t);
+  const {ws, child, session_id} = await wake();
+  const heard = [];
+  ws.on('message', (raw, binary) => heard.push(binary ? 'packet' : JSON.parse(raw).state));
+  child.emitReply('start');
+  assert.equal(probe.status().phase, 'thinking');
+  child.emitReply('packet', 'AQID');
+  assert.equal(probe.status().phase, 'playing');
+  ws.send(JSON.stringify({type:'control', action:'mute', session_id}));
+  ws.ping();
+  await once(ws, 'pong');
+  assert.equal(probe.status().phase, 'playing');
+  const closed = once(ws, 'close');
+  probe.control('mute');
+  probe.control('mute');
+  child.emitReply('packet', 'AQID');
+  child.emitReply('control', 'unmute');
+  await closed;
+  assert.deepEqual(heard, ['start', 'packet', 'stop']);
+  await assert.rejects(connect(), /403/);
+  probe.control('unmute');
+  const next = await wake();
+  next.child.emitReply('start');
+  next.child.emitReply('control', 'unmute');
+  assert.equal(probe.status().phase, 'thinking');
+  const ended = once(next.ws, 'close');
+  probe.control('end');
+  assert.ok(next.child.stdin.writableEnded);
+  await ended;
+});
+
+test('first speech and follow-up have distinct deadlines and speech gets time to finish', {timeout:5000}, async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {wake, events} = await voiceFixture(t);
+  const {ws} = await wake();
+  const closed = once(ws, 'close');
+  t.mock.timers.tick(14999);
+  assert.equal(ws.readyState, WebSocket.OPEN);
+  t.mock.timers.tick(1);
+  await closed;
+  const next = await wake();
+  t.mock.timers.tick(14999);
+  next.child.emitReply('speech');
+  t.mock.timers.tick(20000);
+  assert.ok(!next.child.stdin.writableEnded);
+  next.child.emitReply('start');
+  t.mock.timers.tick(16000);
+  next.child.emitReply('stop');
+  next.child.emitReply('listening');
+  t.mock.timers.tick(7999);
+  assert.ok(!next.child.stdin.writableEnded);
+  const done = once(next.ws, 'close');
+  t.mock.timers.tick(1);
+  await done;
+  assert.equal(events.filter(([event]) => event === 'silence').length, 2);
+});
+
+test('successful recognition resets the retry limit, two consecutive failures end the connection', {timeout:5000}, async t => {
+  const {wake, events} = await voiceFixture(t);
+  const {child, ws} = await wake();
+  const closed = once(ws, 'close');
+  for (const result of ['asr-failed', 'asr-ms', 'asr-failed', 'asr-failed']) {
+    assert.ok(!child.stdin.writableEnded);
+    child.emitReply('start');
+    child.emitReply(result);
+    child.emitReply('stop');
+  }
+  await closed;
+  assert.equal(events.filter(([event]) => event === 'retry-limit').length, 1);
+});
+
+test('Mac panel exposes only status and same-origin controls, expires with voice service', {timeout:5000}, async t => {
+  const {probe, wake, connect} = await voiceFixture(t, true);
+  const url = await startPanel(probe);
+  const origin = new URL(url).origin;
+  assert.equal(new URL(url).hostname, '127.0.0.1');
+  const page = await fetch(url);
+  assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  assert.equal(page.headers.get('cache-control'), 'no-store');
+  assert.doesNotMatch(await page.text(), /\/m0\/|test-board|test-client|not-for-logs/);
+  const status = async () => (await fetch(url + 'status')).json();
+  const send = (name, headers = {}) => fetch(url + name, {method:'POST', headers});
+  const local = {origin, 'X-Voice-Control':'1'};
+  assert.deepEqual(await status(), {phase:'muted', expiresAt:probe.expiresAt});
+  assert.equal((await fetch(url + 'unmute')).status, 404);
+  assert.equal((await send('unmute', {origin})).status, 403);
+  assert.equal((await send('unmute', {'X-Voice-Control':'1'})).status, 403);
+  assert.equal((await send('unmute', {...local, origin:'https://other.invalid'})).status, 403);
+  assert.equal((await send('other', local)).status, 404);
+  assert.equal((await fetch(new URL('/status', probe.otaUrl))).status, 404);
+  await assert.rejects(connect(), /403/);
+  assert.equal((await send('unmute', local)).status, 200);
+  const {ws} = await wake();
+  assert.equal((await status()).phase, 'listening');
+  const closed = once(ws, 'close');
+  await send('end', local);
+  await closed;
+  await send('mute', local);
+  assert.equal((await status()).phase, 'muted');
+  probe.close();
+  await assert.rejects(fetch(url));
+});

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小智语音控制</title>
+<style>
+  :root {color-scheme:light dark; --bg:#f2f5f6; --card:white; --ink:#16262b; --sub:#53646a;
+    --line:#dce4e7; --accent:#006957; --tint:#e4f5ef; --quiet:#6652a2; --soft:#f0ecfc}
+  @media(prefers-color-scheme:dark) {
+    :root {--bg:#111617; --card:#1b2225; --ink:#eff5f6; --sub:#a6b8bc; --line:#344349;
+      --accent:#78e3c6; --tint:#153e36; --quiet:#c8b4ff; --soft:#362e51}
+  }
+  * {box-sizing:border-box}
+  body {margin:0; min-height:100svh; display:grid; place-items:center; background:var(--bg);
+    color:var(--ink); font:15px/1.65 system-ui,sans-serif; padding:16px}
+  main {width:min(100%,440px); min-width:0}
+  header {display:flex; align-items:center; justify-content:space-between; gap:8px; margin:0 3px 14px}
+  h1 {font-size:17px; margin:0}
+  small, p {color:var(--sub)}
+  section {text-align:center; background:var(--card); padding:28px 22px 22px; border-radius:22px;
+    border:1px solid var(--line); box-shadow:0 8px 28px #0f282e08}
+  svg {display:block; margin:auto; width:80px; padding:18px; border-radius:50%; color:var(--accent); background:var(--tint)}
+  #slash {display:none}
+  .muted svg {color:var(--quiet); background:var(--soft)}
+  .muted #slash {display:block}
+  .offline svg {color:var(--sub); background:var(--bg)}
+  h2 {margin:12px 0 4px; font-size:25px}
+  p {margin:0}
+  #hint {min-height:3.4em}
+  button {display:block; width:100%; border-radius:12px; background:transparent; color:inherit;
+    padding:11px; margin-top:10px; font:600 15px/1.5 system-ui,sans-serif; cursor:pointer; border:1px solid var(--line)}
+  button:first-of-type {margin-top:20px; background:var(--ink); color:var(--card); border:0}
+  button:disabled {color:var(--sub); opacity:.55; cursor:default}
+  button:not(:disabled):hover {filter:brightness(1.2); border-color:var(--sub)}
+  button:focus-visible {outline:3px solid var(--accent); outline-offset:2px}
+  footer {margin:16px 5px 0; font-size:13px}
+  footer p+p {margin-top:6px}
+</style>
+<main>
+  <header><h1>小智语音控制</h1><small id="expiry">仅限本机</small></header>
+  <section class="offline">
+    <svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <rect x="12" y="3" width="8" height="16" rx="4"/>
+      <path d="M7 14a9 9 0 0 0 18 0M16 23v5M11 28h10"/>
+      <path id="slash" d="M4 4l24 24"/>
+    </svg>
+    <div role="status"><h2>正在连接</h2><p id="hint">正在读取本机服务状态…</p></div>
+    <button id="toggle" disabled>闭麦</button>
+    <button id="end" disabled>结束对话</button>
+  </section>
+  <footer>
+    <p>闭麦会断开对话，阻止小智接入此服务。板上麦克风仍可能检测唤醒词。如需停止供电，请断开设备电源。</p>
+    <p>问答模式下，聆听时可说“闭麦”或“结束对话”。口令会先送至豆包识别，点按钮无需说话。</p>
+  </footer>
+</main>
+<script>
+const states = {
+  waiting:['等待小智接入','尚未收到设备配置请求。请检查小智的供电和网络。'],
+  standby:['等待唤醒','当前没有语音连接。小智待机时，喊“你好，小智”或按一下对话键。'],
+  connecting:['正在连接','连接通过后，等小智显示聆听再说话。'],
+  listening:['正在聆听','现在可以说话。无人说话时，对话会自动结束。'],
+  thinking:['正在处理','正在准备回复。点“结束对话”可取消本轮问答。'],
+  playing:['正在播报','喊“你好，小智”可以打断。播报结束后可以直接追问。'],
+  resuming:['等待追问','等小智显示聆听后继续说话。'],
+  closing:['正在结束','正在断开这次语音连接。'],
+  muted:['已闭麦','本机拒绝新的语音连接。解除后需再次唤醒小智。'],
+  offline:['无法确认状态','本机服务可能已停止。请重试，或在 Mac 上检查联调服务。']
+};
+const find = selector => document.querySelector(selector);
+const toggle = find('#toggle'), end = find('#end');
+let phase, serial = 0, timer;
+function show(next, expiresAt) {
+  phase = next;
+  find('section').className = phase;
+  find('h2').textContent = states[phase][0];
+  find('#hint').textContent = states[phase][1];
+  find('#expiry').textContent = expiresAt ? '本机 · ' + new Date(expiresAt).toLocaleTimeString('zh-CN') + ' 到期' : '仅限本机';
+  toggle.textContent = phase === 'offline' ? '重试' : phase === 'muted' ? '解除闭麦' : '闭麦';
+  toggle.disabled = false;
+  end.disabled = !['connecting','listening','thinking','playing','resuming'].includes(phase);
+}
+async function update(action = 'status') {
+  clearTimeout(timer);
+  const request = ++serial;
+  const change = action !== 'status';
+  if (change) toggle.disabled = end.disabled = true;
+  try {
+    const result = await fetch('/' + action, {method:change ? 'POST' : 'GET', cache:'no-store',
+      headers:{'X-Voice-Control':'1'}, signal:AbortSignal.timeout(3000)});
+    if (!result.ok) throw Error();
+    const data = await result.json();
+    if (request === serial && data.phase !== phase) show(data.phase, data.expiresAt);
+    else if (request === serial && change) show(phase, data.expiresAt);
+  } catch {
+    if (request === serial) show('offline');
+  }
+  if (request === serial && phase !== 'offline') timer = setTimeout(update, 1000);
+}
+toggle.onclick = () => update(phase === 'offline' ? 'status' : phase === 'muted' ? 'unmute' : 'mute');
+end.onclick = () => update('end');
+update();
+</script>
+</html>
