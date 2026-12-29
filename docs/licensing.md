@@ -20,6 +20,10 @@
 
 **怎么分享自己改过的版本？** 对 SIWC 保留许可、版权、专利、商标及归属声明，在改过的文件中显著标记改动。按第 4 节将有权许可的相关修改以同一许可分发，不额外限制接收者的权利。保留[补丁许可](../patches/siwc/LICENSE)与[来源记录](../upstream.lock.json)。只发送需要分享的代码，排除个人配置、账号、对话、原始素材和生成回执。
 
+## 演示素材和参考视频
+
+代码许可不代表已取得第三方影片、音乐、商标或人物肖像的再分发权。完整 Git 仓库的 `docs/ref/` 包含早期参考视频，独立开发可以[跳过下载](../CODEX_HANDOFF.md#精简克隆)。在新版源码中，`git archive` 默认排除该目录的 MP4。该设置不会改写旧标签或删除 Git 中的文件。对外提供示例、数据集或二进制包前，请按实际来源核对媒体权利。
+
 ## 桌面版分发
 
 源码、自行在本机构建的应用、给别人分发的安装包是三种交付物。本项目的 `--candidate` 用于本机。对外分发前需另行审查依赖、随包模型、许可文本和品牌资源，并完成[项目的分发检查](product/macos-workbench-trial.md)与 [Apple 签名和公证流程](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)。

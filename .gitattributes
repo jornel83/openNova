@@ -1,2 +1,5 @@
 # Unified patches intentionally contain space-prefixed empty context lines.
 *.patch -whitespace
+
+# Historical reference footage is not a build input. Keep it out of source archives.
+/docs/ref/*.mp4 export-ignore
