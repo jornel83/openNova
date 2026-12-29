@@ -56,6 +56,10 @@
 <script>
 const states = {
   waiting:['等待小智接入','尚未收到设备配置请求。请检查小智的供电和网络。'],
+  configured:['等待唤醒','已收到配置请求，连接尚未验证。请唤醒小智或按对话键。'],
+  'missing-token':['设备未发送令牌','本机已拒绝连接。请检查小智是否成功保存配置，暂时不用说话。'],
+  'token-mismatch':['设备令牌不匹配','请确认小智待机且未在升级，短按一次 RST 重新获取配置后再唤醒。'],
+  'usb-timeout':['USB 认证超时','未收到匹配的串口回执。请检查 USB 插线及串口选择。'],
   standby:['等待唤醒','当前没有语音连接。小智待机时，喊“你好，小智”或按一下对话键。'],
   connecting:['正在连接','连接通过后，等小智显示聆听再说话。'],
   listening:['正在聆听','现在可以说话。无人说话时，对话会自动结束。'],
@@ -89,6 +93,7 @@ async function update(action = 'status') {
       headers:{'X-Voice-Control':'1'}, signal:AbortSignal.timeout(3000)});
     if (!result.ok) throw Error();
     const data = await result.json();
+    if (request === serial && data.usb) find('h1').textContent = '小智语音控制 · USB';
     if (request === serial && data.phase !== phase) show(data.phase, data.expiresAt);
     else if (request === serial && change) show(phase, data.expiresAt);
   } catch {

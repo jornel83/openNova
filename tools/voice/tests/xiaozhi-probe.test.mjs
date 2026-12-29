@@ -470,3 +470,129 @@ test('Mac panel exposes only status and same-origin controls, expires with voice
   probe.close();
   await assert.rejects(fetch(url));
 });
+
+test('voice panel separates OTA, missing credentials, stale tokens and authenticated wake', {timeout:5000}, async t => {
+  const {probe, post, connect, wake, workers} = await voiceFixture(t);
+  await post();
+  assert.equal(probe.status().phase, 'configured');
+  await assert.rejects(connect({Authorization:''}), /403/);
+  assert.equal(probe.status().phase, 'missing-token');
+  probe.control('mute');
+  assert.equal(probe.status().phase, 'muted');
+  probe.control('unmute');
+  assert.equal(probe.status().phase, 'missing-token');
+  await assert.rejects(connect({Authorization:'Bearer old'}), /403/);
+  assert.deepEqual(probe.status(), {phase:'token-mismatch', expiresAt:probe.expiresAt});
+  assert.equal(workers.length, 0);
+  const {ws} = await wake();
+  await assert.rejects(connect({Authorization:''}), /403/);
+  assert.equal(probe.status().phase, 'listening');
+  const closed = once(ws, 'close');
+  const disconnected = once(workers[0].stdin, 'finish');
+  ws.close();
+  await Promise.all([closed, disconnected]);
+  assert.equal(probe.status().phase, 'standby');
+});
+
+function fakeUsb() {
+  const usb = new EventEmitter();
+  usb.close = () => { usb.closed = true; usb.emit('disconnect'); };
+  return usb;
+}
+
+async function usbFixture(t) {
+  const usb = fakeUsb(), workers = [];
+  const fixture = await setup(t, opts => startVoice({...opts, mode:'codex', usb,
+    launch:() => {
+      const child = fakeWorker();
+      workers.push(child);
+      return child;
+    }}));
+  const {websocket} = await (await fixture.post()).json();
+  assert.equal('token' in websocket, false);
+  async function connect(overrides = {}) {
+    const ws = new WebSocket(websocket.url, {headers:{...headers, 'Protocol-Version':'1', ...overrides}});
+    await once(ws, 'open');
+    t.after(() => ws.terminate());
+    ws.send(JSON.stringify(hello));
+    const {session_id} = JSON.parse((await once(ws, 'message'))[0]);
+    const listen = () => ws.send(JSON.stringify({session_id, type:'listen', state:'start'}));
+    const flush = () => { ws.ping(); return once(ws, 'pong'); };
+    return {ws, session_id, listen, flush};
+  }
+  return {...fixture, connect, usb, workers};
+}
+
+test('USB needs a fresh UART proof and matching listen, even when a network token is present', {timeout:5000}, async t => {
+  const {usb, workers, events, connect, post} = await usbFixture(t);
+  await assert.rejects(connect({'Device-Id':'wrong'}), /403/);
+  await assert.rejects(connect({'Protocol-Version':'2'}), /403/);
+  const first = await connect({Authorization:'Bearer stale'});
+  first.listen();
+  first.ws.send(Buffer.from('private'));
+  await first.flush();
+  usb.emit('session', 'old-session');
+  assert.equal(workers.length, 0);
+  await assert.rejects(connect(), /409/);
+  usb.emit('session', first.session_id);
+  assert.equal(workers.length, 1);
+  assert.equal(workers[0].stdin.read().toString(), 'start\n');
+  assert.equal(usb.listenerCount('session'), 0);
+  const disconnected = once(first.ws, 'close');
+  usb.emit('restart');
+  await disconnected;
+  await assert.rejects(connect(), /403/);
+  await post();
+  const next = await connect();
+  usb.emit('session', first.session_id);
+  next.listen();
+  await next.flush();
+  assert.equal(workers.length, 1);
+  usb.emit('session', next.session_id);
+  assert.equal(workers.length, 2);
+  assert.ok(!JSON.stringify(events).includes(first.session_id));
+  assert.doesNotMatch(JSON.stringify(events), /private|Bearer|stale/);
+  const lost = once(next.ws, 'close');
+  const finished = once(workers[1].stdin, 'finish');
+  usb.close();
+  await Promise.all([lost, finished]);
+  await assert.rejects(connect());
+});
+
+test('USB proof before listen works and a pending challenge is cancelled on mute', {timeout:5000}, async t => {
+  const {usb, workers, probe, connect} = await usbFixture(t);
+  const first = await connect();
+  const closed = once(first.ws, 'close');
+  probe.control('mute');
+  usb.emit('session', first.session_id);
+  await closed;
+  await assert.rejects(connect(), /403/);
+  assert.equal(workers.length, 0);
+  probe.control('unmute');
+  const second = await connect();
+  usb.emit('session', second.session_id);
+  assert.equal(workers.length, 0);
+  second.listen();
+  await second.flush();
+  assert.equal(workers.length, 1);
+  assert.equal(probe.status().usb, true);
+  assert.equal(probe.status().phase, 'listening');
+  const done = once(workers[0].stdin, 'finish');
+  second.ws.close();
+  await done;
+});
+
+test('USB missing proof times out closed without a worker', {timeout:5000}, async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {usb, probe, workers, connect} = await usbFixture(t);
+  const first = await connect();
+  first.listen();
+  await first.flush();
+  const closed = once(first.ws, 'close');
+  t.mock.timers.tick(10000);
+  await closed;
+  usb.emit('session', first.session_id);
+  assert.equal(workers.length, 0);
+  assert.equal(probe.status().phase, 'usb-timeout');
+  assert.equal(usb.listenerCount('session'), 0);
+});

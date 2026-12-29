@@ -4,6 +4,7 @@ import {createInterface} from 'node:readline';
 import {fileURLToPath} from 'node:url';
 import {startEndpoint} from './xiaozhi-probe.mjs';
 import {startPanel} from './xiaozhi-panel.mjs';
+import {openUsb} from './xiaozhi-usb.mjs';
 
 const runtime = '/Applications/OpenNova.app/Contents/Resources/runtime';
 const python = runtime + '/bin/python3.11';
@@ -23,10 +24,11 @@ function worker(frameMs, mode) {
   });
 }
 
-export async function startVoice({host, resumeUrl, mode, muted = false, report = () => {}, launch = worker}) {
+export async function startVoice({host, resumeUrl, mode, usb, muted = false, report = () => {}, launch = worker}) {
   if (!['echo', 'echo-first', 'codex'].includes(mode)) throw Error('请明确选择联调模式');
-  let current, configured = false;
+  let current, idlePhase = 'waiting';
   function onConnect(ws) {
+    if (!usb) idlePhase = 'standby';
     // Include sockets still waiting for hello/listen, even if unmuted immediately.
     const connection = current = {phase:'connecting', finish};
     function finish(reason) {
@@ -56,8 +58,8 @@ export async function startVoice({host, resumeUrl, mode, muted = false, report =
     return status();
   }
   function status() {
-    const phase = muted ? 'muted' : current?.phase ?? (configured ? 'standby' : 'waiting');
-    return {phase, expiresAt:endpoint.expiresAt};
+    const phase = muted ? 'muted' : current?.phase ?? idlePhase;
+    return {phase, expiresAt:endpoint.expiresAt, ...(usb ? {usb:true} : {})};
   }
   function onListen(ws, {session, frameMs, realtime}) {
     const connection = current;
@@ -188,9 +190,18 @@ export async function startVoice({host, resumeUrl, mode, muted = false, report =
     });
     input('start');
   }
-  const endpoint = await startEndpoint({host, resumeUrl, onListen, onConnect, isMuted:() => muted,
+  const endpoint = await startEndpoint({host, resumeUrl, onListen, onConnect, usb, isMuted:() => muted,
     report:(event, ...args) => {
-      if (event === 'ota') configured = true;
+      // An OTA POST alone is not proof that the board returned its credential.
+      if (event === 'ota' && !current) idlePhase = 'configured';
+      if (event === 'usb-restart') idlePhase = 'waiting';
+      if (event === 'usb-confirmed') idlePhase = 'standby';
+      if (event === 'usb-timeout') idlePhase = 'usb-timeout';
+      if (event === 'upgrade-rejected' && !current) {
+        const {reason} = args[0];
+        if (reason === 'missing-token' || reason === 'token-mismatch') idlePhase = reason;
+        if (!usb && reason === 'muted') idlePhase = 'standby';
+      }
       report(event, ...args);
     }});
   return {...endpoint, status, control};
@@ -198,17 +209,21 @@ export async function startVoice({host, resumeUrl, mode, muted = false, report =
 
 if (import.meta.main) {
   const [channel, host, option, ...extra] = process.argv.slice(2);
-  if (channel !== '--candidate' || !host || !['--echo', '--echo-first', '--codex'].includes(option) || extra.length) {
-    throw Error('用法：node tools/voice/xiaozhi-voice.mjs --candidate <私网 IPv4> --echo|--echo-first|--codex');
+  if (channel !== '--candidate' || !host || !['--echo', '--echo-first', '--codex'].includes(option) ||
+      (extra.length && (extra.length !== 2 || extra[0] !== '--usb'))) {
+    throw Error('用法：node tools/voice/xiaozhi-voice.mjs --candidate <私网 IPv4> --echo|--echo-first|--codex [--usb <串口>]');
   }
   const mode = option.slice(2);
   const check = spawnSync(python, [...args, 'check', mode], {env:workerEnv(), timeout:15000});
   if (check.status !== 0) throw Error('启动检查失败，请核对正式版运行环境、libopus、语音配置及 Codex CLI');
-  const service = await startVoice({host, mode, muted:true, resumeUrl:process.env.OPENNOVA_M0_RESUME,
-    report:(event, value) => console.log(new Date().toLocaleTimeString('zh-CN'), event, value ?? '')});
+  const report = (event, value) => console.log(new Date().toLocaleTimeString('zh-CN'), event, value ?? '');
+  const usb = extra.length ? await openUsb(python, extra[1], report) : undefined;
+  const service = await startVoice({host, mode, usb, muted:true, resumeUrl:process.env.OPENNOVA_M0_RESUME, report})
+    .catch(error => { usb?.close(); throw error; });
   const panel = await startPanel(service).catch(error => { service.close(); throw error; });
   if (!process.env.OPENNOVA_M0_RESUME) console.log('临时配置地址', service.otaUrl);
   console.log('小智联调已就绪，模式', mode, '，仅在可信局域网有效，60 分钟后关闭。');
+  if (usb) console.log('USB 认证已启用，请保持插线。拔线后服务关闭。');
   console.log('启动时已闭麦。请在 Mac 上打开控制页，点「解除闭麦」后再唤醒。', panel);
   console.log('停止测试不会改动设备保存的配置。');
   if (process.stdin.isTTY) {
