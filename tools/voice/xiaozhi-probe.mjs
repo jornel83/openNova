@@ -14,25 +14,26 @@ function privateHost(host) {
   return isIPv4(host) && (host === '127.0.0.1' || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host));
 }
 
-function handshake(ws, report) {
+function handshake(ws, report, onListen) {
   const timeout = setTimeout(() => ws.terminate(), 10000);
   ws.once('close', () => clearTimeout(timeout));
   ws.on('error', () => ws.terminate());
   const session = randomUUID();
-  let greeted = false;
-  ws.on('message', (raw, binary) => {
+  let frameMs;
+  ws.on('message', receive);
+  function receive(raw, binary) {
     if (ws.readyState !== ws.OPEN) return;
     // A wake word may precede listen. Never decode, log, store or forward audio.
     if (binary) return;
     let msg;
     try { msg = JSON.parse(raw.toString()); }
     catch { return ws.close(1007); }
-    if (!greeted) {
+    if (!frameMs) {
       const audio = msg?.audio_params;
       if (msg?.type !== 'hello' || msg.transport !== 'websocket' || msg.version !== 1 ||
           audio?.format !== 'opus' || audio.channels !== 1 || audio.sample_rate !== 16000 ||
           ![10, 20, 40, 60].includes(audio.frame_duration)) return ws.close(1008);
-      greeted = true;
+      frameMs = audio.frame_duration;
       report('hello', {frameMs: audio.frame_duration, mcp: msg.features?.mcp === true});
       ws.send(JSON.stringify({type:'hello', version:1, transport:'websocket', session_id:session,
         audio_params:{format:'opus', sample_rate:24000, channels:1, frame_duration:audio.frame_duration}}));
@@ -40,12 +41,19 @@ function handshake(ws, report) {
     }
     if (msg?.type === 'listen' && msg.state === 'start' && msg.session_id === session) {
       report('listen-confirmed');
-      ws.close(1000);
+      clearTimeout(timeout);
+      ws.off('message', receive);
+      if (onListen) onListen(ws, {session, frameMs, realtime:msg.mode === 'realtime'});
+      else ws.close(1000);
     }
-  });
+  }
 }
 
-export async function startProbe({host = '127.0.0.1', resumeUrl, report = () => {}} = {}) {
+export function startProbe({host, resumeUrl, report} = {}) {
+  return startEndpoint({host, resumeUrl, report});
+}
+
+export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () => {}, onListen}) {
   if (!privateHost(host)) throw Error('请指定本机局域网 IPv4 地址或 127.0.0.1');
   // Reuse only the address already entered on the phone. A restart always
   // requires a fresh OTA request and generates new session credentials.
@@ -105,12 +113,13 @@ export async function startProbe({host = '127.0.0.1', resumeUrl, report = () => 
         req.headers.authorization !== 'Bearer ' + token || req.headers['protocol-version'] !== '1') {
       return socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     }
-    wss.handleUpgrade(req, socket, head, ws => handshake(ws, report));
+    if (onListen && wss.clients.size) return socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n');
+    wss.handleUpgrade(req, socket, head, ws => handshake(ws, report, onListen));
   });
   server.listen(resume ? Number(resume.port) : 0, host);
   await once(server, 'listening');
   const otaUrl = 'http://' + host + ':' + server.address().port + otaPath;
-  const expiry = setTimeout(close, 15 * 60 * 1000);
+  const expiry = setTimeout(close, (onListen ? 60 : 15) * 60 * 1000);
   function close() {
     clearTimeout(expiry);
     for (const ws of wss.clients) ws.terminate();

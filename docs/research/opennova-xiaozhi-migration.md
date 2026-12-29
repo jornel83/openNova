@@ -1,5 +1,7 @@
 # ESP32 小智免刷机接入验证（M0）
 
+后续语音回放、Codex 连续问答及测试记录见 [M1、M2 联调说明](opennova-xiaozhi-voice.md)。M0 入口仍只验证握手。
+
 目标是让现有面包板套件向 Mac 取配置、建立 WebSocket 并确认首轮会话，同时记录恢复原云端配置的方法。对应 [MVP 硬件 POC](../product/opennova-mvp-prd.md#50-mvp-硬件-poc)。这一步不接入生产 Bot、Codex、语音识别或合成服务。
 
 ## 验证记录
