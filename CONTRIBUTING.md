@@ -1,10 +1,16 @@
 # Contributing to OpenNova
 
-Use Node 24 and pnpm 11.28.5. On macOS install Xcode Command Line Tools, Python 3.11, uv and FFmpeg. Run from the repository root:
+Start with the [Codex handoff](CODEX_HANDOFF.md) and the [Mac setup guide](docs/first-run.md). Fork the repository, branch from the current upstream `main`, and submit a scoped pull request targeting `jornel83/openNova:main`. The tag `v26.1229.107` is for reproducibility. Local maintainer conversations and service permissions do not transfer to contributors.
+
+Review the [license guide](docs/licensing.md) before modifying or redistributing code, especially the noncommercial SIWC component and its patches.
+
+Use Node 24.x (at least 24.22.3) and pnpm 11.28.5. On macOS install Xcode Command Line Tools, Python 3.11, uv and FFmpeg. Run from the repository root:
 
 ```sh
 pnpm run setup
 pnpm run build
+pnpm run doctor
+pnpm run audit:sources
 pnpm test
 pnpm run test:bot
 ```
