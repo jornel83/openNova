@@ -109,12 +109,25 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
   }
   server.setTimeout(10000, socket => socket.destroy());
   server.on('upgrade', (req, socket, head) => {
-    if (!target || req.url !== '/m0/ws' || req.headers.origin || identity(req) !== target ||
-        req.headers.authorization !== 'Bearer ' + token || req.headers['protocol-version'] !== '1') {
-      return socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    const auth = req.headers.authorization;
+    const reason = !target ? 'configuration' :
+      req.url !== '/m0/ws' || req.headers.origin ? 'endpoint' :
+      identity(req) !== target ? 'device' :
+      !auth ? 'missing-token' :
+      auth !== 'Bearer ' + token ? 'token-mismatch' :
+      req.headers['protocol-version'] !== '1' ? 'protocol' : null;
+    if (reason) {
+      report('upgrade-rejected', {reason});
+      return socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n', () => socket.destroy());
     }
-    if (onListen && wss.clients.size) return socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n');
-    wss.handleUpgrade(req, socket, head, ws => handshake(ws, report, onListen));
+    if (onListen && wss.clients.size) {
+      report('upgrade-rejected', {reason:'busy'});
+      return socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n', () => socket.destroy());
+    }
+    wss.handleUpgrade(req, socket, head, ws => {
+      if (onListen) report('upgraded');
+      handshake(ws, report, onListen);
+    });
   });
   server.listen(resume ? Number(resume.port) : 0, host);
   await once(server, 'listening');
