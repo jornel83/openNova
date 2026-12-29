@@ -99,4 +99,3 @@ export function Looks({w,act,go}){
     </Dialog>}
   </>;
 }
-

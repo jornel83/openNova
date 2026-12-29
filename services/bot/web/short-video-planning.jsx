@@ -316,4 +316,3 @@ export function Board({w,act,go,shoot=false}){
     </div>
   </>;
 }
-

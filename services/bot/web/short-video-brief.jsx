@@ -166,4 +166,3 @@ export function ShortVideoStudio({onCreated,selectProject,w,back}){
     </main>
   </section>;
 }
-

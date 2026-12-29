@@ -160,4 +160,3 @@ export function Steps({page,open}){
 }
 export const upload=async(projectId,file,actionId=crypto.randomUUID())=>
   (await api.uploadProjectAsset({projectId,slot:'short-video',file,actionId,purpose:'短视频创作素材'})).reference.id;
-

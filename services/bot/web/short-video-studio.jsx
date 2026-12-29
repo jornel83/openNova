@@ -195,4 +195,3 @@ export function ShortVideoProject({read,selectProject,onChange,onChat,initialPag
     </Dialog>}
   </main></section>;
 }
-

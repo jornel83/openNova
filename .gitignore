@@ -17,6 +17,7 @@ venv/
 # Local credentials, machine configuration and generated runtime data
 config/*.local.json
 output/
+/outputs/
 *.log
 .pytest_cache/
 .ruff_cache/

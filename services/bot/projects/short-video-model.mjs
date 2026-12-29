@@ -276,4 +276,3 @@ export function editProposal(w,result,request){
   return {shots,request,changed,summary:text(result.summary||'按要求调整剪辑',1200),
     captions:result.captions??w.captions,music:result.music??w.music};
 }
-
