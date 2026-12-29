@@ -65,13 +65,14 @@ function RatioMenu({draft,change,canvas:{options,size,preferred,available}}){
     {ratios.length>1||!size?<div className="si-options si-ratios">
       {ratios.map(ratio=>{
         const [x,y]=ratio.split(':').map(Number);
-        const choices=ratio==='auto'?options:options.filter(o=>o.frame===ratio);
-        const tier=choices.find(o=>o.quality===quality)?.quality||choices[0].quality;
-        const missing=available&&!choices.some(o=>available.has(o.size));
-        return <button key={ratio} aria-pressed={selected===ratio&&!!size}
-          disabled={missing} title={missing?'当前服务暂不支持此比例':undefined} onClick={()=>change({ratio,quality:tier})}>
+        // Only a click may switch tiers. The label and the click must use
+        // the same eligible sizes, including for smart framing.
+        const choices=options.filter(o=>(ratio==='auto'||o.frame===ratio)&&(!available||available.has(o.size)));
+        const tier=choices.find(o=>o.quality===quality)?.quality||choices[0]?.quality;
+        return <button key={ratio} aria-pressed={selected===ratio&&!!size&&tier===quality}
+          disabled={!tier} title={!tier?'当前服务暂不支持此比例':undefined} onClick={()=>change({ratio,quality:tier})}>
           {ratio==='auto'?<Icon name="spark"/>:<i style={{width:Math.min(22,22*x/y),height:Math.min(22,22*y/x)}}/>}
-          {ratioLabel(ratio)}{tier!==quality&&' · '+tier}
+          {ratioLabel(ratio)}{tier&&tier!==quality&&' · '+tier}
         </button>;
       })}
     </div>:<strong>{size.frame}</strong>}

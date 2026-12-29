@@ -1848,7 +1848,9 @@ test('H3 exposes all ten local canvases before the first read and offline, witho
   await refreshModel();
   assert.match(view.getByRole('alert').textContent,/暂无匹配的画幅/);
   await click(view,'比例与清晰度');
-  await click(view,'1K 1536 × 864 px');
+  assert.equal(view.container.querySelectorAll('.si-menu-ratio button:enabled').length,0);
+  assert.equal(ratioText(view),'16:9 · 1K · 1536×864');
+  await click(view,'比例与清晰度');
   assert.ok(send().disabled);
   live=nativeConfig();
   await refreshModel();
@@ -1923,4 +1925,90 @@ test('AI review help supports hover, keyboard and click without changing consent
   await typePrompt(view,'画一张产品海报');
   await click(view,'生成图片');
   assert.deepEqual(requests.map(r=>[r.allowReview,r.provider]),[[false,'spark']]);
+});
+
+for(const [portrait,square,tier] of [['1536x2048','1024x1024','1K'],['960x1280','2048x2048','2K']]){
+  test('mixed H3 sizes announce the new tier before selecting '+square+' from '+portrait,async t=>{
+    const {settings,requests}=modelService(t);
+    settings.h3Image.create=[portrait,square];
+    const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
+    await typePrompt(view,'画一张柚子海报');
+    if(tier==='2K'){
+      await click(view,'比例与清晰度');
+      await click(view,'3:4 · 1K');
+    }
+    assert.ok(ratioText(view).includes(portrait.replace('x','×')));
+    await click(view,'比例与清晰度');
+    assert.ok(view.getByRole('button',{name:'9:16'}).disabled);
+    await click(view,'1:1 · '+tier);
+    assert.equal(ratioText(view),'1:1 · '+tier+' · '+square.replace('x','×'));
+    assert.equal(view.getByRole('button',{name:'生成图片'}).disabled,false);
+    await click(view,'比例与清晰度');
+    const enabled=view.container.querySelectorAll('.si-sizes button:enabled');
+    assert.equal(enabled.length,1);
+    assert.equal(enabled[0].getAttribute('aria-pressed'),'true');
+    assert.equal(enabled[0].textContent,tier+' '+square.replace('x',' × ')+' px');
+    await click(view,'比例与清晰度');
+    assert.deepEqual(requests,[]);
+    await click(view,'生成图片');
+    assert.deepEqual(requests.map(r=>[r.provider,r.ratio,r.quality]),[['spark','1:1',tier]]);
+  });
+}
+
+test('smart and explicit ratios retain the chosen tier until the user clicks an advertised alternative',async t=>{
+  const {settings,requests}=modelService(t);
+  settings.h3Image=nativeConfig();
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
+  await typePrompt(view,'画一张花园海报');
+  const pick=async name=>{await click(view,'比例与清晰度');await click(view,name);};
+  await pick('1K 960 × 1280 px');
+  await pick('1:1');
+  assert.equal(ratioText(view),'1:1 · 1K · 1024×1024');
+  settings.h3Image.create=['1536x2048','1024x1024'];
+  await refreshModel();
+  await pick('智能比例');
+  assert.equal(ratioText(view),'智能 · 1:1 · 1K · 1024×1024');
+  settings.h3Image=nativeConfig();
+  await refreshModel();
+  await pick('智能比例');
+  assert.equal(ratioText(view),'智能 · 3:4 · 1K · 960×1280');
+  await pick('1:1');
+  await click(view,'比例与清晰度');
+  settings.h3Image.create=['1536x2048','2048x2048'];
+  await refreshModel();
+  assert.equal(ratioText(view),'1:1 · 1K · 1024×1024');
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  assert.ok(view.getByRole('button',{name:'1K 1024 × 1024 px'}).disabled);
+  assert.equal(view.getByRole('button',{name:'1:1 · 2K'}).getAttribute('aria-pressed'),'false');
+  await click(view,'智能比例 · 2K');
+  assert.equal(ratioText(view),'智能 · 3:4 · 2K · 1536×2048');
+  settings.h3Image.create=['960x1280'];
+  await refreshModel();
+  assert.equal(ratioText(view),'智能 · 3:4 · 2K · 1536×2048');
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  await pick('智能比例 · 1K');
+  assert.equal(ratioText(view),'智能 · 3:4 · 1K · 960×1280');
+  assert.equal(view.getByRole('button',{name:'生成图片'}).disabled,false);
+  assert.deepEqual(requests,[]);
+});
+
+test('editing retains a withdrawn manual size and offers only the source aspect and eligible edit tier',async t=>{
+  const {settings,requests}=modelService(t);
+  settings.h3Image=nativeConfig();
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(workflow(['ready']))});
+  await click(view,'用作参考');
+  await click(view,'比例与清晰度');
+  await click(view,'2K 1536 × 2048 px');
+  settings.h3Image.edit=['960x1280','2048x2048'];
+  await refreshModel();
+  assert.equal(ratioText(view),'3:4 · 2K · 1536×2048');
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  await click(view,'比例与清晰度');
+  assert.equal(view.container.querySelector('.si-ratios'),null);
+  assert.ok(view.getByRole('button',{name:'2K 1536 × 2048 px'}).disabled);
+  await click(view,'1K 960 × 1280 px');
+  assert.equal(ratioText(view),'3:4 · 1K · 960×1280');
+  assert.deepEqual(requests,[]);
+  await click(view,'生成图片');
+  assert.deepEqual(requests.map(r=>[r.refs,r.ratio,r.quality,r.allowVision]),[[['photo-0'],'3:4','1K',true]]);
 });

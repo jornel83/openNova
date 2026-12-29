@@ -151,8 +151,10 @@ export function composerCanvas(draft,route,rounds,previous){
   // Preserve the smart default on a limited service through a failed
   // refresh. Explicit choices stay visible even when support disappears.
   const size=live?.size||cached?.size||local.size;
-  const available=live?.options.length?new Set(live.options.map(o=>o.size)):null;
-  const issue=local.issue||(live&&!available?'当前服务暂无匹配的画幅，请稍后刷新连接。':
+  // Offline drafts can use the catalogue. A verified empty mode, however,
+  // has no selectable size until the service advertises one.
+  const available=live?new Set(live.options.map(o=>o.size)):null;
+  const issue=local.issue||(live&&!available.size?'当前服务暂无匹配的画幅，请稍后刷新连接。':
     live&&!live.size?'当前服务不支持所选尺寸，请重新选择画幅。':'');
   return {...local,size,issue,available,supported:!!live?.size};
 }
