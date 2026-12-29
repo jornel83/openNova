@@ -29,24 +29,54 @@ NATIVE = {
 }
 
 
-def native_layout(canvas, count):
-    if canvas not in NATIVE or not 0 <= count <= 16:
+def native_layout(canvas, count, *, reference_mode=False):
+    if type(reference_mode) is not bool or canvas not in NATIVE or not 0 <= count <= 16:
         raise ValueError("unexpected native canvas or input count")
+    if reference_mode:
+        if not 1 <= count <= 4:
+            raise ValueError("expected one to four independent references")
+        # All references are peers. The target is never inferred from slot 1.
+        return None, 576
     return NATIVE[canvas]
+
+
+def validate_independent_size(width, height):
+    short, long = sorted((width, height))
+    if (type(width) is not int or type(height) is not int
+            or width % 32 or height % 32 or not 32 <= short <= 576
+            or long > 1792 or 3 * long > 7 * short or width * height < 65536):
+        raise ValueError("invalid independent reference grid")
+
+
+def validate_independent_png(path, image):
+    validate_independent_size(*image.size)
+    # Pillow presents 16-bit truecolor PNGs as RGB too. Only admit 8-bit data.
+    with path.open("rb") as stream:
+        header = stream.read(29)
+    if (image.format != "PNG" or image.mode != "RGB" or image.n_frames != 1
+            or image.get_format_mimetype() != "image/png" or header[24:26] != b"\x08\x02"):
+        raise ValueError("expected a static 8-bit RGB reference PNG")
+    image.load()
+    if "transparency" in image.info or "exif" in image.info:
+        raise ValueError("reference must be opaque and normalized without EXIF")
 
 
 def validate_reference_grids(spec):
     count = len(spec["references_sha256"])
-    base, limit = native_layout((spec["width"], spec["height"]), count)
+    base, limit = native_layout((spec["width"], spec["height"]), count,
+                                reference_mode=spec.get("reference_mode", False))
     if (spec["task"] != ("edit" if count else "create")
             or any(len(spec[key]) != count for key in (
                 "reference_sizes", "vae_reference_grids", "qwen_image_grid_thw", "image_tokens_each"))):
         raise ValueError("unexpected native reference count")
     for i, (width, height) in enumerate(spec["reference_sizes"]):
+        if base is None:
+            validate_independent_size(width, height)
         short, long = sorted((width, height))
         grid = [height // 16, width // 16]
         if (short < 32 or short > limit or width % 32 or height % 32 or 3 * long > 7 * short
-                or (i == 0 and (width * base[1] != height * base[0] or short != min(limit, *base)))
+                or (base is not None and i == 0
+                    and (width * base[1] != height * base[0] or short != min(limit, *base)))
                 or list(spec["vae_reference_grids"][i]) != grid
                 or spec["qwen_image_grid_thw"][i] != [1, *grid]
                 or spec["image_tokens_each"][i] != width * height // 1024):
@@ -87,8 +117,10 @@ def geometry(args):
         raise ValueError("expected one nonempty edit prompt")
     references = [Path(name) for name in args.reference]
     width, height = sampling["width"], sampling["height"]
-    layout = native_layout((width, height), len(references)) if args.native else edit_layout(
-        width, height, len(references))
+    if args.reference_mode and not args.native:
+        raise ValueError("independent references require a native target")
+    layout = (native_layout((width, height), len(references), reference_mode=args.reference_mode)
+              if args.native else edit_layout(width, height, len(references)))
     base_size, edge = layout
     low = 32 if args.native else edge
     if (sampling["min_generation_area"] != width * height
@@ -120,10 +152,14 @@ def geometry(args):
         with Image.open(reference) as source:
             if source.format != "PNG" or source.n_frames != 1:
                 raise ValueError("expected a nonanimated reference PNG")
+            if args.reference_mode:
+                validate_independent_png(reference, source)
             upright = ImageOps.exif_transpose(source).convert("RGB")
-        if not images and upright.size != base_size:
+        if base_size is not None and not images and upright.size != base_size:
             raise ValueError("unexpected edit base size")
         bounded = minimax_h3_bound_image_reference(upright, min_short_edge=low, max_short_edge=edge)
+        if args.reference_mode and bounded.size != upright.size:
+            raise ValueError("unexpected independent reference resize")
         if args.native and upright.width * bounded.height != upright.height * bounded.width:
             raise ValueError("reference resize would change aspect ratio")
         images.append(bounded)
@@ -173,6 +209,8 @@ def geometry(args):
     }
     if args.native:
         value["native"] = True
+        if args.reference_mode:
+            value["reference_mode"] = True
         validate_reference_grids(value)
     if len(images) == 1:
         value["reference_sha256"] = value["references_sha256"][0]
@@ -227,6 +265,8 @@ def edit_presentation(args, model, tokenizer, prompt, images):
 
 
 def validate_geometry(spec):
+    if "reference_mode" in spec and (spec["reference_mode"] is not True or spec.get("native") is not True):
+        raise ValueError("invalid independent reference mode")
     if (spec["dtype"], spec["heads"], spec["head_dim"]) != ("bfloat16", 56, 128):
         raise ValueError("unexpected warmup geometry")
     refiner, main = spec["variants"]
@@ -322,6 +362,17 @@ def install_sampling_audit():
     validate_geometry(spec)
     if not spec.get("native") or os.environ["H3_NATIVE_SIZE"] != f'{spec["width"]}x{spec["height"]}':
         raise RuntimeError("sampling request differs from warmed canvas")
+    # Recheck the actual read-only mounts inside the sampling container, where
+    # even a swap between same-sized references must invalidate the evidence.
+    inputs = os.environ.get("H3_REFERENCE_INPUTS")
+    if (inputs is not None) != spec.get("reference_mode", False):
+        raise RuntimeError("sampling mode differs from warmed geometry")
+    identity = {}
+    if inputs is not None:
+        digests = [file_digest(Path(name)) for name in json.loads(inputs)]
+        if digests != spec["references_sha256"]:
+            raise RuntimeError("sampling references differ from warmed geometry")
+        identity["references_sha256"] = digests
     original = image_noise.minimax_h3_image_noise
     patchify = image_noise.minimax_h3_patchify_video_latent
 
@@ -357,7 +408,7 @@ def install_sampling_audit():
                 raise RuntimeError("actual H3 noise grid differs from warmed geometry")
             h, w = draws[0]
             write_json(path, dict(seed=int(plan.seed), width=w*16, height=h*16, latent=draws[0],
-                                  rows=rows, references=draws[1:]))
+                                  rows=rows, references=draws[1:], **identity))
         observed = sampling_size(read_json(path), int(plan.seed), spec)
         if (observed != os.environ["H3_NATIVE_SIZE"]
                 or [list(g) for g in noise.reference_grids] != spec["vae_reference_grids"]):
@@ -371,6 +422,8 @@ def install_sampling_audit():
 def sampling_size(proof, seed, spec):
     """Bind each actual draw to its own seed, exact axes and CPU/FA4 reference grids."""
     width, height = proof["width"], proof["height"]
+    if spec.get("reference_mode") and proof.get("references_sha256") != spec["references_sha256"]:
+        raise RuntimeError("sampling receipt differs from ordered reference digests")
     if (not spec.get("native") or proof["seed"] != seed
             or (width, height) != (spec["width"], spec["height"])
             or proof["latent"] != [height // 16, width // 16]
@@ -463,6 +516,7 @@ def main():
     geometry_cli.add_argument("--sampling", required=True)
     geometry_cli.add_argument("--reference", nargs="+", default=[])
     geometry_cli.add_argument("--native", action="store_true")
+    geometry_cli.add_argument("--reference-mode", action="store_true")
     geometry_cli.add_argument("--output", required=True)
     warm_cli = commands.add_parser("warm")
     warm_cli.add_argument("--geometry", required=True)

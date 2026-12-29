@@ -12,8 +12,8 @@ import time
 
 import access
 from store import (Error, JOB, MODEL, PART, SHA, VEDA_MODEL, VEDA_MEMORY_GIB, VEDA_SIZES, cancel, data_root,
-                   database, encode, h3_capabilities, initialize, job_row, legacy_h3_capabilities, require,
-                   space, submit, unique_keys, upload_part, upload_status)
+                   database, encode, h3_capabilities, h3_reference_capabilities, initialize, job_row,
+                   legacy_h3_capabilities, require, space, submit, unique_keys, upload_part, upload_status)
 
 
 def memory():
@@ -141,6 +141,9 @@ class Handler(BaseHTTPRequestHandler):
                 if MODEL in actor.models:
                     policy = h3_capabilities()
                     result.update(h3Image=legacy_h3_capabilities(policy), h3ImageNative=policy)
+                    reference = h3_reference_capabilities()
+                    if reference['sizes']:
+                        result['h3ImageReference'] = reference
                 if VEDA_MODEL in actor.models:
                     result.update(vedaMemoryGiB=VEDA_MEMORY_GIB, vedaRatios=list(VEDA_SIZES))
             else:

@@ -118,16 +118,24 @@ def unique_keys(pairs):
     return dict(pairs)
 
 
-def parse_h3_capabilities(raw):
+def _h3_policy(raw, modes):
     settings = json.loads(raw, object_pairs_hook=unique_keys)
-    require(isinstance(settings, dict) and set(settings) == {'version', 'create', 'edit', 'multi'})
+    require(isinstance(settings, dict) and set(settings) == {'version', *modes})
     require(type(settings['version']) is int and settings['version'] == 1)
-    for mode in ('create', 'edit', 'multi'):
+    for mode in modes:
         sizes = settings[mode]
         require(isinstance(sizes, list) and len(sizes) <= len(H3_SIZES)
                 and all(isinstance(size, str) and size in H3_SIZES for size in sizes)
                 and len(set(sizes)) == len(sizes))
     return settings
+
+
+def parse_h3_capabilities(raw):
+    return _h3_policy(raw, ('create', 'edit', 'multi'))
+
+
+def parse_h3_reference_capabilities(raw):
+    return _h3_policy(raw, ('sizes',))
 
 
 def legacy_h3_capabilities(policy):
@@ -137,15 +145,23 @@ def legacy_h3_capabilities(policy):
                 multi=[s for s in policy['multi'] if s in H3_LEGACY_EDIT])
 
 
-def h3_capabilities():
+def _active_h3_policy(variable, parse, empty):
     # Fail closed on a missing or malformed rollout, without blocking legacy jobs.
-    raw = os.environ.get('OPENNOVA_H3_IMAGE')
+    raw = os.environ.get(variable)
     if raw:
         try:
-            return parse_h3_capabilities(raw)
+            return parse(raw)
         except (ValueError, RecursionError, Error):
             pass
-    return dict(version=1, create=[], edit=[], multi=[])
+    return empty
+
+
+def h3_capabilities():
+    return _active_h3_policy('OPENNOVA_H3_IMAGE', parse_h3_capabilities, dict(version=1, create=[], edit=[], multi=[]))
+
+
+def h3_reference_capabilities():
+    return _active_h3_policy('OPENNOVA_H3_IMAGE_REFERENCE', parse_h3_reference_capabilities, dict(version=1, sizes=[]))
 
 
 def data_root():
@@ -179,7 +195,7 @@ def space(root):
     require(shutil.disk_usage(root).free >= 1024 * PART, 507, 'insufficient_storage')
 
 
-def png_size(data, *, frame=False):
+def png_size(data, *, frame=False, reference=False):
     """Validate the bounded PNG container without loading codecs in the HTTP process."""
     require(data.startswith(b'\x89PNG\r\n\x1a\n') and 45 <= len(data) <= (MAX_FRAME if frame else MAX_IMAGE),
             422, 'invalid_png')
@@ -193,6 +209,9 @@ def png_size(data, *, frame=False):
             require(kind == b'IHDR' and length == 13, 422, 'invalid_png')
             size = struct.unpack_from('>II', data, pos + 8)
             require(min(size) > 0 and max(size) <= (16384 if frame else 2048), 422, 'invalid_png')
+            if reference:
+                # Truecolour RGB8, standard compression and filtering, no alpha.
+                require(data[24:28] == bytes((8, 2, 0, 0)) and data[28] in (0, 1), 422, 'invalid_png')
         elif kind == b'IEND':
             require(pixels and not length and end + 4 == len(data), 422, 'invalid_png')
             return size
@@ -200,6 +219,8 @@ def png_size(data, *, frame=False):
             pixels |= bool(length)
         else:
             require(kind not in (b'IHDR', b'acTL', b'fcTL', b'fdAT'), 422, 'invalid_png')
+            if reference:
+                require(kind not in (b'tRNS', b'eXIf'), 422, 'invalid_png')
         pos = end + 4
     raise Error(422, 'invalid_png')
 
@@ -288,7 +309,10 @@ def image_job(job_id, spec):
     require(isinstance(prompt, str) and prompt.strip() and len(prompt) <= 32000 and '\x00' not in prompt)
     require(isinstance(refs, list) and len(refs) <= 16 and
             all(isinstance(key, str) and re.fullmatch(SHA, key) for key in refs))
-    require(mode == ('edit' if refs else 'create'))
+    if mode == 'reference':
+        require('size' in spec and 1 <= len(refs) <= 4)
+    else:
+        require(mode == ('edit' if refs else 'create'))
     job = dict(id=job_id, mode=mode, promptSha256=digest(prompt.encode()), referenceSha256=refs[0] if refs else None)
     if 'size' in spec:
         size = spec['size']
@@ -304,8 +328,15 @@ def image_job(job_id, spec):
     return job
 
 
-def check_h3_reference(spec, index, size):
-    if 'size' not in spec:
+def check_h3_reference(spec, index, data):
+    independent = spec['mode'] == 'reference'
+    size = png_size(data, reference=independent)
+    if independent:
+        # Every reference is already on the common Qwen/VAE grid. No base image.
+        short, long = sorted(size)
+        valid = (32 <= short <= 576 and long <= 1792 and 3 * long <= 7 * short
+                 and not short % 32 and not long % 32 and short * long >= 65536)
+    elif 'size' not in spec:
         valid = index != 0 or size in ((1024, 1024), (720, 1280))
     elif index == 0:
         valid = size == H3_INPUTS[spec['size']]
@@ -369,8 +400,12 @@ def submit(db, owner, job_id, spec, root, *, on_admit=None):
     # Only gate new admissions. Replays and the dispatcher must be able to
     # recover a committed job even when the advertised sizes change.
     if prefix == 'h3-image-' and 'size' in spec:
-        mode = 'multi' if len(spec['references']) > 1 else spec['mode']
-        require(spec['size'] in h3_capabilities()[mode], 422, 'unsupported_h3_size')
+        if spec['mode'] == 'reference':
+            sizes = h3_reference_capabilities()['sizes']
+        else:
+            mode = 'multi' if len(spec['references']) > 1 else spec['mode']
+            sizes = h3_capabilities()[mode]
+        require(spec['size'] in sizes, 422, 'unsupported_h3_size')
     space(root)
     active = db.execute("SELECT COUNT(*) FROM jobs WHERE owner=? AND status IN ('queued','running')",
                         (owner,)).fetchone()[0]
@@ -386,7 +421,7 @@ def submit(db, owner, job_id, spec, root, *, on_admit=None):
         if prefix == 'veda_':
             frame_name(data)
         else:
-            check_h3_reference(spec, i, png_size(data))
+            check_h3_reference(spec, i, data)
     internal = prefix + uuid.uuid4().hex
     seq = db.execute("""INSERT INTO jobs(owner,id,internal,fingerprint,request,receipt,status)
                         VALUES(?,?,?,?,?,?,'queued')""",

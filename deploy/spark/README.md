@@ -169,15 +169,29 @@ python3.11 -I -B deploy/spark/guest_policy.py
 
 ### 人物参考与描述重绘
 
-**客户端提交前先区分两种用途。** 当前没有独立人物参考能力。不能从 `edit` 或 `multi` 推断支持，也不要发送 `mode=character`、`characterReference` 或 `referenceRole`。这些字段会触发 400。原有同画幅改图和多图辅助参考保持原规则。
+**客户端先区分修改底图、参考创作和描述重绘。** 仅当当前身份具备 H3 权限，且独立的 `GET /v1/capabilities` 顶层字段 `h3ImageReference` 为版本 1、`sizes` 明确包含目标尺寸时，才可发起参考创作。它与 `h3ImageNative`、`h3Image` 独立。字段缺失、版本未知、清单有误或目标未开放时，在上传前停止。旧服务不支持此模式。禁止通过改用 `edit`、伪造底图或丢弃参考图来绕过检查。
 
 | 需求 | 本版处理 |
 | --- | --- |
-| 以人物为独立参考并更换构图 | 上传前关闭直接参考。保留原图和目标需求，不把人物塞进辅助位，不伪造底图。 |
+| 以人物为独立参考并更换构图 | `mode=reference`，1～4 张图逐张编码，首图无需匹配输出比例。同一比例也可显式参考创作。目标为上表十档中实际开放的尺寸。 |
 | 普通 `960x1280` 改图 | 按现有权限用 `768×1024` 首图。检查原图方向后用整数交叉相乘核对比例，只允许整图等比缩放。`512×512` 可作合规辅助图，不能作此档首图。 |
 | 已获准看图提取描述并重绘 | 原图仅用于获准的看图分析。明确提示角色细节可能变化、不能保证透明输出。按上文校验当前身份的能力，`create` 必须含 `960x1280`。无权限或能力异常时停止，不自动切换模型、比例或模式。 |
 
-描述重绘复用 `PUT /v1/jobs/h3-image-<32位小写十六进制任务号>`。将示例提示词换成已提取的外观、动作和场景描述。不向 Spark 上传原图或传递其指纹，不带 `count` 和 `seed`。
+#### 参考创作协议
+
+每张输入均为方向已校正的静态 RGB8 PNG，不含 alpha、`tRNS` 或 EXIF。宽高分别是 32 的正整数倍，短边在 32～576，长边 ≤1792，长边 × 3 ≤ 短边 × 7，面积 ≥65536 像素。所有约束同时满足。例如短边为 576 时，长边最多为 1344。原有上传限制和授权检查仍然有效。Spark 保持上传字节和顺序，不对首图或其他参考做几何变换。
+
+参考创作和描述重绘均使用 `PUT /v1/jobs/h3-image-<32位小写十六进制任务号>`。下例的摘要占位符须替换为已上传编码副本的 64 位小写十六进制 SHA-256。显式提供小写 `x` 分隔的 `size`，可选 `seed` 和 `count` 与改图一致。单张结果省略 `count`。
+
+```json
+{"model":"minimax-h3-image","mode":"reference","size":"960x1280","prompt":"参考人物外观，改为侧身拉弓，全身、弓和箭完整入画。","references":["<编码副本摘要>"],"seed":42}
+```
+
+任务、查询及恢复回执保留 `mode=reference`、`size`、`referenceSha256` 和有序的 `additionalReferenceSha256`（多图时）。首个结果通过实采网格和 PNG 核对后才会有 `samplingSize`。维持原候选数计费和配额，参考张数不增加候选数。改变模式、参考顺序或尺寸后复用任务号返回 409。放行清单收紧只影响新任务，身份撤权继续按原授权策略处理。请求格式错误返回 400，未放行返回 422 `unsupported_h3_size`，参考格式或网格错误分别返回 422 `invalid_png` 或 `invalid_reference_size`。
+
+#### 已获准的描述重绘
+
+将示例提示词换成已提取的外观、动作和场景描述。不向 Spark 上传原图或传递其指纹，不带 `count` 和 `seed`。
 
 ```json
 {"model":"minimax-h3-image","mode":"create","size":"960x1280","prompt":"一名绿衣弓手全身侧立，拉弓瞄准，像素画风格。","references":[]}
@@ -189,11 +203,13 @@ python3.11 -I -B deploy/spark/guest_policy.py
 
 对照 `generate.py` 锁定的九个部署脚本、镜像 ID 和 H3 源码，`resolved_plan.py` 从目标参数决定画布，`image_noise.py` 分别处理目标和参考网格。`reference_encoding.py` 将图转为 RGB，会丢失透明度并可能暴露隐藏的颜色。Qwen 的 16 像素分块与 2×2 合并、VAE 的 16 倍下采样与偶数潜空间网格均要求对齐 32 像素，才能保留完整画面。
 
-567×800 与 3:4 不等比。即使只作独立参考，567 和 800 互质，最小精确网格也要 18144×25600，超过接口单边 2048、编码短边 768 和处理器 16777216 像素上限。绕过校验时 Qwen 宽度会对齐到 576，VAE 有效宽度仅 544。禁止裁切、补边、扩图、拉伸或分别取整。透明图即使尺寸合规也不具备透明保真条件。此限制针对独立人物参考，旧接口没有新增透明度检查。
+567×800 RGBA 原图不能直接提交。两轴尺寸互质，若要求连续画面全部落在整像素边界上，最小精确网格为 18144×25600，超过接口和处理器上限。原图直接进入编码器时 Qwen 宽度会对齐到 576，VAE 有效宽度仅 544。由客户端在获准的副本上按统一倍率做整幅面积采样，验证边界覆盖并显式处理透明区，服务端只接收符合上述网格的编码结果。例如倍率 544/567 的画面连续高度约为 767.5485，末行只按实际覆盖面积归一化，输出 544×768。禁止裁切、补边、扩图、拉伸和分别缩放两轴。此例不代表任意输入均可处理，也不保证透明输出。
 
-[`probe_h3_character.py`](probe_h3_character.py) 仅供隔离验证，不进入 `provision.bundle()`。只接受固定合成的不透明 RGB 图。脚本先核对原四个文件摘要，只在临时副本中替换 `960x1280` 的首图尺寸，沿用原预热、采样与资源保护。可从仓库根目录用带 Pillow 的 Python 离线预检，无需 Spark。
+[`probe_h3_character.py`](probe_h3_character.py) 仅供隔离验证，不进入 `provision.bundle()`。只接受固定合成的不透明 RGB 图。脚本核对四个文件摘要，按原样复制到临时目录，通过 `reference_mode=True` 调用实际推理入口，沿用原预热、采样与资源保护。前两项是模拟测试，最后一项只核对代码和合成输入。图片测试和预检使用已配置图片依赖的 Python。
 
 ```sh
+python3.11 -I -B scripts/test-python.py deploy/spark/tests/test_h3_reference.py /dev/null
+python3.11 -I -B scripts/test-python.py tools/image/tests/test_spark_native_profile.py /dev/null
 python3.11 -I -B deploy/spark/probe_h3_character.py --profile tools/image/providers/spark_profile
 ```
 
@@ -205,12 +221,13 @@ python3.11 -I -B deploy/spark/probe_h3_character.py --profile tools/image/provid
 
 以下步骤由获授权的验收人执行。先核对现役队列、共享 GPU 和维护状态，使用独立测试项目及素材副本。隔离服务只监听 Spark 本机，沿用原 GPU 锁、106 GiB 启动门槛、104 GiB 容器限制、PSI 和超时保护。它仍会实际占用同一块 GPU，应在空闲窗口一次只验证一个任务。
 
-1. 从已核对提交调用 `deploy/spark/provision.py` 的 `bundle()`，按其相对路径把纯代码写到 Spark 用户私有临时目录的 `app/`。不要执行 `--stage`。不复制现役数据库、凭据或任务文件，不启动 systemd 单元、Serve 或 Funnel。选择从未使用的独立数据目录。下例在该临时目录的 `app/` 执行，先只启用 3:4 文生图和单图测试。
+1. 从已核对提交调用 `deploy/spark/provision.py` 的 `bundle()`，按其相对路径把纯代码写到 Spark 用户私有临时目录的 `app/`。不要执行 `--stage`。不复制现役数据库、凭据或任务文件，不启动 systemd 单元、Serve 或 Funnel。选择从未使用的独立数据目录。下例在该临时目录的 `app/` 执行，启用 3:4 文生图、改图和独立参考测试。
 
 ```sh
 umask 077
 export OPENNOVA_SPARK_DATA="$(cd .. && pwd -P)/data"
 export OPENNOVA_H3_IMAGE='{"version":1,"create":["1536x2048"],"edit":["1536x2048"],"multi":[]}'
+export OPENNOVA_H3_IMAGE_REFERENCE='{"version":1,"sizes":["960x1280"]}'
 python3 -EsB - <<'PY'
 import json, secrets, api, store
 root = store.data_root()
@@ -225,7 +242,7 @@ PY
 ```
 
 2. 在同一目录的第二个终端显式设置同一 `OPENNOVA_SPARK_DATA`，核对指向本次临时目录和 `probe.json` 后，运行 `python3 -EsB worker.py`。测试脚本从受保护的 `probe.json` 读取端口和临时 Bearer 令牌，仅请求该回环 API。此独立身份无管理权限。不要打印令牌或写入正式版配对。先检查未认证 401 与已认证能力列表，然后按原上传、提交、查询、下载协议操作。断线后只查原任务，保留隔离数据目录、内部任务号与工作进程直到结果明确。
-3. 由测试库的 `jobs.internal` 定位 `~/h3-image-deploy/runs/<internal>/`。逐一核对 `geometry/fa4-geometry.json`、`warm/fa4-warm.json`、`image/sampling-<seed>.json`、`image/smoke.json`（后续为 `slot-N.json`）、原始 PNG 和下载回执。检查 `passed`、缓存命中、退出与清理记录。3:4 单图参考网格为 64 × 48，1K 和 2K 实际采样网格分别为 80 × 60 和 128 × 96。
+3. 由测试库的 `jobs.internal` 定位 `~/h3-image-deploy/runs/<internal>/`。逐一核对 `geometry/fa4-geometry.json`、`warm/fa4-warm.json`、`image/sampling-<seed>.json`、`image/smoke.json`（后续为 `slot-N.json`）、原始 PNG 和下载回执。检查 `passed`、缓存命中、退出与清理记录。3:4 普通改图首图网格为 64 × 48，1K 和 2K 实际采样网格分别为 80 × 60 和 128 × 96。独立参考要求几何记录 `reference_mode=true`、采样证据 `references_sha256` 与上传摘要逐项吻合。544×768 输入的参考网格为 48 × 34。分别验证单图和多图边界后再放行该尺寸。
 4. 比较各档时固定提示词、种子和参考条件。记录提交到终态耗时，另列 `image/smoke.json` 的 `seconds`（单张推理调用耗时）。分别在 `warm/samples.jsonl` 和 `image/samples.jsonl` 中取 `memory_peak_bytes` 最大值，这是采集到的容器 cgroup 内存峰值，末次采集后可能仍有增长。若系统未提供该计数器，单列 `memory_current` 采样最大值，注明约两秒的采样间隔。另记主机最低 `available_gib`、PSI、OOM 状态。核对等比例构图、边缘、字形和细节，只放行通过的模式及尺寸。确认终态、取回结果、保留必要记录，再停止隔离进程并清理临时凭据。
 
 ### 正式放行与回退
@@ -238,6 +255,8 @@ python3.11 -I -B deploy/spark/provision.py --check
 ```
 
 安装器在 `~/opennova-api/current/h3-image.env` 持久保存 `OPENNOVA_H3_IMAGE`，私网和邀请码入口共用。首次未配置时三组均为空，后续省略参数会沿用当前清单。启动检查失败会恢复原程序及其配置。若切换后客户端检查或验收异常，先停止接单并核对队列，再把上例 JSON 换回记录的原清单并复核。首次回退使用 `{"version":1,"create":[],"edit":[],"multi":[]}`。不改配对、数据库、旧任务和既有网络共享。代码与 SSH 使用原四个 profile 文件，无需新增客户端资源。
+
+参考创作的 `OPENNOVA_H3_IMAGE_REFERENCE` 由同一文件单独保存，升级旧版默认关闭。`--stage --h3-image-reference '{"version":1,"sizes":["960x1280"]}'` 仅示例该档已通过独立验收的情况。参数替换整份参考清单，省略则保留。使用 `--stage --h3-image-reference '{"version":1,"sizes":[]}'` 关闭新参考任务，`--check` 复核结果。关闭、配置无效或未授权时，能力响应省略此字段。手动降级到只识别单行配置的旧安装器前，先确保所有参考任务已结束，并显式传入记录好的 `--h3-image` 清单。
 
 ## Veda 接口与回执
 

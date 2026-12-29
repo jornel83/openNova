@@ -42,20 +42,22 @@ def read_job():
     fields = {"id", "mode", "promptSha256", "referenceSha256"}
     if (not isinstance(job, dict) or set(job) - {"count", "additionalReferenceSha256", "seed", "size"} != fields
             or job["id"] != Path.cwd().name or not re.fullmatch(r"h3-image-[0-9a-f]{32}", job["id"])
-            or job["mode"] not in ("edit", "create") or not is_digest(job["promptSha256"])
-            or (job["mode"] == "edit" and not is_digest(job["referenceSha256"]))
+            or job["mode"] not in ("edit", "create", "reference") or not is_digest(job["promptSha256"])
+            or (job["mode"] != "create" and not is_digest(job["referenceSha256"]))
+            or (job["mode"] == "reference" and "size" not in job)
             or (job["mode"] == "create" and job["referenceSha256"] is not None)):
         raise ValueError("Invalid Spark image job")
     if "size" in job and (not isinstance(job["size"], str) or job["size"] not in EDIT_INPUTS):
         raise ValueError("Invalid Spark image size")
-    if "count" in job and (job["mode"] != "edit" or type(job["count"]) is not int or not 2 <= job["count"] <= 4):
+    if "count" in job and (job["mode"] == "create" or type(job["count"]) is not int or not 2 <= job["count"] <= 4):
         raise ValueError("Invalid Spark image series")
-    if "seed" in job and (job["mode"] != "edit" or type(job["seed"]) is not int
+    if "seed" in job and (job["mode"] == "create" or type(job["seed"]) is not int
                           or not 1 <= job["seed"] <= 2_147_483_644):
         raise ValueError("Invalid Spark image seed")
     if "additionalReferenceSha256" in job:
         digests = job["additionalReferenceSha256"]
-        if (job["mode"] != "edit" or not isinstance(digests, list) or not 1 <= len(digests) <= 15
+        limit = 3 if job["mode"] == "reference" else 15
+        if (job["mode"] == "create" or not isinstance(digests, list) or not 1 <= len(digests) <= limit
                 or not all(is_digest(digest) for digest in digests)):
             raise ValueError("Invalid Spark image references")
     return job
@@ -138,7 +140,7 @@ def status(job):
         return state
 
 
-def png_dimensions(stream):
+def png_dimensions(stream, *, reference=False):
     # Recheck the exact bytes being hashed and linked. Full decode is done by
     # the profile, and the API validates every PNG chunk before its DB commit.
     header = stream.read(33)
@@ -146,6 +148,8 @@ def png_dimensions(stream):
     if (len(header) != 33 or not header.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
             or zlib.crc32(header[12:29]) != int.from_bytes(header[29:33], "big")):
         raise OSError("Invalid Spark PNG header")
+    if reference and (header[24:28] != bytes((8, 2, 0, 0)) or header[28] not in (0, 1)):
+        raise ValueError("Expected an RGB8 reference PNG")
     return struct.unpack_from(">II", header, 16)
 
 
@@ -168,8 +172,9 @@ def publish_image(image, target, canvas=None):
 
 
 def checked_references(job):
-    if job["mode"] != "edit":
+    if job["mode"] == "create":
         return None
+    independent = job["mode"] == "reference"
     refs = []
     for number, digest in enumerate([job["referenceSha256"], *job.get("additionalReferenceSha256", [])], 1):
         path = Path("reference.png" if number == 1 else f"reference-{number:02d}.png")
@@ -177,8 +182,13 @@ def checked_references(job):
             raise ValueError("Invalid Spark input")
         with path.open("rb") as stream:
             if "size" in job:
-                dims = png_dimensions(stream)
-                if number == 1:
+                dims = png_dimensions(stream, reference=independent)
+                if independent:
+                    short, long = sorted(dims)
+                    if (not 32 <= short <= 576 or long > 1792 or 3 * long > 7 * short
+                            or short % 32 or long % 32 or short * long < 65536):
+                        raise ValueError("Unexpected Spark independent reference grid")
+                elif number == 1:
                     if dims != EDIT_INPUTS[job["size"]]:
                         raise ValueError("Unexpected Spark edit input size")
                 elif (min(dims) < 1 or max(dims) > 1792 or min(dims) > 768 or 3 * max(dims) > 7 * min(dims)):
@@ -237,6 +247,8 @@ def run(job):
             raise ValueError("Spark input digest mismatch")
         args = (job["id"], prompt.decode("utf-8"), ref, running)
         options = {key: job[key] for key in ("seed", "size") if key in job}
+        if job["mode"] == "reference":
+            options["reference_mode"] = True
         if canvas is not None:
             options["on_sampling"] = on_sampling
         if count is not None:

@@ -91,12 +91,16 @@ def series_output(out, index, canvas, *, seed=UNSET_SEED, on_sampling=None):
 
 
 def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None, geometry=None,
-        canvas=(864, 1536), count=1, on_image=None, pipeline_path=None, seed=UNSET_SEED, on_sampling=None):
+        canvas=(864, 1536), count=1, on_image=None, pipeline_path=None, seed=UNSET_SEED, on_sampling=None,
+        reference_mode=False):
     native = on_sampling is not None
+    if reference_mode and not native:
+        raise ValueError("independent references require native sampling")
     if native:
         from edit_probe import native_layout
 
-        native_layout(canvas, len(reference) if isinstance(reference, list) else int(reference is not None))
+        native_layout(canvas, len(reference) if isinstance(reference, list) else int(reference is not None),
+                      reference_mode=reference_mode)
         if not callable(on_sampling) or pipeline_path is None or mode != "image":
             raise ValueError("missing native pipeline or sampling callback")
     if ((not native and canvas not in ((864, 1536), (2048, 2048))) or count not in (1, 2, 3, 4)
@@ -145,6 +149,8 @@ def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None
         guarded = native or count > 1 or multiple or seed is not UNSET_SEED
         if native:
             args += ["-e", f"H3_NATIVE_SIZE={width}x{height}"]
+        if reference_mode:
+            args += ["-e", f"H3_REFERENCE_INPUTS={json.dumps(paths)}"]
         if guarded:
             # Bound the number of simultaneous layer transfers on GB10.
             args += ["-v", f"{HERE}/edit_probe.py:{EDIT_PROBE}:ro", "-e", "CUDA_LAUNCH_BLOCKING=1",

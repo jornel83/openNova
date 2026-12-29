@@ -99,26 +99,40 @@ def configure_funnel(payload):
 def stage_h3(staging, app, payload):
     """Keep both HTTP listeners' verified sizes in the atomically replaced release."""
     previous = app / 'h3-image.env'
-    prefix = "OPENNOVA_H3_IMAGE='"
-    if 'h3Image' in payload:
-        raw = json.dumps(payload['h3Image'])
-    elif os.path.lexists(previous):
+    prefixes = ("OPENNOVA_H3_IMAGE='", "OPENNOVA_H3_IMAGE_REFERENCE='")
+    native_raw = '{"version":1,"create":[],"edit":[],"multi":[]}'
+    reference_raw = '{"version":1,"sizes":[]}'
+    if os.path.lexists(previous) and ('h3Image' not in payload or 'h3ImageReference' not in payload):
         require(previous.resolve() == previous and previous.is_file() and previous.stat().st_uid == os.getuid()
                 and not previous.stat().st_mode & 0o022 and previous.stat().st_size < 1024,
                 'Unsafe H3 image configuration')
-        line = previous.read_text()
-        require(line.startswith(prefix) and line.endswith("'\n") and line.count('\n') == 1,
-                'Unexpected H3 image configuration')
-        raw = line[len(prefix):-2]
-    else:
-        raw = '{"version":1,"create":[],"edit":[],"multi":[]}'
+        # Earlier releases stored only the first line. Never infer reference
+        # approval from any of the existing create/edit/multi permissions.
+        lines = previous.read_text().splitlines(keepends=True)
+        require(len(lines) in (1, 2) and all(
+            line.startswith(prefix) and line.endswith("'\n") for line, prefix in zip(lines, prefixes)
+        ), 'Unexpected H3 image configuration')
+        native_raw = lines[0][len(prefixes[0]):-2]
+        if len(lines) == 2:
+            reference_raw = lines[1][len(prefixes[1]):-2]
+    if 'h3Image' in payload:
+        native_raw = json.dumps(payload['h3Image'])
+    if 'h3ImageReference' in payload:
+        reference_raw = json.dumps(payload['h3ImageReference'])
     # Revalidate inherited settings against the incoming version before stopping
     # any service. Never copy untrusted EnvironmentFile directives verbatim.
-    policy = runpy.run_path(str(staging / 'store.py'))['parse_h3_capabilities'](raw)
+    store = runpy.run_path(str(staging / 'store.py'))
+    try:
+        policy = store['parse_h3_capabilities'](native_raw)
+        reference = store['parse_h3_reference_capabilities'](reference_raw)
+    except (ValueError, RecursionError, store['Error']) as exc:
+        raise RuntimeError('Invalid H3 image configuration') from exc
     with (staging / previous.name).open('x') as env:
         os.fchmod(env.fileno(), 0o600)
-        env.write(prefix + json.dumps(policy, separators=(',', ':')) + "'\n")
+        for prefix, value in zip(prefixes, (policy, reference)):
+            env.write(prefix + json.dumps(value, separators=(',', ':')) + "'\n")
     print('Staged H3 Image native sizes:', json.dumps(policy))
+    print('Staged H3 Image reference sizes:', json.dumps(reference))
 
 
 def preflight_veda(staging, home):

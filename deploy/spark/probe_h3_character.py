@@ -15,10 +15,10 @@ from PIL import Image
 # Only test the reviewed profile. The host runner separately checks the nine
 # installed scripts and uses the original image, GPU locks, cutoff and PSI guard.
 PROFILE = {
-    "edit_probe.py": "9758637de4214cf8a32a2e5b09e648ef269de713765164950167b408eb0a1f14",
-    "generate.py": "d3441af29c3def16102a579840e46a2313c924c6cb63b0677dd9f37cd9497877",
+    "edit_probe.py": "07ec29d3fdac1308ba3a2c3d2d9d3bf44af9051635536c262f85e38a743ab349",
+    "generate.py": "558b768ce9a1740b24c84d9eb001ace70808bd51b6366c030fd98d55cb0e7426",
     "portrait_pipeline.json": "f3418c3544c2a6900d0486d7d79d213d5e915e6db21aa6cd282fdaf7ae3ea5a2",
-    "portrait_stage.py": "6b304d0b1526d2f20ef02692b3fd2e97e1af9e32cbb89cf953a03e32ba95faab",
+    "portrait_stage.py": "0a188ab2b93b8317ea87028136cc454726df19ed499f88b861df8cfb26058715",
 }
 TARGET = "960x1280"
 PROMPT = ("Use the first image as a character reference. Depict the same green robot "
@@ -27,17 +27,12 @@ PROMPT = ("Use the first image as a character reference. Depict the same green r
 
 
 def make_profile(source, folder):
-    """Change one input pair in a private copy shared by CPU, warmup and sampling."""
+    """Verify and copy the exact deployable profile into a private directory."""
     folder.mkdir(mode=0o700, exist_ok=False)
     for name, expected in PROFILE.items():
         data = (source / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != expected:
             raise ValueError("review the changed profile before probing: " + name)
-        if name == "edit_probe.py":
-            original = b"(960, 1280): ((768, 1024), 768),"
-            if data.count(original) != 1:
-                raise ValueError("unexpected reference table")
-            data = data.replace(original, b"(960, 1280): ((512, 512), 768),")
         with (folder / name).open("xb") as stream:
             stream.write(data)
 
@@ -78,6 +73,7 @@ def verify(output, reference_digest, observed):
     marker = json.loads(output.with_suffix(".json").read_text())
     if (not (root / "passed").is_file() or observed != [TARGET]
             or geometry != warmed["geometry"] or geometry["task"] != "edit"
+            or geometry.get("reference_mode") is not True
             or geometry["native"] is not True or (geometry["width"], geometry["height"]) != (960, 1280)
             or geometry["prompt_sha256"] != hashlib.sha256(PROMPT.encode()).hexdigest()
             or checked_reference(root / "refs/01.png") != reference_digest
@@ -87,7 +83,8 @@ def verify(output, reference_digest, observed):
             or geometry["vae_reference_grids"] != [[32, 32]]
             or geometry["image_tokens_each"] != [256] or geometry["vae_reference_rows"] != 256
             or geometry["target_rows"] != 1200
-            or proof != dict(seed=42, width=960, height=1280, latent=[80, 60], rows=1200, references=[[32, 32]])
+            or proof != dict(seed=42, width=960, height=1280, latent=[80, 60], rows=1200,
+                             references=[[32, 32]], references_sha256=[reference_digest])
             or marker["sampling"] != proof or marker["sha256"] != hashlib.sha256(output.read_bytes()).hexdigest()):
         raise RuntimeError("independent reference geometry not verified")
     with Image.open(output) as result:
@@ -122,7 +119,8 @@ def main():
         run_id = "h3-image-probe-" + args.run_once
         print("Independent probe:", run_id, flush=True)
         observed = []
-        output = generate.run(run_id, PROMPT, reference, lambda: None, size=TARGET, on_sampling=observed.append)
+        output = generate.run(run_id, PROMPT, reference, lambda: None, size=TARGET, reference_mode=True,
+                              on_sampling=observed.append)
         print(json.dumps(verify(output, digest, observed)))
 
 

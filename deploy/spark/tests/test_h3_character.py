@@ -30,6 +30,7 @@ def transparent_reference():
 class CharacterBoundary(fixtures.Fixture):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, OPENNOVA_H3_IMAGE=store.encode(POLICY)))
+        os.environ.pop('OPENNOVA_H3_IMAGE_REFERENCE', None)
         super().setUp()
 
     def reference(self, raw):
@@ -58,8 +59,10 @@ class CharacterBoundary(fixtures.Fixture):
         caps = self.request('/v1/capabilities')
         self.assertEqual(caps['h3ImageNative'], POLICY)
         self.assertNotIn('h3CharacterReference', caps)
+        self.assertNotIn('h3ImageReference', caps)
         ref = self.reference(fixtures.png(512, 512))
         self.put(dict(REDRAW, mode='character', references=[ref]), status=400)
+        self.put(dict(REDRAW, mode='reference', references=[ref]), status=422)
         self.put(dict(REDRAW, mode='edit', references=[ref]), status=422)
         self.assert_no_job()
         base = self.reference(fixtures.png(768, 1024))
