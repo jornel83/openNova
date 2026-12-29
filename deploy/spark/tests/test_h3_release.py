@@ -21,6 +21,8 @@ PORTRAIT = dict(version=1, create=['1536x2048'], edit=['1536x2048', '864x1536'],
 ONE_K = ['1024x1024', '960x1280', '1280x960', '864x1536', '1536x864']
 TWO_K = ['2048x2048', '1536x2048', '2048x1536', '1152x2048', '2048x1152']
 FULL = dict(version=1, create=ONE_K + TWO_K, edit=ONE_K + TWO_K, multi=ONE_K + TWO_K)
+REFERENCE_FULL = dict(version=1, sizes=ONE_K + TWO_K)
+REFERENCE_OFF = dict(version=1, sizes=[])
 COMPAT = dict(version=1, create=TWO_K, edit=['864x1536'] + TWO_K, multi=['864x1536'] + TWO_K)
 NAME = 'test.private.ts.net'
 CONFIG = dict(endpoint='https://' + NAME + ':9443', token='a'*64, userId='owner', instanceId='b'*32)
@@ -37,15 +39,18 @@ class H3Release(unittest.TestCase):
         self.staging.mkdir()
         (self.staging / 'store.py').write_bytes((provision.HERE / 'store.py').read_bytes())
 
-    def stage(self, payload):
+    def stage(self, payload, reference=REFERENCE_OFF):
         with redirect_stdout(io.StringIO()):
             host.stage_h3(self.staging, self.current, payload)
         env = self.staging / 'h3-image.env'
         self.assertEqual(env.stat().st_mode & 0o777, 0o600)
-        assignment, = shlex.split(env.read_text())
-        key, value = assignment.split('=', 1)
-        self.assertEqual(key, 'OPENNOVA_H3_IMAGE')
-        with patch.dict(os.environ, {key: value}):
+        assignments = shlex.split(env.read_text())
+        self.assertEqual(len(assignments), 2)
+        settings = dict(line.split('=', 1) for line in assignments)
+        self.assertEqual(set(settings), {'OPENNOVA_H3_IMAGE', 'OPENNOVA_H3_IMAGE_REFERENCE'})
+        self.assertEqual(json.loads(settings['OPENNOVA_H3_IMAGE_REFERENCE']), reference)
+        with patch.dict(os.environ, settings):
+            self.assertEqual(store.h3_reference_capabilities(), reference)
             return store.h3_capabilities()
 
     def test_only_explicit_approval_enables_sizes_and_updates_preserve_selection(self):
@@ -58,6 +63,34 @@ class H3Release(unittest.TestCase):
         env.unlink()
         self.assertEqual(self.stage({'h3Image': OFF}), OFF)
         self.assertIn('1536x2048', (self.current / env.name).read_text())
+
+    def test_single_line_upgrade_and_independent_reference_enable_preserve_revoke(self):
+        previous = self.current / 'h3-image.env'
+        previous.write_text("OPENNOVA_H3_IMAGE='" + store.encode(PORTRAIT) + "'\n")
+        previous.chmod(0o600)
+        env = self.staging / previous.name
+        self.assertEqual(self.stage({}), PORTRAIT)
+        env.unlink()
+        self.assertEqual(self.stage({'h3ImageReference': REFERENCE_FULL}, REFERENCE_FULL), PORTRAIT)
+        env.replace(previous)
+        self.assertEqual(self.stage({'h3Image': OFF}, REFERENCE_FULL), OFF)
+        env.replace(previous)
+        self.assertEqual(self.stage({}, REFERENCE_FULL), OFF)
+        env.replace(previous)
+        self.assertEqual(self.stage({'h3ImageReference': REFERENCE_OFF}), OFF)
+        self.assertIn('960x1280', previous.read_text())
+
+    def test_reference_configuration_rejects_duplicate_and_untrusted_assignments(self):
+        previous = self.current / 'h3-image.env'
+        native = "OPENNOVA_H3_IMAGE='" + store.encode(FULL) + "'\n"
+        reference = "OPENNOVA_H3_IMAGE_REFERENCE='" + store.encode(REFERENCE_FULL) + "'\n"
+        for suffix in (reference * 2, native, reference + "EXTRA='ignored'\n",
+                       "OPENNOVA_H3_IMAGE_REFERENCE='{\"version\":1,\"sizes\":[],\"sizes\":[]}'\n"):
+            previous.write_text(native + suffix)
+            previous.chmod(0o600)
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(RuntimeError, 'H3 image configuration'):
+                self.stage({'h3Image': OFF})
+            self.assertFalse((self.staging / previous.name).exists())
 
     def test_unsafe_existing_release_is_never_imported(self):
         previous = self.current / 'h3-image.env'
@@ -80,25 +113,53 @@ class H3Release(unittest.TestCase):
                     provision.main()
             identity.assert_not_called()
 
+    def test_reference_switch_requires_stage_and_valid_versioned_sizes(self):
+        with patch.object(provision, 'identity') as identity, redirect_stderr(io.StringIO()):
+            for command, policy in (('--check', REFERENCE_FULL), ('--funnel-on', REFERENCE_OFF),
+                                    ('--stage', OFF), ('--stage', dict(version=True, sizes=[])),
+                                    ('--stage', dict(version=1, sizes=['960x1280'] * 2)),
+                                    ('--stage', dict(version=1, sizes=['960X1280']))):
+                with self.subTest(command=command, policy=policy), self.assertRaises(SystemExit), \
+                        patch.object(sys, 'argv', ['provision.py', command, '--h3-image-reference', json.dumps(policy)]):
+                    provision.main()
+            identity.assert_not_called()
+
+    def test_reference_only_stage_leaves_native_policy_unspecified(self):
+        reference = dict(version=1, sizes=['960x1280'])
+        with (patch.object(provision, 'remote_action') as send, patch.object(provision, 'probe') as probe,
+              patch.object(provision, 'identity', return_value=(CONFIG['endpoint'], 'c'*64)),
+              patch.object(provision, 'pairing', return_value=CONFIG), patch.object(os, 'umask'),
+              patch.object(sys, 'argv', ['provision.py', '--stage', '--h3-image-reference', json.dumps(reference)])):
+            provision.main()
+            payload, = send.call_args.args
+            self.assertNotIn('h3Image', payload)
+            self.assertEqual(self.stage(payload, reference), OFF)
+            self.assertIsNone(probe.call_args.kwargs['expected_h3'])
+            self.assertEqual(probe.call_args.kwargs['expected_h3_reference'], reference)
+
     def test_payload_includes_profile_and_shared_listeners_but_no_credentials(self):
         with (patch.object(provision, 'remote_action') as send, patch.object(provision, 'probe') as check,
               patch.object(provision, 'identity', return_value=(CONFIG['endpoint'], 'c'*64)),
               patch.object(provision, 'pairing', return_value=CONFIG), patch.object(os, 'umask'),
-              patch.object(sys, 'argv', ['provision.py', '--stage', '--h3-image', json.dumps(FULL)])):
+              patch.object(sys, 'argv', ['provision.py', '--stage', '--h3-image', json.dumps(FULL),
+                                         '--h3-image-reference', json.dumps(REFERENCE_FULL)])):
             provision.main()
             self.assertEqual(check.call_args.kwargs['expected_h3'], FULL)
+            self.assertEqual(check.call_args.kwargs['expected_h3_reference'], REFERENCE_FULL)
             self.assertTrue(check.call_args.kwargs['require_h3'])
             payload, = send.call_args.args
             self.assertEqual(payload['h3Image'], FULL)
-            self.assertEqual(self.stage(payload), FULL)
+            self.assertEqual(payload['h3ImageReference'], REFERENCE_FULL)
+            self.assertEqual(self.stage(payload, REFERENCE_FULL), FULL)
             (self.staging / 'h3-image.env').rename(self.current / 'h3-image.env')
-            self.assertEqual(self.stage({}), FULL)
+            self.assertEqual(self.stage({}, REFERENCE_FULL), FULL)
             self.assertNotIn(CONFIG['token'], json.dumps(payload))
             self.assertIn('image/spark_profile/edit_probe.py', payload['files'])
             for service in (host.SERVICES[0], host.SERVICES[2]):
                 self.assertIn('EnvironmentFile=%h/opennova-api/current/h3-image.env', payload['files'][service])
             provision.install(CONFIG, 'c'*64)
             self.assertNotIn('h3Image', send.call_args.args[0])
+            self.assertNotIn('h3ImageReference', send.call_args.args[0])
 
     def test_legacy_pairing_allowed_and_stage_verifies_active_list(self):
         info = dict(version=1, instanceId=CONFIG['instanceId'], userId='owner', models=[store.MODEL])
@@ -124,12 +185,26 @@ class H3Release(unittest.TestCase):
         probe(expected_h3=FULL, require_h3=True)
         with self.assertRaisesRegex(RuntimeError, 'differs'):
             probe(expected_h3=COMPAT)
+        probe(expected_h3_reference=REFERENCE_OFF)
+        with self.assertRaisesRegex(RuntimeError, 'differs'):
+            probe(expected_h3_reference=REFERENCE_FULL)
+        info['h3ImageReference'] = REFERENCE_FULL
+        probe(expected_h3_reference=REFERENCE_FULL)
+        with self.assertRaisesRegex(RuntimeError, 'differs'):
+            probe(expected_h3_reference=REFERENCE_OFF)
+        info['h3ImageReference'] = REFERENCE_OFF
+        with self.assertRaisesRegex(RuntimeError, 'Empty H3'):
+            probe()
+        for invalid in (None, {}, [], {'version': 2, 'sizes': ['960x1280']}, FULL):
+            info['h3ImageReference'] = invalid
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'Invalid H3 reference'):
+                probe()
 
     def test_check_reports_full_mixed_allowlist_without_deployment(self):
         mixed = dict(version=1, create=['864x1536', '2048x2048'], edit=['960x1280', '864x1536'], multi=['1280x960'])
         legacy = dict(version=1, create=['2048x2048'], edit=['864x1536'], multi=[])
         info = dict(version=1, instanceId=CONFIG['instanceId'], userId='owner', models=[store.MODEL],
-                    h3Image=legacy, h3ImageNative=mixed)
+                    h3Image=legacy, h3ImageNative=mixed, h3ImageReference=REFERENCE_FULL)
         with (patch.object(provision, 'remote_action') as send, patch.object(os, 'umask'),
               patch.object(provision, 'identity', return_value=(CONFIG['endpoint'], 'c'*64)),
               patch.object(provision, 'pairing', return_value=CONFIG),
@@ -141,6 +216,7 @@ class H3Release(unittest.TestCase):
             provision.main()
             send.assert_not_called()
             self.assertIn(json.dumps(mixed), output.getvalue())
+            self.assertIn(json.dumps(REFERENCE_FULL), output.getvalue())
 
     def test_bad_native_field_never_falls_back_and_invalid_legacy_projection_fails(self):
         for invalid in (None, {}, [], FULL | {'version': True}, FULL | {'multi': ['960x1280'] * 2},
@@ -164,7 +240,7 @@ class H3Release(unittest.TestCase):
         for service in host.SERVICES:
             (self.current / service).write_text('previous')
             (units / service).write_text('previous')
-        self.stage({'h3Image': PORTRAIT})
+        self.stage({'h3Image': PORTRAIT, 'h3ImageReference': REFERENCE_FULL}, REFERENCE_FULL)
         policy = self.current / 'h3-image.env'
         (self.staging / policy.name).rename(policy)
         original = policy.read_bytes()
@@ -182,7 +258,8 @@ class H3Release(unittest.TestCase):
                              preflight_veda=Mock(), preflight_music=Mock()),
               patch.object(host.time, 'sleep'), redirect_stdout(io.StringIO()),
               self.assertRaisesRegex(RuntimeError, 'gateway down')):
-            host.deploy(dict(endpoint=CONFIG['endpoint'], auth=auth, files=provision.bundle(), h3Image=OFF))
+            host.deploy(dict(endpoint=CONFIG['endpoint'], auth=auth, files=provision.bundle(), h3Image=OFF,
+                             h3ImageReference=REFERENCE_OFF))
         self.assertEqual(policy.read_bytes(), original)
         self.assertEqual(json.loads((data / 'auth.json').read_text()), auth)
         self.assertTrue(all((units / service).read_text() == 'previous' for service in host.SERVICES))

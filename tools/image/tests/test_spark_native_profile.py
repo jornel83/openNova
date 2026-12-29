@@ -76,7 +76,7 @@ class NativeProfile(unittest.TestCase):
         tokens = [h * w // 4 for _, h, w in grids]
         return grids, tokens, 2048, sum(tokens) + 3
 
-    def cpu(self, run_id, out, prompt, reference, deadline, *, canvas, native, pipeline_path):
+    def cpu(self, run_id, out, prompt, reference, deadline, *, canvas, native, pipeline_path, reference_mode=False):
         settings = json.loads(pipeline_path.read_text())
         w, h = canvas
         self.active = Obj(load_from_json=lambda path: None, min_generation_area=settings["min_generation_area"],
@@ -85,7 +85,8 @@ class NativeProfile(unittest.TestCase):
         self.assertTrue(native)
         refs = reference if isinstance(reference, list) else ([] if reference is None else [reference])
         params = dict(prompt=prompt, width=w, height=h, min_generation_area=w*h)
-        args = Obj(native=native, model_root=self.root, sampling=out / "sampling.json", reference=refs,
+        args = Obj(native=native, reference_mode=reference_mode, model_root=self.root,
+                   sampling=out / "sampling.json", reference=refs,
                    output=out / "fa4-geometry.json")
         args.sampling.write_text(json.dumps(params))
         self.probe.geometry(args)
@@ -140,14 +141,28 @@ class NativeProfile(unittest.TestCase):
         def read_json(path):
             return json.loads((out / Path(path).name).read_text())
 
+        if kwargs.get("reference_mode") and self.bad != "mode":
+            refs = kwargs["reference"]
+            paths = [str(p) for p in refs] if isinstance(refs, list) else [str(refs)]
+            if self.bad == "reordered":
+                paths.reverse()
+            inputs = {"H3_REFERENCE_INPUTS": json.dumps(paths)}
+        else:
+            inputs = {}
         with patch.object(self.fake, "root", out), patch.object(self.fake.generator, "generate", draw), \
                 patch.object(self.probe, "Path", lambda p: out if p == "/run-output" else Path(p)), \
                 patch.object(self.probe, "read_json", read_json), \
-                patch.dict(os.environ, H3_NATIVE_SIZE=f"{w}x{h}", H3_ONCE_SEED=str(kwargs.get("seed", 42))):
+                patch.dict(os.environ, inputs, H3_NATIVE_SIZE=f"{w}x{h}", H3_ONCE_SEED=str(kwargs.get("seed", 42))):
             self.fake.run_count(kwargs["count"])
         if self.bad == "tamper":
             path = out / "sampling-42.json"
             path.write_text(json.dumps(dict(read_json(path), latent=[1, 1])))
+        if self.bad == "identity":
+            path, marker = out / "sampling-42.json", out / "smoke.json"
+            proof = read_json(path)
+            proof.pop("references_sha256")
+            path.write_text(json.dumps(proof))
+            marker.write_text(json.dumps(dict(read_json(marker), sampling=proof)))
         return 0
 
     def native(self, name, canvas, n, count=1):
@@ -212,6 +227,97 @@ class NativeProfile(unittest.TestCase):
             self.native("wrong", (1536, 2048), 0)
         self.assertEqual(self.fake.loads, 0)
 
+    def independent(self, name, refs, *, canvas=(960, 1280), seed=42, count=1):
+        self.profile.prepare_geometry, self.stage.run = self.cpu, self.gpu
+        self.events.clear()
+        return self.profile.run(name, "same character", refs, lambda: None, reference_mode=True,
+                                size="%dx%d" % canvas, count=count, seed=seed, on_sampling=self.events.append,
+                                on_image=lambda i, path: self.events.append(i))
+
+    def test_independent_single_and_four_references_preserve_order_on_every_native_canvas(self):
+        dims = [(544, 768), (256, 256), (1344, 576), (384, 512)]
+        refs = [self.root / f"ref-{i}.png" for i in range(4)]
+        for i, ref in enumerate(refs):
+            Image.new("RGB", dims[i], (i, 255, 0)).save(ref)
+        for canvas in CANVASES:
+            for n in (1, 4):
+                with self.subTest(canvas=canvas, n=n):
+                    size = "%dx%d" % canvas
+                    p = self.independent(f"{size}-{n}", refs[0] if n == 1 else refs, canvas=canvas, seed=718)
+                    root = p.parent.parent
+                    self.assertEqual(self.events, [size])
+                    self.assertTrue((root / "passed").is_file())
+                    with Image.open(p) as out:
+                        self.assertEqual(out.size, canvas)
+                    for i, ref in enumerate(refs[:n], 1):
+                        self.assertEqual((root / f"refs/{i:02d}.png").read_bytes(), ref.read_bytes())
+                    settings = json.loads((root / "pipeline.json").read_text())
+                    for encoder in ("qwen", "vae"):
+                        self.assertEqual(settings[f"edit_reference_{encoder}_max_short_edge"], 576)
+                    spec = json.loads((root / "geometry/fa4-geometry.json").read_text())
+                    self.assertIs(spec["reference_mode"], True)
+                    self.assertEqual(spec["reference_sizes"], [list(d) for d in dims[:n]])
+                    proof = json.loads((p.parent / "sampling-718.json").read_text())
+                    self.assertEqual(proof["references_sha256"], [series.digest(ref) for ref in refs[:n]])
+                    self.assertEqual(proof["references"], [[h//16, w//16] for w, h in dims[:n]])
+                    self.assertEqual(proof["latent"], [canvas[1]//16, canvas[0]//16])
+        self.assertEqual(self.fake.loads, 20)
+
+    def test_independent_same_ratio_and_seeded_candidates(self):
+        Image.new("RGB", (384, 512)).save(self.base)
+        self.assertIsNone(self.independent("same", self.base, count=4, seed=101))
+        self.assertEqual(self.events, [e for i in range(4) for e in ("960x1280", i)])
+        self.assertEqual([req["seed"] for req in self.fake.requests], [101, 102, 103, 104])
+        self.assertEqual(self.fake.loads, 1)
+
+    def test_independent_invalid_inputs_are_never_resized_or_inferred(self):
+        Image.new("RGB", (512, 512)).save(self.base)
+        for i, refs in enumerate((None, [], [self.base], [self.base]*5)):
+            with self.subTest(count=i), self.assertRaises(ValueError):
+                self.independent(f"count-{i}", refs)
+        for mode in (True, "reference", 1):
+            with self.assertRaises(ValueError):
+                self.profile.run("invalid", "keep", self.base, lambda: None, reference_mode=mode)
+        with self.assertRaises(ValueError):
+            self.profile.run("invalid", "keep", self.base, lambda: None, reference_mode=1,
+                             size="960x1280", on_sampling=self.events.append)
+        exif = Image.Exif()
+        exif[274] = 6
+        cases = [
+            ("RGBA", (512, 512), {}), ("RGB", (512, 512), {"transparency": (0, 0, 0)}),
+            ("RGB", (512, 512), {"exif": exif}), ("P", (512, 512), {}),
+            ("RGB", (512, 512), {"save_all": True, "append_images": [Image.new("RGB", (512, 512), "white")]}),
+            ("RGB", (567, 800), {}), ("RGB", (224, 256), {}), ("RGB", (576, 1376), {}),
+            ("RGB", (608, 608), {}), ("RGB", (768, 1024), {}),
+        ]
+        for i, (mode, dims, options) in enumerate(cases):
+            Image.new(mode, dims).save(self.aux, **options)
+            for n, refs in enumerate((self.aux, [self.base, self.aux]), 1):
+                with self.subTest(i=i, n=n), self.assertRaises(ValueError):
+                    self.independent(f"invalid-{i}-{n}", refs)
+        with self.assertRaisesRegex(ValueError, "base"):
+            self.profile.run("standard", "keep", self.base, lambda: None, size="960x1280",
+                             on_sampling=self.events.append)
+        self.assertEqual(self.fake.loads, 0)
+        self.assertFalse(self.events)
+
+    def test_independent_encoder_and_sampling_proofs_cannot_drift(self):
+        Image.new("RGB", (512, 512), "red").save(self.base)
+        Image.new("RGB", (512, 512), "blue").save(self.aux)
+        for self.bad in ("mode", "reordered", "identity", "resize", "swapped_tensor", "tamper"):
+            with self.subTest(self.bad), self.assertRaises(RuntimeError):
+                self.independent(self.bad, [self.base, self.aux])
+            self.assertFalse(self.events)
+            self.assertFalse((self.root / "runs" / self.bad / "passed").exists())
+        self.bad = None
+        with patch.object(sys.modules[H3 + ".reference_encoding"], "minimax_h3_bound_image_reference",
+                          return_value=Image.new("RGB", (384, 384))), self.assertRaisesRegex(ValueError, "resize"):
+            self.independent("unexpected_scale", self.base)
+        with patch.object(self.probe, "edit_presentation", return_value=([[1, 24, 24]], [144], 150, 147)), \
+                self.assertRaisesRegex(ValueError, "encoder"):
+            self.independent("wrong_grid", self.base)
+        self.assertFalse(self.events)
+
     def test_exact_auxiliary_grid_preserves_corners_and_rejects_impossible_sizes(self):
         for dims in ((767, 768), (769, 769), (512, 1600), (768, 1793)):
             with self.assertRaises(ValueError):
@@ -264,6 +370,7 @@ class NativeProfile(unittest.TestCase):
             self.profile.auxiliary_grid((567, 800), 768)
         altered = self.root / "altered"
         character.make_profile(series.PROFILE, altered)
+        (altered / "edit_probe.py").write_text("# changed")
         with self.assertRaisesRegex(ValueError, "changed profile"):
             character.make_profile(altered, self.root / "repeat")
         self.assertEqual(self.fake.loads, 0)
@@ -279,7 +386,7 @@ class NativeProfile(unittest.TestCase):
             self.profile.stage_native(self.root, canvas, self.base)
         with patch.object(series, "PROFILE", folder):
             isolated = series.module("edit_probe")
-        self.assertEqual(isolated.NATIVE, standard.NATIVE | {canvas: ((512, 512), 768)})
+        self.assertEqual(isolated.NATIVE, standard.NATIVE)
         isolated.read_json = standard.read_json
         isolated.edit_presentation = self.presentation
         self.probe = self.fake.probe = sys.modules["edit_probe"] = isolated
@@ -288,7 +395,7 @@ class NativeProfile(unittest.TestCase):
 
         def run_once():
             return self.profile.run("h3-image-probe-" + "1"*32, character.PROMPT, self.base, lambda: None,
-                                    size=character.TARGET, on_sampling=self.events.append)
+                                    size=character.TARGET, on_sampling=self.events.append, reference_mode=True)
 
         output = run_once()
         self.assertEqual(series.digest(output.parent.parent / "refs/01.png"), digest)
@@ -348,6 +455,7 @@ class NativeProfile(unittest.TestCase):
                                               native=True, pipeline_path=self.root / "settings.json")
             args = self.profile.command.call_args.args
             self.assertIn("--native", args)
+            self.assertNotIn("--reference-mode", args)
             self.assertIn("CUDA_VISIBLE_DEVICES=", args)
             self.assertIn(f"{self.root}/settings.json:/portrait_pipeline.json:ro", args)
             self.assertEqual("--reference" in args, bool(n))
@@ -355,3 +463,14 @@ class NativeProfile(unittest.TestCase):
                 self.assertEqual(args.index("--output") - args.index("--reference") - 1, n)
             sampling = json.loads((self.root / "sampling.json").read_text())
             self.assertEqual(sampling, dict(prompt="test", width=1536, height=2048, min_generation_area=3145728))
+        for refs in (self.base, [self.base, self.aux]):
+            with self.assertRaisesRegex(RuntimeError, "captured CPU"):
+                self.profile.prepare_geometry("cpu", self.root, "test", refs, 0, canvas=(1536, 2048),
+                                              native=True, reference_mode=True)
+            args = self.profile.command.call_args.args
+            self.assertIn("--reference-mode", args)
+            paths = args[args.index("--reference")+1:args.index("--output")]
+            image = self.fake.image_command(reference=refs, canvas=(1536, 2048), reference_mode=True,
+                                             on_sampling=self.events.append, pipeline_path=self.root / "pipeline.json")
+            self.assertEqual(image[image.index("--image-path")+1:image.index("--pipeline-config-path")], list(paths))
+            self.assertIn(f"H3_REFERENCE_INPUTS={json.dumps(paths)}", image)

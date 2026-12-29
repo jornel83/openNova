@@ -124,6 +124,26 @@ class GatewayTests(fixtures.Fixture):
         self.admin(dict(action='revokeDevice', id=codes.MEMBER, revision=2, deviceId=p5.device()['id']))
         self.guest(out, status=401)
 
+    def test_public_reference_requires_opt_in_and_charges_only_one_admission(self):
+        self.activate()
+        raw = fixtures.png(544, 768)
+        key = store.digest(raw)
+        path = '/v1/uploads/' + key + '/parts/0'
+        headers = {'X-Part-Sha256': key, 'X-Total-Bytes': str(len(raw))}
+        self.assertTrue(self.guest(path, 'PUT', raw, headers=headers)['complete'])
+        spec = dict(fixtures.CREATE, mode='reference', references=[key], size='960x1280')
+        policy = dict(version=1, sizes=[spec['size']])
+        with patch.dict('os.environ', OPENNOVA_H3_IMAGE_REFERENCE=store.encode(policy)):
+            self.assertEqual(self.guest(p5.CAPS)['h3ImageReference'], policy)
+            receipt = self.guest(fixtures.URL, 'PUT', spec, status=202)
+            self.assertEqual(receipt['mode'], 'reference')
+            self.assertEqual(receipt['referenceSha256'], key)
+        with patch.dict('os.environ', OPENNOVA_H3_IMAGE_REFERENCE=''):
+            self.assertNotIn('h3ImageReference', self.guest(p5.CAPS))
+            self.guest(fixtures.URL[:-1] + '2', 'PUT', spec, status=422)
+            self.assertEqual(self.guest(fixtures.URL, 'PUT', spec, status=202), receipt)
+            self.assertEqual(self.guest(p5.CAPS)['usage']['daily'], 1)
+
     def test_public_h3_native_and_legacy_views_share_one_quota_and_rollout(self):
         self.activate()
         policy = dict(version=1, create=['864x1536', '2048x2048'], edit=['960x1280'], multi=['864x1536'])

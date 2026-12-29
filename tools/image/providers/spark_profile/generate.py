@@ -101,13 +101,13 @@ def auxiliary_grid(size, limit):
     return width // divisor * 32 * factor, height // divisor * 32 * factor
 
 
-def stage_native(out, canvas, reference):
-    from edit_probe import native_layout
+def stage_native(out, canvas, reference, *, reference_mode=False):
+    from edit_probe import native_layout, validate_independent_png
 
     sources = reference if isinstance(reference, list) else ([] if reference is None else [reference])
     if isinstance(reference, list) and len(reference) < 2:
         raise ValueError("unexpected reference count")
-    base, limit = native_layout(canvas, len(sources))
+    base, limit = native_layout(canvas, len(sources), reference_mode=reference_mode)
     settings = json.loads((HERE / "portrait_pipeline.json").read_text())
     settings["min_generation_area"] = canvas[0] * canvas[1]
     for consumer in ("qwen", "vae"):
@@ -124,6 +124,14 @@ def stage_native(out, canvas, reference):
         if source.is_symlink() or not source.is_file():
             raise ValueError("invalid reference")
         target = folder / f"{index+1:02d}.png"
+        if reference_mode:
+            # The client has already normalized every slot to the shared grid.
+            # Keep the exact bytes throughout staging, including the first slot.
+            shutil.copyfile(source, target)
+            with Image.open(target) as image:
+                validate_independent_png(target, image)
+            refs.append(target)
+            continue
         with Image.open(source) as image:
             if image.format != "PNG" or image.n_frames != 1 or image.getexif().get(274, 1) != 1:
                 raise ValueError("expected a normalized static PNG")
@@ -142,7 +150,7 @@ def stage_native(out, canvas, reference):
 
 
 def prepare_geometry(run_id, out, prompt, reference, deadline, *, canvas=(864, 1536), pipeline_path=None,
-                     native=False):
+                     native=False, reference_mode=False):
     """Read locked model metadata and tokenize a prompt in a bounded CPU container."""
     model_root = ROOT / "models" / "MiniMax-H3-Image"
     width, height = canvas
@@ -169,6 +177,7 @@ def prepare_geometry(run_id, out, prompt, reference, deadline, *, canvas=(864, 1
     args += [
         "--entrypoint", "python3", IMAGE, EDIT_PROBE, "geometry", "--model-root", MODEL,
         "--sampling", "/run-output/sampling.json", *(["--native"] if native else []),
+        *(["--reference-mode"] if reference_mode else []),
         *(["--reference", *paths] if paths else []),
         "--output", "/run-output/fa4-geometry.json",
     ]
@@ -208,14 +217,17 @@ def prepare_geometry(run_id, out, prompt, reference, deadline, *, canvas=(864, 1
     if native:
         from edit_probe import validate_geometry
 
-        if payload.get("native") is not True or (payload["width"], payload["height"]) != canvas:
+        if (payload.get("native") is not True or (payload["width"], payload["height"]) != canvas
+                or payload.get("reference_mode", False) is not reference_mode):
             raise RuntimeError("CPU geometry differs from requested native canvas")
         validate_geometry(payload)
     return geometry
 
 
 def run(run_id, prompt, reference_path, on_running, *, count=1, on_image=None, seed=edit_runner.UNSET_SEED,
-        size=None, on_sampling=None):
+        size=None, on_sampling=None, reference_mode=False):
+    if type(reference_mode) is not bool or (reference_mode and (size is None or reference_path is None)):
+        raise ValueError("independent references require a native target and inputs")
     if size is not None:
         from edit_probe import NATIVE
 
@@ -258,13 +270,13 @@ def run(run_id, prompt, reference_path, on_running, *, count=1, on_image=None, s
         cpu = out / "geometry"
         cpu.mkdir()
         if size is not None:
-            references, pipeline = stage_native(out, canvas, reference_path)
+            references, pipeline = stage_native(out, canvas, reference_path, reference_mode=reference_mode)
             geometry = prepare_geometry(run_id + "-geometry", cpu, prompt, references, deadline,
-                                        canvas=canvas, pipeline_path=pipeline, native=True)
+                                        canvas=canvas, pipeline_path=pipeline, native=True, reference_mode=reference_mode)
             warm_stage = final_stage = edit_runner.run
             warm_mode = "warm"
             extra = dict(reference=references, canvas=canvas, pipeline_path=pipeline, count=count,
-                         on_image=on_image, on_sampling=on_sampling)
+                         on_image=on_image, on_sampling=on_sampling, reference_mode=reference_mode)
         elif reference_path is None:
             geometry = square.prepare_geometry(run_id + "-geometry", cpu, prompt, deadline)
             warm_stage = square.warm_runner.run

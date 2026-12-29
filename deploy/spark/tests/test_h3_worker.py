@@ -91,6 +91,20 @@ class H3WorkerTests(fixtures.Fixture):
         for name in ('job.json', 'state.json'):
             self.assertEqual(json.loads((folder / name).read_text())['size'], SIZE)
 
+    def test_old_profile_must_not_run_reference_as_an_edit(self):
+        # This fixture uses the original run() signature without reference_mode.
+        os.environ['OPENNOVA_H3_IMAGE_REFERENCE'] = store.encode(dict(version=1, sizes=[SIZE]))
+        raw = fixtures.png(512, 512)
+        self.upload(raw)
+        spec = dict(fixtures.CREATE, mode='reference', size=SIZE, references=[store.digest(raw)])
+        self.put(spec)
+        result = self.complete()
+        self.assertEqual(result['status'], 'failed')
+        self.assertNotIn('samplingSize', result)
+        folder, = (self.root / 'work').iterdir()
+        self.assertFalse((folder / 'starts').exists())
+        self.assertEqual(self.put(spec), result)
+
     def test_detached_supervisor_preserves_every_canvas_with_zero_one_or_two_references(self):
         auxiliary = fixtures.png(512, 512)
         self.assertEqual(len(store.H3_SIZES), 10)

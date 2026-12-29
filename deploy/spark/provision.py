@@ -86,11 +86,16 @@ def auth_record(config, login_hash):
     return dict(instanceId=config['instanceId'], tokens={token_hash: config['userId']}, loginSha256=login_hash)
 
 
-def parse_h3(raw):
+def parse_h3(raw, *, reference=False):
     try:
-        return STORE['parse_h3_capabilities'](raw)
+        return STORE['parse_h3_reference_capabilities' if reference else 'parse_h3_capabilities'](raw)
     except (ValueError, RecursionError, STORE['Error']) as exc:
-        raise ValueError('Invalid H3 image allowlist') from exc
+        kind = 'reference' if reference else 'image'
+        raise ValueError(f'Invalid H3 {kind} allowlist') from exc
+
+
+def parse_h3_reference(raw):
+    return parse_h3(raw, reference=True)
 
 
 def checked_h3(values, require_native):
@@ -104,10 +109,12 @@ def checked_h3(values, require_native):
     return approved
 
 
-def install(config, login_hash, *, h3_image=None):
+def install(config, login_hash, *, h3_image=None, h3_image_reference=None):
     payload = dict(files=bundle(), auth=auth_record(config, login_hash), endpoint=config['endpoint'])
     if h3_image is not None:
         payload['h3Image'] = h3_image
+    if h3_image_reference is not None:
+        payload['h3ImageReference'] = h3_image_reference
     remote_action(payload)
 
 
@@ -118,7 +125,7 @@ def remote_action(payload):
 
 
 def probe(config, *, require_veda=False, require_music=False, require_access=False,
-          require_h3=False, expected_h3=None):
+          require_h3=False, expected_h3=None, expected_h3_reference=None):
     from urllib.parse import urlsplit
     address = urlsplit(config['endpoint'])
     for route, auth, expected in [('capabilities', False, 401), ('capabilities', True, 200), ('readiness', True, 200)]:
@@ -139,6 +146,14 @@ def probe(config, *, require_veda=False, require_music=False, require_access=Fal
                         approved = checked_h3(values, require_h3)
                         check(expected_h3 is None or approved == expected_h3, 'H3 image allowlist differs from request')
                         print('H3 Image native sizes:', json.dumps(approved))
+                    # Older hosts and hosts with no verified reference sizes omit this capability.
+                    reference = dict(version=1, sizes=[])
+                    if 'h3ImageReference' in values:
+                        reference = parse_h3_reference(json.dumps(values['h3ImageReference']))
+                        check(reference['sizes'], 'Empty H3 reference capability must be omitted')
+                    check(expected_h3_reference is None or reference == expected_h3_reference,
+                          'H3 reference allowlist differs from request')
+                    print('H3 Image reference sizes:', json.dumps(reference))
                     video = 'minimax-h3-veda' in values['models']
                     check(video or not require_veda, 'Veda is missing from installed capabilities')
                     if video:
@@ -171,9 +186,14 @@ def main():
     parser.add_argument('--h3-image', type=parse_h3, metavar='JSON',
                         help='With --stage only, replace the full verified 1K/2K H3 v1 create/edit/multi allowlist. '
                              'Omit to preserve the installed list (initially empty).')
+    parser.add_argument('--h3-image-reference', type=parse_h3_reference, metavar='JSON',
+                        help='With --stage only, replace the independent H3 v1 reference sizes. '
+                             'Omit to preserve the installed list (initially empty).')
     flags = parser.parse_args()
     if flags.h3_image is not None and not flags.stage:
         parser.error('--h3-image requires --stage')
+    if flags.h3_image_reference is not None and not flags.stage:
+        parser.error('--h3-image-reference requires --stage')
     os.umask(0o077)
     endpoint, login_hash = identity()
     if flags.funnel_off:
@@ -181,11 +201,11 @@ def main():
         return
     config = pairing(endpoint, flags.stage)
     if flags.stage:
-        install(config, login_hash, h3_image=flags.h3_image)
+        install(config, login_hash, h3_image=flags.h3_image, h3_image_reference=flags.h3_image_reference)
     for attempt in range(3):
         try:
             probe(config, require_veda=flags.stage, require_music=flags.stage, require_access=flags.stage,
-                  require_h3=flags.stage, expected_h3=flags.h3_image)
+                  require_h3=flags.stage, expected_h3=flags.h3_image, expected_h3_reference=flags.h3_image_reference)
             break
         except (OSError, http.client.HTTPException):
             if attempt == 2:

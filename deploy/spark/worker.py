@@ -114,7 +114,7 @@ def prepare(root, row, image):
     with database(root) as db:
         for n, key in enumerate(spec['references'], 1):
             data = read_input(db, row['owner'], key)
-            check_h3_reference(spec, n - 1, png_size(data))
+            check_h3_reference(spec, n - 1, data)
             target = 'reference.png' if n == 1 else f'reference-{n:02d}.png'
             (folder / target).write_bytes(data)
 
