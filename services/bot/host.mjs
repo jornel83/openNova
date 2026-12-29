@@ -106,6 +106,7 @@ import {createModelOAuth,googleOAuthSettings} from '../agent/model-oauth.mjs';
 import {checkToolRegistration,foregroundToolNames,INSTRUCTIONS} from './policy.mjs';
 import {UI_CARD_INSTRUCTIONS,FILM_SCENE_INSTRUCTIONS,FIXED_RECAST_INSTRUCTIONS} from './ui-protocol.mjs';
 import {readChatImage} from './projects/chat-images.mjs';
+import {projectHistoricalChatImages,projectImageContext} from './projects/chat-image-context.mjs';
 import {workTurnContinuity} from './projects/turn-continuity.mjs';
 import {supportsChatImages} from '../agent/chat-vision.mjs';
 import {acceptFilmArtifact} from './tasks/film-production-evidence.mjs';
@@ -452,7 +453,8 @@ export async function apply(ctx,config) {
     const active=requests.active;
     if(active?.binding&&options.sessionId===rt.chatOf(bot.id)&&!projectedMemory.has(options.messages)){
       const continued=active.continuity?.project(options,active,active.execution?.state??projects.state())??options;
-      const projected=scopedMemory.projectOptions(continued,ops.request(active.id));
+      const turn=ops.request(active.id);
+      const projected=scopedMemory.projectOptions(projectHistoricalChatImages(continued,turn),turn);
       if(active.started && !active.cancelled && !active.projectChanged && options.sessionId===active.sessionId &&
          options.purpose===undefined && !rt.ownRequest(options)){
         projected.outputRecovery=active.shortAnswerSession===options.sessionId?'short':'eligible';
@@ -574,6 +576,9 @@ export async function apply(ctx,config) {
         if(isFixedRecast(projects,record.binding)){
           const status=await recastContext(tasks,projects,record.projectId,recastStoryboard);
           if(status)content.push({type:'text',text:JSON.stringify(status)});
+        }else{
+          const images=projectImageContext(ops,record,active);
+          if(images)content.push({type:'text',text:JSON.stringify(images)});
         }
         const handoffs=recentHandoffs(ops,record.projectId);
         if(handoffs.length)content.push({type:'text',text:JSON.stringify({kind:'project_handoffs',handoffs,usage:'当前项目最近的外部交接。追问进度时用 project_handoff 读取对应轮次。'})});

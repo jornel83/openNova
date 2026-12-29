@@ -30,8 +30,17 @@ test('project uploads reach the normal Harness model transport as distinct order
   const {state} = await host.api('/project-action', {action:'select',projectId:project.id,actionId:'select-film'});
   const origin = new URL(webUrl).origin;
   const browser = {Origin:origin,'X-OpenNova-Web':'1','Content-Type':'application/json'};
-  const session = await fetch(origin+'/web/session', {method:'POST',headers:browser,body:'{}'});
-  const headers = {...browser,Cookie:session.headers.get('set-cookie').split(';')[0],'X-OpenNova-CSRF':(await session.json()).csrf};
+  async function openSession(){
+    const session = await fetch(origin+'/web/session', {method:'POST',headers:browser,body:'{}'});
+    return {...browser,Cookie:session.headers.get('set-cookie').split(';')[0],'X-OpenNova-CSRF':(await session.json()).csrf};
+  }
+  let headers=await openSession();
+  async function scope(){
+    const res=await fetch(origin+'/web/api/project-detail',{method:'POST',headers,body:JSON.stringify({projectId:project.id,uploadDraft:true})});
+    return (await res.json()).uploadScope;
+  }
+  const savedScope=await scope();
+  assert.match(savedScope,/^[a-f0-9]{64}$/);
   async function upload(name, image) {
     const res = await fetch(origin+'/web/upload/project-chat-image', {method:'POST',headers:{...headers,
       'Content-Type':'image/png','X-OpenNova-Project-Id':project.id,'X-OpenNova-Filename':name},body:Buffer.from(image,'base64')});
@@ -61,4 +70,24 @@ test('project uploads reach the normal Harness model transport as distinct order
     const pixel = await sharp(Buffer.from(url.split(',')[1],'base64')).removeAlpha().raw().toBuffer();
     assert.ok(i === 0 ? pixel[2] > 220 && pixel[0] < 30 : pixel[0] > 220 && pixel[2] < 30);
   }
+  const initial=mixed.find(p=>p.text?.startsWith('{"kind":"project_image_context",'));
+  assert.deepEqual(JSON.parse(initial.text).current.map(f=>f.sourceId),ids);
+  await host.stop();await host.start();
+  headers=await openSession();
+  assert.equal(await scope(),savedScope);
+  const followUp=await fetch(origin+'/web/api/ask',{method:'POST',headers,body:JSON.stringify({
+    id:'follow-up',text:'就按照你的建议来生成吧',projectScoped:true,expectedProject:{projectId:project.id,revision:state.revision}})});
+  assert.equal(followUp.status,200,await followUp.text());
+  const second=await host.until(async ()=>{
+    const result=await host.api('/result',{id:'follow-up'});
+    return ['failed','completed','cancelled'].includes(result.status)&&result;
+  });
+  assert.equal(second.status,'completed',JSON.stringify(second));
+  assert.equal(calls.length,2);
+  const body=JSON.stringify(calls[1].messages);
+  assert.doesNotMatch(body,/image_url|data:image\//);
+  const projected=calls[1].messages.filter(m=>m.role==='user').map(m=>typeof m.content==='string'?m.content:m.content.map(p=>p.text??'').join(''));
+  assert.equal(projected.filter(text=>text.includes('"kind":"project_image_context"')).length,1);
+  assert.match(projected.at(-1),/project_image_context/);
+  for(const id of ids)assert.ok(body.includes(id));
 });

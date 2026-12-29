@@ -12,6 +12,7 @@ import { ProjectSummary } from './project-summary.jsx';
 import { canDeleteProject } from './project-delete.jsx';
 import { WorkbenchComposer } from './workbench-composer.jsx';
 import { isChatImage } from './workbench-attachments.mjs';
+import { clearUploadDraft, getUploadScope, pendingUploadDraft, readUploadDraft, restoreUploadDraft, saveUploadDraft } from './project-image-upload-draft.mjs';
 import { ImageEditStudio } from './image-edit-studio.jsx';
 import { ImageEditConversation, readVerifiedImage, useImageEdit } from './image-edit-conversation.jsx';
 import { AiEditStudio } from './ai-edit-studio.jsx';
@@ -382,6 +383,7 @@ function saveKickoff(projectId, request) {
 
 export function forgetProjectDrafts(projectId, drafts) {
   saveKickoff(projectId, null);
+  clearUploadDraft(projectId);
   // ProjectPage and interactive cards use JSON arrays beginning with the project ID.
   const prefix = '[' + JSON.stringify(projectId);
   for (const key of drafts.keys()) if (key.startsWith(prefix)) drafts.delete(key);
@@ -422,6 +424,7 @@ async function uploadMessageAttachments(projectId, text, files, uploaded, canSen
         const image = await api.uploadProjectChatImage({projectId, file});
         if (!image?.id || (image.projectId && image.projectId !== projectId)) throw Error('chat_image_not_found');
         entry.imageId = image.id;
+        entry.sha256 = image.sha256;
       }
       ids.add(entry.imageId);
     } else {
@@ -488,7 +491,18 @@ async function createAndAskProject({ sceneId, text, catalogState, images, attemp
   if (images.length) {
     const state = initialState ?? (await api.call('projects', {})).state;
     const expectedProject = await selectProjectForMessage(projectId, state);
-    const message = await uploadMessageAttachments(projectId, text, images, attempt.uploaded);
+    const scope = images.every(isChatImage) && getUploadScope(api,projectId);
+    let message;
+    try {
+      message = await uploadMessageAttachments(projectId, text, images, attempt.uploaded);
+    } catch (error) {
+      if (scope) {
+        attempt.savedUpload=true;
+        await saveUploadDraft(projectId,await scope,{text,images,uploaded:attempt.uploaded},()=>true);
+      }
+      throw error;
+    }
+    if (attempt.savedUpload) clearUploadDraft(projectId);
     await sendProjectKickoff({projectId, expectedProject, ...message});
   } else {
     await sendProjectKickoff({projectId, text, initialState});
@@ -509,6 +523,7 @@ function SceneComposer({ cfg, catalogState, drafts, setDrafts, onCreated, onToas
 
   function update(text, files) {
     setError('');
+    if (drafts[attemptKey]?.savedUpload) clearUploadDraft(drafts[attemptKey].projectId);
     setDrafts(old => ({
       ...old, [cfg.id]:text,
       ...(attachmentsEnabled && {[filesKey]:files, [attemptKey]:text || files.length ? old[attemptKey] : null}),
@@ -1249,7 +1264,11 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
   const missingReview = boundDraft && !videoReview;
   const changedCut = videoLinked && !draftEntry.videoFrame && draftEntry.videoVersion !== undefined &&
     draftEntry.videoVersion !== currentCut;
-  const draftBlocked = missingReview || changedCut || (videoLinked && videoPending);
+  const plainChat = projectChat && !!selected && !shortVideo && !awaitingVideo && !boundDraft &&
+    !inStudio && !imageEditing && !aiEditing && !beautifying && !selected.recastMode;
+  const missingPhotos = draftEntry.requiredImages ? Math.max(0,draftEntry.requiredImages-images.filter(isChatImage).length) : 0;
+  const draftBlocked = missingReview || changedCut || (videoLinked && videoPending) ||
+    !!missingPhotos || (!!draftEntry.uploadScope && !plainChat);
   // Text and photos can arrive before the first successful workflow poll.
   // Remember their association in the shared draft map for the next mount.
   useLayoutEffect(()=>{
@@ -1274,9 +1293,54 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
   const mounted = useRef(false);
   useLayoutEffect(() => { mounted.current=true; return () => { mounted.current=false; }; }, []);
   const canSendMessage = () => mounted.current && !productionLock.current;
+  const [interrupted,setInterrupted] = useState(null);
+  const [restoring,setRestoring] = useState(false);
+  const canRestore = plainChat && !draft && !images.length && !draftEntry.uploadScope;
+  const recoveryKey = useRef(null);
+  useLayoutEffect(()=>{
+    recoveryKey.current=canRestore?id:null;
+    return ()=>{ recoveryKey.current=null; };
+  },[canRestore,id]);
+  useEffect(()=>{
+    setInterrupted(null);
+    if (!canRestore || !pendingUploadDraft(id)) return;
+    let live=true;
+    void getUploadScope(api,id).then(scope=>readUploadDraft(id,scope)).then(saved=>{
+      if (live && saved) setInterrupted({id,count:saved.count});
+    });
+    return ()=>{ live=false; };
+  },[id,canRestore]);
+  async function restorePhotos() {
+    if (restoring || !canRestore || sendingRequest.current) return;
+    const live=()=>recoveryKey.current===id && !sendingRequest.current && !drafts.get(normalKey)?.requestId;
+    setRestoring(true);
+    try{
+      const recovered=await restoreUploadDraft(api,id,live);
+      if (!live()) return;
+      if (!recovered) return setError('未能核对原会话和账号，请重新选择图片。');
+      drafts.set(normalKey,recovered);
+      setDraftEntry(recovered);
+      setInterrupted(null);
+    }finally{
+      if (mounted.current) setRestoring(false);
+    }
+  }
+  function dismissPhotos() {
+    clearUploadDraft(id);
+    setInterrupted(null);
+    if (draftEntry.uploadScope) {
+      drafts.delete(normalKey);
+      setDraftEntry({text:''});
+    }
+  }
   function updateDraft(text,files,group=editGroup,frame=draftEntry.videoFrame,omitVideo=draftEntry.omitVideo) {
     const attached=frame && files.includes(frame.file);
     const entry={text,images:files,uploaded:draftEntry.uploaded??new WeakMap(),...(group !== null && {editGroup:group})};
+    if (draftEntry.uploadScope && (text || files.length)) {
+      entry.uploadScope=draftEntry.uploadScope;
+      entry.requiredImages=draftEntry.requiredImages;
+    }
+    if (draftKey===normalKey && (draftEntry.uploadScope || drafts.get(normalKey)?.savedUpload)) clearUploadDraft(id);
     if (attached) entry.videoFrame=frame;
     if (!attached && omitVideo) entry.omitVideo=true;
     else if ((text || files.length) && (videoReview || boundDraft)) {
@@ -1407,6 +1471,8 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
     setSending(true);
     setError('');
     let submitting = false;
+    const retryPhotos = fromComposer && plainChat && files.length>0 && files.every(isChatImage);
+    let scopeRequest;
     try {
       if (!entry.submission) {
         let state = conv.value?.projects?.state ?? catalogState;
@@ -1418,6 +1484,8 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
         if (!canSendMessage()) throw Error('recast_production_busy');
         if ((target || deliveryRef) && (state?.projectId !== id || state.focus !== 'work')) throw Error('project_state_changed');
         const expectedProject = await selectProjectForMessage(id, state, onChange);
+        if (retryPhotos || entry.uploadScope) scopeRequest=getUploadScope(api,id);
+        if (entry.uploadScope && entry.uploadScope!==await scopeRequest) throw Object.assign(Error('project_state_changed'),{code:'project_state_changed'});
         const message = await uploadMessageAttachments(id, clean, files, entry.uploaded, canSendMessage);
         if (!message) return;
         entry.submission = {
@@ -1429,6 +1497,9 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
         };
       }
       if (!canSendMessage()) throw Error('recast_production_busy');
+      if (entry.uploadScope && entry.uploadScope!==await getUploadScope(api,id)) throw Object.assign(Error('project_state_changed'),{code:'project_state_changed'});
+      if (!canSendMessage()) return;
+      if (entry.uploadScope || entry.savedUpload) clearUploadDraft(id);
       submitting = true;
       const receipt = await api.call('ask', entry.submission);
       if (card && receipt?.id !== entry.requestId) return {status:'unknown', entry};
@@ -1452,6 +1523,12 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
       if (e.code && e.code !== 'network') delete entry.submission;
       if (e.code === 'chat_image_not_found') {
         for (const file of files.filter(isChatImage)) entry.uploaded.delete(file);
+      }
+      const uploadScope=retryPhotos&&await scopeRequest;
+      if (uploadScope && (!entry.uploadScope || entry.uploadScope===uploadScope) &&
+          (!submitting || (e.code && !['network','request_conflict'].includes(e.code)))) {
+        entry.savedUpload=true;
+        await saveUploadDraft(id,uploadScope,entry,()=>drafts.get(key)===entry);
       }
       if (mounted.current) setError(errorText(e));
       if (e.code === 'project_continuation_unavailable') conv.reload();
@@ -1839,6 +1916,15 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
             linked={videoLinked} toggle={()=>updateDraft(draft,images,null,null,videoLinked)}
             remove={()=>updateDraft(draft,images.filter(f=>f!==draftEntry.videoFrame.file))}
             onReview={()=>scrollRef.current?.querySelector('.sv-inline')?.scrollIntoView({block:'start'})}/>}
+          {canRestore && interrupted?.id===id && <div className="wb-muted" role="status">
+            图片发送中断，保留了本机草稿（{interrupted.count} 张）。恢复后请核对再发送。
+            <button type="button" className="wb-btn-secondary" disabled={sending||restoring} onClick={restorePhotos}>恢复图片草稿</button>
+            <button type="button" className="wb-btn-secondary" disabled={sending||restoring} onClick={dismissPhotos}>放弃草稿</button>
+          </div>}
+          {!!draftEntry.uploadScope && <div className="wb-muted" role="status">
+            {missingPhotos ? '还需重新选择 '+missingPhotos+' 张原图，补齐前不会发送。' : '已恢复图片草稿，请核对原图和需求后发送。'}
+            <button type="button" className="wb-btn-secondary" disabled={sending} onClick={dismissPhotos}>放弃图片草稿</button>
+          </div>}
           {!aiEditor.draft && <WorkbenchComposer
             value={draft}
             onChange={(text)=>updateDraft(text,images)}
@@ -1853,7 +1939,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
             placeholder={videoLinked ? (draftEntry.videoFrame ? '这处画面哪里需要调整？' : '讨论这条短片，或上传图片说明修改要求…') : attachedChat ? '告诉 Nova 你想了解这些图片的哪些细节…' : continueAi ? '描述想怎么修改当前图片，确认设置后生成…' : imageEditing ? (editGroup === null ? '继续调整，例如，第 2 组前后反了…' : '告诉 Nova 这一组怎么调整…') : productionBusy ? '制作中，请稍候…' : deliveryTarget ? '你希望这一版怎么修改？' : activeShot ? '哪一处画面需要改？你希望改成什么样？' : '继续围绕当前项目提要求…'}
             inputLocked={productionBusy || editor.loading || !!editor.readError || aiEditor.loading || !!aiEditor.readError || beauty.loading || !!beauty.readError ||
               (imageEditing && editor.locked) || (aiEditing && aiEditor.locked) || (beautifying && beauty.busy)}
-            disabled={sending}
+            disabled={sending || restoring}
             pending={Boolean(awaitingVideo || draftBlocked || sending || busy)}
           />}
         </div>

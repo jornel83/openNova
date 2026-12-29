@@ -1,9 +1,11 @@
 /** Trust user-bound references, never arbitrary paths suggested by a tool. */
 import {createHash} from 'node:crypto';
-import {constants,readFileSync,realpathSync,statSync,writeFileSync} from 'node:fs';
+import {constants,mkdtempSync,readFileSync,realpathSync,rmSync,statSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
 import {basename,extname,join,relative} from 'node:path';
 import {readChatImage} from '../projects/chat-images.mjs';
 import {inspectStill} from './ai-edit-files.mjs';
+import {ordinaryImageTurn} from './chat-image-drafts.mjs';
 import {projectPath,checkedMediaFile} from './generator.mjs';
 import {sensitiveBrief,socialMentions} from './social-image-spec.mjs';
 import {excludedSocialSource,missingSocialSlot,suggestSocialTarget,socialEditRequest} from './social-image-target.mjs';
@@ -66,9 +68,13 @@ function checkScope(ops,projects,projectId,file){
       old.artifact?.path===file.path&&old.artifact?.sha256===file.sha256);
   }
 }
-function previous(ops,projectId){
-  const row=ops.db.prepare("SELECT body FROM records WHERE kind='tool' AND json_extract(body,'$.operation')='image_generate' AND json_extract(body,'$.status')='completed' AND json_extract(body,'$.projectId')=? ORDER BY rowid DESC LIMIT 1").get(projectId);
-  return row&&JSON.parse(row.body);
+function previous(ops,projectId,sessionId){
+  const rows=ops.db.prepare("SELECT body FROM records WHERE kind='tool' AND json_extract(body,'$.operation')='image_generate' AND json_extract(body,'$.status')='completed' AND json_extract(body,'$.projectId')=? ORDER BY rowid DESC");
+  for(const {body} of rows.iterate(projectId)){
+    const row=JSON.parse(body);
+    const source=row.requestId?get(ops,row.requestId,'request'):undefined;
+    if(source?.sessionId===sessionId&&(!sessionId||source.projectId===projectId))return row;
+  }
 }
 function socialSources(ops,projectId,text){
   const rounds=social(ops,projectId);
@@ -131,7 +137,7 @@ function boundFiles(ops,turn,input,cwd,request){
   if(named.length){
     files=named.map(path=>({path}));
   }else if(edit){
-    const latest=previous(ops,projectId);
+    const latest=previous(ops,projectId,turn.sessionId);
     const rounds=social(ops,projectId);
     const currentImage=current&&image(current.path)&&!current.invalid;
     const candidate=rounds?.at(-1);
@@ -140,6 +146,10 @@ function boundFiles(ops,turn,input,cwd,request){
     if((numbered||useSelection)&&rounds?.length)files=socialSources(ops,projectId,text);
     else if(currentImage){
       check(!current.projectId||current.projectId===projectId,'image_reference_project_mismatch');
+      if(current.imageOperationId&&turn.sessionId){
+        const operation=get(ops,current.imageOperationId,'tool');
+        if(!operation?.requestId||get(ops,operation.requestId,'request')?.sessionId!==turn.sessionId)required();
+      }
       files=[{...current,operationId:current.imageOperationId}];
     }else if(latest?.artifact&&(!rounds?.length||latest.imagePlan)){
       files=[{...latest.artifact,operationId:latest.id}];
@@ -185,7 +195,7 @@ export async function captureImageSources({ops,projects,turn,input,request,signa
     let bytes,source;
     if(f.attachment){
       bytes=attachment(ops,projectId,f);
-      source={id:f.id,attachment:true,projectId,sha256:f.sha256,name:f.name,bytes:f.bytes,contentType:f.contentType};
+      source={id:f.id,attachment:true,sourceRequestId:turn.id,projectId,sha256:f.sha256,name:f.name,bytes:f.bytes,contentType:f.contentType};
     }else{
       checkScope(ops,projects,projectId,f);
       const {version,sha256}=checkFile(f);
@@ -209,8 +219,13 @@ export async function captureImageSources({ops,projects,turn,input,request,signa
 export function verifyImageSources(ops,projects,slot){
   for(const f of slot.refs){
     if(f.attachment){
-      const original=ops.request(slot.requestId).images?.find(r=>r.id===f.id);
-      check(original?.sha256===f.sha256&&original.projectId===slot.projectId);
+      const source=ops.request(f.sourceRequestId??slot.requestId);
+      if(f.sourceRequestId&&f.sourceRequestId!==slot.requestId)
+        check(ordinaryImageTurn(source)&&source.status==='completed'&&source.binding.cwd===slot.workspace);
+      const original=source.images?.find(r=>r.id===f.id);
+      check(source.projectId===slot.projectId&&source.sessionId===ops.request(slot.requestId).sessionId&&!source.shortVideoRef&&!source.computerOnly&&
+        !['cancelled','failed','interrupted'].includes(source.status)&&
+        original?.sha256===f.sha256&&original.projectId===slot.projectId);
       attachment(ops,slot.projectId,f);
       if(!f.path)continue;
     }
@@ -231,6 +246,22 @@ export function stageChatImages(ops,slot){
     Object.assign(f,{path,version:checkedMediaFile(path,8*mb).version});
     match(f,checkedMediaFile(path,8*mb));
   }
+}
+// Text redraw consent is limited to vision. Never stage a permanent
+// generation input in the workspace or put its path into the job envelope.
+export async function withVisionSources(ops,slot,describe){
+  const dir=realpathSync(mkdtempSync(join(tmpdir(),'nova-chat-review-')));
+  try{
+    const refs=slot.refs.map((f,index)=>{
+      if(!f.attachment)return f;
+      const suffix={'image/png':'.png','image/jpeg':'.jpg','image/webp':'.webp'}[f.contentType];
+      check(suffix);
+      const path=join(dir,index+suffix);
+      writeFileSync(path,attachment(ops,slot.projectId,f),{flag:'wx',mode:0o600});
+      return {...f,path};
+    });
+    return await describe(refs);
+  }finally{rmSync(dir,{recursive:true,force:true});}
 }
 export function directoryProof(workspace){
   check(realpathSync(workspace)===workspace,'project_directory_unavailable');

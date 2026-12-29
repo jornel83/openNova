@@ -7,6 +7,8 @@ import {createTeamBoard} from './team/board.mjs';
 import {listProjectDeliveries} from './projects/deliveries.mjs';
 import {validDesktopDestination} from './projects/delivery-destination.mjs';
 import {randomUUID,createHash} from 'node:crypto';
+import {statSync} from 'node:fs';
+import {join} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {supportsChatImages} from '../agent/chat-vision.mjs';
 import {generatedImageVersion} from './images/preview.mjs';
@@ -119,6 +121,27 @@ export function createControls({home,ops,requests,tasks,team,skills,notification
     if(path==='/project-deliveries'){
       projects.store.get(body.projectId);
       return listProjectDeliveries({ops,tasks,projects},body);
+    }
+    if(path==='/project-detail'&&interactiveWeb===true&&body.uploadDraft===true){
+      // Opt in only for a pending photo upload. Scope a local retry to the
+      // workspace, chat session and active account. Never export credentials,
+      // profile labels or session IDs. Unknown identities stay in memory.
+      const id=body.projectId,project=projects.store.get(id);
+      const session=projects.sessions?.scopeOf(id)?.sessionId;
+      if(!session||project.status!=='active'||!modelSettings)return {};
+      const {activeProvider,providers}=await modelSettings('/model-settings',{});
+      const provider=providers.find(p=>p.id===activeProvider);
+      let account;
+      if(activeProvider==='chatgpt'&&provider?.connected)account=provider.accountLabel;
+      else if(provider?.hasApiKey&&home){
+        // Provider settings are atomically replaced on an API account change.
+        const file=statSync(join(home,'model-providers.json'),{throwIfNoEntry:false});
+        if(file)account=[file.ino,file.mtimeMs];
+      }
+      if(!account||session!==projects.sessions.scopeOf(id)?.sessionId)return {};
+      return {uploadScope:createHash('sha256').update(JSON.stringify([
+        'project-upload-v1',id,project.workspace,session,activeProvider,account,
+      ])).digest('hex')};
     }
     if(path==='/project-detail')return projects.detail(body.projectId??body.id);
     if(path==='/project-action'){

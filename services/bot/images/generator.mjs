@@ -166,7 +166,13 @@ export function createImageGenerator({home,ops,context,projects,getRequest,getRu
     return pending;
   }
   async function recover(){
-    for(const row of ops.list('tool').filter(r=>r.operation==='image_generate')){
+    const rows=ops.list('tool').filter(r=>r.operation==='image_generate');
+    // Restore failed preflight records in conversation order. Follow-ups
+    // may offer earlier drafts, never later turns or unrelated projects.
+    if(chat)for(const row of rows.slice().reverse()){
+      if(!row.imagePlan&&row.status==='failed'&&row.phase==='preparing')await chat.restore(row);
+    }
+    for(const row of rows){
       if(row.imagePlan){chat?.recover(row);continue;}
       if(!['running','unknown','interrupted','pending'].includes(row.status))continue;
       const saved=journal(row);
@@ -283,7 +289,7 @@ export function createImageGenerator({home,ops,context,projects,getRequest,getRu
   }
   return {generate,recover,action:chat?.action,idle:chat?.idle,async close(){lifetime.abort();await Promise.allSettled([...running.values(),...followers.values(),chat?.idle()]);}};
 }
-export const IMAGE_GENERATION_INSTRUCTIONS='用户要求生成或修改项目图片时，调用一次 image_generate 创建待确认卡。模型、授权和实际提示由工作台根据用户原文及设置确定，省略 model、provider、size，不能自行指定或更换模型。用户指定的比例、像素和 1K 或 2K 由工作台按当前模式开放的原生尺寸核对，禁止用裁切、补边或拉伸代替。若说上面这张、上一张、文字被截断等，选 edit 并沿用本轮上传、当前选图或图片创作已选结果。可省略 references，只有用户明确点名的项目图片可填写原路径。多张图未指明时先询问目标，禁止改成 create。只有独立新图选 create。输出到项目内现有目录的全新 PNG 文件。返回 awaiting_confirmation 时只提示用户查看确认卡，尚未提交，不得再调用或自行确认。生成、审阅和返工均以项目卡为准，禁止改文件名或参数重复提交。';
+export const IMAGE_GENERATION_INSTRUCTIONS='用户要求生成或修改项目图片时，调用一次 image_generate 创建待确认卡。模型、授权和实际提示由工作台根据用户原文及设置确定，省略 model、provider、size，不能自行指定或更换模型。用户指定的比例、像素和 1K 或 2K 由工作台按当前模式开放的原生尺寸核对，禁止用裁切、补边或拉伸代替。若说上面这张、上一张、文字被截断等，选 edit 并沿用本轮上传、当前选图或图片创作已选结果。可省略 references，只有用户明确点名的项目图片可填写原路径。多张图未指明时先询问目标，禁止改成 create。只有独立新图选 create。输出到项目内现有目录的全新 PNG 文件。返回 awaiting_confirmation 时只提示用户查看确认卡，尚未提交，不得再调用或自行确认。生成、审阅和返工均以项目卡为准，禁止改文件名或参数重复提交。同项目图片草稿继续、加条件或换图时，依据 project_image_context 调用一次 image_generate 更新确认卡，不在 references 填附件 ID、路径或臆造尺寸。按描述重绘必须先由用户授权看图，再核对文字并明确确认生成。对话不是授权。';
 export function createImageGenerateTool(generator){
   return ['image_generate','生成或编辑项目内的静态图片，输出新文件。'+IMAGE_GENERATION_INSTRUCTIONS,{...mediaModelParameters(schema),
     provider:{type:'string',description:'由工作台设置决定，请省略。'},

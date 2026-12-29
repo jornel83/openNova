@@ -13,5 +13,34 @@
 .wb-image-buttons { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
 .wb-image-refs { display:flex; flex-wrap:wrap; gap:10px; }
 .wb-image-refs figure { width:114px; max-width:100%; margin:0; }
-.wb-image-refs .jr-chat-image,.wb-image-refs .jr-gallery-image { width:90px; max-width:100%; height:90px; object-fit:contain; }
+.wb-image-refs .jr-chat-image,.wb-image-refs .jr-gallery-image { width:90px; max-width:100%; height:90px; margin-bottom:4px; }
+.wb-image-refs .jr-gallery-image { display:block; position:relative; inset:auto; }
+.wb-image-refs .jr-chat-image > button { width:100%; height:100%; grid-template:minmax(0,1fr) / minmax(0,1fr); }
 .wb-image-refs img { width:100%; height:100%; object-fit:contain; }
+
+.wb-image-plan { grid-template-columns:minmax(0,1fr); gap:9px; }
+html[data-theme="dark"] .wb-image-plan { --ink-muted:var(--ink-secondary); }
+.wb-image-plan > strong { white-space:pre-wrap; }
+.wb-image-plan .wb-image-route { min-width:0; }
+.wb-image-settings,.wb-image-choices { display:grid; gap:8px; }
+.wb-image-settings { grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)); }
+.wb-image-settings label,.wb-image-requirements { display:grid; gap:4px; min-width:0; }
+.wb-image-settings select,.wb-image-requirements textarea {
+  color:var(--ink-strong); background:var(--surface-elevated); font:inherit; width:100%; min-width:0;
+  border:1px solid var(--line-strong); border-radius:9px; padding:7px 9px;
+}
+.wb-image-settings select:focus-visible,.wb-image-requirements textarea:focus-visible {
+  outline:2px solid var(--accent); outline-offset:1px;
+}
+.wb-image-requirements textarea { resize:vertical; font-size:13px; line-height:1.6; }
+.wb-image-plan .wb-btn-secondary,.wb-image-plan .wb-btn-primary {
+  white-space:normal; max-width:100%; min-width:0; overflow-wrap:anywhere; justify-content:center;
+}
+.wb-image-choices .wb-btn-secondary { text-align:left; justify-content:flex-start; }
+.wb-image-warning,.wb-image-description {
+  padding:9px 12px; border-radius:10px; color:var(--ink-secondary); background:var(--surface-soft);
+}
+.wb-image-description { display:grid; gap:4px; }
+.wb-image-description p { white-space:pre-wrap; max-height:12em; overflow:auto; }
+.wb-image-draft-tools { border-top:1px solid var(--line-soft); padding-top:9px; }
+.wb-image-draft-tools .wb-btn-secondary { padding:5px 10px; }

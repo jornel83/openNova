@@ -7,7 +7,8 @@ import {basename,dirname,extname,join,relative} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {isFixedRecast} from '../fixed-recast-policy.mjs';
 import {referenceIdentity} from '../desktop/file-reader.mjs';
-import {captureImageSources,directoryProof,stageChatImages,verifyImageSources} from './chat-image-sources.mjs';
+import {directoryProof,stageChatImages,verifyImageSources} from './chat-image-sources.mjs';
+import {createImageContinuations} from './chat-image-continuation.mjs';
 import {checkedMediaFile,complete,projectPath} from './generator.mjs';
 import {hasSparkImageJob} from './providers.mjs';
 import {h3ReceiptMatches} from './h3-native.mjs';
@@ -17,7 +18,10 @@ import {uncertainReview} from './static-image-review.mjs';
 const hash=data=>createHash('sha256').update(JSON.stringify(data)).digest('hex');
 const check=(ok,message='image_action_invalid')=>{if(!ok)throw Error(message);};
 const changed='project_state_changed',invalid='invalid_image_executor_receipt';
-const fields=new Set(['operationId','actionId','expectedProject','action','allowGeneration','allowReview','allowVision','modelRevision']);
+const controls={configure:['method','size','text'],describe:['allowVision','modelRevision'],choose:['sourceId'],discard:[]};
+const fields=['operationId','actionId','expectedProject','action','planRevision'];
+const grants=['allowGeneration','allowReview','allowVision','modelRevision'];
+const generationRefs=slot=>slot.method==='redraw'?[]:slot.refs;
 const safeError=error=>/^(?:project_|image_|edit_reference_|invalid_image_|invalid_project_media_|unsupported_|spark_|social_image_)[a-z0-9_]{1,88}$/.test(error?.message)?
   error.message:'image_generation_failed';
 const get=(ops,id)=>{try{return ops.get(id);}catch(error){if(error.message!=='unknown_id')throw error;}};
@@ -25,10 +29,14 @@ function publicPlan(slot){
   const {route,sourceId,text,refs,allowVision,allowReview,report}=slot;
   const {provider,model,modelRevision,frame,quality,size,width,height,analysisModel}=route;
   return {version:1,text,provider,model,modelRevision,frame,quality,size,width,height,analysisModel,
+    method:slot.method,planRevision:slot.planRevision,draft:slot.draft,sameImage:slot.sameImage,
+    sizes:slot.sizes,editSizes:slot.editSizes,redrawSizes:slot.redrawSizes,description:slot.description,
+    choices:slot.choices?.map(({operationId,text,size})=>({operationId,text,size})),reason:slot.reason,
     allowVision:!!allowVision,allowReview:!!allowReview,canRepair:false,...(sourceId&&{sourceId}),
     refs:refs.map((f,i)=>({name:f.name,sha256:f.sha256,width:f.width,height:f.height,
-      role:i?'参考图':'修改目标',...(f.attachment?{id:f.id}:{path:relative(slot.workspace,f.path)})})),
-    ...(report&&{prompts:report.prompts,reason:report.reason,summary:report.summary})};
+      role:slot.method==='redraw'?'角色参考':i?'参考图':'修改目标',
+      ...(f.attachment?{id:f.id,sourceRequestId:f.sourceRequestId??slot.requestId}:{path:relative(slot.workspace,f.path)})})),
+    ...(report&&{prompts:report.prompts,reason:report.reason??slot.reason,summary:report.summary})};
 }
 function validateTarget(workspace,path){
   check(projectPath(workspace,path)===path&&realpathSync(dirname(path))===dirname(path)&&
@@ -41,7 +49,9 @@ function proposal(record){
   // staged chat attachments, or another model's analysis to the tool loop.
   return {id:record.id,operationId:record.id,requestId:record.requestId,projectId:record.projectId,
     status:record.status,phase:record.phase,error:record.error,
-    ...(record.status==='awaiting_confirmation'&&{message:'已创建待确认卡。尚未分析或生成，请用户在项目对话确认，不要重试工具。'})};
+    ...(record.imagePlan?.draft?{message:record.imagePlan.reason,method:record.imagePlan.method,
+      size:record.imagePlan.size,quality:record.imagePlan.quality,sameImage:record.imagePlan.sameImage}:
+      record.status==='awaiting_confirmation'&&{message:'已创建待确认卡。尚未分析或生成，请用户在项目对话确认，不要重试工具。'})};
 }
 
 export function createChatImages({home,ops,context,projects,getRequest,getRuntime,runner,retryDelayMs,pipeline,
@@ -57,7 +67,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     if(projects.store?.transaction)return projects.store.transaction(fn);
     return fn();
   }
-  function verifyOwner(slot,expected){
+  function verifyOwner(slot,expected,lookup=false){
     signal.throwIfAborted();
     const state=projects.state(),project=projects.store.get(slot.projectId);
     check(state.focus==='work'&&state.projectId===slot.projectId&&state.revision===expected.revision&&
@@ -65,6 +75,8 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
       project.status==='active'&&project.workspace===slot.workspace&&!isFixedRecast(projects,state)&&
       hash(directoryProof(slot.workspace))===hash(slot.directoryProof),changed);
     const turn=ops.request(slot.requestId);
+    if(!lookup&&turn.sessionId&&projects.sessions?.scopeOf)
+      check(projects.sessions.scopeOf(slot.projectId)?.sessionId===turn.sessionId,changed);
     check(turn.projectId===slot.projectId&&turn.input===slot.original&&!turn.shortVideoRef&&!turn.computerOnly&&
       !['cancelled','failed','interrupted'].includes(turn.status),changed);
   }
@@ -79,6 +91,8 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
       targetPath:slot.targetPath,description:slot.sourceId?'按审阅意见返工':'生成图片',createdAt:Date.now(),
       imagePlan:publicPlan(slot),generation:{provider:slot.route.provider,model:slot.route.model,size:slot.route.size}};
   }
+  const continuation=createImageContinuations({ops,projects,pipeline,signal,load,save,slotId,makeRow,publicPlan,
+    safeError,journal,verifyOwner,validateTarget,commit,active});
   async function prepare(input,{request,binding,live,callId,signal:turnSignal}){
     const turn=ops.request(request.id),projectId=binding.projectId;
     check(['web','voice','text'].includes(turn.source)&&turn.projectId===projectId&&turn.input===request.inputText&&
@@ -98,13 +112,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
         (input.references===undefined||Array.isArray(input.references)&&input.references.length<=4),'invalid_image_arguments');
       slot.targetPath=projectPath(slot.workspace,input.outputPath);
       validateTarget(slot.workspace,slot.targetPath);
-      Object.assign(slot,await captureImageSources({ops,projects,turn,request,input,signal:turnSignal,live:checkLive}));
-      checkLive();
-      slot.route=await pipeline.resolve({text:slot.text,refs:slot.refs,size:input.size,width:input.width,height:input.height,signal:turnSignal});
-      checkLive();
-      verify(slot,binding);
-      const row={...makeRow(slot),callId,status:'awaiting_confirmation',phase:'confirmation'};
-      return proposal(commit(()=>save(slot,row)));
+      return proposal(await continuation.prepare(slot,{turn,request,input,callId,signal:turnSignal,live:checkLive}));
     }).catch(error=>{
       if(!live())throw error;
       const row={kind:'tool',operation:'image_generate',tool:'image_generate',imageEdit:true,id:operationId,operationId,callId,
@@ -134,8 +142,9 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     const sources=result.inputs;
     // Legacy adapters omitted the input echo. If present it must prove the
     // exact count, hashes and input order, not just a matching first image.
-    if(sources!==undefined)check(Array.isArray(sources)&&sources.length===slot.refs.length&&
-      slot.refs.every((ref,i)=>sources[i]?.originalPath===ref.path&&sources[i].sha256===ref.sha256),invalid);
+    const refs=generationRefs(slot);
+    if(sources!==undefined)check(Array.isArray(sources)&&sources.length===refs.length&&
+      refs.every((ref,i)=>sources[i]?.originalPath===ref.path&&sources[i].sha256===ref.sha256),invalid);
     check(result.generation?.frameIntegrity!=='empty',invalid);
     check(artifact?.width===route.width&&artifact.height===route.height&&result.generation?.model===route.model&&
       result.generation?.provider===route.provider&&result.generation.size===route.size&&
@@ -156,7 +165,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
         context.selectFile(row.file);projects.saveContext();row.contextSelected=true;
       }
       if(!slot.allowReview)return finishReview(row,uncertainReview('本轮未授权发送审阅预览，已保留成图，请人工核对。'));
-      const visual=await pipeline.review({text:slot.text,route,refs:slot.refs,result:resultFile(row),allowVision:slot.allowVision,
+      const visual=await pipeline.review({text:slot.text,route,refs,result:resultFile(row),allowVision:slot.allowVision,
         allowReview:slot.allowReview,copy:slot.report.copy,keep:slot.report.keep,verify:guard,signal});
       guard();
       check(['passed','failed','uncertain'].includes(visual?.status));
@@ -164,7 +173,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     }catch{finishReview(row,uncertainReview());}
   }
   function verifyLookup(slot,row){
-    const {route,envelope,workspace,projectId,requestId,refs}=slot;
+    const {route,envelope,workspace,projectId,requestId}=slot,refs=generationRefs(slot);
     const project=projects.store.get(projectId);
     check(project.workspace===workspace&&project.status==='active'&&hash(directoryProof(workspace))===hash(slot.directoryProof)&&
       row.projectId===projectId&&row.requestId===requestId&&row.id===slot.operationId&&row.workspace===workspace&&
@@ -229,12 +238,13 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
       if(!recovery){
         const guard=()=>verify(slot,slot.expected);
         guard();validateTarget(slot.workspace,slot.targetPath);
-        await pipeline.verify(slot.route,slot.refs,signal);
+        const refs=generationRefs(slot);
+        await pipeline.verify(slot.route,refs,signal);
         guard();
-        stageChatImages(ops,slot);
+        if(refs.length)stageChatImages(ops,slot);
         save(slot,row);
         guard();
-        const report=await pipeline.plan({text:slot.text,refs:slot.refs,history:slot.history,allowVision:slot.allowVision,
+        const report=slot.method==='redraw'?{...slot.report,state:'planned'}:await pipeline.plan({text:slot.text,refs,history:slot.history,allowVision:slot.allowVision,
           route:slot.route,signal,repair:!!slot.sourceId,verify:guard});
         guard();
         if(report?.state!=='planned'||!Array.isArray(report.prompts)||report.prompts.length!==1||typeof report.prompts[0]!=='string'||!report.prompts[0].trim()){
@@ -244,15 +254,15 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
         const {prompts,summary,copy,keep}=report;
         slot.report={prompts,summary,copy:slot.originalCopy||copy,keep};
         const {provider,model,size,width,height}=slot.route;
-        const references=slot.refs.map(f=>f.path);
+        const references=refs.map(f=>f.path);
         const spark=provider==='spark',edit=references.length>0;
         const args={provider,model,size,width,height,prompt:prompts[0],mode:edit?'edit':'create',references,outputPath:slot.targetPath};
-        const expectedReferenceHashes=Object.fromEntries(slot.refs.map(f=>[f.path,f.sha256]));
+        const expectedReferenceHashes=Object.fromEntries(refs.map(f=>[f.path,f.sha256]));
         slot.envelope={tool:'image_generate',arguments:args,context:{operationId:row.id,workspace:slot.workspace,stateDir,
           binding:{projectId:row.projectId,requestId:row.requestId},...(edit&&{expectedReferenceHashes}),
           ...(spark&&edit&&{sparkEditFrame:true,sparkSeed:randomInt(1,2147483645)}),...(!spark&&{staticImage:true})}};
         slot.skillVersion=getRuntime?.()?.version;
-        await pipeline.verify(slot.route,slot.refs,signal);
+        await pipeline.verify(slot.route,refs,signal);
         guard();
         validateTarget(slot.workspace,slot.targetPath);
         Object.assign(row,{phase:'generating',imagePlan:publicPlan(slot),skillVersion:slot.skillVersion});
@@ -276,28 +286,38 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     active.set(row.id,promise);
   }
   function action(body){
-    check(body&&typeof body==='object'&&!Array.isArray(body)&&Object.keys(body).every(k=>fields.has(k)));
+    check(body&&typeof body==='object'&&!Array.isArray(body)&&typeof body.action==='string');
     const {action,actionId,operationId,expectedProject,allowGeneration,allowReview,allowVision,modelRevision}=body;
-    check(['confirm','repair','recover'].includes(action)&&/^image-[a-f0-9]{40}$/.test(operationId)&&
+    const control=Object.hasOwn(controls,action);
+    const extra=control?controls[action]:grants;
+    check((control||['confirm','repair','recover'].includes(action))&&Object.keys(body).every(k=>fields.includes(k)||extra.includes(k))&&
+      typeof operationId==='string'&&/^image-[a-f0-9]{40}$/.test(operationId)&&
       typeof actionId==='string'&&/^[\w-]{1,120}$/.test(actionId)&&expectedProject&&Number.isInteger(expectedProject.revision));
     const saved=load(operationId);
     check(saved?.kind==='chat_image_plan'&&saved.route&&saved.operationId===operationId);
-    verifyOwner(saved,expectedProject);
     const repair=action==='repair',lookup=action==='recover';
-    if(!lookup){
-      check(modelRevision===saved.route.modelRevision,'image_model_changed');
-      check(allowGeneration===true&&typeof allowReview==='boolean'&&(allowVision===true||!repair&&!saved.refs.length),
-        'image_authorization_required');
-    }
+    verifyOwner(saved,expectedProject,lookup);
     const actionKey='chat-image-action-'+hash(actionId);
-    const signature=hash([action,operationId,expectedProject.projectId,allowReview,allowVision,modelRevision]);
+    const signature=hash([action,operationId,expectedProject.projectId,allowReview,allowVision,modelRevision,
+      ...(control||body.planRevision!==undefined?[body.planRevision,body.method,body.size,body.text,body.sourceId]:[])]);
     const prior=get(ops,actionKey);
     if(prior){
       check(prior.signature===signature,'command_id_conflict');
       return {ok:true,operationId:prior.operationId};
     }
     const source=ops.get(operationId);
-    check(!active.has(operationId)&&source.projectId===saved.projectId&&source.requestId===saved.requestId,'image_plan_changed');
+    check(source.projectId===saved.projectId&&source.requestId===saved.requestId&&!saved.revoked,'image_plan_changed');
+    if(control)return continuation.modify(saved,source,body,actionKey,signature);
+    check(!active.has(operationId),'image_plan_changed');
+    if(!lookup){
+      check(modelRevision===saved.route.modelRevision,'image_model_changed');
+      if(!repair)check(!saved.draft&&saved.method!=='choose'&&(body.planRevision===saved.planRevision||
+        saved.initialPlan&&body.planRevision===undefined),'image_plan_changed');
+      const redraw=!repair&&saved.method==='redraw';
+      check(allowGeneration===true&&typeof allowReview==='boolean'&&(redraw?
+        allowVision===false&&!!saved.description&&!!saved.report?.prompts?.[0]:
+        allowVision===true||!repair&&!saved.refs.length),'image_authorization_required');
+    }
     const expected={focus:'work',projectId:saved.projectId,revision:expectedProject.revision};
     let slot=saved,row=source;
     if(lookup){
@@ -332,7 +352,8 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
       check(source.status==='awaiting_confirmation'&&source.phase==='confirmation'||
         source.status==='failed'&&source.phase==='planning'&&source.imagePlan.canRetry&&!slot.envelope&&!journal(source),
         'image_plan_changed');
-      delete row.error;delete row.finishedAt;delete slot.report;
+      delete row.error;delete row.finishedAt;
+      if(slot.method!=='redraw')delete slot.report;
     }
     verify(slot,expected);
     validateTarget(slot.workspace,slot.targetPath);
@@ -340,6 +361,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     Object.assign(row,{imagePlan:publicPlan(slot),status:'running',phase:'planning'});
     commit(()=>{
       if(repair)ops.put(source);
+      else continuation.syncChoices(slot,false);
       ops.put({id:actionKey,kind:'chat_image_action',signature,operationId:row.id,projectId:slot.projectId});
       save(slot,row);
     });
@@ -348,6 +370,10 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
   }
   function recover(row){
     if(!row.imagePlan||active.has(row.id))return;
+    if(row.phase==='preparing'&&row.status==='running'){
+      ops.put({...row,status:'failed',finishedAt:Date.now(),error:'image_recovery_requires_review'});
+      return;
+    }
     if(row.status==='completed'&&row.phase==='reviewing')return finishReview(row,uncertainReview());
     if(!['running','unknown','interrupted','pending'].includes(row.status))return;
     const slot=load(row.id),saved=journal(row);
@@ -358,5 +384,5 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     ops.put({...row,status:row.phase==='planning'?'failed':'unknown',error:'image_recovery_requires_review',finishedAt:Date.now()});
   }
   async function idle(){await Promise.allSettled([...active.values()]);}
-  return {prepare,action,recover,idle};
+  return {prepare,action,recover,restore:continuation.restore,idle};
 }
