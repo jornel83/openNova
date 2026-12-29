@@ -88,11 +88,16 @@ test('resume only the same local URL and issue a fresh credential', async t => {
   assert.notEqual((await (await post()).json()).websocket.token, previous.websocket.token);
 });
 
-test('WebSocket rejects another client, a missing token, or a different protocol', async t => {
-  const {connect} = await setup(t);
-  for (const override of [{'Client-Id':'other'}, {Authorization:''}, {'Protocol-Version':'3'}]) {
+test('WebSocket reports only a safe category for each rejected handshake', async t => {
+  const {connect, events} = await setup(t);
+  for (const [override, reason] of [
+    [{'Client-Id':'other'}, 'device'], [{Authorization:''}, 'missing-token'],
+    [{Authorization:'Bearer private-value'}, 'token-mismatch'], [{'Protocol-Version':'3'}, 'protocol']
+  ]) {
     await assert.rejects(connect(override), /403/);
+    assert.deepEqual(events.at(-1), ['upgrade-rejected', {reason}]);
   }
+  assert.doesNotMatch(JSON.stringify(events), /test-board|test-client|other|private-value/);
 });
 
 test('probe closes on a malformed or incompatible hello', {timeout:5000}, async t => {
