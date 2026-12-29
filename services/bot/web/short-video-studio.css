@@ -247,3 +247,19 @@ html[data-theme="dark"] .sv{--ink-muted:var(--ink-secondary)}
   .sv-review .sv-compare{grid-template-columns:1fr}
   .sv-review .sv-options .sv-row>b{flex-basis:100%}
 }
+
+.sv-vision,.sv-consent{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;font-size:13px}
+.sv-vision{padding:11px 13px;border-radius:11px;background:var(--surface-subtle)}
+.sv-vision .sv-row,.sv-consent .sv-row{gap:7px}
+.sv-vision .sv-btn,.sv-consent .sv-btn{padding:5px 10px}
+.sv-look>.sv-vision{grid-column:1/-1}
+.sv .sv-picks label{display:flex;gap:5px;align-items:center}
+.sv .sv-picks input{width:16px;margin:0}
+.sv .sv-verdict{padding:2px 6px;border-radius:5px}
+.sv :is(.sv-verdict-passed,.sv-verdict-accepted){color:var(--emerald-ink);background:var(--emerald-bg)}
+.sv .sv-verdict-failed{color:var(--danger-ink);background:var(--danger-bg)}
+.sv .sv-verdict-uncertain{color:var(--accent-ink);background:var(--surface-picked)}
+@container shortvideo (max-width:500px){
+  .sv-auto small.sv-grow{order:1;flex-basis:100%}
+  .sv-auto [role=switch]{margin-left:auto}
+}

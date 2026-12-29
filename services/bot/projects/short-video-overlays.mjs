@@ -57,16 +57,10 @@ function exclude(parts,{start,end}){
   ]);
 }
 
-export function embeddedWindows(shot){
-  const a=shot.audit,full=[{start:0,end:shot.seconds}];
-  if(shot.useEmbedded===true)return full;
-  if(shot.useEmbedded===false&&!shot.fixText)return [];
-  const bands=a?.captionCandidates?.length?a.captionCandidates:a?.repairs;
-  if(!bands?.length)return shot.suppressBurn||a?.burnIn||['suspect','present'].includes(a?.embeddedText)?full:[];
-  // The old time map is not evidence after a user retimed the picture.
-  if(shot.manualOffset||shot.timingPlan||bands.some(b=>!valid(b,shot.seconds)))return full;
+function pendingWindows(shot,bands){
+  const a=shot.audit;
   const confirmed=shot.textRepair?.media===shot.media?shot.textRepair?.regions??[]:[];
-  const repaired=shot.repairs??[...confirmed,...(shot.fixText&&!shot.insert?(a.repairs?.length?a.repairs:bands):[])];
+  const repaired=shot.repairs??[...confirmed,...(shot.fixText&&!shot.insert?(a?.repairs?.length?a.repairs:a?.captionCandidates??[]):[])];
   // A repair clears only its own rectangle and interval. Leave every
   // other line (including one at the very same time) protected.
   return bands.flatMap(b=>{
@@ -77,6 +71,40 @@ export function embeddedWindows(shot){
     }
     return windows;
   });
+}
+
+// A short-lived overlay can fall between the samples of a full-shot inspection.
+// Its own clock is shot-relative; model rectangles are in source seconds.
+export function reviewedWindows(shot){
+  const a=shot.audit,r=a?.windowReview;
+  if(shot.insert||shot.timingPlan||shot.manualOffset||!r?.checked||r.partial||
+     r.status!=='failed'||r.embeddedText!=='present')return [];
+  const window={start:a.windowStart,end:a.windowEnd};
+  if(!valid(window,shot.seconds))return [];
+  const start=a.audioStart??a.offset??shot.offset??0;
+  const end=Math.min(a.sourceDuration??Infinity,a.audioEnd??start+shot.seconds);
+  const at=t=>Math.round((t-start)*shot.seconds/(end-start)*10000)/10000;
+  // Missing or incomplete localization can hold a window for review. It can
+  // never be used as a rectangle for inpainting.
+  if(end<=start||!r.regions?.length||r.duplicates&&r.regions.length<2)return [window];
+  const bands=[];
+  for(const b of r.regions){
+    const band={...b,start:Math.max(window.start,at(b.start)),end:Math.min(window.end,at(b.end))};
+    if(!valid(band,shot.seconds))return [window];
+    bands.push(band);
+  }
+  return pendingWindows(shot,bands);
+}
+
+export function embeddedWindows(shot){
+  const a=shot.audit,full=[{start:0,end:shot.seconds}];
+  if(shot.useEmbedded===true)return full;
+  if(shot.useEmbedded===false&&!shot.fixText)return [];
+  const bands=a?.captionCandidates?.length?a.captionCandidates:a?.repairs;
+  if(!bands?.length)return shot.suppressBurn||a?.burnIn||['suspect','present'].includes(a?.embeddedText)?full:reviewedWindows(shot);
+  // The old time map is not evidence after a user retimed the picture.
+  if(shot.manualOffset||shot.timingPlan||bands.some(b=>!valid(b,shot.seconds)))return full;
+  return [...pendingWindows(shot,bands),...reviewedWindows(shot)];
 }
 
 function visible(shot,captions,windows){

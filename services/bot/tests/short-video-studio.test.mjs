@@ -414,6 +414,89 @@ test('a legacy receipt blocked by preflight still permits polling, a rejected ne
   check(0,'resume',paused.revision);
   assert.equal(requests[0].allowGeneration,true);
   await poll(busy('failed',{kind:'shots',hasReceipt:false,canDismiss:true},{revision:paused.revision+2,error:'short_video_frame_unknown'}));
-  assert.ok(view.getByRole('button',{name:'返回修改'}));
+  assert.ok(view.getByRole('button',{name:'返回复核首帧'}));
   assert.equal(view.queryByRole('button',{name:/续取|重试|继续|尝试/}),null);
+});
+
+test('visual auto requires project opt-in and only explicit approval enables it',async t=>{
+  const {view,click,requests,check}=await mount(t,ready(),{respond:body=>ready({visualAuto:body.enabled,revision:body.revision+1})});
+  const toggle=()=>fireEvent.click(view.getByRole('switch',{name:'自动视觉审阅'}));
+  toggle();
+  assert.ok(view.getByText(/本项目生效.*云端/));
+  await click('取消');
+  assert.deepEqual(requests,[]);
+  toggle();
+  await click('同意并开启');
+  check(0,'visualAuto');
+  assert.equal(requests[0].allowAnalysis,true);
+  assert.equal(requests[0].enabled,true);
+  assert.equal(requests[0].allowGeneration,undefined);
+  assert.equal(view.getByRole('switch').getAttribute('aria-checked'),'true');
+  await act(async()=>{toggle();});
+  check(1,'visualAuto',11);
+  assert.equal(requests[1].enabled,false);
+  assert.equal(requests[1].allowAnalysis,undefined);
+});
+
+test('stopping a running visual review does not resume, generate or navigate on its own',async t=>{
+  const {view,click,check,requests}=await mount(t,busy('running',{kind:'visualReview'}),{respond:()=>ready({revision:11})});
+  assert.ok(view.getByText(/审阅中.*不生成/));
+  await click('停止审阅');
+  check(0,'pause');
+  assert.equal(requests.length,1);
+  assert.ok(view.getByRole('heading',{name:'生成镜头'}));
+});
+
+test('saved implicit frame failure returns to locked frame review without resubmitting a generation',async t=>{
+  const storyboard={...board,shots:[{...shot,keyframe:{image:'poster',locked:true,visualReview:{
+    status:'uncertain',checked:false,reason:'未授权审阅。'}}}]};
+  const {view,click,requests,check}=await mount(t,busy('failed',{kind:'shots',hasReceipt:false},
+    {board:storyboard,error:'short_video_frame_unknown'}),{respond:()=>ready({board:storyboard,revision:11})});
+  assert.ok(!view.queryByRole('button',{name:'确认继续'}));
+  await click('返回复核首帧');
+  check(0,'dismiss');
+  await click(/1 · 开场/);
+  assert.ok(view.getByText('未授权审阅。'));
+  assert.equal(requests.length,1);
+  assert.ok(!requests[0].allowGeneration);
+});
+
+test('visual permission uses the displayed provider identity and a switch invalidates pending consent',async t=>{
+  const w=ready({visualModel:'mock',visualModelKey:'provider1'});
+  const {view,click,poll,check,requests}=await mount(t,w);
+  fireEvent.click(view.getByRole('switch'));
+  assert.ok(view.getByText('同意并开启'));
+  await poll({...w,visualModelKey:'provider2'});
+  assert.ok(!view.queryByText('同意并开启'));
+  assert.deepEqual(requests,[]);
+  fireEvent.click(view.getByRole('switch'));
+  await click('同意并开启');
+  check(0,'visualAuto');
+  assert.equal(requests[0].expectedVisualModel,'provider2');
+});
+
+for(const kind of ['pickups','shots'])test('held '+kind+' reference requires loading and manual approval before a separate generation step',async t=>{
+  const frameHold={image:'poster',index:0,visualReview:{status:'uncertain',reason:'未授权审阅参考画面。'}};
+  const progress={kind,hasReceipt:false,cloud:kind==='shots',canDismiss:true};
+  const failed=busy('failed',{...progress,frameHold},{error:'short_video_frame_unknown'});
+  const {view,click,button,requests,check}=await mount(t,failed,{respond:body=>busy(body.action==='releaseFrame'?'paused':'running',
+    progress,{revision:body.revision+1})});
+  assert.ok(view.getByText(/核对参考画面，确认后仍需单独点击继续制作/));
+  assert.ok(view.getByText('未授权审阅参考画面。'));
+  assert.ok(button('放弃本次处理'));
+  assert.ok(!view.queryByRole('button',{name:/返回复核首帧|确认继续/}));
+  assert.ok(button('我已核对，确认可用').disabled);
+  fireEvent.load(view.getByRole('img',{name:'第 1 镜参考画面'}));
+  await click('我已核对，确认可用');
+  check(0,'releaseFrame');
+  assert.equal(requests[0].image,'poster');
+  assert.equal(requests[0].confirmed,true);
+  assert.equal(requests[0].allowGeneration,undefined);
+  assert.equal(requests[0].allowCloud,undefined);
+  assert.equal(requests.length,1);
+  assert.ok(view.getByText('已暂停'));
+  await click('确认继续');
+  check(1,'resume',11);
+  assert.equal(requests[1].allowGeneration,true);
+  assert.equal(!!requests[1].allowCloud,kind==='shots');
 });

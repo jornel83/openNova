@@ -64,3 +64,22 @@ test('only the covered rectangle and portion of time are cleared for new caption
   subject.textRepair.media='old';
   assert.deepEqual(activeOverlays(subject,false).map(r=>[r.start,r.end]),[[0,1],[2.9,3]]);
 });
+
+test('a narrow positive review outranks full-shot clear only within its own window and confirmed region',()=>{
+  const band={x:.2,y:.68,w:.5,h:.08,start:3,end:3.67};
+  const second={...band,y:.81};
+  const subject={seconds:3,media:'clip',overlays:[row],audit:{offset:1,embeddedText:'clear',physicalText:true,
+    windowStart:2,windowEnd:2.67,windowReview:{status:'failed',checked:true,embeddedText:'present',
+      duplicates:true,regions:[band,second]}}};
+  const visible=()=>activeOverlays(subject,false).map(r=>[r.start,r.end]);
+  assert.deepEqual(visible(),[[0,2],[2.67,3]]);
+  subject.textRepair={media:'clip',regions:[{...band,start:2,end:2.67}]};
+  assert.deepEqual(visible(),[[0,2],[2.67,3]]);
+  subject.textRepair.regions.push({...second,start:2,end:2.67});
+  assert.deepEqual(visible(),[[0,3]]);
+  subject.audit.windowReview.regions=[];
+  assert.deepEqual(visible(),[[0,2],[2.67,3]]);
+  // A window is not a replacement for inspection of a newly inserted shot.
+  subject.insert={media:'other'};
+  assert.deepEqual(visible(),[[0,3]]);
+});

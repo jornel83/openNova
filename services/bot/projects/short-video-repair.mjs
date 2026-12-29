@@ -1,8 +1,9 @@
-/** A local, bounded repair proposal. Only the host resolves the cut, references and receipts. */
+/** A bounded repair proposal. Only the host resolves the cut, references and receipts. */
+import {validBand,visualEvidence,reviewedText,mergeShotVisual} from './short-video-audit-vision.mjs';
 import {randomUUID} from 'node:crypto';
 import {clearClip,digest,ensure,isGeneratedShot,retakeMethod} from './short-video-model.mjs';
 import {selectedShot,timelineShot} from './short-video-assembly.mjs';
-import {activeOverlays,embeddedWindows,normalizeOverlays,overlayRows} from './short-video-overlays.mjs';
+import {activeOverlays,embeddedWindows,reviewedWindows,normalizeOverlays,overlayRows} from './short-video-overlays.mjs';
 import {hasOverlayRequest} from './short-video-script.mjs';
 import {subtitleDocument} from './short-video-cut.mjs';
 
@@ -129,14 +130,13 @@ export function overlayChanges(rows,shots){
   return Array.from(rows,(row,i)=>row===null?null:normalizeOverlays(row,shots[i].seconds));
 }
 const windowFor=t=>({start:round(t.from-t.start),end:round(t.to-t.start)});
-const known=s=>['suspect','present'].includes(s);
-const geometry=r=>[r.x,r.y,r.w,r.h].every(Number.isFinite)&&r.x>=0&&r.y>=0&&r.w>=.01&&r.h>=.01&&
-  r.h<=.22&&r.x+r.w<=1&&r.y+r.h<=1;
+const observed=report=>report?.visualReview?reviewedText(report.visualReview):
+  ['present','clear'].includes(report?.status)?report.status:'unknown';
 const cueKind=request=>/教学|步骤|调料|配方|用量/.test(request)?'teaching':/标题|标注/.test(request)?'title':
   /对白|对话|台词|旁白/.test(request)?'dialogue':null;
 const cleanFrame=s=>s.keyframe?.image;
 const sameSource=s=>!s.insert&&!s.timingPlan&&!s.manualOffset;
-const physicalOnly=s=>sameSource(s)&&s.audit?.embeddedText==='clear'&&s.audit?.physicalText===true;
+const physicalOnly=s=>sameSource(s)&&s.audit?.embeddedText==='clear'&&s.audit?.physicalText===true&&s.audit.visualChecked&&!reviewedWindows(s).length;
 
 // Walk the actual selected source segments (including inserts and speed changes).
 // The result always uses shot-local output seconds, never raw file offsets.
@@ -144,7 +144,7 @@ async function evidence(w,lib,t,inspect,signal,includeFrame=true){
   const shot=selectedShot(w,t.index),fps=w.fps??current(w)?.fps??30;
   const timeline=timelineShot(shot,lib,fps),slot=windowFor(t);
   const parts=timeline.segments??[{path:timeline.path,start:timeline.offset??0,end:(timeline.offset??0)+shot.seconds,frames:shot.seconds*fps}];
-  let cursor=0,status='clear';
+  let cursor=0,status='clear',checked=0,physical=physicalOnly(shot),visualReview;
   const regions=[];
   for(const part of parts){
     const start=cursor,end=cursor+=part.frames/fps;
@@ -154,30 +154,33 @@ async function evidence(w,lib,t,inspect,signal,includeFrame=true){
     ensure(src.path===part.path,'project_asset_changed');
     const a=part.start+(Math.max(slot.start,start)-start)*scale;
     const b=Math.min(part.end,part.start+(Math.min(slot.end,end)-start)*scale);
-    if(physicalOnly(shot))continue;
-    const report=await inspect({asset:src,start:a,end:b,signal});
+    checked++;
+    const report=await inspect({asset:src,start:a,end:b,signal,index:t.index,shot});
+    signal?.throwIfAborted();
     lib.get(src.id);
-    if(report.status==='present'||report.status==='suspect'&&!known(status)||report.status==='unknown'&&status==='clear')status=report.status;
+    const found=observed(report);
+    if(parts.length===1)visualReview=report?.visualReview;
+    if(report?.visualReview?.physicalText)physical=true;
+    // A partial check of a retimed or inserted shot cannot clear the whole window.
+    if(found==='unknown'||status==='clear')status=found;
+    if(found!=='present')continue;
     for(const r of report.regions??[]){
-      if(!geometry(r))continue;
+      if(!validBand(r))continue;
+      if((r.start!=null||r.end!=null)&&(!Number.isFinite(r.start)||!Number.isFinite(r.end)||r.end<=r.start))continue;
       const from=round(Math.max(slot.start,start,Number.isFinite(r.start)?start+(r.start-part.start)/scale:start));
       const to=round(Math.min(slot.end,end,Number.isFinite(r.end)?start+(r.end-part.start)/scale:end));
       if(to-from>=.04)regions.push({x:r.x,y:r.y,w:r.w,h:r.h,start:from,end:to});
     }
   }
-  // A weak local result must not erase a conflicting earlier visual finding.
-  // Only freshly located regions can be selected for an in-place repair.
-  const previous=shot.audit;
-  if(sameSource(shot)&&!physicalOnly(shot)&&!known(status)&&
-    (previous?.burnIn||known(previous?.embeddedText))&&
-    (!previous.captionCandidates?.length||previous.captionCandidates.some(r=>intersects(r,slot))))status='suspect';
+  if(!checked||regions.length>24)status='unknown';
+  if(status!=='present')regions.length=0;
   const matching=activeOverlays(shot,w.captions).filter(o=>intersects(o,slot));
   const frame=includeFrame&&cleanFrame(shot);
-  let frameStatus=frame?(await inspect({asset:lib.get(frame),signal})).status:'none';
-  if(frame&&known(shot.keyframe.textStatus))frameStatus=shot.keyframe.textStatus;
+  const frameStatus=frame?observed(await inspect({asset:lib.get(frame),signal,index:t.index,shot})):'none';
+  signal?.throwIfAborted();
   if(frame)lib.get(frame);
   const oldConflict=hasOverlayRequest(shot.prompt);
-  return {...t,frame:frameStatus,source:status,physical:physicalOnly(shot),oldConflict,regions:regions.slice(0,24),
+  return {...t,frame:frameStatus,source:status,physical:!!physical,visualReview,oldConflict,regions,
     post:[...new Set(matching.map(o=>o.kind))],locked:!!shot.locked};
 }
 
@@ -186,22 +189,41 @@ async function evidence(w,lib,t,inspect,signal,includeFrame=true){
 export async function checkOverlaySources(w,lib,inspect,signal){
   const shots=w.board.shots,indices=[];
   for(const [i,s] of shots.entries()){
-    if(s.useEmbedded!==undefined&&!s.fixText||physicalOnly(s))continue;
-    const active=activeOverlays(s,w.captions);
-    if(!active.length)continue;
-    // activeOverlays already subtracts the old, time-bounded bands. Legacy
-    // audits may have burnIn but no embeddedText field. Keep this timing.
-    if(!s.textRepair&&sameSource(s)&&(s.audit?.burnIn||s.audit?.captionCandidates?.length||
-      ['clear','present','suspect'].includes(s.audit?.embeddedText)))continue;
+    if(s.useEmbedded!==undefined&&!s.fixText)continue;
+    const windows=reviewedWindows(s);
+    if(windows.length&&!s.fixText&&activeOverlays({...s,useEmbedded:false},w.captions)
+      .some(c=>windows.some(r=>intersects(r,c)))){
+      indices.push(i);
+      continue;
+    }
+    if(physicalOnly(s))continue;
+    // Legacy texture detections must neither authorize an overlay nor suppress it
+    // invisibly. Preserve explicit region approvals and valid timed model evidence.
+    const reviewed=sameSource(s)&&s.audit?.visualReview&&reviewedText(s.audit.visualReview)!=='unknown';
+    const active=activeOverlays(reviewed||s.fixText?s:{...s,useEmbedded:false},w.captions);
+    if(!active.length||!s.textRepair&&(reviewed||s.fixText))continue;
     const span=bounds(shots,i);
     const data=await evidence(w,lib,{...span,from:span.start,to:span.end},inspect,signal,false);
-    if(data.source==='clear')continue;
-    const a=s.audit??={warnings:[],cues:[],missing:[],offset:s.offset??0};
-    const message=data.source==='unknown'?'原片文字无法判读，请复核后再加字幕。':'原片疑似已有文字，请先复核冲突时段。';
-    a.warnings=[...new Set([...(a.warnings??[]),message])];
+    if(data.source==='clear'&&!s.audit&&!data.visualReview)continue;
+    // Never replace a user-confirmed inpaint with new rectangles during composition.
+    if(s.fixText){
+      if(data.source!=='clear')indices.push(i);
+      continue;
+    }
+    const a=s.audit=mergeShotVisual(s,data.visualReview);
     a.embeddedText=data.source;
     a.captionCandidates=data.regions;
-    a.burnIn=known(data.source);
+    a.burnIn=data.source==='present';
+    a.physicalText=data.physical;
+    if(data.source==='clear'){
+      if(!data.visualReview){
+        a.warnings=a.warnings.filter(s=>!a.visualWarnings.includes(s));
+        a.visualWarnings=[];
+      }
+      continue;
+    }
+    const message=data.source==='unknown'?'原片文字无法判读，请复核后再加字幕。':'原片已有叠字，请先复核冲突时段。';
+    a.warnings=[...new Set([...a.warnings,message])];
     const remaining=embeddedWindows(s);
     if(!data.regions.length||active.some(c=>remaining.some(r=>intersects(r,c))))indices.push(i);
   }
@@ -268,7 +290,7 @@ export async function repairProposal(w,lib,job,inspect,signal){
         }
       }
     }else if(method==='pickup'){
-      if(strategy==='auto'&&!known(t.source))t.reason='无法确定原片是否有叠字，请人工核对并选择处理方式。';
+      if(strategy==='auto'&&t.source!=='present')t.reason='无法确定原片是否有叠字，请人工核对并选择处理方式。';
       else if(!isGeneratedShot(s)||t.to-t.from<.1||s.insert)t.reason='此片段不适合直接补拍，请检查现有补充画面或选择其他方式。';
       else{
         const item={index:t.index,at:range.start,duration:round(t.to-t.from),offset:0,previous:t.index>0,
@@ -339,6 +361,8 @@ export function confirmRepair(w,b,action){
   ensure(action==='confirmPickups'?plan.tasks.every(t=>t.method==='pickup'):plan.tasks.every(t=>t.method!=='pickup'));
   // Only the host supplies coordinates. The editor may narrow a proposal
   // to keep an existing line or a packaging label in the same time window.
+  const local=plan.tasks.filter(t=>t.method==='local');
+  if(local.length)ensure(Array.isArray(b.repairRegions)&&b.repairRegions.length===local.length,'short_video_confirmation');
   if(b.repairRegions!==undefined){
     const rows=b.repairRegions;
     ensure(action==='compose'&&Array.isArray(rows)&&rows.length&&rows.length<=plan.tasks.length);
@@ -348,6 +372,7 @@ export function confirmRepair(w,b,action){
       ensure(t&&!used.has(t.index)&&Array.isArray(row.keep)&&row.keep.length&&row.keep.length<=t.regions.length&&
         new Set(row.keep).size===row.keep.length&&row.keep.every(k=>Number.isInteger(k)&&!!t.regions[k]));
       used.add(t.index);
+      t.retained=t.regions.length-row.keep.length;
       t.regions=row.keep.map(k=>t.regions[k]);
       const before=w.board.shots[t.index].textRepair?.regions??[];
       const regions=[...new Map([...before,...t.regions].map(r=>[digest(r),r])).values()];
@@ -467,35 +492,69 @@ function appliedToOutput(t,decision,w,old){
   return null;
 }
 
-export async function verifyComposition(w,lib,after,check,compare,signal,decisions){
+export async function verifyComposition(w,lib,after,check,compare,signal,decisions,reviewVisual){
   if(!check)return;
   const old=current(w),before=lib.get(old.video);
   const tasks=[];
   for(const t of check.tasks){
     const points=landmarks(t,old,w);
     const frames=points.length?await compare({before,after,samples:points.map(({before,after})=>({before,after})),signal}):{results:[]};
-    const detail=points.map((p,i)=>{
-      const result=frames.results[i];
-      return {time:p.after,edge:p.edge,changed:result?.changed??null,beforeText:result?.beforeRegions?.length??null,
-        afterText:result?.afterRegions?.length??null};
-    });
+    const detail=points.map((p,i)=>({time:p.after,edge:p.edge,changed:frames.results[i]?.changed??null}));
     const target=detail.filter(s=>!s.edge);
     const hasChange=target.some(s=>s.changed===true);
     const uncertain=!target.length||target.some(s=>s.changed==null);
     const outside=detail.some(s=>s.edge&&s.changed!==false);
+    const inScope=t.method!=='local'||!!t.regions?.length&&t.regions.every(r=>
+      target.some(s=>s.changed===true&&s.time>=t.start+r.start&&s.time<t.start+r.end));
     const applied=appliedToOutput(t,decisions?.[t.index],w,old);
-    let status='review';
-    if(!uncertain&&!hasChange)status='unchanged';
+    const task={index:t.index,from:t.from,to:t.to,method:t.method,applied,status:'review',frames:detail};
+    if(!uncertain&&!hasChange)task.status='unchanged';
     else if(check.focused&&hasChange){
-      const seen=target.filter(s=>s.beforeText>0);
-      if(applied===false)status='unresolved';
-      else if(target.some(s=>s.afterText>0))status='review';
-      else if(applied===true&&seen.length&&!uncertain&&!outside&&target.every(s=>s.afterText===0)&&seen.every(s=>s.changed===true))status='cleared';
+      if(applied===false)task.status='unresolved';
+      else if(applied===true&&!uncertain&&!outside&&inScope){
+        const then=bounds(old.board.shots,t.index);
+        const map=at=>round(then.start+(at-t.start)*(then.end-then.start)/(t.end-t.start));
+        const retained=t.retained>0||t.method==='post'&&(
+          t.source==='present'||activeOverlays(w.board.shots[t.index],w.captions).some(o=>intersects(o,windowFor(t))));
+        // Only verified actions with a measured delta inside the target and clean
+        // boundaries can later be reviewed, even if no model is authorized now.
+        const absolute=rows=>rows?.map(r=>({...r,start:round(t.start+r.start),end:round(t.start+r.end)}));
+        task.reviewScope={beforeStart:map(t.from),beforeEnd:map(t.to),retained,
+          regions:t.method==='local'?absolute(t.regions):undefined,removed:absolute(t.removed)};
+        await applyReview(task,before,after,signal,reviewVisual);
+      }
     }
-    tasks.push({index:t.index,from:t.from,to:t.to,method:t.method,applied,status,frames:detail});
+    tasks.push(task);
   }
   lib.get(old.video);lib.get(after.id);
+  return summarize({base:old.number,tasks,partial:check.partial});
+}
+
+function summarize(check){
+  const {tasks}=check;
   const status=tasks.length&&!check.partial&&tasks.every(t=>t.status==='cleared')?'cleared':
     tasks.some(t=>t.status==='unchanged'||t.status==='unresolved')?'unresolved':'review';
-  return {base:old.number,status,tasks,partial:check.partial};
+  return {...check,status};
+}
+
+async function applyReview(task,before,after,signal,reviewVisual){
+  const {beforeStart,beforeEnd,retained,regions,removed}=task.reviewScope;
+  const brief='对照原版和新版画面，确认原版确有目标叠字、新版仅修复该问题，周边画面和实物文字保持不变。'+
+    (retained?'只删除指定重复行，保留未选区域和正确字幕，不应再有重复。':'移除目标时段叠加的文字。')+
+    '如不能可靠判断，请返回无法确认。'+JSON.stringify({regions,removed});
+  const review=await visualEvidence(reviewVisual,{before,after,task,signal,start:task.from,end:task.to,beforeStart,beforeEnd,brief},signal);
+  task.visualReview=review;
+  task.status=review?.status==='failed'&&review.checked===true?'unresolved':'review';
+  if(review?.status==='passed'&&review.checked===true&&review.duplicates===false&&
+     review.beforePresent===true&&review.resolved===true&&review.preserved===true&&
+     (reviewedText(review)==='clear'||retained&&reviewedText(review)==='present'))task.status='cleared';
+}
+
+export async function recheckRepair({verification,index,before,after,signal,reviewVisual}){
+  const copy=structuredClone(verification);
+  const task=copy?.tasks?.find(t=>t.index===index);
+  ensure(task?.reviewScope&&task.applied===true&&task.frames.some(f=>!f.edge&&f.changed===true)&&
+    task.frames.every(f=>f.edge?f.changed===false:typeof f.changed==='boolean'),'short_video_invalid');
+  await applyReview(task,before,after,signal,reviewVisual);
+  return summarize(copy);
 }

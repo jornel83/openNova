@@ -263,7 +263,7 @@ export async function apply(ctx,config) {
   resources.add(()=>music.close());
   music.recover();
   const shortVideo=createShortVideoService({home:config.home,ops,projects,events,music,arkCredential:readVideoCredential,
-    modelContext:{models:modelProviders,clientFactory:config.chatGPTClientFactory,readNative,
+    modelContext:{models:modelProviders,clientFactory:config.chatGPTClientFactory,readNative,readVisual:readSocialImage,
       observeVideo:request=>observeVideo({...request,bridge:desktop}),
       videoBridge:()=>desktop,curateWeb:true,
       webConfig:config.research,search:(request,signal)=>ctx.get('web').search(request,signal),harnessRoot:config.harnessRoot}});

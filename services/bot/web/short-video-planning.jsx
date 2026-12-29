@@ -187,6 +187,7 @@ export function Directions({w,act,go}){
 }
 
 import {FirstFrames,ProductionNotes,estimate,generated,videoModels,videoJobs,videoApproval} from './short-video-production.jsx';
+import {VisualAuto} from './short-video-visual.jsx';
 const overlayLabels={dialogue:'对白字幕',teaching:'教学字幕',title:'标题标注'};
 function ScriptPreview({shot}){
   const {visual,camera,narration,sound,overlays}=scriptFields(shot),speech=scriptSpeech(shot);
@@ -259,6 +260,7 @@ export function Board({w,act,go,shoot=false}){
         <small>{w.brief.ratio} · {w.brief.quality}p{work.seedance?' · Seedance 至少生成 4 秒，短镜头按分镜时长裁切。':''}</small>
       </div>
     </Dialog>}
+    <VisualAuto w={w} act={act} disabled={dirty}/>
     {shoot&&<FirstFrames w={w} act={act} dirty={dirty} shots={rows}/>}
     <section className="sv-board">
       <nav aria-label="镜头列表">{rows.map((s,i)=><button type="button" className={i===index?'is-selected':''} key={i} onClick={()=>select(i)}>

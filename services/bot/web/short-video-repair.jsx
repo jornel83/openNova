@@ -1,12 +1,13 @@
 import React,{useState} from 'react';
 import {Btn,Media} from './short-video-shared.jsx';
+import {VisualResult,VisualBadge,VisualReview} from './short-video-visual.jsx';
 
 const names={post:'仅调后期',local:'本地修复',pickup:'局部补拍',redo:'重做整镜',edit:'剪辑',insert:'替换画面'};
 const layer={dialogue:'对白',teaching:'教学',title:'标题'};
-const result={cleared:'抽查处未再检出文字，请回看确认',unchanged:'目标时段画面未变化',unresolved:'未解决，请核对原片',review:'无法自动确认，请人工复核'};
+const result={cleared:'抽查范围通过，请回看确认',unchanged:'目标时段画面未变化',unresolved:'未解决，请核对原片',review:'无法自动确认，请人工复核'};
 const seen={none:'未设首帧',unknown:'无法判读',clear:'未检出叠字',suspect:'疑似有字',present:'检测到文字'};
 const intervals=t=>t.from+'–'+t.to+' 秒';
-export function RepairResult({version}){
+export function RepairResult({version,act,canReview,onSuggest,model}){
   const check=version.verification;
   if(!check)return null;
   return <details className="sv-plan-notes" open={check.status==='unresolved'}>
@@ -14,10 +15,13 @@ export function RepairResult({version}){
     {check.tasks.map(t=><div key={t.index}>
       <b>镜头 {t.index+1} · {intervals(t)} · {names[t.method]}</b>
       <p>{result[t.status]}</p>
+      {canReview&&t.reviewScope?<VisualReview label={'第 '+version.number+' 版 · 镜头 '+(t.index+1)+' 修复验收'} act={act} model={model}
+        target={{kind:'repair',index:t.index,image:version.video}} review={t.visualReview} onSuggest={value=>onSuggest(t.index,value)}/>:
+        t.visualReview&&<div className="sv-vision"><VisualBadge review={t.visualReview}/><VisualResult review={t.visualReview}/></div>}
       {t.applied===false&&<p className="sv-warning">合成记录与修复要求不一致，请检查素材和实际处理范围。</p>}
-      <small>抽查 {t.frames.length} 帧（含边界）。{t.frames.some(f=>f.edge&&f.changed===true)&&'相邻画面存在变化，请重点检查。'}</small>
-      <p>{t.frames.map(f=>f.time+' 秒'+(f.edge?'（边界）':'')+(f.changed==null?'未判明':f.changed?'有变化':'无变化')+
-        (f.afterText?'，仍有疑似文字':'')).join(' · ')}</p>
+      {!!t.frames?.length&&<small>抽查 {t.frames.length} 帧（含边界）。{t.frames.some(f=>f.edge&&f.changed===true)&&'相邻画面存在变化，请重点检查。'}</small>}
+      <p>{t.frames?.map(f=>f.time+' 秒'+(f.edge?'（边界）':'')+(f.changed==null?'未判明':f.changed?'有变化':'无变化')+
+        (!t.visualReview&&f.afterText?'，旧版文字检测待复核':'')).join(' · ')}</p>
     </div>)}
     {check.partial&&<p>仅抽查部分镜头，其他修改请回看确认。</p>}
     <small>抽帧只反映画面变化，不能证明台词、声音或整段文字均已修复。</small>
@@ -46,11 +50,11 @@ function Scope({w,act,plan,onScopeChange}){
       </div>
       <small>第 {index+1} 镜从 {begin} 秒开始，到 {end} 秒前结束。终点不属于本段。</small>
       <label>处理方式<select value={strategy} onChange={e=>choose(e.target.value)}>
-        <option value="auto">本地检查后建议</option>{['post','local','pickup','redo'].map(m=><option key={m} value={m}>{names[m]}</option>)}
+        <option value="auto">根据审阅结果建议</option>{['post','local','pickup','redo'].map(m=><option key={m} value={m}>{names[m]}</option>)}
       </select></label>
       <Btn disabled={invalid} onClick={()=>act('planRepair',{index,from:+from,to:+to,strategy,...(!plan?{request:'检查并移除重复字幕'}:{})})}>
         检查并预览方案</Btn>
-      <small>只分析本地素材，确认前不会提交模型或覆盖原片。</small>
+      <small>请先复核目标时段的原片。确认方案前不会重做镜头或覆盖原片。</small>
     </div>
   </details>;
 }
@@ -101,11 +105,12 @@ export function RepairDetails({w,act,onScopeChange,regions=[],chooseRegions}){
     {r&&<>
       <h2>字幕修复方案</h2>
       {r.tasks.map(t=>{
-        const keep=regions.find(r=>r.index===t.index)?.keep??t.regions?.map((_,i)=>i)??[];
+        const keep=regions.find(r=>r.index===t.index)?.keep??[];
         const shot=w.board.shots[t.index],paid=t.method==='redo'||t.method==='pickup';
         return <div className="sv-stack" key={t.index}>
           <b>第 {t.index+1} 镜 · {intervals(t)} · {t.label}</b>
           <span>首帧 · {seen[t.frame]}　原片 · {seen[t.source]}　后期 · {t.post.map(k=>layer[k]).join('、')||'无叠字'}</span>
+          {t.visualReview&&<div className="sv-vision"><VisualBadge review={t.visualReview}/><VisualResult review={t.visualReview}/></div>}
           {t.boundaries?.map(b=><small key={b.index}>边界对照 · {intervals(b)}，第 {b.index+1} 镜{seen[b.source]}，只检查，不修改。</small>)}
           {t.physical&&<small>原片实物标识已保留。</small>}
           {t.oldConflict&&<small>旧分镜含加字指令。重新制作时会从画面提示词中移除，原文保留。</small>}
@@ -113,7 +118,7 @@ export function RepairDetails({w,act,onScopeChange,regions=[],chooseRegions}){
           <small>{t.method==='redo'?'整镜画面和原声将重新生成，原版本可回看。':t.method==='pickup'?'仅替换本段画面，沿用主镜原声。':'沿用原画面素材和原声。'}
             {paid?'需另行确认生成，可能计费。':'仅本机处理，不生成新镜头。'}</small>
           {t.removed?.map((o,i)=><small key={i}>移除{layer[o.kind]} · {+(o.start+t.start).toFixed(3)}–{+(o.end+t.start).toFixed(3)} 秒 · {o.text}</small>)}
-          {t.method==='local'&&<><p>只修复勾选的区域。要保留其中一行或实物标识，请取消勾选对应区域。修复可能留下模糊或重影。</p>
+          {t.method==='local'&&<><p>只修复勾选的区域。AI 提供的范围可能有偏差，请核对时段和位置，避开实物标识及需保留的文字。修复可能留下模糊或重影。</p>
             {t.regions.map((a,i)=><label className="sv-row" key={i}>
               <input type="checkbox" aria-label={'修复镜头 '+(t.index+1)+' 区域 '+(i+1)} checked={keep.includes(i)}
                 onChange={e=>chooseRegions(t.index,e.target.checked?[...keep,i]:keep.filter(k=>k!==i))}/>

@@ -8,7 +8,7 @@ import {open,lstat,mkdtemp,rm} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {signature} from '../tasks/artifact-hash.mjs';
 import {inspectSpeech} from './short-video-audit-audio.mjs';
-import {inspectFrames} from './short-video-audit-vision.mjs';
+import {checkReviewFailure,inspectFrames} from './short-video-audit-vision.mjs';
 
 const exec=promisify(execFile);
 const bin=name=>process.env.OPENNOVA_BIN_DIR?join(process.env.OPENNOVA_BIN_DIR,name):name;
@@ -26,6 +26,7 @@ export async function snapshotAuditMedia(path,dest,sha256,signal,expectedSignatu
     if(!initial.size||initial.size>256*1024*1024)throw Error('unsupported');
     const hash=createHash('sha256'),out=await open(dest,'wx',0o600);
     try{
+      signal.throwIfAborted();
       const stream=input.createReadStream({autoClose:false,end:initial.size-1,signal});
       for await(const block of stream){hash.update(block);await out.writeFile(block,{signal});}
     }finally{await out.close();}
@@ -39,7 +40,7 @@ export async function snapshotAuditMedia(path,dest,sha256,signal,expectedSignatu
   }finally{await input.close();}
 }
 
-async function inspect({file,shot,signal,check,readNative,providerRef,asr,transcribe}){
+async function inspect({file,shot,signal,check,reviewVisual,asr,transcribe}){
   const options={encoding:'buffer',timeout:30000,killSignal:'SIGKILL',signal};
   const probe=await exec(bin('ffprobe'),[...flags,'-show_entries',
     'stream=codec_type,width,height,duration:stream_disposition=attached_pic:format=duration','-of','json',file],{...options,maxBuffer:65536});
@@ -57,26 +58,24 @@ async function inspect({file,shot,signal,check,readNative,providerRef,asr,transc
   await check();
   const audio=await inspectSpeech({pcm,shot,duration,signal,asr,transcribe});
   await check();
-  const visual=await inspectFrames({shot,signal,width:video.width,height:video.height,readNative,providerRef,audio,
-    decode:([filter,...args],limit)=>decode(['-map','0:V:0','-an','-vf',filter,...args],limit)});
+  const visual=await inspectFrames({shot,signal,reviewVisual,audio,duration});
   await check();
   const warnings=[...audio.warnings,...visual.warnings];
   if(duration-audio.offset<shot.seconds-.045)warnings.push('可用画面短于计划时长，请检查末帧停留。');
   return {...audio,...visual,warnings,sourceDuration:duration};
 }
 
-export async function auditShortVideoShot({path,sha256,shot,signal=new AbortController().signal,
-  readNative,providerRef,asr=false,transcribe}){
+export async function auditShortVideoShot({path,sha256,signature,shot,signal=new AbortController().signal,
+  reviewVisual,asr=false,transcribe}){
   signal.throwIfAborted();
   if(!shot||!Number.isInteger(shot.seconds)||shot.seconds<1||shot.seconds>15)throw Error('short_video_invalid');
   const work=await mkdtemp(join(tmpdir(),'opennova-shot-check-'));
   try{
     const file=join(work,'shot.mp4');
-    const check=await snapshotAuditMedia(path,file,sha256,signal);
-    return await inspect({file,shot,signal,check,readNative,providerRef,asr,transcribe});
+    const check=await snapshotAuditMedia(path,file,sha256,signal,signature);
+    return await inspect({file,shot,signal,check,reviewVisual,asr,transcribe});
   }catch(error){
-    signal.throwIfAborted();
-    if(error.message==='project_asset_changed')throw error;
+    checkReviewFailure(error,signal);
     return {offset:shot.offset||0,cues:[],warnings:['素材未能完成自动检查，请回看原片。'],missing:[],burnIn:false,
       repairs:[],captionCandidates:[],embeddedText:'unknown',visualChecked:false,transcriptMatched:null,audioSource:'none',timingSource:'none'};
   }finally{await rm(work,{recursive:true,force:true});}
