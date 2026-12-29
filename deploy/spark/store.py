@@ -21,6 +21,12 @@ H3_INPUTS = {
     '864x1536': (720, 1280), '1536x864': (1024, 576),
 }
 H3_SIZES = tuple(H3_INPUTS)
+# Text keywords are uncompressed even in zTXt and compressed iTXt. Check
+# them before admission without inflating untrusted metadata in the API.
+H3_REFERENCE_METADATA = frozenset({
+    b'exif', b'raw profile type exif', b'raw profile type app1',
+    b'xmp', b'xml:com.adobe.xmp', b'raw profile type xmp', b'transparency',
+})
 # The .102 client validates every size in all three lists before submitting.
 H3_LEGACY_CREATE = frozenset({'1536x2048', '2048x2048', '2048x1536', '1152x2048', '2048x1152'})
 H3_LEGACY_EDIT = H3_LEGACY_CREATE | {'864x1536'}
@@ -221,6 +227,12 @@ def png_size(data, *, frame=False, reference=False):
             require(kind not in (b'IHDR', b'acTL', b'fcTL', b'fdAT'), 422, 'invalid_png')
             if reference:
                 require(kind not in (b'tRNS', b'eXIf'), 422, 'invalid_png')
+                if kind in (b'tEXt', b'zTXt', b'iTXt'):
+                    # PNG keywords are 1–79 bytes, followed by a NUL separator.
+                    start = pos + 8
+                    key, separator, _ = data[start:min(end, start + 80)].partition(b'\0')
+                    require(key and separator and key.strip().lower() not in H3_REFERENCE_METADATA,
+                            422, 'invalid_png')
         pos = end + 4
     raise Error(422, 'invalid_png')
 

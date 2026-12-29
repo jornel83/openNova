@@ -56,9 +56,13 @@ def validate_independent_png(path, image):
     if (image.format != "PNG" or image.mode != "RGB" or image.n_frames != 1
             or image.get_format_mimetype() != "image/png" or header[24:26] != b"\x08\x02"):
         raise ValueError("expected a static 8-bit RGB reference PNG")
+    # Text chunks can follow IDAT. Pillow also reads orientation from raw
+    # EXIF profiles and XMP, including transforms that preserve both axes.
     image.load()
-    if "transparency" in image.info or "exif" in image.info:
-        raise ValueError("reference must be opaque and normalized without EXIF")
+    reserved = {"exif", "raw profile type exif", "raw profile type app1",
+                "xmp", "xml:com.adobe.xmp", "raw profile type xmp", "transparency"}
+    if any(key.strip().lower() in reserved for key in image.info) or image.getexif().get(274, 1) != 1:
+        raise ValueError("reference must be opaque and normalized without EXIF or XMP")
 
 
 def validate_reference_grids(spec):
@@ -154,7 +158,9 @@ def geometry(args):
                 raise ValueError("expected a nonanimated reference PNG")
             if args.reference_mode:
                 validate_independent_png(reference, source)
-            upright = ImageOps.exif_transpose(source).convert("RGB")
+                upright = source.copy()
+            else:
+                upright = ImageOps.exif_transpose(source).convert("RGB")
         if base_size is not None and not images and upright.size != base_size:
             raise ValueError("unexpected edit base size")
         bounded = minimax_h3_bound_image_reference(upright, min_short_edge=low, max_short_edge=edge)
