@@ -1,16 +1,18 @@
 """Offline protocol and restart checks. No credentials, SSH, HTTPS server, or GPU needed."""
 import hashlib
+import http.client
 from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
+import socket
 import ssl
 import stat
 import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zlib
 
 from PIL import Image
@@ -497,6 +499,318 @@ class SparkApiTest(unittest.TestCase):
         self.assertEqual(len(self.requests), calls)
         self.assertEqual(len(self.jobs), 1)
 
+    def test_download_http_bridge_resume(self):
+        """Run the real CLI, receipt, HTTP parser and export with local synthetic wire bytes."""
+        original = self.dispatch
+        attempts = []
+
+        def dispatch(method, path, body, headers):
+            if '/outputs/' not in path:
+                return original(method, path, body, headers)
+            self.assertEqual(method, 'GET')
+            attempts.append(headers.get('Range'))
+            start, end = (0, 512) if len(attempts) == 1 else (512, len(self.png))
+            size = len(self.png)
+            status = '206 Partial Content' if start else '200 OK'
+            wire = (f'HTTP/1.1 {status}\r\nContent-Length: {size-start}\r\n'
+                    f'X-Content-Sha256: {digest(self.png)}\r\nETag: "{digest(self.png)}"\r\n')
+            if start:
+                wire += f'Content-Range: bytes {start}-{size-1}/{size}\r\n'
+            stream = BytesIO((wire + '\r\n').encode() + self.png[start:end])
+            response = http.client.HTTPResponse(SimpleNamespace(makefile=lambda mode: stream))
+            response.begin()
+            return response
+
+        def cli(recover):
+            context = dict(workspace=str(self.workspace), stateDir=str(self.state), operationId='job-0',
+                           binding=dict(projectId='project', requestId='request'))
+            envelope = dict(tool='image_generate', arguments=dict(self.input, outputPath='out-0.png'), context=context)
+            argv = ['tool.py', '--request', '-'] + (['--recover-only'] if recover else [])
+            with patch.dict(os.environ, OPENNOVA_SPARK_BRIDGE='1'), patch('sys.argv', argv), \
+                    patch('sys.stdin', SimpleNamespace(buffer=BytesIO(json.dumps(envelope).encode()))), \
+                    patch('sys.stdout', new_callable=StringIO) as out, patch('sys.stderr', new_callable=StringIO) as err:
+                code = main()
+            reply = json.loads(out.getvalue())
+            self.assertEqual(code, 0 if reply['ok'] else 1)
+            offsets = []
+            for line in err.getvalue().splitlines():
+                self.assertTrue(line.startswith('OPENNOVA_SPARK '))
+                self.assertLessEqual(len(line), 256)
+                event = json.loads(line.split(' ', 1)[1])
+                self.assertEqual(event.pop('phase'), 'downloading')
+                self.assertEqual(set(event), {'attempt', 'downloadedBytes', 'totalBytes', 'bytesPerSecond'})
+                self.assertTrue(all(type(v) is int and 0 <= v < 2**53 for v in event.values()))
+                self.assertEqual(event['attempt'], 0)
+                self.assertEqual(event['totalBytes'], len(self.png))
+                self.assertEqual(event['bytesPerSecond'] == 0, not offsets)
+                offsets.append(event['downloadedBytes'])
+            return reply['result'], offsets
+
+        self.dispatch = dispatch
+        first, offsets = cli(False)
+        self.assertEqual((first['generation']['status'], offsets), ('queued', []))
+        self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
+        pending, offsets = cli(True)
+        self.assertEqual((pending['status'], pending['stage'], pending['generation']['status']),
+                         ('pending', 'awaiting_provider', 'downloading'))
+        self.assertEqual(pending['error'], {'code': 'spark_image_network_interrupted'})
+        self.assertEqual(offsets, [0, 512])
+        self.assertEqual(attempts, [None])
+        directory = self.state / 'job-0'
+        self.assertEqual((directory / 'spark-download.tmp').read_bytes(), self.png[:512])
+        self.assertFalse((directory / 'provider.png').exists())
+        self.assertFalse((self.workspace / 'out-0.png').exists())
+        final, offsets = cli(True)
+        self.assertEqual(offsets, [512, len(self.png)])
+        self.assertEqual(attempts, [None, 'bytes=512-'])
+        self.assertEqual(final['status'], 'completed')
+        self.assertNotIn('error', final)
+        self.assertEqual(final['generation']['taskId'], first['generation']['taskId'])
+        self.assertEqual((directory / 'provider.png').read_bytes(), self.png)
+        self.assertFalse((directory / 'spark-download.tmp').exists())
+        self.assertEqual([method for method, _ in self.requests].count('PUT'), 1)
+
+    def test_download_transport_codes_are_sanitized_and_never_retried_in_python(self):
+        self.call()
+        self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
+        original = self.dispatch
+        secret = 'private-message-' + CONFIG['token']
+        stalled = Reply(b'', headers={'Content-Length': str(len(self.png))})
+        stalled.read = Mock(side_effect=TimeoutError(secret))
+        for value, code in (
+                (TimeoutError(secret), 'spark_image_connect_timeout'),
+                (stalled, 'spark_image_download_timeout'),
+                (ConnectionResetError(secret), 'spark_image_network_interrupted'),
+                (http.client.RemoteDisconnected(secret), 'spark_image_network_interrupted'),
+                (Reply({}, 502), 'spark_image_service_unavailable'),
+                (Reply({'error': 'service_unavailable'}, 503), 'spark_image_service_unavailable'),
+                (Reply({}, 504), 'spark_image_service_unavailable'),
+                (Reply({'error': 'auth_unavailable'}, 503), 'spark_api_forbidden'),
+                (Reply({}, 507), 'spark_api_storage_full'),
+                (Reply({}, 401), 'spark_api_unauthorized'),
+                (Reply({}, 403), 'spark_api_forbidden'),
+                (Reply({}, 429), 'spark_api_rate_limited'),
+                (Reply({}, 416), 'spark_api_invalid_response'),
+                (Reply({}, 302), 'spark_api_invalid_response'),
+                (ssl.SSLCertVerificationError(secret), 'spark_api_certificate_error'),
+                (ssl.SSLError(secret), 'spark_api_invalid_response'),
+                (http.client.BadStatusLine(secret), 'spark_api_invalid_response')):
+            def dispatch(method, path, body, headers):
+                if '/outputs/' not in path:
+                    return original(method, path, body, headers)
+                if isinstance(value, Exception):
+                    raise value
+                return value
+
+            with self.subTest(code=code, value=type(value).__name__), patch.object(self, 'dispatch', dispatch), \
+                    patch.dict(os.environ, OPENNOVA_SPARK_BRIDGE='1'), patch('sys.stderr', new_callable=StringIO) as err:
+                before = len(self.requests)
+                pending = self.call(recover_only=True)
+                self.assertEqual(pending['status'], 'pending')
+                self.assertEqual(pending['generation']['status'], 'downloading')
+                self.assertEqual(pending['error'], {'code': code})
+                self.assertEqual([m for m, _ in self.requests[before:]], ['GET'] * 3)
+                journal = (self.state / 'job-0/operation.json').read_text()
+                self.assertNotIn(CONFIG['token'], journal + json.dumps(pending) + err.getvalue())
+                self.assertFalse((self.workspace / 'out-0.png').exists())
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_download_socket_disconnect_preserves_partial_when_http_closes_connection(self):
+        # Exercise HTTPConnection's ownership transfer to HTTPResponse: once
+        # the headers arrive, connection.sock is None but the body is live.
+        api = self.client()
+        api.image_output = {'bytes': 8, 'sha256': digest(b'12345678')}
+        partial = self.state / 'wire.tmp'
+        self.state.mkdir()
+        for index, (reply, body) in enumerate((
+                (b'200 OK\r\nContent-Length: 8', b'123'),
+                (b'206 Partial Content\r\nContent-Range: bytes 3-7/8\r\nContent-Length: 5', b'45678'))):
+            one, two = socket.socketpair()
+            with one, two:
+                two.sendall(b'HTTP/1.1 ' + reply + b'\r\nConnection: close\r\n\r\n' + body)
+                two.shutdown(socket.SHUT_WR)
+                connection = http.client.HTTPConnection('offline.invalid')
+                connection.connect = Mock(side_effect=lambda: setattr(connection, 'sock', one))
+                with patch.object(http.client, 'HTTPSConnection', return_value=connection):
+                    if index:
+                        api.download('original-job', 0, partial, 8)
+                    else:
+                        with self.assertRaisesRegex(spark_api.ApiError, 'spark_image_network_interrupted'):
+                            api.download('original-job', 0, partial, 8)
+                        self.assertEqual(partial.read_bytes(), b'123')
+                connection.connect.assert_called_once_with()
+                self.assertEqual(b'Range: bytes=3-' in two.recv(1024), bool(index))
+        self.assertEqual(partial.read_bytes(), b'12345678')
+
+    def test_download_window_and_incomplete_read_preserve_bytes_for_caller_recovery(self):
+        self.call()
+        self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
+        original = self.dispatch
+        clock = SimpleNamespace(monotonic=Mock(return_value=0))
+        partial = self.state / 'job-0/spark-download.tmp'
+
+        def dispatch(method, path, body, headers):
+            response = original(method, path, body, headers)
+            if '/outputs/' in path:
+                if 'Range' not in headers:
+                    def expired(n):
+                        clock.monotonic.return_value = 146
+                        return self.png[:100]
+                    response.read = expired
+                else:
+                    response.read = Mock(side_effect=http.client.IncompleteRead(self.png[100:125]))
+            return response
+
+        with patch.object(self, 'dispatch', dispatch), patch.object(spark_api, 'time', clock):
+            item = self.call(recover_only=True)
+            self.assertEqual(item['error']['code'], 'spark_image_download_timeout')
+            self.assertEqual(partial.read_bytes(), self.png[:100])
+            item = self.call(recover_only=True)
+            self.assertEqual(item['error']['code'], 'spark_image_network_interrupted')
+            self.assertEqual(partial.read_bytes(), self.png[:125])
+        self.assertEqual(self.call(recover_only=True)['status'], 'completed')
+        self.assertEqual(self.ranges, [(0, 0), (0, 100), (0, 125)])
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_download_legacy_pending_receipt_resumes_by_get_only(self):
+        self.call()
+        self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
+        self.lose_download = True
+        self.call(recover_only=True)
+        journal = self.state / 'job-0/operation.json'
+        saved = json.loads(journal.read_text())
+        saved.pop('sparkDownload')
+        saved['error']['code'] = 'spark_api_unavailable'
+        journal.write_text(json.dumps(saved))
+        with patch.dict(os.environ, OPENNOVA_SPARK_BRIDGE='0'), patch('sys.stderr', new_callable=StringIO) as err:
+            self.assertEqual(self.call(recover_only=True)['status'], 'completed')
+        self.assertEqual(err.getvalue(), '')
+        self.assertEqual(self.ranges, [(0, 0), (0, 512)])
+        self.assertEqual(sum(m == 'PUT' for m, _ in self.requests), 1)
+
+    def test_download_interrupted_before_pending_reply_keeps_pinned_receipt(self):
+        self.call()
+        self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
+        original = self.dispatch
+
+        def interrupt(method, path, body, headers):
+            response = original(method, path, body, headers)
+            if '/outputs/' in path:
+                response.read = Mock(side_effect=[self.png[:512], KeyboardInterrupt])
+            return response
+
+        with patch.object(self, 'dispatch', interrupt), self.assertRaises(KeyboardInterrupt):
+            self.call(recover_only=True)
+        folder = self.state / 'job-0'
+        journal = json.loads((folder / 'operation.json').read_text())
+        self.assertEqual(journal['sparkDownload'], self.output)
+        self.assertEqual((journal['status'], journal['stage'], journal['generation']['status']),
+                         ('pending', 'awaiting_provider', 'downloading'))
+        self.assertEqual((folder / 'spark-download.tmp').read_bytes(), self.png[:512])
+        self.assertEqual(self.call(recover_only=True)['status'], 'completed')
+        self.assertEqual(self.ranges, [(0, 0), (0, 512)])
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_download_complete_staging_only_publishes_after_hash_check(self):
+        self.call()
+        self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
+        partial = self.state / 'job-0/spark-download.tmp'
+        for wrong in (b'x' * len(self.png), self.png + b'x'):
+            partial.write_bytes(wrong)
+            item = self.call(recover_only=True)
+            self.assertEqual(item['error']['code'], 'spark_image_output_mismatch')
+            self.assertFalse((self.workspace / 'out-0.png').exists())
+            self.assertFalse(partial.exists())
+        partial.write_bytes(self.png)
+        self.assertEqual(self.call(recover_only=True)['status'], 'completed')
+        self.assertFalse(partial.exists())
+        self.assertFalse(self.ranges)
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_download_local_write_failure_is_not_a_network_retry(self):
+        self.call()
+        self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
+        stage = self.state / 'job-0/spark-download.tmp'
+        untouched = self.root / 'private'
+        untouched.write_bytes(b'unchanged')
+        stage.symlink_to(untouched)
+        item = self.call(recover_only=True)
+        self.assertEqual(item['status'], 'failed')
+        self.assertEqual(item['error']['code'], 'image_generation_io_error')
+        self.assertEqual(untouched.read_bytes(), b'unchanged')
+        self.assertFalse(self.ranges)
+        self.assertFalse((self.workspace / 'out-0.png').exists())
+
+    def test_download_rejects_range_framing_conflicts_without_appending(self):
+        self.call()
+        self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
+        size = len(self.png)
+        partial = self.state / 'job-0/spark-download.tmp'
+        original = self.dispatch
+        for start, status, changed in (
+                (0, 206, {}), (0, 200, {'Content-Range': f'bytes 0-{size-1}/{size}'}),
+                (0, 200, {'Content-Length': str(size+1)}), (0, 200, {'Content-Encoding': 'gzip'}),
+                (512, 200, {}), (512, 206, {'Content-Range': None}),
+                (512, 206, {'Content-Range': f'bytes 511-{size-1}/{size}'}),
+                (512, 206, {'Content-Range': f'bytes 512-{size-1}/{size+1}'}),
+                (512, 206, {'Content-Length': str(size)}), (512, 206, {'Transfer-Encoding': 'chunked'})):
+            def dispatch(method, path, body, headers):
+                if '/outputs/' not in path:
+                    return original(method, path, body, headers)
+                self.assertEqual(headers.get('Range'), 'bytes=512-' if start else None)
+                meta = {'Content-Length': str(size-start)}
+                if start:
+                    meta['Content-Range'] = f'bytes {start}-{size-1}/{size}'
+                return Reply(self.png[start:], status, {**meta, **changed})
+            with self.subTest(start=start, status=status, changed=changed), patch.object(self, 'dispatch', dispatch):
+                partial.write_bytes(self.png[:start])
+                item = self.call(recover_only=True)
+                self.assertEqual(item['error']['code'], 'spark_api_invalid_response')
+                self.assertEqual(partial.read_bytes(), self.png[:start])
+                self.assertFalse((self.workspace / 'out-0.png').exists())
+        self.assertEqual(self.call(recover_only=True)['status'], 'completed')
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_download_retains_verified_output_across_identity_and_receipt_changes(self):
+        self.call()
+        self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
+        self.lose_download = True
+        self.assertEqual(self.call(recover_only=True)['generation']['status'], 'downloading')
+        with patch.dict(self.config, userId='different'):
+            self.assertEqual(self.call(recover_only=True)['error']['code'], 'spark_api_identity_changed')
+        with patch.dict(self.config, token='invalid'):
+            self.assertEqual(self.call(recover_only=True)['error']['code'], 'spark_api_disconnected')
+        with patch.object(self, 'dispatch', return_value=Reply({}, 503)):
+            self.assertEqual(self.call(recover_only=True)['error']['code'], 'spark_image_service_unavailable')
+        for change in ({'sha256': '2'*64}, {'bytes': len(self.png)+1}, {'status': 'queued'}):
+            with patch.dict(self.receipt, **change):
+                self.assertEqual(self.call(recover_only=True)['error']['code'], 'spark_image_receipt_mismatch')
+        self.assertEqual(self.ranges, [(0, 0)])
+        self.assertEqual(self.call(recover_only=True)['status'], 'completed')
+        self.assertEqual(self.ranges, [(0, 0), (0, 512)])
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_corrupt_download_evidence_is_never_a_temporary_failure(self):
+        self.call()
+        self.receipt.update(status='succeeded', samplingSize='2048x2048', **self.output)
+        original = self.dispatch
+        headers = {'Content-Length': str(len(self.png))}
+        for response in (Reply({'error': 'output_corrupt'}, 503),
+                         Reply(self.png, headers={**headers, 'X-Content-Sha256': '0'*64}),
+                         Reply(self.png, headers={**headers, 'ETag': '"other"'}),
+                         Reply(self.png[:-1]+b'x', headers=headers)):
+            def dispatch(method, path, body, request_headers):
+                if '/outputs/' in path:
+                    return response
+                return original(method, path, body, request_headers)
+            with patch.object(self, 'dispatch', dispatch):
+                item = self.call(recover_only=True)
+            self.assertEqual(item['status'], 'failed')
+            self.assertEqual(item['error']['code'], 'spark_image_output_mismatch')
+            self.assertFalse((self.state / 'job-0/provider.png').exists())
+            self.assertFalse((self.workspace / 'out-0.png').exists())
+        self.assertEqual(len(self.jobs), 1)
+
     def test_multi_reference_upload_resume_preserves_order_seed_and_completed_series(self):
         source = self.workspace / 'landscape.png'
         other = self.workspace / 'other.png'
@@ -524,14 +838,21 @@ class SparkApiTest(unittest.TestCase):
         self.assertEqual(missing['error']['code'], 'spark_image_receipt_mismatch')
         self.assertFalse(self.ranges)
         self.receipt.update(status='failed', reason='spark_image_memory_pressure', samplingSize='2048x2048')
+        before = len(self.requests)
         for i in range(2):
+            if i == 1:
+                self.lose_download = True
+                pending = self.call(i, recover_only=True)
+                self.assertEqual(pending['generation']['seriesIndex'], 1)
+                self.assertEqual(pending['error']['code'], 'spark_image_network_interrupted')
             result = self.call(i, recover_only=True)
             self.assertEqual(result['status'], 'completed', result)
             self.assertEqual(result['generation']['remoteCalls'], int(i == 0))
             self.assertEqual(result['generation']['samplingSize'], '2048x2048')
             self.assertEqual((result['artifact']['width'], result['artifact']['height']), (320, 320))
         self.assertEqual(self.call(2, recover_only=True)['error']['code'], 'spark_image_memory_pressure')
-        self.assertEqual(self.ranges, [(0, 0), (1, 0)])
+        self.assertEqual(self.ranges, [(0, 0), (1, 0), (1, 512)])
+        self.assertTrue(all(method == 'GET' for method, _ in self.requests[before:]))
         self.assertEqual(len(self.jobs), 1)
 
     def test_disconnected_or_different_identity_does_not_touch_job(self):
