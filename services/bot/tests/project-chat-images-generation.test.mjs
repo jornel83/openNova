@@ -12,6 +12,7 @@ import {ProjectService} from '../projects/service.mjs';
 import {createWorkContext} from '../desktop/context.mjs';
 import {createImageGenerator,checkedMediaFile} from '../images/generator.mjs';
 import {createStaticImagePipeline} from '../images/static-image-pipeline.mjs';
+import {runImageGenerator} from '../images/runner.mjs';
 import {legacyImagePython} from '../images/runtime.mjs';
 import {uploadChatImage} from '../projects/chat-images.mjs';
 
@@ -74,7 +75,7 @@ function fixture(t,overrides={}){
       fileValidation:{status:'passed'},inputs:args.references.map(originalPath=>({originalPath,sha256:hash(readFileSync(originalPath))}))};
   }
   function open(){
-    g=createImageGenerator({home,ops,context,projects,getRequest:()=>request,pipeline,retryDelayMs:1,
+    g=createImageGenerator({home,ops,context,projects,getRequest:()=>request,pipeline,retryDelayMs:overrides.retryDelayMs??1,
       getRuntime:()=>assert.fail('background executor'),getChatRuntime:version=>({version:version??'candidate-static'}),
       runner:async(env,opt)=>{
         renders.push({env,opt});
@@ -1577,4 +1578,346 @@ test('manual lookup: a project switch during review rejects a late verdict; rest
   assert.equal(f.ops.get(id).visualReview.status,'uncertain');
   assert.equal(f.reads.length,2);
   assert.deepEqual(f.renders.map(r=>r.opt.recoverOnly),[false,true]);
+});
+
+function interruptedDownload(env,code='spark_image_download_timeout',status='downloading'){
+  const {binding,operationId,sparkSeed}=env.context,{mode,size,model}=env.arguments;
+  return {tool:env.tool,binding,operationId,status:'pending',stage:'awaiting_provider',error:{code},
+    generation:{provider:'spark',model,size,mode,seed:sparkSeed,samplingSize:size,status,taskId,remoteCalls:1}};
+}
+async function downloadCard(t,options){
+  const f=fixture(t,options);
+  f.newTurn('画一张风景图',{sessionId:'s'});
+  const {id}=await f.submit(create);
+  return {f,id};
+}
+
+test('download / original character, pose and framing review runs once after a read timeout and a failed status check',async t=>{
+  const seen=[];
+  const {f,act,turn,attach}=characterFixture(t,{caps:independent,readNative:directVision,
+    runner:(env,opt,done)=>{
+      const attempt=seen.length;
+      opt.onSparkProgress('downloading',{downloadedBytes:20+attempt*10,totalBytes:100,bytesPerSecond:10});
+      seen.push(f.ops.get(env.context.operationId).imagePlan.download);
+      if(!attempt)return interruptedDownload(env);
+      if(attempt===1)return interruptedDownload(env,'spark_image_status_unavailable','pending');
+      return done(env);
+    }});
+  const id=await turn('参考角色外观，重新设计蹲姿动作',await attach());
+  await act(id,'confirm',{allowReview:true});
+  const row=f.ops.get(id);
+  assert.equal(row.status,'completed',row.error);
+  assert.deepEqual(seen.map(step=>[step.attempt,step.downloadedBytes,step.totalBytes,step.bytesPerSecond]),[[0,20,100,10],[1,30,100,10],[2,40,100,10]]);
+  assert.equal(row.imagePlan.download,undefined);
+  assert.equal(row.error,undefined);
+  assert.deepEqual(row.visualReview.checks,refChecks);
+  assert.deepEqual(f.reads.map(v=>v.filename),['source.jpg','result.jpg']);
+  assert.match(f.reads[1].question,/蹲姿/);
+  assert.deepEqual(f.reads[1].referenceImages[0].bytes,f.reads[0].bytes);
+  assert.deepEqual(f.renders.map(x=>x.opt.recoverOnly),[false,true,true]);
+  assert.deepEqual(f.renders.map(x=>x.opt.downloadTaskId),[undefined,taskId,taskId]);
+  for(const {env} of f.renders)assert.deepEqual(env,f.renders[0].env);
+  f.renders[0].opt.onSparkProgress('downloading',{downloadedBytes:100,totalBytes:100,bytesPerSecond:10});
+  await f.reopen();
+  assert.deepEqual(f.ops.get(id),row);
+  assert.equal(f.reads.length,2);
+  assert.equal(f.renders.length,3);
+});
+
+for(const reason of ['spark_api_unavailable','spark_image_download_pending','spark_image_connect_timeout',
+  'spark_image_network_interrupted','spark_image_service_unavailable','spark_image_download_timeout']){
+  test('download / '+reason+' uses three extra reads across restarts; one explicit recovery after exhaustion',async t=>{
+    let ready=false;
+    const {f,id}=await downloadCard(t,{runner:(env,opt,done)=>ready?done(env):interruptedDownload(env,reason)});
+    const row=await f.confirm(id);
+    assert.equal(row.status,'pending',row.error);
+    assert.equal(row.imagePlan.canRecover,true);
+    assert.deepEqual(row.imagePlan.download,{state:'manual',reason,attempt:3});
+    assert.equal(row.generation.taskId,taskId);
+    assert.deepEqual(f.renders.map(x=>x.opt.recoverOnly),[false,true,true,true]);
+    await f.reopen();await f.reopen();
+    assert.equal(f.renders.length,4);
+    assert.equal(f.plans.length,1);assert.equal(f.reads.length,0);
+    const failed=await f.confirm(id,{action:'recover',actionId:'one-more'});
+    assert.equal(failed.imagePlan.canRecover,true);
+    assert.equal(failed.imagePlan.download.attempt,3);
+    assert.equal(f.renders.length,5);
+    ready=true;
+    const body=f.body(id,{action:'recover',actionId:'finish'});
+    await Promise.all([f.generator.action(body),f.generator.action(body)]);
+    await f.generator.idle();
+    const finished=f.ops.get(id);
+    assert.equal(finished.status,'completed',finished.error);
+    assert.equal(finished.visualReview.status,'passed');
+    assert.equal(finished.imagePlan.download,undefined);
+    assert.deepEqual(f.renders.map(x=>x.opt.recoverOnly),[false,true,true,true,true,true]);
+    assert.equal(f.reads.length,1);
+    assert.equal(f.plans.length,1);
+  });
+}
+
+test('download / no grant or explicit decline on receipt retrieval never triggers review',async t=>{
+  for(const initial of [false,true]){
+    let ready=false;
+    const {f,id}=await downloadCard(t,{runner:(env,opt,done)=>ready||(!initial&&opt.recoverOnly)?done(env):interruptedDownload(env)});
+    let row=await f.confirm(id,{allowReview:initial});
+    if(initial){
+      ready=true;
+      row=await f.confirm(id,{actionId:'decline',action:'recover',allowReview:false});
+    }
+    assert.equal(row.status,'completed',row.error);
+    assert.equal(row.visualReview.status,'uncertain');
+    assert.equal(f.reads.length,0);
+  }
+});
+
+test('download / progress alone, non-download errors and non-temporary failures never authorize a retry',async t=>{
+  for(const fault of ['queued','submitted','uploading','running','spark_api_unauthorized','spark_api_forbidden',
+    'spark_api_rate_limited','spark_image_output_mismatch','spark_image_receipt_mismatch','bad stage','wrong sampling']){
+    const early=['queued','submitted','uploading','running'].includes(fault);
+    const {f,id}=await downloadCard(t,{runner:(env,opt)=>{
+      opt.onSparkProgress('downloading',{downloadedBytes:100,totalBytes:100,bytesPerSecond:1});
+      const result=interruptedDownload(env,fault.startsWith('spark_')?fault:'spark_api_unavailable',early?fault:'downloading');
+      if(fault==='spark_image_output_mismatch'){result.status='failed';result.generation.status='succeeded';}
+      if(fault==='bad stage')result.stage='submitting_spark';
+      if(fault==='wrong sampling')result.generation.samplingSize='2048x2048';
+      return result;
+    }});
+    const row=await f.confirm(id);
+    assert.equal(row.artifact,undefined);
+    assert.equal(f.renders.length,1,fault);
+    assert.equal(f.reads.length,0);
+    if(early)assert.equal(row.imagePlan.download,undefined);
+    else{
+      await f.reopen();
+      assert.equal(f.renders.length,1,fault);
+    }
+  }
+});
+
+test('download / interrupted retry survives restart, spends only the remaining allowance and never re-sends a preview',async t=>{
+  for(const resume of ['complete','exhausted']){
+    const accepted=Promise.withResolvers();
+    const {f,id}=await downloadCard(t,{runner:async(env,opt,done)=>{
+      if(!opt.recoverOnly)return interruptedDownload(env);
+      if(f.renders.length===2){
+        accepted.resolve();
+        await new Promise(resolve=>opt.signal.addEventListener('abort',resolve,{once:true}));
+        throw Error('image_executor_interrupted');
+      }
+      return resume==='complete'?done(env):interruptedDownload(env);
+    }});
+    const request=f.body(id);
+    await f.generator.action(request);
+    await accepted.promise;
+    const record=f.ops.get(id);
+    assert.equal(record.imagePlan.canRecover,false);
+    assert.equal(record.downloadRetry.attempt,1);
+    assert.equal(record.imagePlan.download.state,'downloading');
+    await f.generator.action(request);
+    await f.generator.recover();
+    assert.throws(()=>f.generator.action(f.body(id,{action:'recover',actionId:'illegal'})),/image_plan_changed/);
+    assert.equal(f.renders.length,2);
+    await f.reopen();await f.reopen();
+    const result=f.ops.get(id);
+    if(resume==='complete'){
+      assert.equal(result.status,'completed',result.error);
+      assert.equal(result.visualReview.status,'uncertain');
+      assert.equal(f.renders.length,3);
+    }else{
+      assert.equal(result.imagePlan.canRecover,true);
+      assert.equal(result.imagePlan.download.attempt,3);
+      assert.equal(f.renders.length,4);
+    }
+    assert.equal(f.plans.length,1);assert.equal(f.reads.length,0);
+    for(const {env,opt} of f.renders.slice(1)){
+      assert.equal(opt.recoverOnly,true);assert.equal(opt.downloadTaskId,taskId);
+      assert.deepEqual(env,f.renders[0].env);
+    }
+  }
+});
+
+test('download / .107 pending records without a counter recover only the original job; permanent failures stay manual',async t=>{
+  for(const reason of ['spark_api_unavailable','spark_api_forbidden']){
+    let previous=true;
+    const {f,id}=await downloadCard(t,{runner:(env,opt,done)=>previous?
+      interruptedDownload(env,'spark_image_status_unavailable','pending'):done(env)});
+    const old=await f.confirm(id);
+    old.generation.status='downloading';old.error=reason;
+    assert.equal(old.downloadRetry,undefined);
+    f.ops.put(old);
+    previous=false;
+    await f.reopen();await f.reopen();
+    const result=f.ops.get(id);
+    if(reason==='spark_api_unavailable'){
+      assert.equal(result.status,'completed',result.error);
+      assert.equal(result.visualReview.status,'uncertain');
+      assert.equal(f.renders[1].opt.downloadTaskId,taskId);
+      assert.deepEqual(f.renders.map(x=>x.opt.recoverOnly),[false,true]);
+    }else{
+      assert.equal(f.renders.length,1);
+      assert.equal(result.imagePlan.canRecover,true);
+    }
+    assert.equal(f.reads.length,0);
+  }
+});
+
+test('download / a change of project, original request, account or task ends the loop; no new dispatch or review',async t=>{
+  for(const fault of ['project','account','revoked','request','job','size','hash','permission','grant']){
+    let identity='initial';
+    const {f,id}=await downloadCard(t,{sparkIdentity:()=>identity,runner:(env,opt,done)=>{
+      if(!opt.recoverOnly){
+        if(fault==='project')f.change({revision:f.store.state().revision+1});
+        if(fault==='account')identity='other';
+        if(fault==='revoked'||fault==='request'){
+          const slot=f.ops.get('chat-image-plan-'+id);
+          if(fault==='revoked')slot.revoked=true;
+          else slot.envelope.arguments.prompt='different';
+          f.ops.put(slot);
+        }
+        return interruptedDownload(env);
+      }
+      if(fault==='grant'){
+        const slot=f.ops.get('chat-image-plan-'+id);
+        slot.allowReview=false;
+        f.ops.put(slot);
+        return done(env);
+      }
+      const response=interruptedDownload(env);
+      if(fault==='job')response.generation.taskId='h3-image-'+'b'.repeat(32);
+      if(fault==='size')response.generation.size='2048x2048';
+      if(fault==='hash'){
+        response.status='failed';response.generation.status='succeeded';
+        response.error.code='spark_image_output_mismatch';
+      }
+      if(fault==='permission')response.error.code='spark_api_forbidden';
+      return response;
+    }});
+    const row=await f.confirm(id);
+    if(fault==='grant'){
+      assert.equal(row.status,'completed',row.error);
+      assert.equal(row.visualReview.status,'uncertain');
+    }else{
+      assert.equal(row.artifact,undefined);
+      assert.equal(row.imagePlan.canRecover,true);
+      assert.equal(row.imagePlan.download.state,'manual');
+      if(fault==='hash')assert.equal(row.error,'spark_image_output_mismatch');
+    }
+    assert.equal(row.generation.taskId,taskId);
+    const count=['project','account','revoked','request'].includes(fault)?1:2;
+    await f.reopen();
+    assert.equal(f.renders.length,count,fault);
+    assert.equal(f.renders.filter(r=>!r.opt.recoverOnly).length,1);
+    assert.equal(f.reads.length,0);
+  }
+});
+
+test('download / real executor guard rejects an absent, uploading or unrelated journal before accessing any transport',async t=>{
+  const {f,id}=await downloadCard(t,{runner:env=>interruptedDownload(env,'spark_api_forbidden')});
+  await f.confirm(id);
+  const {env}=f.renders[0];
+  const path=join(env.context.stateDir,id);
+  mkdirSync(path,{recursive:true});
+  for(const fault of ['missing','submitting_spark','prepared','project','job','calls']){
+    const saved=interruptedDownload(env);
+    if(fault==='submitting_spark'||fault==='prepared')saved.stage=fault;
+    if(fault==='project')saved.binding={...saved.binding,projectId:'another'};
+    if(fault==='job')saved.generation.taskId='h3-image-'+'b'.repeat(32);
+    if(fault==='calls')saved.generation.remoteCalls=0;
+    if(fault!=='missing')writeFileSync(join(path,'operation.json'),JSON.stringify(saved));
+    assert.throws(()=>runImageGenerator(env,{recoverOnly:true,downloadTaskId:taskId}),/spark_image_receipt_mismatch/);
+  }
+});
+
+test('download / an interrupted progress notification without a job or receipt cannot leave a live transfer on restart',async t=>{
+  const {f,id}=await downloadCard(t,{runner:env=>interruptedDownload(env,'spark_api_forbidden')});
+  const row=await f.confirm(id);
+  delete row.downloadRetry;delete row.generation.taskId;delete row.error;
+  row.status='running';row.generation.status='submitted';
+  row.imagePlan.canRecover=false;
+  row.imagePlan.download={state:'downloading',attempt:0,downloadedBytes:25,totalBytes:100,bytesPerSecond:5};
+  f.ops.put(row);
+  await f.reopen();
+  assert.equal(f.ops.get(id).status,'unknown');
+  assert.equal(f.ops.get(id).imagePlan.download,undefined);
+  assert.equal(f.renders.length,1);
+});
+
+test('download / a newer on-disk receipt supersedes the previous timeout and never replays a permanent failure',async t=>{
+  for(const fault of ['first','hash','forbidden','mismatch','other-job','other-project','submitting_spark']){
+    const {f,id}=await downloadCard(t,{runner:(env,opt,done)=>opt.recoverOnly?done(env):
+      interruptedDownload(env,'spark_api_forbidden')});
+    const row=await f.confirm(id),{env}=f.renders[0];
+    const saved=interruptedDownload(env);
+    const path=join(env.context.stateDir,id);
+    mkdirSync(path,{recursive:true});
+    if(fault==='first'){
+      delete row.downloadRetry;delete row.generation.taskId;
+      row.generation.status='submitted';row.status='running';
+    }else{
+      row.downloadRetry.manual=false;row.downloadRetry.attempt=1;
+      row.downloadRetry.reason='spark_image_download_timeout';
+      if(fault==='hash'){
+        saved.generation.status='succeeded';saved.status='failed';saved.error.code='spark_image_output_mismatch';
+      }
+      if(fault==='forbidden')saved.error.code='spark_api_forbidden';
+      if(fault==='mismatch'){saved.error.code='spark_image_receipt_mismatch';saved.status='unknown';saved.stage='unknown';}
+      if(fault==='other-job')saved.generation.taskId='h3-image-'+'b'.repeat(32);
+      if(fault==='other-project')saved.binding={...saved.binding,projectId:'other'};
+      if(fault==='submitting_spark')saved.stage='submitting_spark';
+    }
+    delete row.error;
+    row.imagePlan.download={state:'downloading',attempt:row.downloadRetry?.attempt??0};
+    row.imagePlan.canRecover=false;
+    writeFileSync(join(path,'operation.json'),JSON.stringify(saved));
+    f.ops.put(row);
+    await f.reopen();await f.reopen();
+    const result=f.ops.get(id);
+    if(fault==='first'){
+      assert.equal(result.status,'completed',result.error);
+      assert.equal(result.visualReview.status,'uncertain');
+      assert.equal(f.renders[1].opt.downloadTaskId,taskId);
+      assert.deepEqual(f.renders.map(x=>x.opt.recoverOnly),[false,true]);
+    }else{
+      assert.equal(f.renders.length,1,fault);
+      assert.equal(result.imagePlan.canRecover,true);
+      assert.equal(result.imagePlan.download.state,'manual');
+      assert.equal(result.error,['hash','forbidden'].includes(fault)?saved.error.code:'spark_image_receipt_mismatch');
+    }
+    assert.equal(f.reads.length,0);
+  }
+});
+
+test('download / progress and an old pending response cannot reinstate revoked preview consent',async t=>{
+  const {f,id}=await downloadCard(t,{runner:(env,opt,done)=>{
+    if(opt.recoverOnly)return done(env);
+    const row=f.ops.get(id);
+    row.imagePlan.allowReview=false;
+    f.ops.put(row);
+    opt.onSparkProgress('downloading',{downloadedBytes:1,totalBytes:4,bytesPerSecond:2});
+    return interruptedDownload(env);
+  }});
+  const row=await f.confirm(id);
+  assert.equal(row.status,'completed',row.error);
+  assert.equal(row.imagePlan.allowReview,false);
+  assert.equal(row.visualReview.status,'uncertain');
+  assert.equal(f.reads.length,0);
+});
+
+test('download / a verified unknown receipt keeps the exact permanent reason and expired jobs offer no further lookup',async t=>{
+  for(const code of ['spark_api_expired','spark_api_conflict','spark_api_invalid_response','spark_image_receipt_mismatch']){
+    const {f,id}=await downloadCard(t,{runner:(env,opt)=>{
+      if(!opt.recoverOnly)return interruptedDownload(env);
+      return {...interruptedDownload(env,code,'unknown'),status:'unknown',stage:'unknown'};
+    }});
+    const row=await f.confirm(id);
+    assert.equal(row.status,'unknown');
+    assert.equal(row.error,code);
+    assert.equal(row.imagePlan.download.reason,code);
+    assert.equal(row.imagePlan.canRecover,code!=='spark_api_expired');
+    if(code==='spark_api_expired')assert.throws(()=>f.generator.action(f.body(id,{action:'recover',actionId:'expired'})),/image_plan_changed/);
+    await f.reopen();
+    assert.deepEqual(f.renders.map(x=>x.opt.recoverOnly),[false,true]);
+    assert.equal(f.reads.length,0);
+  }
 });

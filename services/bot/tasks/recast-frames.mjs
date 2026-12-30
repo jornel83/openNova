@@ -8,7 +8,7 @@ import {ROOT} from '../../runtime/sources.mjs';
 import {recastMedia} from '../aesthetic-video-models.mjs';
 import {inspectStill} from '../images/ai-edit-files.mjs';
 import {h3Capabilities, h3ReceiptMatches, sameRatio} from '../images/h3-native.mjs';
-import {hasSparkImageJob, sparkImageModel, sparkApiPaused} from '../images/providers.mjs';
+import {hasSparkImageJob, sparkImageModel, sparkApiPaused, sparkTransferFault, sparkFollowFault} from '../images/providers.mjs';
 import {runImageGenerator} from '../images/runner.mjs';
 import {sparkH3Image} from '../images/spark-api.mjs';
 import {readJson, saveJson} from './agent-files.mjs';
@@ -214,7 +214,7 @@ function deliveryFailed(result) {
 // Only provider-confirmed phases may appear as "queued" or "running".
 // Do not expose the worker address, request, job ID or reference metadata.
 function pendingPhase({generation,error}) {
-  if (error?.code==='spark_image_download_pending' && ['downloading','succeeded'].includes(generation.status)) return 'downloading';
+  if (sparkTransferFault(error?.code) && ['downloading','succeeded'].includes(generation.status)) return 'downloading';
   if (error?.code) return 'unknown';
   return ['queued','running'].includes(generation.status) ? generation.status : 'checking';
 }
@@ -404,8 +404,7 @@ export function createRecastFrames({home, readNative, getRuntime, runner = runIm
         remember();
         onProgress?.(pendingPhase(result));
         if(sparkApiPaused(result.error?.code))throw Error(result.error.code);
-        unavailable = ['spark_image_submit_unconfirmed','spark_image_status_unavailable','spark_image_download_pending','spark_api_unavailable']
-          .includes(result.error?.code) ? unavailable+1 : 0;
+        unavailable = sparkFollowFault(result.error?.code) ? unavailable+1 : 0;
         if (unavailable>=3) throw Error('recast_image_disconnected');
         const remaining=deadline-now();
         if (remaining<=0) return {stage:'pending', ...details, taskId:result.generation.taskId};

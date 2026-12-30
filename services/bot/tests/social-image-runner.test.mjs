@@ -108,7 +108,8 @@ test('only proven non-admission or provider failure permits explicit new generat
     ['failed','submitted','image_generation_io_error',false],
     ['unknown','submitted','spark_image_submit_unconfirmed',false],
     ['pending','queued','spark_api_unauthorized',false],
-    ['pending','downloading','spark_api_unavailable',false]
+    ...['spark_api_unavailable','spark_image_download_timeout','spark_image_connect_timeout',
+      'spark_image_network_interrupted','spark_image_service_unavailable'].map(code=>['pending','downloading',code,false])
   ]){
     const calls=[];
     const run=execute(async(e,o)=>{
@@ -119,7 +120,7 @@ test('only proven non-admission or provider failure permits explicit new generat
       return r;
     });
     await assert.rejects(run(input),{code,taskId,...(allowed?retryable:recoveryOnly)});
-    assert.deepEqual(calls,code==='spark_api_unavailable'?[false,true,true]:[false]);
+    assert.deepEqual(calls,remote==='downloading'?[false,true,true]:[false]);
   }
   await assert.rejects(execute(async()=>{throw Error('image_recovery_not_submitted');})({...input,recoverOnly:true}),
     {code:'image_recovery_not_submitted',...retryable});

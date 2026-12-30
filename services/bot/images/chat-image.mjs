@@ -10,8 +10,9 @@ import {referenceIdentity} from '../desktop/file-reader.mjs';
 import {directoryProof,stageChatImages,verifyImageSources} from './chat-image-sources.mjs';
 import {createImageContinuations} from './chat-image-continuation.mjs';
 import {ordinaryImageTurn} from './chat-image-drafts.mjs';
+import {bindDownload,downloadQueryFault,downloadReceipt,observeDownload,retryableDownload,showDownload,verifyDownloadJournal} from './chat-image-download.mjs';
 import {checkedMediaFile,complete,projectPath} from './generator.mjs';
-import {hasSparkImageJob} from './providers.mjs';
+import {hasSparkImageJob,sparkApiPaused} from './providers.mjs';
 import {h3ReceiptMatches} from './h3-native.mjs';
 import {repairText} from './static-image-spec.mjs';
 import {uncertainReview} from './static-image-review.mjs';
@@ -184,6 +185,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     // Publish the result and claim its review in a single transaction.
     // Reopening a claimed review never dispatches a second model call.
     Object.assign(row,patch,{phase:'reviewing',visualReview:{status:'pending'}});
+    delete row.downloadRetry;delete row.imagePlan.download;
     delete row.error;delete row.imagePlan.canRecover;delete row.imagePlan.canRetry;
     commit(()=>{
       ops.put({...patch.file,kind:'file',requestId:row.requestId,createdAt:row.createdAt});
@@ -239,28 +241,79 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     if(pipeline.identity)check(pipeline.identity(route.provider)===route.identity,'image_model_changed');
     else pipeline.assert(route);
   }
+  const fingerprint=slot=>hash([slot.envelope,slot.route,slot.skillVersion]);
+  function currentOperation(row){
+    const live=get(ops,row.id);
+    return live?.phase==='generating'&&!live.artifact&&live.projectId===row.projectId&&
+      live.requestId===row.requestId&&live.workspace===row.workspace&&live.targetPath===row.targetPath&&
+      (!live.generation?.taskId||live.generation.taskId===row.generation?.taskId)?live:null;
+  }
+  function downloadLookup(slot,row,automatic=false){
+    const retry=bindDownload(row,fingerprint(slot));
+    const saved=journal(row);
+    if(saved)verifyDownloadJournal(saved,slot.envelope,retry.taskId,automatic);
+    else check(!lstatSync(join(stateDir,row.id,'operation.json'),{throwIfNoEntry:false}),'spark_image_receipt_mismatch');
+    return retry;
+  }
   async function execute(slot,row,recovery=false){
     const {route}=slot;
     const snapshot=slot.skillVersion?getRuntime(slot.skillVersion):undefined;
-    let lookup=!!recovery;
+    const spark=route.provider==='spark';
+    const expected=recovery?.automatic?projects.state():recovery?.expected??slot.expected;
+    let lookup=!!recovery,automatic=!!(recovery?.automatic&&row.downloadRetry);
     for(;;){
       signal.throwIfAborted();
+      if(automatic){
+        const retry=bindDownload(row,fingerprint(slot));
+        check(retryableDownload(retry),invalid);
+        showDownload(row,'retrying',retry.reason);
+        ops.put(row);
+        await delay(Math.min(retryDelayMs,1000)*2**retry.attempt,undefined,{signal});
+        verifyOwner(slot,expected);
+        check(!slot.revoked&&!row.imagePlan.revoked&&hash(load(row.id))===hash(slot)&&hash(ops.get(row.id))===hash(row),changed);
+      }
       if(lookup)verifyLookup(slot,row);
       else{
         verify(slot,slot.expected);
         validateTarget(slot.workspace,slot.targetPath);
       }
-      const result=await runner(structuredClone(slot.envelope),{home,snapshot,signal,recoverOnly:lookup});
+      if(row.downloadRetry){
+        const retry=downloadLookup(slot,row,automatic);
+        // Reserve before starting the process. A crash cannot reset the
+        // budget. Manual lookups never open another automatic retry loop.
+        if(automatic)retry.attempt++;
+        showDownload(row,'downloading');
+        ops.put(row);
+      }
+      const observer=spark&&observeDownload(row,transfer=>{
+        if(signal.aborted||hash(currentOperation(row))!==hash(row))return;
+        row.imagePlan.download=transfer;
+        ops.put(row);
+      });
+      let result;
+      try{
+        result=await runner(structuredClone(slot.envelope),{home,snapshot,signal,recoverOnly:lookup,
+          ...(spark&&{onSparkProgress:observer.progress}),
+          ...(row.downloadRetry&&{downloadTaskId:row.downloadRetry.taskId,automaticDownload:automatic})});
+      }finally{if(observer)observer.close();}
+      const live=currentOperation(row);
+      if(!live)return;
+      // Do not restore consent or a revoked card from a pre-transfer copy.
+      if(hash(live.imagePlan)!==hash(row.imagePlan))row.imagePlan=live.imagePlan;
       check(result?.tool==='image_generate'&&result.operationId===row.id&&result.binding?.requestId===row.requestId&&
         result.binding?.projectId===row.projectId,invalid);
-      const g=result.generation,spark=route.provider==='spark',sent=slot.envelope;
+      const g=result.generation,sent=slot.envelope;
       if(route.imageMode==='reference'&&['pending','completed'].includes(result.status))
         check(g?.mode==='reference'&&g.size===route.size&&g.seed===sent.context.sparkSeed,invalid);
       check(g&&g.provider===route.provider&&g.model===route.model&&
         (g.size===undefined||g.size===route.size)&&(g.mode===undefined||g.mode===sent.arguments.mode)&&
         (g.seed===undefined||g.seed===sent.context.sparkSeed)&&g.seriesIndex===undefined&&g.seriesCount===undefined,invalid);
       if(spark&&(row.generation?.taskId||g.taskId||['completed','pending'].includes(result.status))){
-        check(hasSparkImageJob(g)&&(!row.generation?.taskId||g.taskId===row.generation.taskId),invalid);
+        check(hasSparkImageJob(g)&&(!row.generation?.taskId||g.taskId===row.generation.taskId)&&
+          (g.samplingSize===undefined||g.samplingSize===route.size)&&
+          (g.remoteCalls===undefined||g.remoteCalls===1||g.status==='not_submitted'&&g.remoteCalls===0),invalid);
+        if(g.status==='downloading')check(result.status==='pending'&&
+          (result.stage===undefined||result.stage==='awaiting_provider'),invalid);
         row.generation=cleanGeneration(g);
       }
       if(!spark)row.generation=cleanGeneration(g);
@@ -269,7 +322,10 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
           !spark&&g.remoteCalls===1&&(g.status==='rejected'||
             result.status==='failed'&&['responded','succeeded'].includes(g.status))||
           hasSparkImageJob(g)&&['failed','cancelled'].includes(g.status)&&g.remoteCalls===1;
+        if(!definitive&&spark&&g.status==='succeeded'&&result.error?.code)
+          throw Error(result.error.code);
         check(definitive,'image_completion_unknown');
+        delete row.downloadRetry;delete row.imagePlan.download;
         delete row.imagePlan.canRecover;
         row.status=result.status;row.error=result.error?.code??'image_generation_failed';
         row.generation=cleanGeneration(g);
@@ -277,9 +333,24 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
       }
       check(g.remoteCalls===undefined||g.remoteCalls===1,invalid);
       if(result.status==='completed')return publish(slot,row,result,recovery);
+      if(result.status==='unknown'&&hasSparkImageJob(g)&&g.status==='unknown'&&result.error?.code)
+        throw Error(result.error.code);
       check(result.status==='pending'&&route.provider==='spark'&&hasSparkImageJob(result.generation),invalid);
       row.generation=cleanGeneration(result.generation);
       row.status='pending';row.error=result.error?.code;
+      if(downloadReceipt(row)||row.downloadRetry){
+        const retry=bindDownload(row,fingerprint(slot),row.error??'image_completion_unknown');
+        if((downloadReceipt(row)||downloadQueryFault(g.status,row.error))&&retryableDownload(retry)){
+          automatic=true;
+          lookup=true;
+          continue;
+        }
+        showDownload(row,'manual',retry.reason);
+        row.finishedAt=Date.now();
+        ops.put(row);
+        return;
+      }
+      delete row.imagePlan.download;
       row.imagePlan.canRecover=!!row.error;
       ops.put(row);
       if(row.error)return;
@@ -341,6 +412,11 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
       await execute(slot,row,recovery);
     }catch(error){
       if(row.artifact){finishReview(row,uncertainReview());return;}
+      if(row.phase==='generating'){
+        const live=currentOperation(row);
+        if(!live)return;
+        row.imagePlan=live.imagePlan;
+      }
       const saved=journal(row);
       if(saved?.generation&&hasSparkImageJob(saved.generation)&&
         (!row.generation?.taskId||saved.generation.taskId===row.generation.taskId))row.generation=cleanGeneration(saved.generation);
@@ -348,7 +424,16 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
       row.status=dispatched?'unknown':'failed';
       row.imagePlan.canRetry=!dispatched&&!saved;
       row.imagePlan.canRecover=dispatched&&!!slot.envelope&&!!(saved||hasSparkImageJob(row.generation));
-      row.error=safeError(error);row.finishedAt=Date.now();ops.put(row);
+      row.error=safeError(error);
+      if(row.error==='spark_api_expired')row.imagePlan.canRecover=false;
+      if(row.downloadRetry){
+        if(signal.aborted&&retryableDownload(row.downloadRetry)){
+          row.status='pending';
+          showDownload(row,'retrying',row.downloadRetry.reason);
+        }else showDownload(row,'manual',row.error);
+      }else delete row.imagePlan.download;
+      if(row.status!=='pending')row.finishedAt=Date.now();
+      ops.put(row);
     }
   }
   function schedule(slot,row,recovery){
@@ -398,6 +483,10 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
         'image_plan_changed');
       check([allowReview,allowVision].every(flag=>flag===undefined||typeof flag==='boolean'));
       verifyLookup(slot,row);
+      if(row.downloadRetry||downloadReceipt(row)){
+        downloadLookup(slot,row).manual=true;
+        showDownload(row,'downloading');
+      }
       row.imagePlan.canRecover=false;
       row.status='running';
       commit(()=>{
@@ -451,6 +540,31 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     schedule(slot,row,false);
     return {ok:true,operationId:row.id};
   }
+  function restoreDownload(slot,row,saved){
+    // A crash can leave the first download receipt in the executor journal
+    // before the project has seen it, or a later failure after the last tick.
+    if(saved&&downloadReceipt(saved)){
+      verifyDownloadJournal(saved,slot.envelope,row.generation?.taskId??saved.generation.taskId);
+      if(!row.downloadRetry&&!downloadReceipt(row)){
+        row.generation=cleanGeneration(saved.generation);
+        row.status=saved.status;
+        row.error=saved.error?.code;
+      }
+    }
+    // .107 stored the pending receipt and reason, but no budget.
+    if(!row.downloadRetry)bindDownload(row,fingerprint(slot),row.status==='pending'?row.error:undefined);
+    const retry=downloadLookup(slot,row);
+    if(retry.manual&&row.imagePlan.download?.state==='manual')return false;
+    if(saved){
+      verifyDownloadJournal(saved,slot.envelope,retry.taskId,true);
+      if(saved.error?.code)retry.reason=saved.error.code;
+    }
+    if(retryableDownload(retry))return true;
+    row.status='pending';
+    showDownload(row,'manual',retry.reason??row.error??'image_completion_unknown');
+    ops.put(row);
+    return false;
+  }
   function recover(row){
     if(!row.imagePlan||active.has(row.id))return;
     if(row.phase==='preparing'&&row.status==='running'){
@@ -460,7 +574,30 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     if(row.status==='completed'&&row.phase==='reviewing')return finishReview(row,uncertainReview());
     if(!['running','unknown','interrupted','pending'].includes(row.status))return;
     const slot=load(row.id),saved=journal(row);
+    if(!row.downloadRetry&&!downloadReceipt(row)&&row.imagePlan.download){
+      // The process exited before emitting a receipt. Its last speed and
+      // percentage cannot prove that a recoverable download exists.
+      delete row.imagePlan.download;
+      ops.put(row);
+    }
     if(row.phase==='generating'&&slot?.envelope&&(saved||hasSparkImageJob(row.generation))){
+      if(row.downloadRetry||downloadReceipt(row)||saved&&downloadReceipt(saved)){
+        try{
+          if(!restoreDownload(slot,row,saved))return;
+        }catch(error){
+          row.status='unknown';showDownload(row,'manual',safeError(error));ops.put(row);
+          return;
+        }
+      }else if(hasSparkImageJob(saved?.generation)&&saved.generation.status==='succeeded'&&saved.status==='failed'){
+        if(!row.generation?.taskId||row.generation.taskId===saved.generation.taskId){
+          row.generation=cleanGeneration(saved.generation);
+          row.error=safeError(Error(saved.error?.code));
+        }else row.error='spark_image_receipt_mismatch';
+        row.status='unknown';row.imagePlan.canRecover=true;ops.put(row);
+        return;
+      }else if(row.generation?.provider==='spark'&&
+        (sparkApiPaused(row.error)||row.generation.status==='succeeded'&&row.error||['invalid_image_executor_receipt','spark_image_receipt_mismatch',
+          'spark_image_output_mismatch','invalid_generated_image'].includes(row.error)))return;
       schedule(slot,row,{automatic:true});return;
     }
     row.imagePlan.canRetry=row.phase==='planning'&&!slot?.envelope&&!saved;

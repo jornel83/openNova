@@ -4949,6 +4949,156 @@ test('project image switching sources cannot authorize or configure after the us
   assert.equal(view.queryByText('确认分析并生成'),null);
 });
 
+function downloadCard(download,overrides={}){
+  return proposedImage({status:'pending',phase:'generating',generation:{provider:'spark',status:'downloading'},
+    ...overrides,imagePlan:{refs:[],download,...overrides.imagePlan}});
+}
+
+test('project image downloads update byte progress without authorizing retrieval or claiming a saved file',async t=>{
+  const {page,previews,actions}=mockDraftActions(t);
+  const progress={state:'downloading',attempt:0,downloadedBytes:512,totalBytes:2048,bytesPerSecond:1024};
+  const view=render(page(downloadCard(progress,{status:'running'})));
+  const bar=()=>view.queryByRole('progressbar',{name:'图片下载进度'});
+  const text=()=>view.container.textContent;
+  assert.match(text(),/正在下载.*生成已完成.*25% · 512 B \/ 2 KB · 1 KB\/s/);
+  assert.doesNotMatch(text(),/自动重试|已保存/);
+  assert.equal(bar().value,512);
+  assert.equal(bar().max,2048);
+  const show=(changes,overrides)=>view.rerender(page(downloadCard({...progress,...changes},overrides)));
+  show({downloadedBytes:2047,bytesPerSecond:0});
+  assert.equal(bar().value,2047);
+  assert.match(text(),/99%.*0 B\/s/);
+  show({totalBytes:0,bytesPerSecond:undefined});
+  assert.equal(bar(),null);
+  assert.match(text(),/512 B/);
+  assert.doesNotMatch(text(),/%|B\/s/);
+  show({downloadedBytes:2049,attempt:4,bytesPerSecond:-1},{imagePlan:{canRecover:true}});
+  assert.equal(bar(),null);
+  assert.doesNotMatch(text(),/%|B\/s|自动重试|仅取回原结果/);
+  show({downloadedBytes:2048});
+  assert.match(text(),/100%/);
+  assert.doesNotMatch(text(),/已保存/);
+  show({},{phase:'reviewing',status:'running'});
+  assert.match(text(),/正在审图/);
+  assert.equal(bar(),null);
+  show({},{phase:'completed',status:'completed'});
+  assert.equal(view.container.querySelector('.wb-image-download'),null);
+  assert.doesNotMatch(text(),/正在下载|仅取回原结果/);
+  assert.deepEqual([previews,actions],[[],[]]);
+});
+
+test('project image downloads distinguish transient causes and do not guess a legacy failure',async t=>{
+  const {page,actions}=mockDraftActions(t);
+  const view=render(page(downloadCard(undefined,{error:'spark_api_unavailable',imagePlan:{canRecover:true}})));
+  const text=()=>view.container.textContent;
+  assert.match(text(),/下载暂停.*生成已完成.*仅取回原结果.*具体原因尚未确认/);
+  assert.doesNotMatch(text(),/自动重试|Tailscale|连接超时|网络中断/);
+  for(const [reason,label] of [
+    ['spark_image_download_timeout',/读取图片数据超时/],
+    ['spark_image_connect_timeout',/连接.*超时/],
+    ['spark_image_network_interrupted',/中断|断开/],
+    ['spark_image_service_unavailable',/服务.*(?:异常|暂时|不可用)/],
+    ['spark_image_status_unavailable',/暂时无法查询 Spark 原任务/],
+    ['spark_image_download_pending',/具体原因尚未确认/],
+    ['UNTRUSTED-DIAGNOSTIC',/请核对原任务/],
+  ]){
+    view.rerender(page(downloadCard({state:'retrying',attempt:2,reason,downloadedBytes:128,totalBytes:256,bytesPerSecond:1024},
+      {imagePlan:{canRecover:true}})));
+    assert.match(text(),/等待自动重试.*自动重试 2\/3.*50%/);
+    assert.match(text(),label,reason);
+    assert.doesNotMatch(text(),/仅取回原结果|B\/s|UNTRUSTED-DIAGNOSTIC/);
+  }
+  view.rerender(page(downloadCard(undefined,{generation:{provider:'spark',status:'queued'}})));
+  assert.doesNotMatch(text(),/生成已完成|正在下载|自动重试/);
+  view.rerender(page(downloadCard({state:'manual',attempt:1,reason:'spark_image_output_mismatch'},
+    {status:'unknown',imagePlan:{canRecover:true}}),{messages:[{id:'new',input:'继续查看',status:'completed'}]}));
+  assert.match(text(),/下载暂停.*仅取回原结果.*图片文件与原任务回执不符/);
+  assert.deepEqual(actions,[]);
+});
+
+test('project image download exhaustion requires a fresh click on the original task, even after remount',async t=>{
+  const deferred=Promise.withResolvers();
+  const {page,state,actions,previews}=mockDraftActions(t,{submit:()=>deferred.promise});
+  const transfer={state:'manual',attempt:3,reason:'spark_image_download_pending'};
+  const view=render(page(downloadCard(transfer)));
+  assert.equal(view.queryByText('仅取回原结果'),null);
+  const pending=downloadCard(transfer,{status:'interrupted',imagePlan:{canRecover:true,allowReview:true}});
+  view.rerender(page(pending));
+  view.rerender(page(pending,{project:{id:'other'}}));
+  assert.equal(view.queryByText('仅取回原结果'),null);
+  view.rerender(page(pending));
+  assert.match(view.container.textContent,/已自动重试 3\/3.*仅取回原结果.*原审阅授权仍有效/);
+  assert.deepEqual(actions,[]);
+  await clickImageButton(view,'仅取回原结果');
+  const button=view.getByText('仅取回原结果');
+  assert.equal(button.disabled,true);
+  fireEvent.click(button);
+  await act(async()=>deferred.resolve({ok:true,operationId:imageOperationId}));
+  assert.equal(button.disabled,true);
+  fireEvent.click(button);
+  view.rerender(page(downloadCard({state:'downloading',attempt:3},{status:'running'})));
+  assert.equal(view.queryByText('仅取回原结果'),null);
+  assert.match(view.container.textContent,/正在下载.*已自动重试 3\/3/);
+  assert.equal(actions.length,1);
+  const {actionId,...lookup}=actions[0];
+  assert.ok(actionId);
+  assert.deepEqual(lookup,{action:'recover',operationId:imageOperationId,expectedProject:state});
+  assert.deepEqual(previews,[]);
+  view.rerender(page({...pending,finishedAt:42}));
+  await clickImageButton(view,'仅取回原结果');
+  assert.equal(actions.length,2);
+  assert.notEqual(actions[1].actionId,actionId);
+  assert.equal(actions[1].operationId,imageOperationId);
+  assert.equal(actions[1].action,'recover');
+});
+
+test('project image download updates reach the conversation and related tasks without replaying an old snapshot',async t=>{
+  const project={id:'design-test',name:'测试项目'};
+  const state={focus:'work',projectId:project.id,revision:12};
+  const initial=downloadCard({state:'manual',attempt:3},{finishedAt:1,imagePlan:{canRecover:true}});
+  let current=downloadCard({state:'downloading',attempt:1,downloadedBytes:25,totalBytes:100},{status:'running'});
+  let notify;
+  const actions=[];
+  t.mock.method(api,'events',async (_cursor,onEvent)=>{notify=onEvent;});
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='project-detail')return {project,summary:{imageGenerations:[initial]},tasks:[]};
+    if(name==='snapshot')return {messages:[{id:'request',input:'画一张海报',status:'completed'}],
+      approvals:[current],projects:{state},cursor:{seq:1}};
+    if(name==='model-settings')return {providers:[]};
+    if(name==='projects')return {state};
+    if(name==='project-image-action'){
+      actions.push(body);
+      current={...initial,finishedAt:2};
+      return {ok:true,operationId:imageOperationId};
+    }
+    throw Error(name);
+  });
+  const page=showInfo=>React.createElement(ProjectPage,{id:project.id,showInfo});
+  const view=render(page(false));
+  assert.equal((await view.findByRole('progressbar',{name:'图片下载进度'})).value,25);
+  view.rerender(page('tasks'));
+  const pane=within(view.getByRole('region',{name:'最近图片生成'}));
+  assert.equal(pane.queryByText('仅取回原结果'),null);
+  current=downloadCard({state:'retrying',attempt:2,downloadedBytes:55,totalBytes:100});
+  notify({type:'operation.updated'});
+  await pane.findByText('等待自动重试');
+  assert.equal(pane.getByRole('progressbar',{name:'图片下载进度'}).value,55);
+  current=initial;
+  notify({type:'operation.updated'});
+  await pane.findByText('仅取回原结果');
+  view.rerender(page(false));
+  assert.deepEqual(actions,[]);
+  await clickImageButton(view,'仅取回原结果');
+  assert.equal(actions.length,1);
+  assert.equal(actions[0].action,'recover');
+  assert.equal(view.getByText('仅取回原结果').disabled,false);
+  current=downloadCard(undefined,{phase:'reviewing',status:'running'});
+  notify({type:'operation.updated'});
+  await view.findByText('正在审图');
+  assert.equal(view.queryByText('仅取回原结果'),null);
+  assert.equal(actions.length,1);
+});
+
 test('project image manual retrieval discloses conditional review and cannot grant new permissions',async t=>{
   const {actions,previews,page,state}=mockDraftActions(t);
   const record=poseDraft({allowReview:true,allowVision:true,canRecover:true});

@@ -6,7 +6,8 @@ import { feedbackRetake } from '../recast-activity.mjs';
 import { computerReport, requestFailure, requestStatusLabel } from './request-view.mjs';
 import { canContinueProjectRequest } from '../projects/continuation.mjs';
 import { filmReportText, filmTaskSummary, projectTaskStatusLabel, taskUnavailable } from './task-view.mjs';
-import { errorText } from './api.mjs';
+import { errorText, labels } from './api.mjs';
+import { imageDownload } from './project-image-download.mjs';
 import { arkCredentialNotice, operationLabel, operationStatus } from './operation-view.mjs';
 import { documentReadFailure, readOperationReceipt } from './file-state.mjs';
 
@@ -234,13 +235,22 @@ function imageStatusLabel(record){
   return operationStatus(record);
 }
 
+function downloadNotice(code) {
+  if (code==='spark_image_status_unavailable') return '暂时无法查询 Spark 原任务的下载状态。';
+  if (code==='spark_api_unavailable'||code==='spark_image_download_pending') return '图片下载未完成，具体原因尚未确认。';
+  return Object.hasOwn(labels,code)?labels[code]:'图片下载未完成，请核对原任务。';
+}
+
 export function imageGenerationCard(record, { repeated = false } = {}) {
   const { generation, status } = record;
   const spark = (generation?.provider??record.imagePlan?.provider) === 'spark';
   const savedPath = status === 'completed' && record.artifact?.path;
   const path = savedPath || record.targetPath;
   const code = record.error?.code || record.error;
+  const download = imageDownload(record);
   const explained=(record.imagePlan?.draft||record.imagePlan?.revoked)&&record.imagePlan?.reason;
+  const reason = download?.reason || code;
+  const notice = download&&reason ? downloadNotice(reason) : code&&!explained&&errorText({message:code});
   const diagnostics = [
     `操作编号　${record.id}`,
     generation?.taskId && `${spark ? 'Spark ' : ''}任务编号　${generation.taskId}`,
@@ -255,10 +265,10 @@ export function imageGenerationCard(record, { repeated = false } = {}) {
       ...(repeated ? { repeated: true } : {}),
       title: spark ? 'Spark 图片生成' : '图片生成',
       status,
-      statusLabel: imageStatusLabel(record),
+      statusLabel: download?.label ?? imageStatusLabel(record),
       ...(savedPath && record.projectId ? { projectId: record.projectId } : {}),
       ...(path ? { path, saved: Boolean(savedPath) } : {}),
-      ...(code&&!explained ? { notice: errorText({ message: code }) } : {}),
+      ...(notice ? {notice} : {}),
       diagnostics,
     },
   };
@@ -926,6 +936,7 @@ export function buildConversationSpec({
       // One actionable host card per image, even when a follow-up arrived.
       if(record.imagePlan&&elements['image-'+record.id])continue;
       const active = ['running', 'pending','awaiting_confirmation'].includes(record.status)||
+        ['interrupted','unknown'].includes(record.status)&&record.imagePlan?.canRecover||
         record.status==='failed'&&(record.imagePlan?.draft||record.imagePlan?.canRetry);
       if (!active && (!previousId || record.requestId !== previousId || currentHasImage)) continue;
       const nodeId = `recent-image-${record.id}`;

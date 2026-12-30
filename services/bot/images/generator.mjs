@@ -2,7 +2,7 @@ import {createChatImages} from './chat-image.mjs';
 import {isFixedRecast} from '../fixed-recast-policy.mjs';
 import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
-import {usesSparkImage,hasSparkImageJob,sparkApiPaused} from './providers.mjs';
+import {usesSparkImage,hasSparkImageJob,sparkApiPaused,sparkFollowFault} from './providers.mjs';
 import {constants,openSync,closeSync,fstatSync,readSync,readFileSync,statSync,realpathSync} from 'node:fs';
 import {basename,dirname,extname,isAbsolute,join,relative,resolve} from 'node:path';
 import {ROOT} from '../../runtime/sources.mjs';
@@ -138,8 +138,7 @@ export function createImageGenerator({home,ops,context,projects,getRequest,getRu
           const result=await runner(envelope,{home,recoverOnly:true,signal:lifetime.signal,snapshot});
           record=acceptSparkReceipt(record,result);
           if(record.status==='pending'&&sparkApiPaused(record.error))throw Error(record.error);
-          unavailable=record.status==='pending'&&['spark_image_submit_unconfirmed','spark_image_status_unavailable',
-            'spark_image_download_pending','spark_api_unavailable'].includes(record.error)?unavailable+1:0;
+          unavailable=record.status==='pending'&&sparkFollowFault(record.error)?unavailable+1:0;
         }catch(error){
           if(lifetime.signal.aborted)return;
           if(error.message==='operation_in_progress')continue;

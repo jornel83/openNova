@@ -1,6 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {api} from './workbench-data.mjs';
 import {errorText} from './api.mjs';
+import {downloadBytes,imageDownload} from './project-image-download.mjs';
 import {imageModelName} from '../images/static-image-spec.mjs';
 import {socialSizes} from '../images/social-image-spec.mjs';
 import {h3Quality} from '../images/h3-native.mjs';
@@ -161,13 +162,26 @@ function EditablePlan({plan,locked,run,canDiscard,Reference,projectId,children})
   </>;
 }
 
+function ImageDownload({transfer}){
+  const {done,total,speed,retry}=transfer;
+  const percent=total?Math.floor(100*done/total)+'%':'';
+  const bytes=done===null?'':downloadBytes(done)+(total?' / '+downloadBytes(total):'');
+  return <div className="wb-image-download">
+    <strong role="status">{['生成已完成',retry].filter(Boolean).join(' · ')}</strong>
+    {total&&<progress aria-label="图片下载进度" value={done} max={total}/>}
+    <span>{[percent,bytes,speed!==null&&downloadBytes(speed)+'/s'].filter(Boolean).join(' · ')}</span>
+  </div>;
+}
+
 // Approval stays bound to the visible project, operation and draft revision.
 // No automatic generation, project selection or chat replay occurs here.
 export function ProjectImagePlan({record,Reference,projectId,drafts,disabled,onRefresh}){
   const {imagePlan:plan,id:operationId,visualReview,status}=record;
   const {provider,refs=[],frame,size,modelRevision,planRevision,method}=plan;
   const retry=status==='failed'&&plan.canRetry===true;
-  const recover=plan.canRecover===true;
+  const download=imageDownload(record);
+  const recover=plan.canRecover===true&&['pending','interrupted','unknown'].includes(status)&&
+    (!plan.download||download?.state==='manual');
   const reviewRefs=!!refs.length&&method!=='redraw';
   const sourceName=plan.referenceChoices?.find(item=>item.id===plan.referenceChoice)?.name;
   const open=!recover&&(status==='awaiting_confirmation'||retry||status==='failed'&&plan.draft);
@@ -218,7 +232,9 @@ export function ProjectImagePlan({record,Reference,projectId,drafts,disabled,onR
       const result=await api.call('project-image-action',body);
       if(!result?.ok||!result.operationId||action!=='repair'&&result.operationId!==operationId)
         throw Error('image_action_invalid');
-      if(action==='recover'){
+      // A settled download gets a new finishedAt. Lock the old receipt until
+      // that refresh, including a remount into the related tasks pane.
+      if(action==='recover'&&!download){
         drafts?.delete(key);
         local.current=null;
       }else{
@@ -238,11 +254,12 @@ export function ProjectImagePlan({record,Reference,projectId,drafts,disabled,onR
   }
   const approval=<ConfirmGeneration {...{plan,check,setCheck,retry,run}} locked={locked||unavailable}/>;
   return <div className="wb-image-plan">
-    {method==='choose'||plan.needsReferenceChoice?null:unavailable||recover?<strong>{imageModelName(provider)}</strong>:
+    {method==='choose'||plan.needsReferenceChoice?null:unavailable||recover||download?<strong>{imageModelName(provider)}</strong>:
       <ImageRoute provider={provider} refs={method!=='redraw'&&!!refs.length}/>}
     {!plan.needsReferenceChoice&&<div>{[methods[method],frame,plan.quality,pixels(size),plan.sourceId&&'基于上版修改',
       !open&&sourceName].filter(Boolean).join(' · ')}</div>}
     {plan.reason&&(method!=='redraw'||open||plan.revoked)&&<div>{plan.reason}</div>}
+    {download&&<ImageDownload transfer={download}/>}
     {recover&&<div className="wb-image-buttons">
       <button type="button" className="wb-btn-secondary" disabled={locked} onClick={()=>run('recover')}>仅取回原结果</button>
       <span>沿用原任务编号，不会重新生成。{plan.allowReview===true&&(!reviewRefs||plan.allowVision===true)?
