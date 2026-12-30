@@ -3,7 +3,7 @@ import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {createInterface} from 'node:readline';
 import {request} from 'node:http';
-import {existsSync,readFileSync,writeFileSync,mkdirSync,renameSync,rmSync,appendFileSync,chmodSync,constants,openSync,closeSync} from 'node:fs';
+import {existsSync,lstatSync,readFileSync,writeFileSync,mkdirSync,renameSync,rmSync,appendFileSync,chmodSync,constants,openSync,closeSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -22,14 +22,25 @@ export function runtimeLayout(root=resolve(HERE,'../..'),env=process.env,home=ho
     botHome:resolve(env.OPENNOVA_BOT_HOME||join(data,'bot')),settings:join(config,'voice.local.json'),secrets:join(config,'secrets.local.json'),
     node:join(bin,'node'),python:join(runtime,'python/bin/python3.11'),url:`http://127.0.0.1:${port}`};
 }
+const betaID='local.opennova.friends-beta';
 const profiles=new Map([
   ['local.opennova.workbench-candidate',['OpenNova Workbench Candidate',19760,19761,19762]],
   ['local.opennova.workbench-trial',['OpenNova Workbench Trial',19860,19861,19862]],
+  [betaID,['OpenNova Beta',19960,19961,19962]],
 ]);
 // The signed launcher's bundle ID selects the persistent profile. Window mode alone
 // cannot distinguish two installed editions, and inherited overrides may point at live data.
 export function controllerLayout(args,root=resolve(HERE,'../..'),home=homedir(),env=process.env){
   const ids=args.filter(arg=>arg.startsWith('--bundle-id=')).map(arg=>arg.slice('--bundle-id='.length));
+  // Do not allow a Beta bundle to run with an owner profile (or vice versa).
+  // The marker is part of the signed app, never a preference or environment override.
+  const marker=lstatSync(join(root,'packaging/macos/friends-beta.json'),{throwIfNoEntry:false});
+  if(marker||ids.includes(betaID)){
+    const allowed=['--native-windows','--bundle-id='+betaID,'--diagnose'];
+    if(!marker?.isFile()||ids.length!==1||ids[0]!==betaID||!args.includes('--native-windows')||
+        args.some(arg=>!allowed.includes(arg))||new Set(args).size!==args.length)
+      throw Error('OpenNova Beta 的应用标识或启动参数无效，已停止启动。');
+  }
   if(!args.includes('--native-windows')&&!ids.length)return runtimeLayout(root,env,home);
   const profile=ids.length===1&&profiles.get(ids[0]);
   if(!profile||!args.includes('--native-windows'))throw Error('无法确认 OpenNova 的数据目录，已停止启动。');
@@ -37,6 +48,7 @@ export function controllerLayout(args,root=resolve(HERE,'../..'),home=homedir(),
   const layout=runtimeLayout(root,{OPENNOVA_APP_DATA:join(home,'Library/Application Support',folder),
     OPENNOVA_BOT_PORT:String(port),OPENNOVA_BOT_WEB_PORT:String(webPort)},home);
   layout.ttsPort=ttsPort;
+  if(marker)return {...layout,friendsBeta:true,userHome:home};
   layout.upgradeDirectory=join(dirname(layout.data),'OpenNova Upgrades.noindex',ids[0].slice('local.opennova.'.length));
   return layout;
 }
@@ -47,9 +59,18 @@ function atomicJSON(path,value){
   finally{rmSync(tmp,{force:true});}
 }
 export function validateWritableLayout(layout){
+  const paths=[layout.data,layout.config,layout.logs,layout.botHome,layout.workspace,layout.settings,layout.secrets,
+    join(layout.data,'auth'),join(layout.data,'application.lock'),join(layout.logs,'application.log')];
+  if(layout.friendsBeta)paths.push(...['application.lock/owner.json','config/veda.json','config/ark.key',
+    'config/github.token','bot/credentials','bot/client.token','bot/bridge.sqlite'].map(p=>join(layout.data,p)));
   // Validate every destination before the first write, including existing symlinks.
-  for(const path of [layout.data,layout.config,layout.logs,layout.botHome,layout.workspace,layout.settings,layout.secrets,
-    join(layout.data,'auth'),join(layout.data,'application.lock'),join(layout.logs,'application.log')]){
+  for(const path of paths){
+    if(layout.friendsBeta){
+      // A preexisting alias to Workbench would defeat the independent profile.
+      const info=lstatSync(path,{throwIfNoEntry:false});
+      if(info&&(info.isSymbolicLink()||!info.isDirectory()&&(!info.isFile()||info.nlink!==1)))
+        throw Error('OpenNova Beta 数据目录包含不安全的链接或文件，已停止启动。');
+    }
     try{writableRuntimePath(path,{OPENNOVA_PACKAGED:'1'},layout.root);}
     catch(error){if(error.message==='packaged_state_must_be_outside_application')throw Error('用户数据、配置和工作目录必须位于 OpenNova.app 之外，请检查 OPENNOVA_APP_DATA / OPENNOVA_WORKSPACE / OPENNOVA_BOT_HOME。');throw error;}
   }
@@ -63,6 +84,7 @@ export function ensureConfiguration(layout){
   if(!existsSync(veda))atomicJSON(veda,{memoryGiB:64});
 }
 export function saveSettings(layout,input){
+  if(layout.friendsBeta)throw Error('OpenNova Beta 请在工作台使用邀请码连接 Spark。');
   validateWritableLayout(layout);
   if(!input||typeof input!=='object')throw Error('设置内容无效。');
   const proxy=typeof input.proxy==='string'?input.proxy.trim():'';
@@ -78,17 +100,24 @@ export function saveSettings(layout,input){
   return settingsSummary(layout);
 }
 export function settingsSummary(layout){
+  if(layout.friendsBeta)return {proxy:'',hasAsrKey:false,hasTtsKey:false};
   const config=readJSON(layout.settings),secrets=readJSON(layout.secrets);
   return {proxy:config.app?.proxy||'',hasAsrKey:!!secrets.doubao?.api_key,hasTtsKey:!!secrets.doubao?.tts_api_key};
 }
 export function appEnvironment(layout,source=process.env){
-  const settings=readJSON(layout.settings);
+  if(layout.friendsBeta)validateWritableLayout(layout);
+  const settings=layout.friendsBeta?{}:readJSON(layout.settings);
   const configuredProvider=settings.tts?.provider||'doubao';
   const provider=configuredProvider==='cloud'?'doubao':configuredProvider;
   if(!['studio','doubao'].includes(provider))throw Error('TTS 后端必须为 studio 或 doubao（cloud 为 doubao 别名）。');
-  const env=withoutInheritedGit(source);
   // A Finder launch must not inherit developer-side account, model, or proxy credentials.
-  for(const key of Object.keys(env))if(/^(OPENNOVA_|DSH_|NODE_OPTIONS$|PYTHONHOME$|PYTHONPATH$|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$|http_proxy$|https_proxy$|all_proxy$|DOUBAO_)/.test(key)||/(KEY|TOKEN|SECRET|PASSWORD)/.test(key))delete env[key];
+  const env=layout.friendsBeta?{HOME:layout.userHome,OPENNOVA_FRIENDS_BETA:'1',OPENNOVA_SPARK_API_ONLY:'1'}:withoutInheritedGit(source);
+  if(layout.friendsBeta){
+    for(const name of ['USER','LOGNAME','TMPDIR','LANG','LC_CTYPE','LC_ALL','TZ'])
+      if(source[name])env[name]=source[name];
+  }else{
+    for(const key of Object.keys(env))if(/^(OPENNOVA_|DSH_|NODE_OPTIONS$|PYTHONHOME$|PYTHONPATH$|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$|http_proxy$|https_proxy$|all_proxy$|DOUBAO_)/.test(key)||/(KEY|TOKEN|SECRET|PASSWORD)/.test(key))delete env[key];
+  }
   Object.assign(env,{OPENNOVA_PACKAGED:'1',OPENNOVA_APP_DATA:layout.data,OPENNOVA_CONFIG:layout.settings,
     OPENNOVA_SECRETS_FILE:layout.secrets,OPENNOVA_SECRETS:layout.secrets,OPENNOVA_BOT_HOME:layout.botHome,
     OPENNOVA_ARK_KEY_FILE:join(layout.config,'ark.key'),OPENNOVA_IMAGE_ARK_KEY_FILE:join(layout.config,'ark.key'),OPENNOVA_GITHUB_TOKEN_FILE:join(layout.config,'github.token'),
@@ -172,6 +201,7 @@ export async function main(args=process.argv.slice(2),{startupMs=args.includes('
   if(args.includes('--diagnose')){
     const required={node:layout.node,python:layout.python,keychain:join(layout.root,'output/bin/siwc-keychain'),web:join(layout.root,'output/bot/web/index.html'),harness:join(layout.root,'engine/harness/apps/cli/lib/bin.js'),vad:join(layout.runtime,'models/silero_vad.onnx')};
     if(nativeWindows)required.workbench=join(layout.root,'output/bot/web/workbench.html');
+    if(layout.friendsBeta)delete required.vad;
     const files=Object.fromEntries(Object.entries(required).map(([key,path])=>[key,{path,exists:existsSync(path)}]));
     console.log(JSON.stringify({type:'diagnostic',platform:process.platform,arch:process.arch,node:process.versions.node,
       data:layout.data,port:layout.port,webPort:layout.webPort,files},null,2));
@@ -202,7 +232,7 @@ export async function main(args=process.argv.slice(2),{startupMs=args.includes('
   let launchError='',probe=null,misses=0,connectedRuntime=null,startupTimer;
   const setStatus=(state,text,runtimeId)=>{const value=state+text+(runtimeId||'');if(lastStatus===value)return;lastStatus=value;emit('status',{state,text,url:layout.url,runtimeId});};
   const cancelProbe=()=>{probe?.abort();probe=null;misses=0;launchError='';};
-  const ready=(h,text='服务已就绪；可在对话窗口控制语音。')=>{
+  const ready=(h,text=layout.friendsBeta?'服务已就绪，请在工作台使用邀请码连接 Spark。':'服务已就绪；可在对话窗口控制语音。')=>{
     clearTimeout(startupTimer);
     connectedRuntime=h.runtimeId;misses=0;launchError='';
     setStatus('ready',text,connectedRuntime);
@@ -334,6 +364,8 @@ export async function main(args=process.argv.slice(2),{startupMs=args.includes('
   const lines=createInterface({input:process.stdin});
   lines.on('line',line=>{void(async()=>{
     if(line.length>20000)throw Error('请求过大。');const message=JSON.parse(line);
+    if(layout.friendsBeta&&!['start','open','status','stop','quit'].includes(message.action))
+      throw Error('OpenNova Beta 不支持此操作。');
     switch(message.action){
       case 'start':await start();break;
       case 'open':await open();break;

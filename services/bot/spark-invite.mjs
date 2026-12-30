@@ -2,6 +2,8 @@
 const label='[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
 const host=label+'\\.'+label+'\\.ts\\.net';
 const invite=new RegExp('^ON6\\.('+host+')\\.([0-9a-f]{32})\\.([0-9a-f]{64})$');
+// Shared local UI/host contract. Never append consent metadata to the public activation request.
+export const sparkBetaConsentVersion=1;
 export const sparkPrivateHost=new RegExp('^https://'+host+':9443/?$','i');
 export const sparkFunnelHost=new RegExp('^https://'+host+':8443$');
 

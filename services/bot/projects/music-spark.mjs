@@ -35,8 +35,9 @@ function verifyReceipt(job,receipt){
   return {status:receipt.status,phase:receipt.status==='queued'?'queued':receipt.phase==='song'?'song':'check'};
 }
 
-function verifyHeader(header,bytes){
-  if(header.toString('latin1',0,4)!=='RIFF'||header.readUInt32LE(4)!==bytes-8||
+export function verifySparkWaveHeader(header,bytes){
+  if(header.length<44||bytes<=44||(bytes-44)%6!==0||
+    header.toString('latin1',0,4)!=='RIFF'||header.readUInt32LE(4)!==bytes-8||
     header.toString('latin1',8,16)!=='WAVEfmt '||header.readUInt32LE(16)!==16||
     header.readUInt16LE(20)!==1||header.readUInt16LE(22)!==2||header.readUInt32LE(24)!==48000||
     header.readUInt32LE(28)!==288000||header.readUInt16LE(32)!==6||header.readUInt16LE(34)!==24||
@@ -72,7 +73,7 @@ async function download(home,job,get){
     }});
     const header=Buffer.alloc(44);
     if((await file.read(header,0,44,0)).bytesRead!==44)invalidAudio();
-    verifyHeader(header,bytes);
+    verifySparkWaveHeader(header,bytes);
     const hash=createHash('sha256'),buffer=Buffer.allocUnsafe(256*1024);
     for(let pos=0;pos<bytes;){
       const {bytesRead}=await file.read(buffer,0,Math.min(bytes-pos,buffer.length),pos);

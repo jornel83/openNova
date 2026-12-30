@@ -5,6 +5,7 @@ import {Icon} from './icons.jsx';
 import {OpenSettingsContext} from './ark-credential-notice.jsx';
 import {formStore, ProjectDirectoryField} from './ai-edit-studio.jsx';
 import './music-studio.css';
+import {friendsBeta} from './friends-beta.mjs';
 
 const empty = {
   mode:'instrumental', prompt:'', lyrics:'', seconds:'30', seed:'', directory:'',
@@ -246,6 +247,7 @@ export function MusicCard({projectId, drafts, read, selectProject, onChange, onC
       </div> : <small>本地 Spark · 双声道 WAV</small>}
     </div>
     {show && <div className="wb-gen-body">
+      {friendsBeta && <small>音乐由 <a href="https://acemusic.ai" target="_blank" rel="noopener noreferrer">ACE Music</a> 生成</small>}
       {read.loading && <small role="status">正在读取音乐设置…</small>}
       {(read.error || state?.configured === false) && <div className="music-row">
         <span>{read.error ? '无法读取音乐设置。' : '请在媒体生成设置中启用 Spark 直连。'}</span>

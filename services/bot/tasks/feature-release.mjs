@@ -1,5 +1,6 @@
 /** Compare applied bytes with the *running* bundle, never the unpackaged checkout. */
 import {createHash} from 'node:crypto';
+import {friendsBeta} from '../friends-beta.mjs';
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {ROOT} from '../../runtime/sources.mjs';
@@ -33,7 +34,8 @@ export function matchesFiles(root,files){
 
 // Display metadata is fixed at process startup. It cannot enable installation.
 export function publicVersion(release){
-  if(release?.channel!=='workbench-candidate'||release.bundleIdentifier!=='local.opennova.workbench-candidate'||
+  const channel=friendsBeta?'friends-beta':'workbench-candidate';
+  if(release?.channel!==channel||release.bundleIdentifier!=='local.opennova.'+channel||
     !/^[1-9]\d{0,8}$/.test(release.build)||!/^\d{4}-\d{2}-\d{2}$/.test(release.releaseDate))return;
   const {version,releaseDate}=release;
   const day=new Date(releaseDate);

@@ -1,4 +1,5 @@
 import {HANDOFF_INSTRUCTIONS} from './projects/handoff.mjs';
+import {friendsBeta} from './friends-beta.mjs';
 import {IMAGE_GENERATION_INSTRUCTIONS} from './images/generator.mjs';
 import {DOCUMENT_GENERATION_INSTRUCTIONS} from './documents/generator.mjs';
 import {SKILL_INSTRUCTIONS} from './skills/tools.mjs';
@@ -13,6 +14,7 @@ export {ALLOWED_TOOLS};
 // Both sides derive the same ceiling. Project, session and consent checks
 // further narrow this list when the host selects tools for each model step.
 export function foregroundToolNames({desktop,webAssets,research}){
+  if(friendsBeta)return researchTools(ALLOWED_TOOLS.filter(name=>!name.startsWith('browser_')&&name!=='nova_show'),research);
   return researchTools(desktop&&webAssets?[...ALLOWED_TOOLS,'computer_use']:ALLOWED_TOOLS,research);
 }
 

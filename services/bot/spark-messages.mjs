@@ -1,4 +1,6 @@
 export const sparkErrors={
+  spark_beta_chat_model_required:'请在设置的「模型」中添加对话模型。Spark 快速创作无需配置对话模型。',
+  spark_music_output_invalid:'音乐文件与原任务不符，请核对任务和音频格式后再取回。',
   unsupported_spark_image_size:'当前生成方式不支持此原生尺寸。请重新选择可用画幅，改图时保持首图原比例。',
   spark_image_capabilities_unavailable:'暂时无法确认 Spark 支持的原生画幅，请检查连接并刷新后重试。',
   spark_image_size_mismatch:'生成尺寸或采样画布与请求不一致。请核对原任务，避免重复提交。',

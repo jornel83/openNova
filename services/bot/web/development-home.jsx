@@ -1,5 +1,6 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {Icon} from './icons.jsx';
+import {friendsBeta} from './friends-beta.mjs';
 import {errorText} from './api.mjs';
 import {api} from './workbench-data.mjs';
 import './development-home.css';
@@ -11,7 +12,7 @@ export function pickProjectDirectory() {
 
 const choices = [
   {kind: 'local', icon: 'folder', title: '打开本地项目', text: '选择已有文件夹，和 Nova 一起读写代码。'},
-  {kind: 'opennova', icon: 'code', title: 'OpenNova 自主开发', text: '自动关联源码，在对话中改进工作台。'},
+  ...friendsBeta?[]:[{kind: 'opennova', icon: 'code', title: 'OpenNova 自主开发', text: '自动关联源码，在对话中改进工作台。'}],
 ];
 
 export function DevelopmentHome({catalogState, onCreated, onToast}) {

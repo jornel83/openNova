@@ -5,7 +5,23 @@ import Foundation
 private let nativeWindows = Bundle.main.object(forInfoDictionaryKey: "OpenNovaNativeWindows") as? Bool == true
 private let bundleID = Bundle.main.bundleIdentifier ?? ""
 private let trial = bundleID == "local.opennova.workbench-trial"
+private let friendsBeta = bundleID == "local.opennova.friends-beta"
 private let edition = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "OpenNova"
+
+// Node processes NODE_OPTIONS before runner.mjs can filter its environment.
+// Never pass inherited interpreter options or machine credentials to Beta.
+private func controllerEnvironment() -> [String: String] {
+    let inherited = ProcessInfo.processInfo.environment
+    guard friendsBeta else { return inherited }
+    let pass = ["LANG", "LC_ALL", "LC_CTYPE", "TZ"]
+    var env = inherited.filter { pass.contains($0.key) }
+    env["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
+    env["USER"] = NSUserName()
+    env["LOGNAME"] = NSUserName()
+    env["TMPDIR"] = FileManager.default.temporaryDirectory.path
+    env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+    return env
+}
 
 // Probe before AppKit creates a window or a controller. The directory can stay
 // on disk indefinitely. Only the driver's live kernel lock blocks a launch.
@@ -40,7 +56,7 @@ enum UpgradeLaunchGate {
 private func runnerArguments(_ runner: URL, diagnose: Bool = false) -> [String] {
     var arguments = [runner.path]
     if nativeWindows { arguments.append("--native-windows") }
-    if nativeWindows || bundleID.hasPrefix("local.opennova.workbench-") {
+    if nativeWindows || friendsBeta || bundleID.hasPrefix("local.opennova.workbench-") {
         arguments.append("--bundle-id=" + bundleID)
     }
     if diagnose { arguments.append("--diagnose") }
@@ -149,7 +165,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     @objc private func showAbout() {
         if aboutWindow == nil {
-            let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 208),
+            let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: friendsBeta ? 248 : 208),
                                  styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                                  backing: .buffered, defer: false)
             panel.title = "关于 " + edition
@@ -180,6 +196,11 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             if let day = Bundle.main.object(forInfoDictionaryKey: "OpenNovaReleaseDate") as? String {
                 let parts = day.split(separator: "-").compactMap { Int($0) }
                 if parts.count == 3 { addLine("发布于 \(parts[0])年\(parts[1])月\(parts[2])日") }
+            }
+            if friendsBeta {
+                let music = button("音乐生成 · ACE Music ↗", #selector(openAceMusic))
+                music.bezelStyle = .inline
+                stack.addArrangedSubview(music)
             }
             let content = panel.contentView!
             stack.translatesAutoresizingMaskIntoConstraints = false
@@ -222,7 +243,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private func buildWindow() {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 760),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = nativeWindows ? (trial ? "OpenNova 试用版" : "OpenNova 候选版") + " · 设置与诊断" : "OpenNova · 内部测试版"
+        window.title = nativeWindows ? (friendsBeta ? edition : trial ? "OpenNova 试用版" : "OpenNova 候选版") + " · 设置与诊断" : "OpenNova · 内部测试版"
         window.minSize = NSSize(width: 640, height: 720)
         window.delegate = self
         window.isReleasedWhenClosed = false
@@ -267,13 +288,25 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         logView.textContainer?.widthTracksTextView = true
         scroll.documentView = logView
         scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
-        let stack = NSStackView(views: [title, intro, statusLabel,
-            row([button("启动服务", #selector(startService)), button("打开 OpenNova 对话", #selector(openChat)), button("停止服务", #selector(stopService))]),
-            row([button("登录 ChatGPT", #selector(authorize)), button("连接浏览器扩展", #selector(pairBrowser))]),
-            instructions, voiceTitle, fieldRow("豆包 ASR 密钥", asrKey), fieldRow("豆包 TTS 密钥", ttsKey),
-            fieldRow("网络代理", proxyField), keyNote,
-            row([button("保存设置", #selector(saveSettings)), button("打开数据目录", #selector(openData)), button("打开日志", #selector(openLogs))]),
-            logTitle, scroll, footer])
+        var views: [NSView] = [title, intro, statusLabel]
+        if friendsBeta {
+            intro.stringValue = "在工作台的 Spark 连接设置中输入专属邀请码，即可使用本地图片、视频和音乐生成。"
+            instructions.stringValue = "快速创作无需登录对话账号。提示词、上传的素材和生成结果由邀请人的 Spark 设备处理。"
+            footer.stringValue = "内测版单独保存项目和设备授权。按 ⌘Q 完全退出后，可用新版 DMG 手动更新。"
+            views += [
+                row([button("启动服务", #selector(startService)), button("打开工作台", #selector(openWorkbench)), button("停止服务", #selector(stopService))]),
+                instructions, row([button("打开数据目录", #selector(openData)), button("打开日志", #selector(openLogs))])
+            ]
+        } else {
+            views += [
+                row([button("启动服务", #selector(startService)), button("打开 OpenNova 对话", #selector(openChat)), button("停止服务", #selector(stopService))]),
+                row([button("登录 ChatGPT", #selector(authorize)), button("连接浏览器扩展", #selector(pairBrowser))]),
+                instructions, voiceTitle, fieldRow("豆包 ASR 密钥", asrKey), fieldRow("豆包 TTS 密钥", ttsKey),
+                fieldRow("网络代理", proxyField), keyNote,
+                row([button("保存设置", #selector(saveSettings)), button("打开数据目录", #selector(openData)), button("打开日志", #selector(openLogs))])
+            ]
+        }
+        let stack = NSStackView(views: views + [logTitle, scroll, footer])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
@@ -287,9 +320,9 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             scroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
             intro.widthAnchor.constraint(equalTo: stack.widthAnchor),
             instructions.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            footer.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            keyNote.widthAnchor.constraint(equalTo: stack.widthAnchor)
+            footer.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
+        if !friendsBeta { keyNote.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
         if !nativeWindows { window.makeKeyAndOrderFront(nil) }
     }
 
@@ -312,7 +345,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         process.standardInput = input
         process.standardOutput = output
         process.standardError = errors
-        process.environment = ProcessInfo.processInfo.environment
+        process.environment = controllerEnvironment()
         process.currentDirectoryURL = runnerURL.deletingLastPathComponent()
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -403,8 +436,8 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         case "paths":
             if let path = event["data"] as? String { dataURL = URL(fileURLWithPath: path) }
             if let path = event["logs"] as? String { logsURL = URL(fileURLWithPath: path) }
-        case "pairing": showPairing(event)
-        case "open-url":
+        case "pairing" where !friendsBeta: showPairing(event)
+        case "open-url" where !friendsBeta:
             if let raw = event["url"] as? String, let url = URL(string: raw), url.scheme == "http", url.host == "127.0.0.1", url.path == "/login" {
                 NSWorkspace.shared.open(url)
             }
@@ -481,6 +514,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if nativeWindows { product?.showChat(); NSApp.activate(ignoringOtherApps: true) } else { send("open") }
     }
     @objc private func openWorkbench() { product?.showWorkbench() }
+    @objc private func openAceMusic() { NSWorkspace.shared.open(URL(string: "https://acemusic.ai")!) }
     @objc private func stopService() { send("stop") }
     @objc private func authorize() { send("authorize") }
     @objc private func pairBrowser() { send("pair") }
@@ -530,6 +564,7 @@ enum OpenNovaApplication {
         let process = Process()
         process.executableURL = resources.appendingPathComponent("runtime/bin/node")
         process.arguments = runnerArguments(resources.appendingPathComponent("app/packaging/macos/runner.mjs"), diagnose: true)
+        process.environment = controllerEnvironment()
         process.standardOutput = FileHandle.standardOutput
         process.standardError = FileHandle.standardError
         do { try process.run(); process.waitUntilExit(); exit(process.terminationStatus) }
