@@ -344,6 +344,8 @@ test('manual lookup keeps the same pending task, removes stale errors and cannot
   assert.equal(row.status,'completed');
   assert.equal(row.error,undefined);
   assert.equal(row.imagePlan.canRecover,undefined);
+  assert.equal(row.visualReview.status,'passed');
+  assert.deepEqual(f.reads.map(r=>r.filename),['source.jpg','result.jpg']);
   assert.deepEqual(f.renders.map(r=>r.opt.recoverOnly),[false,true]);
   assert.deepEqual(f.renders[0].env,f.renders[1].env);
 });
@@ -617,6 +619,224 @@ const refPlan={intent:'reference',textMode:'none',roles:['借鉴人物装扮'],p
 const refChecks={identity:'passed',action:'passed',framing:'passed'};
 const reviewed={status:'passed',reason:'服饰、姿态和取景符合要求',issues:[],suggestion:'',checks:refChecks};
 const directVision=async data=>visualResult(data.filename==='result.jpg'?reviewed:refPlan);
+
+const follow=(outputPath,fields={})=>({...edit,outputPath,...fields});
+const squat='帮我再生成一个蹲着的射箭动作';
+const kneelPlan={...refPlan,prompts:['精灵屈膝蹲下，低重心持弓向前瞄准，衣饰配色按参考图。']};
+const editBow={...refPlan,intent:'edit',roles:['修改目标'],prompts:['仅连接弓弦两端，保持人物其他部位。']};
+async function runningCharacter(t,{legacy=false,...overrides}={}){
+  const fx=characterFixture(t,{caps:independent,readNative:directVision,...overrides});
+  const {f,attach,turn,act}=fx;
+  const original=await attach(),id=await turn('参考角色外观，画她跑着射箭的动作，16:9 1K',original);
+  await act(id,'confirm');
+  const row=f.ops.get(id);
+  assert.equal(row.status,'completed',row.error);
+  if(legacy)as107(f,id);
+  return {...fx,original,id,row};
+}
+function as107(f,id){
+  const slot=f.ops.get('chat-image-plan-'+id),row=f.ops.get(id);
+  for(const key of ['roles','poseChange','referenceChoices','referenceChoice','referenceChain','previousFrame','sessionId']){
+    delete slot[key];delete row.imagePlan[key];
+  }
+  delete slot.report.roles;
+  f.ops.put(slot);f.ops.put(row);
+}
+
+test('continuity / .107 role upload → running → confirmed bow repair → squat uses only the original after reopen',async t=>{
+  const {f,settings,body,act,turn,card,original,id,row}=await runningCharacter(t,{legacy:true});
+  settings.readNative=async()=>visualResult(editBow);
+  const repair=await f.generator.action(body(id,'repair',{allowVision:true,allowGeneration:true,allowReview:false,
+    modelRevision:card(id).modelRevision}));
+  await f.generator.idle();
+  assert.deepEqual(f.renders[1].env.arguments.references,[row.artifact.path]);
+  as107(f,repair.operationId);
+  await f.reopen();
+  // The primary model may still name the latest result, just as in .107.
+  const result=f.ops.get(repair.operationId).artifact;
+  const next=await turn(squat,undefined,'session-a',follow('蹲姿.png',{references:[result.path]}));
+  const plan=card(next);
+  assert.equal(plan?.referenceChoice,'original',JSON.stringify(f.ops.get(next)));
+  assert.equal(plan.size,'1536x864');
+  assert.equal(plan.method,'reference');
+  assert.deepEqual(plan.roles,['角色外观']);
+  assert.equal(plan.refs[0].id,original.id);
+  assert.equal(plan.refs[0].sourceRequestId,row.requestId);
+  assert.deepEqual([f.reads.length,f.renders.length],[2,2]);
+  settings.readNative=async data=>visualResult(data.filename==='result.jpg'?reviewed:kneelPlan);
+  await f.reopen();
+  await act(next,'confirm',{allowReview:true});
+  const done=f.ops.get(next);
+  assert.equal(done.status,'completed',done.error);
+  assert.deepEqual(done.visualReview.checks,refChecks);
+  const args=f.renders.at(-1).env.arguments;
+  assert.deepEqual(args.references.map(path=>hash(readFileSync(path))),[original.sha256]);
+  assert.notEqual(args.references[0],f.renders[0].env.arguments.references[0]);
+  assert.equal(args.prompt,kneelPlan.prompts[0]);
+  for(const req of f.reads.slice(-2)){
+    assert.match(req.question,/蹲着/);
+    assert.doesNotMatch(req.question,/跑着|连接弓弦/);
+    assert.match(req.question,/角色外观/);
+  }
+  assert.equal(f.reads.at(-1).referenceImages.length,1);
+  assert.deepEqual(f.renders.map(r=>r.opt.recoverOnly),[false,false,false]);
+});
+
+test('continuity / local changes and card-selected result take priority, stale confirmations cannot dispatch',async t=>{
+  const {f,settings,body,act,turn,card,original,row}=await runningCharacter(t);
+  settings.readNative=async()=>visualResult(editBow);
+  const fix=await turn('只修一下弓弦，动作保持不变',undefined,'session-a',follow('修弦.png'));
+  assert.equal(card(fix).referenceChoice,'current');
+  await act(fix,'confirm');
+  assert.equal(f.renders[1].env.arguments.references[0],row.artifact.path);
+  await f.reopen();
+  const next=await turn('让同一角色做一个舞蹈动作',undefined,'session-a',follow('起舞.png',{mode:'create'}));
+  assert.equal(card(next).refs[0].id,original.id);
+  const stale=body(next,'confirm');
+  await act(next,'configure',{referenceChoice:'current'});
+  assert.equal(card(next).refs[0].sha256,f.ops.get(fix).artifact.sha256);
+  assert.throws(()=>f.generator.action(stale),/image_plan_changed/);
+  await assert.rejects(act(next,'configure',{referenceChoice:'other'}),/image_plan_changed/);
+  await assert.rejects(act(next,'configure',{roles:['自由输入']}),/image_action_invalid/);
+  await act(next,'configure',{roles:['构图']});
+  assert.deepEqual(card(next).roles,['构图']);
+  await act(next,'confirm');
+  assert.deepEqual(f.renders[2].env.arguments.references,[f.ops.get(fix).artifact.path]);
+  assert.deepEqual(JSON.parse(f.reads.at(-1).question.split('\n').at(-1)).bindings.map(b=>b.role),['构图']);
+});
+
+test('continuity / source replacement starts a separate character lineage, no previous attachment is sent',async t=>{
+  const {f,attach,act,turn,card,original,row}=await runningCharacter(t);
+  const other=await attach('另一个角色.png',567,800,135);
+  const next=await turn('换一个角色，使用本轮这张图做跳舞动作',other,'session-a',
+    follow('跳舞.png',{continuity:'pose',references:[row.artifact.path]}));
+  assert.deepEqual(card(next).refs.map(r=>r.id),[other.id]);
+  assert.equal(card(next).referenceChoices,undefined);
+  await act(next,'confirm');
+  await f.reopen();
+  const last=await turn('同一人物转身挥手',undefined,'session-a',follow('挥手.png',{continuity:'pose'}));
+  assert.deepEqual(card(last).refs.map(r=>r.id),[other.id]);
+  await act(last,'confirm');
+  assert.deepEqual(f.renders.map(r=>hash(readFileSync(r.env.arguments.references[0]))),[original.sha256,other.sha256,other.sha256]);
+});
+
+test('continuity / explicit last result keeps pose intent, rejecting a pose is distinct from rejecting its source',async t=>{
+  const {f,act,turn,card,row,original}=await runningCharacter(t);
+  for(const [i,[text,choice]] of [
+    ['就用上一张，给她换个蹲下射箭的动作','current'],
+    ['以刚生成的这张为参考，换成蹲姿射箭','current'],
+    ['以返工后的成图为准，改成蹲姿瞄准','current'],
+    ['不要沿用上一张的姿势，重新设计下蹲动作','original'],
+    ['不要使用上一张图片，改成下蹲的姿势',null],
+    ['不要用原图，重新设计一个坐下的姿势',null],
+    [squat,'original'],
+  ].entries()){
+    const next=await turn(text,undefined,'session-a',follow(i+'.png',{continuity:'pose'}));
+    if(!choice){
+      assert.equal(f.ops.get(next).error,'image_authorization_required',text);
+      continue;
+    }
+    assert.equal(card(next).referenceChoice,choice,text);
+    assert.equal(card(next).poseChange,true,text);
+    assert.equal(card(next).refs[0].sha256,choice==='current'?row.artifact.sha256:original.sha256);
+    await act(next,'discard');
+  }
+  assert.deepEqual([f.reads.length,f.renders.length],[1,1]);
+});
+
+test('continuity / multiple original characters require a choice, no preselected image or hidden generation',async t=>{
+  const {f,attach,turn,card,body,act,settings}=characterFixture(t,{caps:independent,
+    readNative:async()=>visualResult({...refPlan,roles:['男演员','女演员'],prompts:['<Picture 1> 和 <Picture 2> 一起演出。']})});
+  const a=await attach('甲.png'),b=await attach('乙.png',567,800,92);
+  const id=await turn('按 @图2 和 @图1 的人物外观，画一张合影',[a,b],'session-a',follow('合影.png',
+    {pictureRoles:['角色外观','角色外观']}));
+  await act(id,'confirm');
+  assert.equal(f.ops.get(id).status,'completed',card(id).reason);
+  const next=await turn('再设计一个跳跃动作',undefined,'session-a',follow('跳跃.png'));
+  assert.equal(card(next).needsReferenceChoice,true);
+  assert.deepEqual(card(next).refs,[]);
+  assert.throws(()=>f.generator.action(body(next,'confirm')),/image_plan_changed/);
+  await f.reopen();
+  await act(next,'configure',{referenceChoice:'original-1'});
+  assert.deepEqual(card(next).refs.map(r=>r.id),[b.id]);
+  assert.deepEqual([f.reads.length,f.renders.length],[1,1]);
+  settings.readNative=directVision;
+  await act(next,'confirm');
+  assert.deepEqual(f.renders.at(-1).env.arguments.references.map(p=>hash(readFileSync(p))),[b.sha256]);
+});
+
+test('continuity / a pending local draft can become a new pose without leaking previous actions into planning',async t=>{
+  const {f,settings,act,turn,card,original}=await runningCharacter(t);
+  const fix=await turn('只修弓弦，保持跑步姿势',undefined,'session-a',follow('弓弦.png',{continuity:'local'}));
+  assert.equal(card(fix).referenceChoice,'current');
+  await f.reopen();
+  const next=await turn(squat,undefined,'session-a',follow('换动作.png',{continuity:'pose'}));
+  assert.equal(card(next).text,squat);
+  assert.equal(card(next).refs[0].id,original.id);
+  assert.equal(card(fix).revoked,true);
+  settings.readNative=async()=>visualResult(kneelPlan);
+  await act(next,'confirm');
+  assert.doesNotMatch(f.reads.at(-1).question,/只修弓弦|跑步姿势/);
+  assert.equal(f.renders.at(-1).env.arguments.prompt,kneelPlan.prompts[0]);
+});
+
+test('continuity / explicit filename, a newly selected file, and an unrelated new character override the automatic original',async t=>{
+  const {f,act,turn,card,row}=await runningCharacter(t);
+  const named=await turn('用新版.png 再换个跳跃动作',undefined,'session-a',follow('点名.png',{continuity:'pose'}));
+  assert.equal(card(named).refs[0].sha256,row.artifact.sha256);
+  await act(named,'discard');
+  const selected=f.bind('另选人物.png',19);
+  f.context.selectFile(selected);
+  const next=await turn('就用这张换一个姿势',undefined,'session-a',follow('选图.png',{continuity:'pose'}));
+  assert.equal(card(next).refs[0].sha256,selected.sha256);
+  await act(next,'discard');
+  const fresh=await turn('设计一个新的角色在街上骑车',undefined,'session-a',follow('骑车.png',{continuity:'new'}));
+  assert.deepEqual(card(fresh).refs,[]);
+  assert.equal(card(fresh).method,'create');
+  assert.deepEqual([f.reads.length,f.renders.length],[1,1]);
+});
+
+test('continuity / a changed displayed reference cannot authorize a different underlying plan',async t=>{
+  const {f,turn,body}=await runningCharacter(t);
+  const next=await turn(squat,undefined,'session-a',follow('另一张.png'));
+  const row=f.ops.get(next);
+  row.imagePlan.refs[0].sha256='f'.repeat(64);
+  f.ops.put(row);
+  assert.throws(()=>f.generator.action(body(next,'confirm')),/image_plan_changed/);
+  assert.deepEqual([f.reads.length,f.renders.length],[1,1]);
+});
+
+test('continuity / role hints use upload order, explicit mentions control planning, generation and review order',async t=>{
+  const {f,attach,turn,card,act}=characterFixture(t,{caps:independent,
+    readNative:async data=>visualResult(data.filename==='result.jpg'?reviewed:{...refPlan,
+      roles:['图1构图','图2角色','图3动作','图4风格'],prompts:['按 <Picture 1> 构图，用 <Picture 2> 人物、<Picture 3> 姿势和 <Picture 4> 画风。']})});
+  const refs=await Promise.all([51,52,53,54].map(n=>attach(n+'.png',567,800,n)));
+  const roles=['角色外观','动作','风格','构图'];
+  const id=await turn('照 @图4 的构图，用 @图1 的人物、@图2 的动作、@图3 的风格',refs,'session-a',
+    follow('造型.png',{pictureRoles:roles,continuity:'pose'}));
+  const order=[3,0,1,2];
+  assert.deepEqual(card(id).roles,order.map(i=>roles[i]));
+  await act(id,'confirm',{allowReview:true});
+  assert.equal(f.ops.get(id).status,'completed',card(id).reason);
+  for(const read of f.reads)assert.deepEqual(JSON.parse(read.question.split('\n').at(-1)).bindings.map(r=>r.role),order.map(i=>roles[i]));
+  assert.deepEqual(f.renders[0].env.arguments.references.map(p=>hash(readFileSync(p))),order.map(i=>refs[i].sha256));
+  const next=await turn('再做一个不同的动作',undefined,'session-a',follow('另一动作.png'));
+  assert.deepEqual(card(next).refs.map(r=>r.id),[refs[0].id]);
+});
+
+test('continuity / revocation, session change, attachment mutation and lost source grants stop before vision',async t=>{
+  for(const change of ['turn','session','pixels','grant','withdraw']){
+    const {f,original,id,row,body,turn,card}=await runningCharacter(t);
+    const next=await turn(squat,undefined,'session-a',follow('下一张.png'));
+    assert.equal(card(next).refs[0].id,original.id);
+    if(change==='pixels')f.ops.db.prepare('UPDATE project_chat_image SET data=? WHERE id=?').run(png(),original.id);
+    else if(change==='grant')f.ops.put({...f.ops.get('chat-image-plan-'+id),allowVision:false});
+    else if(change==='withdraw')f.ops.put({...row,imagePlan:{...row.imagePlan,revoked:true}});
+    else f.ops.finish(row.requestId,change==='session'?{sessionId:'elsewhere'}:{status:'cancelled'});
+    assert.throws(()=>f.generator.action(body(next,'confirm')),/image_reference_changed|chat_image_changed/);
+    assert.deepEqual([f.reads.length,f.renders.length],[1,1]);
+  }
+});
 
 test('native reference / automatic 567×800 character is authorized once, uses the original pixels and reviews all three checks',async t=>{
   const {f,card,body,attach,turn}=characterFixture(t,{caps:independent,readNative:directVision});
@@ -1232,4 +1452,129 @@ test('draft: user-selected redraw for a compatible image requires fresh review; 
   assert.equal(args.mode,'edit');
   assert.equal(args.size,'960x1280');
   assert.equal(hash(readFileSync(args.references[0])),original.sha256);
+});
+
+async function pendingReference(t,{allowReview=true,readNative=directVision,sessions}={}){
+  let lookup;
+  const fixture=characterFixture(t,{caps:independent,readNative,sessions,
+    runner:(env,{recoverOnly},done)=>recoverOnly&&lookup?lookup(env,done):{
+      tool:env.tool,operationId:env.context.operationId,binding:env.context.binding,status:'pending',
+      error:{code:'spark_image_status_unavailable'},
+      generation:{provider:'spark',model:env.arguments.model,size:env.arguments.size,mode:'reference',
+        seed:env.context.sparkSeed,status:'pending',taskId}}});
+  const {f,act,turn,attach}=fixture;
+  const id=await turn('参考角色外观，重新设计蹲姿动作',await attach());
+  await act(id,'confirm',{allowReview});
+  assert.equal(f.ops.get(id).imagePlan.canRecover,true,f.ops.get(id).error);
+  return {...fixture,id,ready:(beforeReturn=()=>{})=>{lookup=(env,done)=>{beforeReturn();return done(env);};}};
+}
+
+test('manual lookup: a .107 reference receipt after restart reviews once and reports an incorrect pose before repair',async t=>{
+  const failed={status:'failed',reason:'仍为跑步姿势',issues:['左腿腾空，没有下蹲'],suggestion:'双膝弯曲，双脚着地',
+    checks:{...refChecks,action:'failed'}};
+  const {f,id,body,ready}=await pendingReference(t,{
+    readNative:async data=>visualResult(data.filename==='result.jpg'?failed:refPlan)});
+  const slot=f.ops.get('chat-image-plan-'+id);
+  delete slot.sessionId; // Old plans derive the session from the original request.
+  f.ops.put(slot);
+  await f.reopen();
+  assert.equal(f.ops.get(id).imagePlan.canRecover,true);
+  assert.equal(f.reads.length,1);
+  ready();
+  const expectedProject={...f.store.state(),revision:f.store.state().revision+2};
+  f.change(expectedProject);
+  const lookup=body(id,'recover',{expectedProject});
+  await Promise.all([f.generator.action(lookup),f.generator.action(lookup)]);
+  await f.generator.idle();
+  const row=f.ops.get(id);
+  assert.equal(row.visualReview.status,'failed',JSON.stringify(row.visualReview));
+  assert.deepEqual(row.visualReview.checks,failed.checks);
+  assert.equal(row.contextSelected,true);
+  assert.equal(f.context.capture().file.path,row.artifact.path);
+  assert.equal(row.visualReview.suggestion,failed.suggestion);
+  assert.equal(row.imagePlan.canRepair,true);
+  assert.equal(row.imagePlan.repairId,undefined);
+  assert.deepEqual(f.reads.map(item=>item.filename),['source.jpg','result.jpg']);
+  assert.match(f.reads[1].question,/蹲姿/);
+  assert.deepEqual(f.reads[1].referenceImages[0].bytes,f.reads[0].bytes);
+  assert.throws(()=>f.generator.action(body(id,'recover',{expectedProject})),/image_plan_changed/);
+  await f.generator.action(lookup);
+  await f.reopen();
+  assert.deepEqual(f.renders.map(r=>r.opt.recoverOnly),[false,true,true]);
+  assert.ok(f.renders.every(({env})=>env.context.operationId===id));
+  assert.equal(f.reads.length,2);
+});
+
+test('manual lookup: a newer proposal or selection is never displaced by an older result',async t=>{
+  for(const kind of ['selection','proposal']){
+    const {f,id,act,ready}=await pendingReference(t);
+    if(kind==='selection')f.context.selectFile(f.bind('另选图片.png'));
+    else f.ops.put({kind:'tool',operation:'image_generate',id:'newer-image',projectId:f.projectId,
+      status:'awaiting_confirmation'});
+    const prior=f.context.capture();
+    ready();
+    await act(id,'recover');
+    const row=f.ops.get(id);
+    assert.equal(row.visualReview.status,'passed');
+    assert.equal(row.contextSelected,false);
+    assert.deepEqual(f.context.capture(),prior);
+  }
+});
+
+test('manual lookup: a lost or narrowed grant, source, session, project or model keeps the result without sending a preview',async t=>{
+  for(const reason of ['no-consent','declined','session','project','model','source','cancelled','revoked','card']){
+    let sessionId='session-a';
+    const {f,id,act,ready}=await pendingReference(t,{allowReview:reason!=='no-consent',
+      ...reason==='session'&&{sessions:{scopeOf:()=>({sessionId})}}});
+    if(reason==='card'){
+      const row=f.ops.get(id);
+      row.imagePlan.refs[0].sourceRequestId='changed';
+      f.ops.put(row);
+    }
+    ready(()=>{
+      const row=f.ops.get(id);
+      if(reason==='session')sessionId='other';
+      if(reason==='project')f.change({revision:f.store.state().revision+1});
+      if(reason==='model')f.pipeline.settings({revision:f.pipeline.settings().revision,provider:'ark'});
+      if(reason==='source')f.ops.finish(row.requestId,{images:[]});
+      if(reason==='cancelled')f.ops.finish(row.requestId,{status:'cancelled'});
+      if(reason==='revoked')f.ops.put({...f.ops.get('chat-image-plan-'+id),allowReview:false});
+    });
+    await act(id,'recover',{allowReview:reason!=='declined',allowVision:true});
+    const row=f.ops.get(id);
+    assert.equal(row.status,'completed',reason);
+    assert.equal(hash(readFileSync(row.artifact.path)),row.artifact.sha256);
+    assert.equal(row.visualReview.status,'uncertain',reason);
+    assert.match(row.visualReview.reason,/人工/);
+    assert.deepEqual(f.reads.map(item=>item.filename),['source.jpg'],reason);
+    assert.deepEqual(f.renders.map(r=>r.opt.recoverOnly),[false,true],reason);
+  }
+});
+
+test('manual lookup: a project switch during review rejects a late verdict; restart cannot repeat a claimed review',async t=>{
+  const started=Promise.withResolvers(),release=Promise.withResolvers();
+  const {f,id,body,ready}=await pendingReference(t,{readNative:async data=>{
+    if(data.filename!=='result.jpg')return visualResult(refPlan);
+    started.resolve();
+    await release.promise;
+    return visualResult(reviewed);
+  }});
+  ready();
+  const lookup=body(id,'recover');
+  await f.generator.action(lookup);
+  await started.promise;
+  const interrupted=f.ops.get(id);
+  assert.equal(interrupted.phase,'reviewing');
+  assert.equal(interrupted.status,'completed');
+  await f.generator.action(lookup);
+  assert.throws(()=>f.generator.action(body(id,'recover')),/image_plan_changed/);
+  f.change({revision:f.store.state().revision+1});
+  release.resolve();
+  await f.generator.idle();
+  assert.equal(f.ops.get(id).visualReview.status,'uncertain');
+  f.ops.put(interrupted);
+  await f.reopen();
+  assert.equal(f.ops.get(id).visualReview.status,'uncertain');
+  assert.equal(f.reads.length,2);
+  assert.deepEqual(f.renders.map(r=>r.opt.recoverOnly),[false,true]);
 });

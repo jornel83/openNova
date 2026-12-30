@@ -2,7 +2,13 @@
  * authorized attachment slots and security checks. Never rewrite a prompt. */
 import {sensitiveBrief,socialConfig,socialSlotNumber} from '../images/social-image-spec.mjs';
 
-export function planningInstructions({refCount,count=1,provider,repair,referenceMode}){
+// Host-assigned reference slots are separate from the planner's own free-form
+// roles output. A model can describe a source, never rebind it.
+export const imageReferenceRoles=Object.freeze(['角色外观','动作','风格','构图','修改目标','参考图']);
+export const validImageRoles=(roles,count)=>Array.isArray(roles)&&roles.length===count&&count<=socialConfig.maxRefs&&
+  [...roles].every(role=>imageReferenceRoles.includes(role));
+
+export function planningInstructions({refCount,count=1,provider,repair,referenceMode,bindings,poseChange}){
   const ark=provider==='ark',model=ark?'方舟 Seedream 5.5':'MiniMax H3 Image';
   return [
     '你是 OpenNova 图片创作指导，为 '+model+' 规划本轮创作。只返回 JSON 对象，不提供推理过程、工具调用或参数。',
@@ -16,6 +22,12 @@ export function planningInstructions({refCount,count=1,provider,repair,reference
         '用户选择的用途为 '+referenceMode+'。与明确需求矛盾时先澄清。',
       'reference 按目标画幅独立构图。把每张图需保留的身份特征、服饰、风格和需要变化的姿态、朝向、手部与道具关系写入对应成品描述。不要照搬源图背景、把主体拉宽或裁成目标比例。透明区域按白底观察，白底不代表用户指定的场景。',
       '对需要完整展示的主体，在每条成品描述中写明取景和留白。优先让头脚、肢体、动作方向、持握物的最远端与画框四边有约 5% 到 8% 的自然间距，必要时退远取景。保留用户明确的特写或局部构图要求。不要画出边框或辅助线。'
+    ]:[],
+    ...bindings?.some(b=>b.role)?[
+      'bindings 的 picture 与实际图号一一对应。按 role 分开描述各图贡献。角色外观取身份、脸型、发型、衣饰和配色，动作取姿势和受力关系，风格取画法与材质，构图取机位、景别与位置。修改目标只改指定部位，参考图按需求确定用途。不要混用不同人物的特征，也不要从动作图借脸或服装。'
+    ]:[],
+    ...poseChange&&!repair?[
+      '本轮要重新设计姿势。keep 只写应继承的外观等特征，changes 写明舍弃旧姿势、按新动作重构身体。按本轮需求和指定动作图设计重心、躯干朝向、四肢关节、支撑点、手与道具的接触，再安排取景。成品描述只写目标动作的可见状态，不写上一动作或其否定句，不把旧姿势和旧构图当作保留项。'
     ]:[],
     'summary 为一句话方案，visible 为实际看到的主体、环境和可用空间，changes 为修改位置及方式，keep 为保留内容，creative 为具体创意。不要复述同一段内容。',
     'textMode 取 none 纯图、preserve 原字不变、add 加字或替换、remove 去字。copy 只放新增的实际原文，除此之外留空。画面文案用「」逐字引用。',

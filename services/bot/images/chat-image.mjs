@@ -9,16 +9,18 @@ import {isFixedRecast} from '../fixed-recast-policy.mjs';
 import {referenceIdentity} from '../desktop/file-reader.mjs';
 import {directoryProof,stageChatImages,verifyImageSources} from './chat-image-sources.mjs';
 import {createImageContinuations} from './chat-image-continuation.mjs';
+import {ordinaryImageTurn} from './chat-image-drafts.mjs';
 import {checkedMediaFile,complete,projectPath} from './generator.mjs';
 import {hasSparkImageJob} from './providers.mjs';
 import {h3ReceiptMatches} from './h3-native.mjs';
 import {repairText} from './static-image-spec.mjs';
 import {uncertainReview} from './static-image-review.mjs';
+import {validImageRoles} from '../projects/social-image-policy.mjs';
 
 const hash=data=>createHash('sha256').update(JSON.stringify(data)).digest('hex');
 const check=(ok,message='image_action_invalid')=>{if(!ok)throw Error(message);};
 const changed='project_state_changed',invalid='invalid_image_executor_receipt';
-const controls={configure:['method','size','text'],describe:['allowVision','modelRevision'],choose:['sourceId'],discard:[]};
+const controls={configure:['method','size','text','referenceChoice','roles'],describe:['allowVision','modelRevision'],choose:['sourceId'],discard:[]};
 const fields=['operationId','actionId','expectedProject','action','planRevision'];
 const grants=['allowGeneration','allowReview','allowVision','modelRevision'];
 const generationRefs=slot=>slot.method==='redraw'?[]:slot.refs;
@@ -31,6 +33,8 @@ function publicPlan(slot){
   const method=imageMode??slot.method;
   return {version:1,text,provider,model,modelRevision,frame,quality,size,width,height,analysisModel,
     method,planRevision:slot.planRevision,draft:slot.draft,sameImage:slot.sameImage,
+    roles:slot.roles,poseChange:slot.poseChange,referenceChoice:slot.referenceChoice,
+    referenceChoices:slot.referenceChoices?.map(({id,name})=>({id,name})),needsReferenceChoice:slot.needsReferenceChoice,
     referenceSizes:slot.referenceSizes,autoSizes:slot.autoSizes,
     sizes:slot.sizes,editSizes:slot.editSizes,redrawSizes:slot.redrawSizes,description:slot.description,
     choices:slot.choices?.map(({operationId,text,size})=>({operationId,text,size})),reason:slot.reason,
@@ -109,7 +113,9 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     const checkLive=()=>{check(live(),'project_request_mismatch');verifyOwner(slot,binding);};
     const job=Promise.resolve().then(async()=>{
       checkLive();
-      check(input&&typeof input==='object'&&!Array.isArray(input)&&Object.keys(input).every(k=>Object.hasOwn(schema.properties,k))&&
+      check(input&&typeof input==='object'&&!Array.isArray(input)&&Object.keys(input).every(k=>Object.hasOwn(schema.properties,k)||k==='continuity'||k==='pictureRoles')&&
+        (input.continuity===undefined||['pose','local','new','unclear'].includes(input.continuity))&&
+        (input.pictureRoles===undefined||validImageRoles(input.pictureRoles,turn.images?.length??0))&&
         ['edit','create'].includes(input.mode)&&typeof input.prompt==='string'&&!!input.prompt.trim()&&
         (input.references===undefined||Array.isArray(input.references)&&input.references.length<=4),'invalid_image_arguments');
       slot.targetPath=projectPath(slot.workspace,input.outputPath);
@@ -138,6 +144,24 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     row.finishedAt=Date.now();
     ops.put(row);
   }
+  // Receipt lookup is allowed without vision. A manual lookup can finish
+  // the original review only while the original grant is still verifiable.
+  function reviewBinding(plan){
+    return hash([plan.planRevision,plan.sourceId,plan.provider,plan.model,plan.modelRevision,plan.analysisModel,
+      plan.text,plan.prompts,plan.method,plan.size,plan.refs,plan.roles,plan.referenceChoice,
+      plan.poseChange,plan.allowReview,plan.allowVision]);
+  }
+  function verifyReview(slot,row,expected){
+    verify(slot,expected);
+    const turn=ops.request(row.requestId),live=ops.get(row.id);
+    check(ordinaryImageTurn(turn)&&turn.binding.cwd===slot.workspace&&
+      (!turn.binding.sessionId||turn.binding.sessionId===turn.sessionId)&&
+      (slot.sessionId===undefined||slot.sessionId===turn.sessionId)&&
+      (!projects.sessions?.scopeOf||!!turn.sessionId)&&!slot.revoked&&hash(load(row.id))===hash(slot)&&
+      live.status==='completed'&&live.phase==='reviewing'&&live.visualReview?.status==='pending'&&
+      live.artifact?.sha256===row.artifact.sha256&&hash(live.imagePlan)===hash(row.imagePlan),changed);
+    resultFile(row);
+  }
   async function publish(slot,row,result,recovery){
     const {route}=slot;
     const artifact=result.artifact;
@@ -153,26 +177,44 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
       (route.provider==='spark'?hasSparkImageJob(result.generation)&&h3ReceiptMatches(result,route.size):
         result.generation.sourceArtifact?.width===route.width&&result.generation.sourceArtifact.height===route.height),invalid);
     const patch=complete(row,result);
+    const before=ops.get(row.id);
+    if(before.status==='completed'&&before.artifact)return;
+    const original=before.phase==='generating'&&!before.artifact&&!before.visualReview&&
+      before.imagePlan&&!before.imagePlan.revoked&&hash(before.imagePlan)===hash(row.imagePlan);
+    // Publish the result and claim its review in a single transaction.
+    // Reopening a claimed review never dispatches a second model call.
     Object.assign(row,patch,{phase:'reviewing',visualReview:{status:'pending'}});
     delete row.error;delete row.imagePlan.canRecover;delete row.imagePlan.canRetry;
     commit(()=>{
       ops.put({...patch.file,kind:'file',requestId:row.requestId,createdAt:row.createdAt});
       ops.put(row);
     });
-    if(recovery)return finishReview(row,uncertainReview('已恢复成图，未自动发送审阅，请人工核对。'));
+    if(recovery?.automatic)return finishReview(row,uncertainReview('已恢复成图，未自动发送审阅，请人工核对。'));
     try{
-      const guard=()=>{verify(slot,slot.expected);resultFile(row);};
+      const guard=()=>verifyReview(slot,row,recovery?.expected??slot.expected);
       guard();
-      if(referenceIdentity(context.capture())===slot.contextId&&(!getRequest()||getRequest().id===row.requestId)){
+      // A returned repair can become the next local edit target, but not
+      // over a later proposal or a file selected while it was pending.
+      const latest=!recovery||ops.db?.prepare(`SELECT id FROM records WHERE kind='tool'
+        AND json_extract(body,'$.projectId')=? AND json_extract(body,'$.operation')='image_generate'
+        ORDER BY rowid DESC LIMIT 1`).get(slot.projectId)?.id===row.id;
+      if(original&&latest&&referenceIdentity(context.capture())===slot.contextId&&(!getRequest()||getRequest().id===row.requestId)){
         context.selectFile(row.file);projects.saveContext();row.contextSelected=true;
       }
-      if(!slot.allowReview)return finishReview(row,uncertainReview('本轮未授权发送审阅预览，已保留成图，请人工核对。'));
+      const plan=row.imagePlan;
+      if(slot.allowReview!==true||plan.allowReview!==true||recovery?.allowReview===false||
+         refs.length&&(slot.allowVision!==true||plan.allowVision!==true||recovery?.allowVision===false))
+        return finishReview(row,uncertainReview('本轮未授权发送审阅预览，已保留成图，请人工核对。'));
+      if(!original||slot.expected?.projectId!==slot.projectId||plan.prompts?.[0]!==slot.envelope.arguments.prompt||
+         reviewBinding(plan)!==reviewBinding(publicPlan(slot)))
+        return finishReview(row,uncertainReview('无法核对原审阅授权，已保留成图，请人工核对。'));
       const visual=await pipeline.review({text:slot.text,route,refs,result:resultFile(row),allowVision:slot.allowVision,
+        roles:refs.length?slot.roles:undefined,poseChange:refs.length?slot.poseChange:undefined,repair:!!slot.sourceId,
         allowReview:slot.allowReview,copy:slot.report.copy,keep:slot.report.keep,verify:guard,signal});
       guard();
       check(['passed','failed','uncertain'].includes(visual?.status));
       finishReview(row,visual);
-    }catch{finishReview(row,uncertainReview());}
+    }catch{finishReview(row,uncertainReview('项目、模型、素材或审阅授权已变化，已保留成图，请人工核对。'));}
   }
   function verifyLookup(slot,row){
     const {route,envelope,workspace,projectId,requestId}=slot,refs=generationRefs(slot);
@@ -200,7 +242,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
   async function execute(slot,row,recovery=false){
     const {route}=slot;
     const snapshot=slot.skillVersion?getRuntime(slot.skillVersion):undefined;
-    let lookup=recovery;
+    let lookup=!!recovery;
     for(;;){
       signal.throwIfAborted();
       if(lookup)verifyLookup(slot,row);
@@ -257,6 +299,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
         save(slot,row);
         guard();
         const report=slot.method==='redraw'?{...slot.report,state:'planned'}:await pipeline.plan({text:slot.text,refs,history:slot.history,allowVision:slot.allowVision,
+          roles:slot.roles,poseChange:slot.poseChange,
           route:{...slot.route,allowedImageModes:verified?.allowedImageModes},signal,repair:!!slot.sourceId,verify:guard});
         guard();
         if(report?.state!=='planned'||!Array.isArray(report.prompts)||report.prompts.length!==1||typeof report.prompts[0]!=='string'||!report.prompts[0].trim()){
@@ -264,7 +307,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
           throw Error('image_analysis_failed');
         }
         const {prompts,summary,copy,keep}=report;
-        slot.report={prompts,summary,copy:slot.originalCopy||copy,keep};
+        slot.report={prompts,summary,copy:slot.originalCopy||copy,keep,roles:report.roles};
         const {provider,model,size,width,height}=slot.route;
         const references=refs.map(f=>f.path);
         const spark=provider==='spark',edit=references.length>0;
@@ -326,7 +369,8 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     verifyOwner(saved,expectedProject,lookup);
     const actionKey='chat-image-action-'+hash(actionId);
     const signature=hash([action,operationId,expectedProject.projectId,allowReview,allowVision,modelRevision,
-      ...(control||body.planRevision!==undefined?[body.planRevision,body.method,body.size,body.text,body.sourceId]:[])]);
+      ...(control||body.planRevision!==undefined?[body.planRevision,body.method,body.size,body.text,body.sourceId]:[]),
+      ...(body.referenceChoice!==undefined||body.roles!==undefined?[body.referenceChoice,body.roles]:[])]);
     const prior=get(ops,actionKey);
     if(prior){
       check(prior.signature===signature,'command_id_conflict');
@@ -338,7 +382,9 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     check(!active.has(operationId),'image_plan_changed');
     if(!lookup){
       check(modelRevision===saved.route.modelRevision,'image_model_changed');
-      if(!repair)check(!saved.draft&&saved.method!=='choose'&&(body.planRevision===saved.planRevision||
+      if(!repair)check(source.imagePlan&&reviewBinding(source.imagePlan)===reviewBinding(publicPlan(saved)),
+        'image_plan_changed');
+      if(!repair)check(!saved.draft&&!saved.needsReferenceChoice&&saved.method!=='choose'&&(body.planRevision===saved.planRevision||
         saved.initialPlan&&body.planRevision===undefined),'image_plan_changed');
       const redraw=!repair&&saved.method==='redraw';
       check(allowGeneration===true&&typeof allowReview==='boolean'&&(redraw?
@@ -350,6 +396,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     if(lookup){
       check(source.imagePlan.canRecover&&saved.envelope&&['unknown','pending','interrupted'].includes(source.status),
         'image_plan_changed');
+      check([allowReview,allowVision].every(flag=>flag===undefined||typeof flag==='boolean'));
       verifyLookup(slot,row);
       row.imagePlan.canRecover=false;
       row.status='running';
@@ -357,7 +404,9 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
         ops.put({id:actionKey,kind:'chat_image_action',signature,operationId,projectId:slot.projectId});
         ops.put(row);
       });
-      schedule(slot,row,true);
+      // Only this user action may resume a review. These switches can
+      // narrow but never expand the grant saved at confirmation.
+      schedule(slot,row,{expected,allowReview,allowVision});
       return {ok:true,operationId};
     }
     if(repair){
@@ -368,6 +417,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
       check(!get(ops,id),'image_repair_unavailable');
       slot={id:slotId(id),operationId:id,kind:'chat_image_plan',sourceId:operationId,projectId:saved.projectId,workspace:saved.workspace,
         directoryProof:saved.directoryProof,requestId:saved.requestId,original:saved.original,route:{...saved.route},method:'edit',
+        roles:['修改目标'],poseChange:saved.poseChange,
         originalCopy:saved.originalCopy||saved.report?.copy,originalBrief:saved.originalBrief||saved.text,
         refs:[{...result,name:basename(result.path),operationId}],text:repairText(saved.originalBrief||saved.text,source.visualReview)+
           (saved.report?.copy?'\n原方案指定文案：'+saved.report.copy:''),
@@ -389,7 +439,8 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     }
     verify(slot,expected);
     validateTarget(slot.workspace,slot.targetPath);
-    Object.assign(slot,{expected,allowVision:allowVision===true,allowReview,contextId:referenceIdentity(context.capture())});
+    Object.assign(slot,{expected,sessionId:ops.request(slot.requestId).sessionId,
+      allowVision:allowVision===true,allowReview,contextId:referenceIdentity(context.capture())});
     Object.assign(row,{imagePlan:publicPlan(slot),status:'running',phase:'planning'});
     commit(()=>{
       if(repair)ops.put(source);
@@ -410,7 +461,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     if(!['running','unknown','interrupted','pending'].includes(row.status))return;
     const slot=load(row.id),saved=journal(row);
     if(row.phase==='generating'&&slot?.envelope&&(saved||hasSparkImageJob(row.generation))){
-      schedule(slot,row,true);return;
+      schedule(slot,row,{automatic:true});return;
     }
     row.imagePlan.canRetry=row.phase==='planning'&&!slot?.envelope&&!saved;
     ops.put({...row,status:row.phase==='planning'?'failed':'unknown',error:'image_recovery_requires_review',finishedAt:Date.now()});

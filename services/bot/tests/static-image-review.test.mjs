@@ -256,6 +256,45 @@ test('independent references require three coherent checks and separate original
   assert.equal(calls.length,6);
 });
 
+test('chat review compares assigned reference roles to the result, names the wrong pose and proposes one repair',local,async t=>{
+  const {review,calls,options}=fixture(t);
+  const input={text:'单膝跪地演奏小提琴',keep:'保留服装',copy:'',roles:['动作','角色外观'],poseChange:true};
+  const wrongPose={status:'failed',checks:{identity:'passed',action:'failed',framing:'passed'},
+    reason:'演奏者双脚着地，仍然站立。',issues:['右膝没有落地。'],suggestion:'让右膝接触地面，左腿弯曲，保持持琴手势。'};
+  assert.deepEqual(await review(input,()=>read(wrongPose)),{...wrongPose,model:'offline-vision'});
+  assert.equal(calls.length,1);
+  const [{question,referenceImages}]=calls;
+  assert.deepEqual(referenceImages.map(pixels),[[720,480,2],[500,520,1]]);
+  const request=JSON.parse(question.split('\n').at(-1));
+  assert.deepEqual(request.bindings,[{picture:1,role:'动作'},{picture:2,role:'角色外观'}]);
+  assert.equal(request.poseChange,true);
+  assert.match(question,/预期姿势与实际可见偏差/);
+  assert.match(question,/单膝跪地演奏小提琴/);
+  assert.doesNotMatch(question,/private|允许重新构图/);
+  const checks={...wrongPose.checks,action:'passed'};
+  const repaired=await review({...input,roles:['修改目标'],refs:[options.refs[0]],repair:true},
+    ()=>read({...passed,checks}));
+  assert.equal(repaired.status,'passed');
+  assert.match(calls[1].question,/已正确的动作应保留/);
+  assert.doesNotMatch(calls[1].question,/本轮重新设计姿势/);
+});
+
+test('character edits require credible evidence even outside reference mode, ordinary edits stay compatible',local,async t=>{
+  const {review,calls}=fixture(t);
+  for(const input of [{roles:['动作']},{roles:['错误用途','构图']},{refs:[],poseChange:true},
+    {roles:['角色外观','动作'],allowVision:false},{poseChange:true,allowReview:false}]){
+    assert.equal((await review(input)).status,'uncertain');
+  }
+  assert.deepEqual(calls,[]);
+  const checks={identity:'passed',action:'passed',framing:'passed'};
+  for(const input of [{poseChange:true},{roles:['角色外观','构图']},{roles:['风格','动作']}]){
+    assert.equal((await review(input)).status,'uncertain');
+    assert.equal((await review(input,()=>read({...passed,checks:{...checks,action:'failed'}}))).status,'uncertain');
+    assert.deepEqual((await review(input,()=>read({...passed,checks}))).checks,checks);
+  }
+  assert.equal((await review({roles:['修改目标','风格']})).status,'passed');
+});
+
 test('planning and review see the same upright white-matted pixels as the H3 client for PNG, WebP and JPEG',local,async t=>{
   const {dir,review,options,calls}=fixture(t);
   const route={frame:'3:4',referenceMode:'reference'};

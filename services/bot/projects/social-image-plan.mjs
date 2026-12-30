@@ -18,7 +18,8 @@ function parseLegacy(value,refCount){
 
 export function imageBrief(options){
   const {text,scene,frame,refCount,hint,count,bindings}=options;
-  return {text,scene:socialScenes[scene],looks:looks(options),frame,refCount,hint,count,bindings};
+  return {text,scene:socialScenes[scene],looks:looks(options),frame,refCount,hint,count,bindings,
+    ...options.poseChange===true&&{poseChange:true}};
 }
 
 export async function planSocialImage(options){
