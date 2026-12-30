@@ -90,18 +90,23 @@ export async function evaluateDraft(slot,pipeline,{signal,guard,input,method,siz
   // tool is only a request to bind the source, never a trusted mode choice.
   const choice=method??slot.methodChoice;
   const fallback=refs.length&&!edit.length&&!reference.length&&!choice;
-  const mode=choice??(!refs.length?'create':auto.length?'auto':fallback?'redraw':'edit');
+  const mode=choice??(!refs.length?'create':slot.poseChange&&slot.referenceChoice?.startsWith('original')&&reference.length?
+    'reference':auto.length?'auto':fallback?'redraw':'edit');
   check(refs.length?['edit','auto','reference','redraw'].includes(mode):mode==='create','image_action_invalid');
   const options={edit,reference,auto,create,redraw}[mode];
   if(method)check(options.length);
   const want=slot.want??desired(text);
+  if(!slot.want&&slot.previousFrame){
+    want.frame??=slot.previousFrame.frame;
+    want.quality??=slot.previousFrame.quality;
+  }
   const supplied=size&&options.find(o=>o.size===size);
   if(size){
     check(supplied,'image_plan_changed');
     Object.assign(want,{quality:supplied.quality,frame:supplied.frame,invalid:false});
   }
   let selection;
-  if(input&&mode!=='redraw'){
+  if(input&&mode!=='redraw'&&!slot.previousFrame){
     // Keep existing exact-size, historical-source and user-hint precedence.
     const {width,height,size}=input;
     selection=chatFrame(options,{text,refs,width,height,size,provider:route.provider});

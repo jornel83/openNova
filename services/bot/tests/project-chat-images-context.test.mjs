@@ -76,6 +76,18 @@ test('legacy preparation failure, superseded and revoked cards, missing sessions
     assert.equal(index(patch),undefined);
 });
 
+test('completed image context discloses only existence and dimensions in its own session',t=>{
+  const {put,turn,tool,refs,index}=fixture(t);
+  put({...turn,images:refs});
+  put({...tool,status:'completed',artifact:{sha256:refs[0].sha256,path:'private.png'}});
+  assert.deepEqual(index().latest,{completed:true,size:'960x1280'});
+  assert.doesNotMatch(JSON.stringify(index()),/secret|private|射箭|must not appear|img-|no-revision/);
+  for(const patch of [{sessionId:'other'},{status:'cancelled'},{filmShot:'private'}]){
+    put({...turn,...patch,images:refs});
+    assert.equal(index(),undefined);
+  }
+});
+
 test('model projection strips prior user photos and expired proposals without rewriting the stored turn',()=>{
   const turn={id:'current',binding:{focus:'work'},projectId:'p'};
   const content=[{type:'text',text:'request'},{type:'text',text:'参考图 1 · secret.png'},

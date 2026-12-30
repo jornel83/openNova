@@ -4772,6 +4772,7 @@ test('project image recovery cannot grant fresh generation, and only a retryable
   const old=proposedImage({status:'unknown',phase:'generating',imagePlan:{canRecover:true,refs:[]}});
   const view=render(imageConversation(old));
   assert.equal(view.queryByText('确认分析并生成'),null);
+  assert.match(view.container.textContent,/原授权未覆盖本次审阅，取回后请人工核对/);
   await act(async()=>fireEvent.click(view.getByText('仅取回原结果')));
   assert.equal(requests.length,1);
   const {actionId,...lookup}=requests[0];
@@ -4840,7 +4841,7 @@ function mockDraftActions(t,options={}){
   const actions=[],previews=[],state={focus:'work',projectId:'design-test',revision:12};
   const drafts=new Map();
   t.mock.method(api,'call',async(name,body)=>{
-    if(name==='project-chat-image-preview'){
+    if(name==='project-chat-image-preview'||name==='project-media-preview'){
       previews.push(body);
       return new Blob(['synthetic'],{type:'image/png'});
     }
@@ -4856,6 +4857,114 @@ function mockDraftActions(t,options={}){
 const clickImageButton=(view,name)=>act(async()=>fireEvent.click(view.getByRole('button',{name})));
 const redrawReady=(fields={})=>archeryImagePlan({status:'awaiting_confirmation',phase:'confirmation',error:undefined,
   imagePlan:{draft:false,planRevision:'p2',description:'精灵，身着绿色轻甲。',prompts:['绿甲精灵侧身拉弓瞄准。'],...fields}});
+
+const poseDraft=(changes={})=>redrawReady({method:'reference',poseChange:true,description:undefined,prompts:undefined,
+  text:'让精灵蹲下瞄准',referenceSizes:['960x1280'],sizes:['960x1280'],reason:undefined,
+  referenceChoice:'original',referenceChoices:[{id:'original',name:'原始角色图'},{id:'current',name:'当前成图'}],
+  roles:['角色外观'],...changes});
+
+test('project image pose switch only requests new bindings and previews the new version before confirmation',async t=>{
+  const {actions,previews,page,state}=mockDraftActions(t);
+  const view=render(page(poseDraft()));
+  const source=()=>view.getByRole('combobox',{name:'本轮用图'});
+  const role=()=>view.getByRole('combobox',{name:'图 1 用途'});
+  assert.equal(source().value,'original');
+  assert.equal(role().value,'角色外观');
+  assert.match(view.container.textContent,/透明人物.png.*重新设计身体姿势和动作.*不沿用旧姿势/);
+  await waitFor(()=>assert.deepEqual(previews,[{projectId:state.projectId,id:'elf'}]));
+  await act(async()=>fireEvent.change(source(),{target:{value:'current'}}));
+  const {actionId,...switchBody}=actions[0];
+  assert.ok(actionId);
+  assert.deepEqual(switchBody,{action:'configure',operationId:imageOperationId,planRevision:'p2',
+    expectedProject:state,referenceChoice:'current'});
+  assert.ok(source().disabled&&role().disabled&&view.getByRole('button',{name:'确认分析并生成'}).disabled);
+  const sha256='5'.repeat(64);
+  view.rerender(page(poseDraft({planRevision:'p3',referenceChoice:'current',
+    refs:[{path:'生成/返工.png',name:'返工.png',width:960,height:1280,sha256}]})));
+  await waitFor(()=>assert.deepEqual(previews[1],{projectId:state.projectId,path:'生成/返工.png',expectedSha256:sha256}));
+  assert.equal(actions.length,1);
+  assert.equal(source().value,'current');
+  assert.doesNotMatch(view.container.textContent,/透明人物.png/);
+  await clickImageButton(view,'确认分析并生成');
+  assert.equal(actions.length,2);
+  assert.equal(actions[1].planRevision,'p3');
+  assert.ok(actions[1].allowGeneration&&actions[1].allowVision);
+});
+
+test('project image multiple original characters wait for an explicit source without reading or confirming a stale selection',async t=>{
+  const {actions,previews,page}=mockDraftActions(t);
+  const view=render(page(poseDraft({draft:true,needsReferenceChoice:true,referenceChoice:undefined,
+    referenceChoices:[{id:'original-1',name:'原始图 1 · 角色外观'},{id:'original-2',name:'原始图 2 · 角色外观'}]})));
+  const source=view.getByRole('combobox',{name:'本轮用图'});
+  assert.equal(source.value,'');
+  assert.ok(view.getByRole('option',{name:'请选择本轮用图'}).disabled);
+  assert.equal(view.queryByRole('combobox',{name:'图 1 用途'}),null);
+  assert.equal(view.queryByText('重新检查'),null);
+  assert.equal(view.queryByText('确认分析并生成'),null);
+  await clickImageButton(view,'撤销草稿');
+  assert.ok(source.disabled);
+  await clickImageButton(view,'保留草稿');
+  await act(async()=>fireEvent.change(source,{target:{value:'original-2'}}));
+  assert.equal(actions.length,1);
+  assert.equal(actions[0].referenceChoice,'original-2');
+  assert.equal(actions[0].action,'configure');
+  assert.equal(actions[0].allowVision,undefined);
+  assert.deepEqual(previews,[]);
+});
+
+test('project image roles update in source order, invalidate the approval, and remain legible without loading historical previews',async t=>{
+  const {actions,previews,page}=mockDraftActions(t);
+  const refs=['精灵','姿势','水彩','布景'].map((name,i)=>({id:'input-'+i,name:name+'.png'}));
+  const view=render(page(poseDraft({refs,roles:['角色外观','参考图','参考图','构图']})));
+  await waitFor(()=>assert.deepEqual(previews.map(p=>p.id),refs.map(r=>r.id)));
+  const role=n=>view.getByRole('combobox',{name:'图 '+n+' 用途'});
+  fireEvent.change(role(3),{target:{value:'风格'}});
+  fireEvent.change(role(2),{target:{value:'动作'}});
+  assert.equal(view.queryByText('确认分析并生成'),null);
+  assert.ok(view.getByRole('combobox',{name:'本轮用图'}).disabled);
+  assert.deepEqual(actions,[]);
+  await clickImageButton(view,'更新方案');
+  const roles=['角色外观','动作','风格','构图'];
+  assert.deepEqual(actions[0].roles,roles);
+  assert.equal(actions[0].action,'configure');
+  assert.equal(actions[0].allowGeneration,undefined);
+  assert.equal(actions[0].allowVision,undefined);
+  const completed=poseDraft({refs,roles,planRevision:'p3'});
+  view.rerender(page({...completed,status:'completed',phase:'committed'}));
+  assert.ok(view.getByText(/原始角色图/));
+  fireEvent.click(view.getByText('查看本轮用图与用途'));
+  assert.match(view.container.textContent,/图 1 · 角色外观 · 精灵.png.*图 2 · 动作 · 姿势.png.*图 3 · 风格 · 水彩.png.*图 4 · 构图 · 布景.png/);
+  assert.equal(previews.length,4);
+  assert.equal(actions.length,1);
+});
+
+test('project image switching sources cannot authorize or configure after the user leaves the project',async t=>{
+  const deferred=Promise.withResolvers();
+  const {actions,page,state}=mockDraftActions(t,{projects:()=>deferred.promise});
+  const record=poseDraft(),view=render(page(record));
+  fireEvent.change(view.getByRole('combobox',{name:'本轮用图'}),{target:{value:'current'}});
+  view.rerender(page(record,{project:{id:'second'}}));
+  await act(async()=>deferred.resolve({state}));
+  assert.deepEqual(actions,[]);
+  assert.equal(view.queryByText('确认分析并生成'),null);
+});
+
+test('project image manual retrieval discloses conditional review and cannot grant new permissions',async t=>{
+  const {actions,previews,page,state}=mockDraftActions(t);
+  const record=poseDraft({allowReview:true,allowVision:true,canRecover:true});
+  const pending={...record,status:'pending',phase:'generating'};
+  const view=render(page({...pending,imagePlan:{...record.imagePlan,allowVision:false}}));
+  assert.match(view.container.textContent,/原授权未覆盖本次审阅，取回后请人工核对/);
+  view.rerender(page(pending));
+  assert.match(view.container.textContent,/原审阅授权仍有效.*成图和引用图的压缩预览发给vision-demo.*云端服务.*授权失效时请人工核对/);
+  assert.equal(view.queryByRole('checkbox',{name:'成图审阅'}),null);
+  assert.equal(view.queryByText('确认分析并生成'),null);
+  assert.deepEqual(previews,[]);
+  await clickImageButton(view,'仅取回原结果');
+  const {actionId,...lookup}=actions[0];
+  assert.ok(actionId);
+  assert.deepEqual(lookup,{action:'recover',operationId:imageOperationId,expectedProject:state});
+});
 
 test('project image draft authorizes description and text-only redraw separately without resending the source',async t=>{
   const {actions,previews,page,state}=mockDraftActions(t);

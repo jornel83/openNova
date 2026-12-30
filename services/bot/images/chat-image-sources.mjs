@@ -6,6 +6,7 @@ import {basename,extname,join,relative} from 'node:path';
 import {readChatImage} from '../projects/chat-images.mjs';
 import {inspectStill} from './ai-edit-files.mjs';
 import {ordinaryImageTurn} from './chat-image-drafts.mjs';
+import {deniesPastPicture,pictureIntent,verifyContinuity} from './chat-image-lineage.mjs';
 import {projectPath,checkedMediaFile} from './generator.mjs';
 import {sensitiveBrief,socialMentions} from './social-image-spec.mjs';
 import {excludedSocialSource,missingSocialSlot,suggestSocialTarget,socialEditRequest} from './social-image-target.mjs';
@@ -49,7 +50,7 @@ function checkFile(file){
 // A revoked upload cannot be revived by naming its path. Only ordinary
 // project pictures can be selected by name. Protected originals have a
 // separate consent and revocation flow in the image editor.
-function checkScope(ops,projects,projectId,file){
+function checkScope(ops,projects,projectId,file,turn){
   if(file.slot){
     const rounds=social(ops,projectId),r=rounds[file.slot.group-1];
     const c=r?.candidates.find(v=>v.index===file.slot.index-1);
@@ -65,7 +66,12 @@ function checkScope(ops,projects,projectId,file){
   if(file.operationId){
     const old=get(ops,file.operationId,'tool');
     check(old?.projectId===projectId&&old.status==='completed'&&old.operation==='image_generate'&&
-      old.artifact?.path===file.path&&old.artifact?.sha256===file.sha256);
+      !old.imagePlan?.revoked&&!old.supersededBy&&old.artifact?.path===file.path&&old.artifact?.sha256===file.sha256);
+    if(turn?.sessionId||old.requestId){
+      const origin=get(ops,old.requestId,'request');
+      check(ordinaryImageTurn(origin)&&origin.status==='completed'&&origin.projectId===projectId&&
+        origin.sessionId===turn?.sessionId&&origin.binding.cwd===turn?.binding?.cwd);
+    }
   }
 }
 function previous(ops,projectId,sessionId){
@@ -120,26 +126,39 @@ function boundFiles(ops,turn,input,cwd,request){
   const {input:text,projectId}=turn;
   const proposed=(input.references??[]).map(p=>validPath(cwd,p));
   if(excludedSocialSource(text))throw Error('image_authorization_required');
+  const current=request.binding.context?.kind==='file'?request.binding.context.file:null;
+  const currentImage=current&&image(current.path)&&!current.invalid;
   if(turn.images?.length){
-    check(!proposed.length,'invalid_image_references');
+    // Older chat tools sometimes echo the last automatically selected
+    // output. Never add it to this turn's explicit attachment set.
+    if(proposed.length){
+      const old=currentImage&&current.imageOperationId&&get(ops,current.imageOperationId,'tool');
+      check(proposed.length===1&&proposed[0]===current?.path&&old?.contextSelected&&old.projectId===projectId&&
+        old.artifact?.path===current.path&&!userPaths(cwd,text,[],[current.path]).length,'invalid_image_references');
+    }
     if(missingSocialSlot(text,turn.images.length))required();
     const {order,text:normalized}=socialMentions(text,turn.images);
     return {input:normalized,files:order.map(i=>({...turn.images[i],attachment:true}))};
   }
   const refs=request.fileReferences??request.binding.projectContext?.references??[];
   const registered=refs.filter(r=>image(r.path)&&(!r.projectId||r.projectId===projectId)).map(r=>r.path);
+  if(currentImage&&current.imageOperationId)registered.push(current.path);
   const named=userPaths(cwd,text,proposed,registered);
-  const current=request.binding.context?.kind==='file'?request.binding.context.file:null;
   const pointing=/(?:上面|刚才|之前|当前|刚刚|上一|前一|这)(?:那|的|个|张|幅|版|个图|图片?|照片|海报)|(?:截断|截取了|截掉了|被裁|没显示全)/u.test(text);
   const numbered=/(?:第[一二三四\d]+[组张幅]|@?图[一二三四\d]+)/u.test(text);
-  const edit=pointing||numbered||input.mode==='edit'||socialEditRequest(text)||proposed.length>0;
+  const intent=pictureIntent(text,input);
+  const continuing=turn.sessionId&&['pose','original','unclear'].includes(intent);
+  const edit=numbered||intent!=='new'&&
+    (proposed.length>0||pointing||input.mode==='edit'||socialEditRequest(text)||continuing||intent==='local');
+  if(edit&&deniesPastPicture(text))throw Error('image_authorization_required');
   let files=[];
+  let lineage=false;
   if(named.length){
-    files=named.map(path=>({path}));
+    files=named.map(path=>currentImage&&current.path===path&&current.imageOperationId?
+      {...current,operationId:current.imageOperationId}:{path});
   }else if(edit){
     const latest=previous(ops,projectId,turn.sessionId);
     const rounds=social(ops,projectId);
-    const currentImage=current&&image(current.path)&&!current.invalid;
     const candidate=rounds?.at(-1);
     const useSelection=candidate&&candidate.selected!=null&&
       !(currentImage&&current.imageOperationId&&latest?.id===current.imageOperationId&&latest.imagePlan);
@@ -151,10 +170,13 @@ function boundFiles(ops,turn,input,cwd,request){
         if(!operation?.requestId||get(ops,operation.requestId,'request')?.sessionId!==turn.sessionId)required();
       }
       files=[{...current,operationId:current.imageOperationId}];
+      lineage=!!current.imageOperationId&&current.imageOperationId===latest?.id&&!!latest.contextSelected&&!!latest.imagePlan;
     }else if(latest?.artifact&&(!rounds?.length||latest.imagePlan)){
       files=[{...latest.artifact,operationId:latest.id}];
+      lineage=!!latest.imagePlan;
     }else files=socialSources(ops,projectId,text);
-    if(!files?.length||!rounds?.length&&missingSocialSlot(text,files.length))required();
+    if(!files?.length&&input.mode==='create'&&!pointing&&!numbered&&!proposed.length&&intent==='pose')return {files:[],input:text};
+    if(!files?.length||!lineage&&!rounds?.length&&missingSocialSlot(text,files.length))required();
   }
   files=files.map(f=>{
     const path=validPath(cwd,f.path);
@@ -180,12 +202,12 @@ function boundFiles(ops,turn,input,cwd,request){
     files=mapped.order.map(i=>byIndex[i]);
     normalized=mapped.text;
   }
-  return {files,input:normalized};
+  return {files,input:normalized,lineage};
 }
 
 export async function captureImageSources({ops,projects,turn,input,request,signal,live}){
   const {projectId}=turn,cwd=request.binding.cwd;
-  const {files,input:text}=boundFiles(ops,turn,input,cwd,request);
+  const {files,input:text,lineage}=boundFiles(ops,turn,input,cwd,request);
   check(!sensitiveBrief.test(text)&&files.length<=4,'invalid_image_arguments');
   const refs=[],history=[];
   let total=0;
@@ -197,7 +219,7 @@ export async function captureImageSources({ops,projects,turn,input,request,signa
       bytes=attachment(ops,projectId,f);
       source={id:f.id,attachment:true,sourceRequestId:turn.id,projectId,sha256:f.sha256,name:f.name,bytes:f.bytes,contentType:f.contentType};
     }else{
-      checkScope(ops,projects,projectId,f);
+      checkScope(ops,projects,projectId,f,turn);
       const {version,sha256}=checkFile(f);
       check(version.size<=limit,'invalid_image_references');
       bytes=readFileSync(f.path,{flag:constants.O_RDONLY|constants.O_NOFOLLOW});
@@ -213,10 +235,13 @@ export async function captureImageSources({ops,projects,turn,input,request,signa
     check(type===source.contentType,'invalid_image_references');
     refs.push({...source,width,height});
   }
-  return {text,refs,history};
+  return {text,refs,history,lineage};
 }
 
 export function verifyImageSources(ops,projects,slot){
+  if(slot.refs.length&&!slot.sourceId&&(deniesPastPicture(slot.text)||deniesPastPicture(slot.original))&&
+     slot.refs.some(f=>!f.attachment||f.sourceRequestId!==slot.requestId))throw Error('image_authorization_required');
+  verifyContinuity(ops,slot);
   for(const f of slot.refs){
     if(f.attachment){
       const source=ops.request(f.sourceRequestId??slot.requestId);
@@ -229,7 +254,7 @@ export function verifyImageSources(ops,projects,slot){
       attachment(ops,slot.projectId,f);
       if(!f.path)continue;
     }
-    checkScope(ops,projects,slot.projectId,f);
+    checkScope(ops,projects,slot.projectId,f,ops.request(slot.requestId));
     check(projectPath(slot.workspace,f.path)===f.path);
     checkFile(f);
   }

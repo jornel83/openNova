@@ -4,6 +4,7 @@ import {errorText} from './api.mjs';
 import {imageModelName} from '../images/static-image-spec.mjs';
 import {socialSizes} from '../images/social-image-spec.mjs';
 import {h3Quality} from '../images/h3-native.mjs';
+import {imageReferenceRoles,validImageRoles} from '../projects/social-image-policy.mjs';
 import {ImageReview,ImageRoute,ReviewPermission} from './image-review.jsx';
 
 const methods={auto:'智能判断',reference:'参考创作',edit:'原图修改',redraw:'按描述重绘',create:'文字生成'};
@@ -13,12 +14,19 @@ function sizeLabel(size){
   return [frame,h3Quality(size),pixels(size)].filter(Boolean).join(' · ');
 }
 
-function SourceImages({Reference,projectId,refs,redraw}){
+function SourceImages({Reference,projectId,refs,redraw,roles,onRole,locked}){
   if(!refs.length)return null;
   return <div className="wb-image-refs">
     {refs.map((file,index)=><figure key={JSON.stringify([file.id,file.path,file.sha256,index])}>
       <Reference projectId={projectId} file={file}/>
-      <figcaption>图 {index+1} · {redraw?'角色参考':file.role||'参考图'}<br/>{file.name}
+      <figcaption>
+        {roles?<label>图 {index+1} 用途
+          <select aria-label={'图 '+(index+1)+' 用途'} disabled={locked} value={roles[index]}
+            onChange={e=>onRole(roles.map((role,i)=>i===index?e.target.value:role))}>
+            {imageReferenceRoles.map(role=><option key={role} value={role}>{role}</option>)}
+          </select>
+        </label>:<>图 {index+1} · {redraw?'角色参考':file.role||'参考图'}<br/></>}
+        {file.name}
         {file.width&&file.height&&<div>{file.width} × {file.height} px</div>}
       </figcaption>
     </figure>)}
@@ -41,7 +49,7 @@ function ConfirmGeneration({plan,check,setCheck,retry,locked,run}){
 
 // Only the host can bind a saved source to a plan or offer a native size.
 // A changed control removes the old approval buttons until a new version arrives.
-function EditablePlan({plan,locked,run,canDiscard,children}){
+function EditablePlan({plan,locked,run,canDiscard,Reference,projectId,children}){
   const {method,text='',size='',sizes=[],editSizes,redrawSizes,referenceSizes,autoSizes,refs=[]}=plan;
   const [changes,change]=useState({});
   const [editing,setEditing]=useState(false);
@@ -53,8 +61,12 @@ function EditablePlan({plan,locked,run,canDiscard,children}){
   const options=chosen===method?sizes.filter(item=>!allowed||allowed.includes(item)):allowed??[];
   const selected=changes.size??size;
   const updated=changes.text??text;
-  const changed=chosen!==method||selected!==size||updated!==text;
-  const choosing=method==='choose';
+  const {referenceChoice,referenceChoices=[]}=plan;
+  const needsSource=plan.needsReferenceChoice||!!referenceChoices.length&&!referenceChoices.some(option=>option.id===referenceChoice);
+  const choosing=method==='choose'&&!needsSource;
+  const roles=validImageRoles(plan.roles,refs.length)?changes.roles??plan.roles:null;
+  const rolesChanged=roles?.some((role,i)=>role!==plan.roles[i]);
+  const changed=chosen!==method||selected!==size||updated!==text||rolesChanged;
   const redraw=method==='redraw';
   const ready=!!plan.modelRevision&&['spark','ark'].includes(plan.provider)&&!!size&&options.includes(size)&&
     (method==='create'?!refs.length:(redraw||method==='edit'||direct&&['auto','reference'].includes(method))&&!!refs.length);
@@ -64,15 +76,27 @@ function EditablePlan({plan,locked,run,canDiscard,children}){
     ...(chosen!==method&&{method:chosen}),
     ...(selected!==size&&{size:selected}),
     ...(updated!==text&&{text:updated}),
+    ...(rolesChanged&&{roles}),
   };
   return <>
+    {!choosing&&!!referenceChoices.length&&<label className="wb-image-source">本轮用图
+      <select aria-label="本轮用图" value={needsSource?'':referenceChoice} disabled={locked||changed||discard}
+        onChange={e=>run('configure',{referenceChoice:e.target.value})}>
+        {needsSource&&<option disabled value="">请选择本轮用图</option>}
+        {referenceChoices.map(option=><option key={option.id} value={option.id}>{option.name}</option>)}
+      </select>
+      <span>{changed?'请先更新方案或取消修改，再切换图片。':'切换后请重新核对图片和用途，确认前不会生成。'}</span>
+    </label>}
     {choosing?<div className="wb-image-choices" role="group" aria-label="选择要继续的图片任务">
       <strong>要继续哪一项？</strong>
       {plan.choices?.map((choice,i)=><button className="wb-btn-secondary" type="button" key={choice.operationId}
         disabled={locked} onClick={()=>run('choose',{sourceId:choice.operationId})}>
         {i+1}. {choice.text} {choice.size&&' · '+sizeLabel(choice.size)}
       </button>)}
-    </div>:<>
+    </div>:needsSource?null:<>
+      <SourceImages {...{Reference,projectId,refs,redraw,roles,locked}} onRole={roles=>change({...changes,roles})}/>
+      {plan.sameImage&&<div>这次上传与原图内容相同，已保留原来的创作要求。</div>}
+      {plan.poseChange&&<div>根据本轮要求重新设计身体姿势和动作。角色外观参考只用于保留形象，不沿用旧姿势。</div>}
       <div className="wb-image-settings">
         {!!refs.length&&<label>生成方式
           <select aria-label="生成方式" disabled={locked} value={chosen} onChange={e=>{
@@ -125,9 +149,9 @@ function EditablePlan({plan,locked,run,canDiscard,children}){
       </>}
     </>}
     <div className="wb-image-buttons wb-image-draft-tools">
-      {!choosing&&!changed&&<button type="button" className="wb-btn-secondary" disabled={locked}
+      {!choosing&&!needsSource&&!changed&&<button type="button" className="wb-btn-secondary" disabled={locked}
         onClick={()=>setEditing(!editing)}>{editing?'收起编辑':'修改需求'}</button>}
-      {!choosing&&!changed&&<button type="button" className="wb-btn-secondary" disabled={locked}
+      {!choosing&&!needsSource&&!changed&&<button type="button" className="wb-btn-secondary" disabled={locked}
         onClick={()=>run('configure')}>重新检查</button>}
       {discard?<><span>撤销后保留原图和历史记录。</span>
         <button type="button" className="wb-btn-secondary" disabled={!canDiscard} onClick={()=>setDiscard(false)}>保留草稿</button>
@@ -144,6 +168,8 @@ export function ProjectImagePlan({record,Reference,projectId,drafts,disabled,onR
   const {provider,refs=[],frame,size,modelRevision,planRevision,method}=plan;
   const retry=status==='failed'&&plan.canRetry===true;
   const recover=plan.canRecover===true;
+  const reviewRefs=!!refs.length&&method!=='redraw';
+  const sourceName=plan.referenceChoices?.find(item=>item.id===plan.referenceChoice)?.name;
   const open=!recover&&(status==='awaiting_confirmation'||retry||status==='failed'&&plan.draft);
   const repair=status==='completed'&&plan.canRepair===true&&!plan.repairId;
   const key=JSON.stringify([projectId,'project-image-action',operationId,modelRevision,planRevision,
@@ -212,21 +238,31 @@ export function ProjectImagePlan({record,Reference,projectId,drafts,disabled,onR
   }
   const approval=<ConfirmGeneration {...{plan,check,setCheck,retry,run}} locked={locked||unavailable}/>;
   return <div className="wb-image-plan">
-    {method==='choose'?null:unavailable?<strong>{imageModelName(provider)}</strong>:
+    {method==='choose'||plan.needsReferenceChoice?null:unavailable||recover?<strong>{imageModelName(provider)}</strong>:
       <ImageRoute provider={provider} refs={method!=='redraw'&&!!refs.length}/>}
-    <div>{[methods[method],frame,plan.quality,pixels(size),plan.sourceId&&'基于上版修改'].filter(Boolean).join(' · ')}</div>
+    {!plan.needsReferenceChoice&&<div>{[methods[method],frame,plan.quality,pixels(size),plan.sourceId&&'基于上版修改',
+      !open&&sourceName].filter(Boolean).join(' · ')}</div>}
     {plan.reason&&(method!=='redraw'||open||plan.revoked)&&<div>{plan.reason}</div>}
     {recover&&<div className="wb-image-buttons">
       <button type="button" className="wb-btn-secondary" disabled={locked} onClick={()=>run('recover')}>仅取回原结果</button>
-      <span>沿用原任务编号，不会重新生成。</span>
+      <span>沿用原任务编号，不会重新生成。{plan.allowReview===true&&(!reviewRefs||plan.allowVision===true)?
+        '原审阅授权仍有效时，将把成图'+(reviewRefs?'和引用图':'')+'的压缩预览发给'+
+          (plan.analysisModel||'当前分析模型')+'审阅，可能使用云端服务。授权失效时请人工核对。':
+        '原授权未覆盖本次审阅，取回后请人工核对。'}</span>
     </div>}
     {open&&<>
       {plan.text&&<strong>{plan.text}</strong>}
-      <SourceImages {...{Reference,projectId,refs}} redraw={method==='redraw'}/>
-      {plan.sameImage&&<div>这次上传与原图内容相同，已保留原来的创作要求。</div>}
-      {planRevision?<EditablePlan {...{plan,locked,run,canDiscard}}>{approval}</EditablePlan>:
-        !plan.draft&&method!=='redraw'&&method!=='choose'&&approval}
+      {planRevision?<EditablePlan {...{plan,locked,run,canDiscard,Reference,projectId}}>{approval}</EditablePlan>:
+        !plan.needsReferenceChoice&&<>
+          <SourceImages {...{Reference,projectId,refs}} redraw={method==='redraw'}/>
+          {plan.sameImage&&<div>这次上传与原图内容相同，已保留原来的创作要求。</div>}
+          {!plan.draft&&method!=='redraw'&&method!=='choose'&&approval}
+        </>}
     </>}
+    {status==='completed'&&!!refs.length&&validImageRoles(plan.roles,refs.length)&&<details>
+      <summary>查看本轮用图与用途</summary>
+      {refs.map((file,i)=><div key={i}>图 {i+1} · {plan.roles[i]} · {file.name}</div>)}
+    </details>}
     {!!plan.prompts?.length&&!(open&&planRevision&&method==='redraw')&&<details><summary>查看图片提示词</summary>
       {plan.prompts.map((prompt,i)=><p key={i}>{prompt}</p>)}</details>}
     <ImageReview review={visualReview} provider={provider} model={plan.analysisModel} allowReview={plan.allowReview}

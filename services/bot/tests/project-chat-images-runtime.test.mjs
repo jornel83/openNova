@@ -59,6 +59,9 @@ test('project uploads reach the normal Harness model transport as distinct order
   assert.equal(result.status,'completed',JSON.stringify(result));
   assert.equal(result.text,'已比较参考图');
   assert.equal(calls.length,1);
+  const imageTool=calls[0].tools.find(t=>t.function?.name==='image_generate')?.function;
+  assert.deepEqual(imageTool?.parameters.properties.continuity.enum,['pose','local','new','unclear']);
+  assert.equal(imageTool.parameters.properties.pictureRoles.items.type,'string');
   const mixed = calls[0].messages.find(m => m.role==='user' && Array.isArray(m.content))?.content;
   assert.ok(mixed, 'model request includes mixed text and image content');
   assert.match(mixed[0].text,/对比模板和样片/);

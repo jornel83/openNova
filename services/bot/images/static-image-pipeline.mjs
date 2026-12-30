@@ -8,6 +8,7 @@ import {h3Capabilities} from './h3-native.mjs';
 import {validSparkSource} from './ai-edit-spec.mjs';
 import {ambiguousSocialSources} from './social-image-target.mjs';
 import {analyzeImageRound} from '../projects/social-image-analysis.mjs';
+import {validImageRoles} from '../projects/social-image-policy.mjs';
 import {withinImageBudget,imageAnalysisTimeoutMs} from '../projects/social-image-timing.mjs';
 import {staticPreviews,reviewStaticImage,uncertainReview} from './static-image-review.mjs';
 import {chatImageUnderstanding} from './chat-image-understanding.mjs';
@@ -116,11 +117,16 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
 
   // Both callers can provide their already-bound history and preview loader.
   // No user file path or credential is placed into the model's brief.
-  async function planRound({text,route,refs=[],allowVision,signal,history=[],repair=false,verify:guard,brief,progress,previews}){
+  async function planRound({text,route,refs=[],allowVision,signal,history=[],repair=false,verify:guard,brief,progress,previews,
+    roles,poseChange=false}){
     const check=()=>{signal?.throwIfAborted();guard?.();assert(route);};
     check();
-    const input={...(brief??{text,scene:-1,camera:0,tone:0,style:0,count:1,history,
-      bindings:refs.map((_,i)=>({picture:i+1,source:'project'}))}),
+    if(roles!==undefined&&!validImageRoles(roles,refs.length))throw Error('image_reference_changed');
+    // Changing a pose starts a fresh composition. The previous round's
+    // action or rejected repair is not another instruction for the planner.
+    const input={...(brief??{text,scene:-1,camera:0,tone:0,style:0,count:1,history:poseChange?[]:history,
+      ...(poseChange&&!repair&&{poseChange:true}),
+      bindings:refs.map((_,i)=>({picture:i+1,source:'project',...roles&&{role:roles[i]}}))}),
       frame:route.frame,provider:route.provider,executionModel:route.model,refCount:refs.length,repair,
       referenceMode:route.referenceMode};
     if(repair&&refs.length!==1)throw Error('image_repair_unavailable');

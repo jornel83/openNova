@@ -6,6 +6,7 @@ import {draftable,evaluateDraft,forgetConsent,inheritDraft,interpretTurn,offline
   sameAttachments,updateDraftBrief,validBrief} from './chat-image-drafts.mjs';
 import {socialMentions} from './social-image-spec.mjs';
 import {missingSocialSlot} from './social-image-target.mjs';
+import {chooseReference,freshRoles,pictureIntent,proposeContinuity,updateRoles} from './chat-image-lineage.mjs';
 
 const check=(ok,code='image_plan_changed')=>{if(!ok)throw Error(code);};
 const allowed=t=>ordinaryImageTurn(t)&&t.status==='completed';
@@ -113,7 +114,7 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
       const row=JSON.parse(body);
       seen.add(row.requestId);
       for(const f of row.imagePlan?.refs??[])if(f?.sourceRequestId)seen.add(f.sourceRequestId);
-      if(row.requestId===slot.requestId||!draftable(row)||row.imagePlan?.method==='choose')continue;
+      if(row.requestId===slot.requestId||!draftable(row)||row.imagePlan?.method==='choose'||row.imagePlan?.needsReferenceChoice)continue;
       const prior=load(row.id);
       if(!resumable(row,prior)||prior.workspace!==slot.workspace||legacy&&!prior.refs?.some(f=>f.attachment))continue;
       const turn=ops.request(row.requestId);
@@ -145,7 +146,7 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
     check(sameDraft(original,base)&&resumable(ops.get(base.operationId),original)&&!active.has(base.operationId));
     check(JSON.stringify(original.directoryProof)===JSON.stringify(slot.directoryProof));
   }
-  async function inherit(slot,base,delta,guard,abort){
+  async function inherit(slot,base,delta,guard,abort,input){
     verifyBase(slot,base);
     if(base.historical){
       const turn=ops.request(base.requestId);
@@ -170,14 +171,27 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
     if(mapped.addressed||delta.change&&socialMentions(delta.change,refs,[],{bound:true}).addressed)
       delta={...delta,change:mapped.text};
     inheritDraft(slot,base,delta);
+    if(!attached){
+      for(const key of ['referenceChain','referenceChoices','referenceChoice','previousFrame','roles','poseChange'])
+        if(base[key]!==undefined)slot[key]=base[key];
+    }
+    // A replacement pose supersedes the old action, even when the last
+    // local edit was still a draft. No old action is sent for generation.
+    if(pictureIntent(mapped.text,input)==='pose'){
+      slot.text=validBrief(mapped.text);
+      slot.poseChange=true;
+      if(!attached&&slot.referenceChoice==='current'&&slot.refs[0]?.operationId)
+        proposeContinuity(ops,slot,ops.request(slot.requestId),input);
+    }
+    if(!slot.roles)freshRoles(slot,ops.request(slot.requestId),input??{});
     if(!base.historical&&!slot.sameImage&&slot.refs.some(f=>!f.attachment))verifyImageSources(ops,projects,base);
     guard();verifyBase(slot,base);
-    verifyImageSources(ops,projects,slot);
+    if(!slot.needsReferenceChoice)verifyImageSources(ops,projects,slot);
   }
 
   async function prepare(slot,{turn,request,input,callId,signal:abort,live}){
     const args={ops,projects,turn,request,input,signal:abort,live};
-    const candidates=input.references?.length||!ordinaryImageTurn(turn)?[]:pending(slot);
+    const candidates=input.references?.length||!ordinaryImageTurn(turn)||pictureIntent(turn.input,input)==='new'?[]:pending(slot);
     let base;
     if(candidates.length){
       const delta=await interpretTurn({turn,drafts:candidates,signal:abort,guard:live,pipeline});
@@ -193,12 +207,25 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
           return commit(()=>record(slot,{...makeRow(slot),callId}));
         }
         base=candidates[0];
-        await inherit(slot,base,delta,live,abort);
+        await inherit(slot,base,delta,live,abort,input);
       }
     }
     if(!base)Object.assign(slot,await captureImageSources(args));
+    if(!base||turn.images?.length){
+      freshRoles(slot,turn,input);
+      if(slot.lineage){
+        proposeContinuity(ops,slot,turn,input);
+        if(!slot.needsReferenceChoice&&slot.referenceChain)verifyImageSources(ops,projects,slot);
+      }
+      delete slot.lineage;
+    }
     live();
     offlineDraft(slot,pipeline);
+    if(slot.needsReferenceChoice){
+      delete slot.referenceChoice;
+      slot.reason='请先选择本轮使用的图片，确定角色后再继续。';
+      return commit(()=>record(slot,{...makeRow(slot),callId}));
+    }
     const row={...makeRow(slot),callId,status:'running',phase:'preparing'};
     commit(()=>{
       if(base){
@@ -225,7 +252,7 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
   // All transitions compare the version that was actually rendered. A
   // second click can read the same response, never reuse an older grant.
   function modify(slot,row,body,key,signature){
-    const {action,operationId,expectedProject,planRevision,method,size,text,sourceId}=body;
+    const {action,operationId,expectedProject,planRevision,method,size,text,sourceId,referenceChoice,roles}=body;
     const prior=interruptions.get(operationId);
     if(prior?.key===key){
       check(signature===prior.signature,'command_id_conflict');
@@ -241,6 +268,9 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
       return ok;
     }
     check((slot.method==='choose')===(action==='choose'));
+    check(!slot.needsReferenceChoice||referenceChoice!==undefined);
+    if(referenceChoice!==undefined)check(action==='configure'&&typeof referenceChoice==='string'&&
+      roles===undefined&&method===undefined&&size===undefined&&text===undefined,'image_action_invalid');
     check(method===undefined||['auto','reference','edit','redraw','create'].includes(method),'image_action_invalid');
     check(size===undefined||!!h3Quality(size),'image_action_invalid');
     if(action==='describe'){
@@ -286,6 +316,8 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
           slot.reason=reason(code);
         }
       }else{
+        if(referenceChoice!==undefined)chooseReference(slot,referenceChoice);
+        if(roles!==undefined)updateRoles(slot,roles);
         if(action==='choose'){
           const selected=slot.choices?.find(c=>c.operationId===sourceId);
           base=pending(slot).find(c=>sameDraft(c,selected??{}));
@@ -294,12 +326,14 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
           // follow-up for editing instead of guessing which words matter.
           await inherit(slot,base,{change:slot.original},guard,abort);
           delete slot.choices;
+          check(!slot.needsReferenceChoice,'edit_reference_required');
         }
         if(text!==undefined){
           const userText=validBrief(text);
           check(!missingSocialSlot(userText,slot.refs.length),'edit_reference_required');
           const mapped=socialMentions(userText,slot.refs,[],{bound:true});
           updateDraftBrief(slot,mapped.text);
+          slot.poseChange=pictureIntent(mapped.text)==='pose';
         }
         verifyImageSources(ops,projects,slot);
         validateTarget(slot.workspace,slot.targetPath);

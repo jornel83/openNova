@@ -24,12 +24,15 @@ html[data-theme="dark"] .wb-image-plan { --ink-muted:var(--ink-secondary); }
 .wb-image-plan .wb-image-route { min-width:0; }
 .wb-image-settings,.wb-image-choices { display:grid; gap:8px; }
 .wb-image-settings { grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)); }
-.wb-image-settings label,.wb-image-requirements { display:grid; gap:4px; min-width:0; }
-.wb-image-settings select,.wb-image-requirements textarea {
+.wb-image-settings label,.wb-image-requirements,.wb-image-refs label { display:grid; gap:4px; min-width:0; }
+.wb-image-source { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.wb-image-refs label { margin-bottom:4px; }
+.wb-image-plan select,.wb-image-requirements textarea {
   color:var(--ink-strong); background:var(--surface-elevated); font:inherit; width:100%; min-width:0;
   border:1px solid var(--line-strong); border-radius:9px; padding:7px 9px;
 }
-.wb-image-settings select:focus-visible,.wb-image-requirements textarea:focus-visible {
+.wb-image-source select { width:auto; max-width:100%; }
+.wb-image-plan select:focus-visible,.wb-image-requirements textarea:focus-visible {
   outline:2px solid var(--accent); outline-offset:1px;
 }
 .wb-image-requirements textarea { resize:vertical; font-size:13px; line-height:1.6; }
