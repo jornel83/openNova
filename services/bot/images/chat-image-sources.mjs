@@ -1,12 +1,14 @@
 /** Trust user-bound references, never arbitrary paths suggested by a tool. */
 import {createHash} from 'node:crypto';
-import {constants,mkdtempSync,readFileSync,realpathSync,rmSync,statSync,writeFileSync} from 'node:fs';
+import {constants,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {basename,extname,join,relative} from 'node:path';
 import {readChatImage} from '../projects/chat-images.mjs';
 import {inspectStill} from './ai-edit-files.mjs';
 import {ordinaryImageTurn} from './chat-image-drafts.mjs';
 import {deniesPastPicture,pictureIntent,verifyContinuity} from './chat-image-lineage.mjs';
+import {referenceReadError} from './chat-image-evidence.mjs';
+export {directoryProof} from './chat-image-evidence.mjs';
 import {projectPath,checkedMediaFile} from './generator.mjs';
 import {sensitiveBrief,socialMentions} from './social-image-spec.mjs';
 import {excludedSocialSource,missingSocialSlot,suggestSocialTarget,socialEditRequest} from './social-image-target.mjs';
@@ -33,7 +35,9 @@ function validPath(cwd,raw){
 }
 function attachment(ops,projectId,file){
   check(file.projectId===projectId);
-  const {bytes,contentType}=readChatImage(ops,projectId,file.id);
+  let original;
+  try{original=readChatImage(ops,projectId,file.id);}catch(error){throw referenceReadError(error);}
+  const {bytes,contentType}=original;
   check(bytes.length===file.bytes&&digest(bytes)===file.sha256&&contentType===file.contentType);
   return bytes;
 }
@@ -43,8 +47,11 @@ function match(file,actual){
   for(const key of ['ino','ctimeMs','mtimeMs','size'])if(version[key]!==undefined)check(actual.version[key]===version[key]);
 }
 function checkFile(file){
-  const actual=checkedMediaFile(file.path,20*mb);
-  match(file,actual);
+  let actual;
+  try{
+    actual=checkedMediaFile(file.path,20*mb);
+    match(file,actual);
+  }catch(error){throw referenceReadError(error);}
   return actual;
 }
 // A revoked upload cannot be revived by naming its path. Only ordinary
@@ -241,7 +248,7 @@ export async function captureImageSources({ops,projects,turn,input,request,signa
 export function verifyImageSources(ops,projects,slot){
   if(slot.refs.length&&!slot.sourceId&&(deniesPastPicture(slot.text)||deniesPastPicture(slot.original))&&
      slot.refs.some(f=>!f.attachment||f.sourceRequestId!==slot.requestId))throw Error('image_authorization_required');
-  verifyContinuity(ops,slot);
+  verifyContinuity(ops,projects,slot);
   for(const f of slot.refs){
     if(f.attachment){
       const source=ops.request(f.sourceRequestId??slot.requestId);
@@ -287,10 +294,4 @@ export async function withVisionSources(ops,slot,describe){
     });
     return await describe(refs);
   }finally{rmSync(dir,{recursive:true,force:true});}
-}
-export function directoryProof(workspace){
-  check(realpathSync(workspace)===workspace,'project_directory_unavailable');
-  const st=statSync(workspace);
-  check(st.isDirectory(),'project_directory_unavailable');
-  return [st.dev,st.ino,st.birthtimeMs];
 }

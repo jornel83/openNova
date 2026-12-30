@@ -10,6 +10,8 @@ import {referenceIdentity} from '../desktop/file-reader.mjs';
 import {directoryProof,stageChatImages,verifyImageSources} from './chat-image-sources.mjs';
 import {createImageContinuations} from './chat-image-continuation.mjs';
 import {ordinaryImageTurn} from './chat-image-drafts.mjs';
+import {verifyCardDirectory} from './chat-image-lineage.mjs';
+import {imageReferenceNotice} from './chat-image-messages.mjs';
 import {bindDownload,downloadQueryFault,downloadReceipt,observeDownload,retryableDownload,showDownload,verifyDownloadJournal} from './chat-image-download.mjs';
 import {checkedMediaFile,complete,projectPath} from './generator.mjs';
 import {hasSparkImageJob,sparkApiPaused} from './providers.mjs';
@@ -54,9 +56,11 @@ function validateTarget(workspace,path){
 function proposal(record){
   // Never return the private route identity, filenames of unselected files,
   // staged chat attachments, or another model's analysis to the tool loop.
+  const notice=imageReferenceNotice(record);
   return {id:record.id,operationId:record.id,requestId:record.requestId,projectId:record.projectId,
     status:record.status,phase:record.phase,error:record.error,
-    ...(record.imagePlan?.draft?{message:record.imagePlan.reason,method:record.imagePlan.method,
+    ...(notice?{message:notice}:
+      record.imagePlan?.draft?{message:record.imagePlan.reason,method:record.imagePlan.method,
       size:record.imagePlan.size,quality:record.imagePlan.quality,sameImage:record.imagePlan.sameImage}:
       record.status==='awaiting_confirmation'&&{message:'已创建待确认卡。尚未分析或生成，请用户在项目对话确认，不要重试工具。'})};
 }
@@ -79,13 +83,14 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     const state=projects.state(),project=projects.store.get(slot.projectId);
     check(state.focus==='work'&&state.projectId===slot.projectId&&state.revision===expected.revision&&
       expected.projectId===slot.projectId&&(!expected.focus||expected.focus==='work')&&
-      project.status==='active'&&project.workspace===slot.workspace&&!isFixedRecast(projects,state)&&
-      hash(directoryProof(slot.workspace))===hash(slot.directoryProof),changed);
+      project.status==='active'&&project.workspace===slot.workspace&&!isFixedRecast(projects,state),changed);
     const turn=ops.request(slot.requestId);
     if(!lookup&&turn.sessionId&&projects.sessions?.scopeOf)
       check(projects.sessions.scopeOf(slot.projectId)?.sessionId===turn.sessionId,changed);
     check(turn.projectId===slot.projectId&&turn.input===slot.original&&!turn.shortVideoRef&&!turn.computerOnly&&
       !['cancelled','failed','interrupted'].includes(turn.status),changed);
+    if(lookup)check(hash(directoryProof(slot.workspace))===hash(slot.directoryProof),changed);
+    else verifyCardDirectory(ops,projects,slot);
   }
   function verify(slot,expected){
     verifyOwner(slot,expected);
@@ -110,9 +115,10 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     if(existing)return proposal(existing);
     if(active.has(operationId))return active.get(operationId);
     const slot={id:slotId(operationId),kind:'chat_image_plan',operationId,projectId,requestId:request.id,
-      workspace:binding.cwd,directoryProof:directoryProof(binding.cwd),original:turn.input};
+      workspace:binding.cwd,original:turn.input};
     const checkLive=()=>{check(live(),'project_request_mismatch');verifyOwner(slot,binding);};
     const job=Promise.resolve().then(async()=>{
+      slot.directoryProof=directoryProof(slot.workspace);
       checkLive();
       check(input&&typeof input==='object'&&!Array.isArray(input)&&Object.keys(input).every(k=>Object.hasOwn(schema.properties,k)||k==='continuity'||k==='pictureRoles')&&
         (input.continuity===undefined||['pose','local','new','unclear'].includes(input.continuity))&&
@@ -126,7 +132,8 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
       if(!live())throw error;
       const row={kind:'tool',operation:'image_generate',tool:'image_generate',imageEdit:true,id:operationId,operationId,callId,
         projectId,requestId:request.id,workspace:slot.workspace,description:'生成图片',status:'failed',phase:'preparing',
-        error:safeError(error),createdAt:Date.now(),finishedAt:Date.now()};
+        error:error?.message==='image_reference_changed'?'image_reference_history_unverified':safeError(error),
+        createdAt:Date.now(),finishedAt:Date.now()};
       return proposal(ops.put(row));
     }).finally(()=>active.delete(operationId));
     active.set(operationId,job);
@@ -134,9 +141,11 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
   }
 
   function resultFile(row){
-    check(row.status==='completed'&&row.artifact?.path===row.targetPath&&
-      checkedMediaFile(row.targetPath,64*1024*1024).sha256===row.artifact.sha256,'image_review_changed');
-    return {path:row.targetPath,sha256:row.artifact.sha256,width:row.artifact.width,height:row.artifact.height};
+    check(row.status==='completed'&&row.artifact?.path===row.targetPath,'image_review_changed');
+    const {version,sha256}=checkedMediaFile(row.targetPath,64*1024*1024);
+    check(sha256===row.artifact.sha256&&Object.keys(version).every(k=>version[k]===row.artifact.version?.[k]),
+      'image_review_changed');
+    return {path:row.targetPath,sha256,width:row.artifact.width,height:row.artifact.height,version,bytes:version.size};
   }
   function finishReview(row,review){
     row.status='completed';row.phase='committed';
@@ -505,7 +514,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
       const id='image-'+hash(['repair',operationId]).slice(0,40);
       check(!get(ops,id),'image_repair_unavailable');
       slot={id:slotId(id),operationId:id,kind:'chat_image_plan',sourceId:operationId,projectId:saved.projectId,workspace:saved.workspace,
-        directoryProof:saved.directoryProof,requestId:saved.requestId,original:saved.original,route:{...saved.route},method:'edit',
+        directoryProof:directoryProof(saved.workspace),requestId:saved.requestId,original:saved.original,route:{...saved.route},method:'edit',
         roles:['修改目标'],poseChange:saved.poseChange,
         originalCopy:saved.originalCopy||saved.report?.copy,originalBrief:saved.originalBrief||saved.text,
         refs:[{...result,name:basename(result.path),operationId}],text:repairText(saved.originalBrief||saved.text,source.visualReview)+
@@ -528,6 +537,10 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     }
     verify(slot,expected);
     validateTarget(slot.workspace,slot.targetPath);
+    // An unsubmitted draft may predate the mount. Once its original chain
+    // has passed verification, bind only this newly authorized operation
+    // to the current directory. Frozen lookup and historical rows stay intact.
+    if(slot.referenceChain&&!slot.envelope&&!journal(row))slot.directoryProof=directoryProof(slot.workspace);
     Object.assign(slot,{expected,sessionId:ops.request(slot.requestId).sessionId,
       allowVision:allowVision===true,allowReview,contextId:referenceIdentity(context.capture())});
     Object.assign(row,{imagePlan:publicPlan(slot),status:'running',phase:'planning'});

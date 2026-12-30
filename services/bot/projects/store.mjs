@@ -3,6 +3,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {mkdirSync,realpathSync,statSync} from 'node:fs';
 import {basename,extname,isAbsolute,join,resolve} from 'node:path';
 import {nativeFileMime} from '../desktop/file-types.mjs';
+import {hasImageSubmission} from '../images/chat-image-messages.mjs';
 import {validateSocialBrief, socialBriefGoal} from './social-brief.mjs';
 import {projectScenes} from './scenes.mjs';
 import {filmOverview} from '../tasks/film-production.mjs';
@@ -338,8 +339,11 @@ export class ProjectStore {
     if(!this.hasTable('records'))return [];
     return this.db.prepare(`SELECT body FROM records WHERE kind='tool' AND json_extract(body,'$.operation')='image_generate'
       AND json_extract(body,'$.projectId')=? ORDER BY rowid DESC LIMIT ?`).all(projectId,limit).map(({body})=>{
-      const {id,requestId,status,generation,targetPath,artifact,error,createdAt,finishedAt,phase,imagePlan,visualReview}=JSON.parse(body);
-      return {id,requestId,status,...(imagePlan&&{phase,imagePlan,visualReview,projectId}),provider:generation?.provider,model:generation?.model,providerTaskId:generation?.taskId,providerStatus:generation?.status,
+      const record=JSON.parse(body);
+      const {id,requestId,status,generation,targetPath,artifact,error,createdAt,finishedAt,phase,imagePlan,visualReview}=record;
+      return {id,requestId,status,phase,...(imagePlan&&{imagePlan,visualReview,projectId}),
+        ...(status==='failed'&&phase==='preparing'&&hasImageSubmission(record)&&{hasImageSubmission:true}),
+        provider:generation?.provider,model:generation?.model,providerTaskId:generation?.taskId,providerStatus:generation?.status,
         targetPath,artifactPath:status==='completed'?artifact?.path:undefined,error,createdAt,finishedAt};
     });
   }

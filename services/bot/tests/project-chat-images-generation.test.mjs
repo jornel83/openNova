@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {Readable} from 'node:stream';
 import {createHash} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
-import {mkdirSync,mkdtempSync,writeFileSync,readFileSync,readdirSync,rmSync,realpathSync,symlinkSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,writeFileSync,readFileSync,readdirSync,renameSync,rmSync,realpathSync,symlinkSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {Operations} from '../operations.mjs';
@@ -11,6 +11,8 @@ import {ProjectStore} from '../projects/store.mjs';
 import {ProjectService} from '../projects/service.mjs';
 import {createWorkContext} from '../desktop/context.mjs';
 import {createImageGenerator,checkedMediaFile} from '../images/generator.mjs';
+import {imageReferenceNotice} from '../images/chat-image-messages.mjs';
+import {referenceReadError} from '../images/chat-image-evidence.mjs';
 import {createStaticImagePipeline} from '../images/static-image-pipeline.mjs';
 import {runImageGenerator} from '../images/runner.mjs';
 import {legacyImagePython} from '../images/runtime.mjs';
@@ -198,7 +200,7 @@ test('unselected historical group, injected files, project switch and revoked se
   f.social(1,[a,b]);
   assert.throws(()=>f.generator.action(body),/image_reference_changed/);
   f.social(0,[a,b]);writeFileSync(a.path,png(888,1184,123));
-  assert.throws(()=>f.generator.action(body),/image_reference_changed/);
+  assert.throws(()=>f.generator.action(body),/image_reference_file_changed/);
   f.newTurn('修改 linked.png');symlinkSync(b.path,join(f.cwd,'linked.png'));
   assert.equal((await f.submit({...edit,references:['linked.png']})).status,'failed');
   assert.deepEqual([f.renders.length,f.reads.length],[0,0]);
@@ -834,7 +836,8 @@ test('continuity / revocation, session change, attachment mutation and lost sour
     else if(change==='grant')f.ops.put({...f.ops.get('chat-image-plan-'+id),allowVision:false});
     else if(change==='withdraw')f.ops.put({...row,imagePlan:{...row.imagePlan,revoked:true}});
     else f.ops.finish(row.requestId,change==='session'?{sessionId:'elsewhere'}:{status:'cancelled'});
-    assert.throws(()=>f.generator.action(body(next,'confirm')),/image_reference_changed|chat_image_changed/);
+    assert.throws(()=>f.generator.action(body(next,'confirm')),
+      {message:change==='pixels'?'image_reference_file_changed':'image_reference_history_unverified'});
     assert.deepEqual([f.reads.length,f.renders.length],[1,1]);
   }
 });
@@ -1920,4 +1923,229 @@ test('download / a verified unknown receipt keeps the exact permanent reason and
     assert.deepEqual(f.renders.map(x=>x.opt.recoverOnly),[false,true]);
     assert.equal(f.reads.length,0);
   }
+});
+
+// Model a restart after a volume was reattached. Change only the disposable
+// fixture's historical device numbers, never the live file identities.
+function oldDevice(f,...ids){
+  for(const id of ids){
+    const saved=f.ops.get('chat-image-plan-'+id);
+    saved.directoryProof[0]+=4;
+    f.ops.put(saved);
+  }
+}
+const askPose='帮我再生成一个蹲着射箭的动作，保持原角色的外观和服装不变。';
+async function remountedCharacter(t,legacy=true){
+  const fx=await runningCharacter(t,{legacy});
+  const {f,settings,body,act,turn,card,id}=fx;
+  settings.readNative=async()=>visualResult(editBow);
+  const {operationId:repair}=await f.generator.action(body(id,'repair',{allowVision:true,allowGeneration:true,
+    allowReview:false,modelRevision:card(id).modelRevision}));
+  await f.generator.idle();
+  assert.equal(f.ops.get(repair).status,'completed');
+  // The historical repair bound its parent by operation ID, path and
+  // hash. Only that parent stored the full version of this file.
+  const oldRepair=f.ops.get('chat-image-plan-'+repair);
+  delete oldRepair.refs[0].version;
+  delete oldRepair.refs[0].bytes;
+  f.ops.put(oldRepair);
+  if(legacy)as107(f,repair);
+  // The .107 tool chose the most recent repair for the old squat.
+  const last=await turn('就用上一张，改成蹲着射箭的动作',undefined,'session-a',follow('旧蹲姿.png',{continuity:'pose'}));
+  await act(last,'confirm');
+  assert.equal(f.ops.get(last).status,'completed',f.ops.get(last).error);
+  assert.equal(f.renders[2].env.arguments.references[0],f.ops.get(repair).artifact.path);
+  if(legacy)as107(f,last);
+  oldDevice(f,id,repair,last);
+  await f.reopen();
+  settings.readNative=async data=>visualResult(data.filename==='result.jpg'?reviewed:kneelPlan);
+  return {...fx,repair,last};
+}
+
+for(const legacy of [true,false]){
+  test('remount / '+(legacy?'.107':'.108')+' original → running → repair → old squat → new pose → local edit → pose',async t=>{
+    const {f,settings,original,turn,act,card,id,repair,last}=await remountedCharacter(t,legacy);
+    const history=()=>[id,repair,last].map(key=>[f.ops.get(key),f.ops.get('chat-image-plan-'+key)]);
+    const before=history();
+    const next=await turn(askPose,undefined,'session-a',follow('新蹲姿.png',{continuity:'pose'}));
+    assert.equal(f.ops.get(next).status,'awaiting_confirmation',f.ops.get(next).error);
+    assert.equal(card(next).referenceChoice,'original');
+    assert.equal(card(next).refs[0].id,original.id);
+    assert.equal(card(next).refs[0].sourceRequestId,f.ops.get(id).requestId);
+    assert.deepEqual(card(next).roles,['角色外观']);
+    assert.deepEqual([f.reads.length,f.renders.length],[3,3]);
+    await f.reopen();
+    await act(next,'confirm',{allowReview:true});
+    const out=f.ops.get(next);
+    assert.equal(out.status,'completed',out.error);
+    assert.deepEqual(out.visualReview.checks,refChecks);
+    assert.equal(f.renders[3].env.arguments.prompt,kneelPlan.prompts[0]);
+    assert.equal(hash(readFileSync(f.renders[3].env.arguments.references[0])),original.sha256);
+    assert.deepEqual(f.reads[3].bytes,f.reads[0].bytes);
+    assert.deepEqual(f.reads[4].referenceImages[0].bytes,f.reads[0].bytes);
+    assert.deepEqual(history(),before);
+    await f.reopen();
+    settings.readNative=async()=>visualResult(editBow);
+    const editId=await turn('这张只修一下弓弦',undefined,'session-a',follow('局部.png',{continuity:'local'}));
+    assert.equal(card(editId)?.referenceChoice,'current',f.ops.get(editId).error);
+    await act(editId,'confirm');
+    assert.deepEqual(f.renders[4].env.arguments.references,[out.artifact.path]);
+    await f.reopen();
+    const again=await turn('换个向左跳跃的动作',undefined,'session-a',follow('跳跃.png',{continuity:'pose'}));
+    assert.equal(card(again)?.refs[0].id,original.id,f.ops.get(again).error);
+    assert.deepEqual(history(),before);
+    assert.equal(f.renders.length,5);
+  });
+}
+
+test('remount / changed directory, missing authorization and broken ordered receipts return specific tool advice before analysis',async t=>{
+  const {f,id,repair,last,row}=await remountedCharacter(t);
+  const first='chat-image-plan-'+id;
+  const directory='image_reference_directory_unverified',history='image_reference_history_unverified';
+  const cases=[
+    [first,p=>p.directoryProof[1]++,directory],
+    [first,p=>p.directoryProof[2]++,directory],
+    [first,p=>p.directoryProof[0]=null,directory],
+    [first,p=>delete p.directoryProof,directory],
+    [first,p=>p.workspace=join(f.cwd,'other'),directory],
+    [first,p=>p.projectId='another',history],
+    [first,p=>p.allowVision=false,history],
+    [first,p=>p.method='redraw',history],
+    [first,p=>delete p.refs[0].version,history],
+    [first,p=>p.envelope.context.expectedReferenceHashes={},history],
+    [first,p=>p.refs[0].sourceRequestId='unknown',history],
+    [id,r=>r.imagePlan.revoked=true,history],
+    [id,r=>delete r.file,history],
+    [id,r=>delete r.generation.taskId,history],
+    [id,r=>r.inputs=[],history],
+    [id,r=>r.inputs[0].sha256='f'.repeat(64),history],
+    [repair,r=>r.inputs[0].path=f.ops.get(last).artifact.path,history],
+    [repair,r=>r.imagePlan.allowVision=false,history],
+    [repair,r=>delete r.artifact.version,history],
+    [row.requestId,r=>r.sessionId='another',history],
+    [row.requestId,r=>r.deliveryRef={id:'private'},history],
+    [row.requestId,r=>r.images=[],history],
+    [row.requestId,r=>r.images[0].id='other',history],
+  ];
+  for(const [key,change,code] of cases){
+    const prior=f.ops.get(key),bad=structuredClone(prior);
+    change(bad);f.ops.put(bad);
+    f.newTurn(askPose,{sessionId:'session-a'});
+    const result=await f.submit(follow('新动作.png',{continuity:'pose'}));
+    assert.equal(result.status,'failed',String(change));
+    assert.equal(result.error,code,String(change));
+    assert.equal(result.phase,'preparing');
+    assert.match(result.message,code===directory?/目录/:/历史图片/);
+    assert.doesNotMatch(result.message,/上传|image_reference_|\.png/);
+    f.ops.put(prior);
+  }
+  await f.reopen();
+  assert.deepEqual([f.reads.length,f.renders.length],[3,3]);
+});
+
+function replaceSameBytes(path){
+  const temp=path+'.new';
+  writeFileSync(temp,readFileSync(path),{flag:'wx'});
+  renameSync(temp,path);
+}
+
+test('remount / old staged file, intermediate and current results must still be the same files, even at the same hash',async t=>{
+  for(const target of ['staged','running','repair','current','missing','symlink','upload']){
+    const {f,id,repair,last,original}=await remountedCharacter(t);
+    const staged=f.ops.get('chat-image-plan-'+id).refs[0].path;
+    const path=target==='staged'?staged:f.ops.get(target==='current'?last:target==='running'?id:repair).artifact.path;
+    if(target==='missing')rmSync(path);
+    else if(target==='symlink'){
+      renameSync(path,path+'.moved');symlinkSync(path+'.moved',path);
+    }else if(target==='upload')f.ops.db.prepare('UPDATE project_chat_image SET data=? WHERE id=?').run(png(),original.id);
+    else replaceSameBytes(path);
+    f.newTurn(askPose,{sessionId:'session-a'});
+    const result=await f.submit(follow('新动作.png',{continuity:'pose'}));
+    assert.equal(result.status,'failed',target);
+    assert.equal(result.error,'image_reference_file_changed',target);
+    assert.match(result.message,/缺失或发生变化/);
+    assert.deepEqual([f.reads.length,f.renders.length],[3,3]);
+  }
+});
+
+test('remount / preview, confirmation, same-session changes and async planning all revalidate the old files',async t=>{
+  const {f,settings,body,turn,card,original,id,repair}=await remountedCharacter(t);
+  const next=await turn(askPose,undefined,'session-a',follow('新姿态.png',{continuity:'pose'}));
+  assert.equal(card(next).refs[0].id,original.id);
+  const before=f.ops.get('chat-image-plan-'+id);
+  f.ops.put({...before,allowVision:false});
+  assert.throws(()=>f.generator.action(body(next,'confirm')),/image_reference_history_unverified/);
+  f.ops.put(before);
+  assert.deepEqual([f.reads.length,f.renders.length],[3,3]);
+  settings.readNative=async()=>{
+    replaceSameBytes(f.ops.get(repair).artifact.path);
+    return visualResult(kneelPlan);
+  };
+  await f.generator.action(body(next,'confirm'));
+  await f.generator.idle();
+  assert.equal(f.ops.get(next).status,'failed');
+  assert.equal(f.ops.get(next).error,'image_reference_file_changed');
+  assert.deepEqual([f.reads.length,f.renders.length],[4,3]);
+  await f.reopen();
+  assert.throws(()=>f.generator.action(body(next,'confirm')),/image_reference_file_changed/);
+  assert.deepEqual([f.reads.length,f.renders.length],[4,3]);
+});
+
+test('remount / old pending .108 card is still scoped to the same session and origin, including later poses',async t=>{
+  const {f,settings,turn,act,card,original,id}=await runningCharacter(t);
+  const next=await turn(askPose,undefined,'session-a',follow('蹲姿.png',{continuity:'pose'}));
+  oldDevice(f,id,next);
+  await f.reopen();
+  const old=f.ops.get('chat-image-plan-'+id);
+  settings.readNative=async data=>visualResult(data.filename==='result.jpg'?reviewed:kneelPlan);
+  settings.runner=(env,opt,done)=>opt.recoverOnly?done(env):interruptedDownload(env);
+  await act(next,'confirm',{allowReview:true});
+  assert.equal(f.ops.get(next).status,'completed',f.ops.get(next).error);
+  assert.equal(f.ops.get(next).visualReview.status,'passed');
+  assert.deepEqual(f.renders.map(r=>r.opt.recoverOnly),[false,false,true]);
+  assert.equal(hash(readFileSync(f.renders[1].env.arguments.references[0])),original.sha256);
+  assert.equal(card(next).referenceChoice,'original');
+  assert.deepEqual(f.ops.get('chat-image-plan-'+id),old);
+  f.ops.put({...old,allowVision:false});
+  const denied=await turn('换成起跳的姿势',undefined,'session-a',follow('跳.png',{continuity:'pose'}));
+  assert.equal(f.ops.get(denied).error,'image_reference_history_unverified');
+  assert.deepEqual([f.reads.length,f.renders.length],[3,3]);
+});
+
+test('remount / inconclusive reads and summarized receipts do not suggest replacing a file or resending a job',t=>{
+  const f=fixture(t);
+  for(const code of ['EACCES','EIO','SQLITE_BUSY']){
+    const error=referenceReadError(Object.assign(Error('private read failed'),{code}));
+    assert.equal(error.message,'image_reference_history_unverified');
+  }
+  for(const [i,extra] of [{receipt:{id:'test'}},{generation:{requestId:'test'}},{artifact:{path:'test'}}].entries()){
+    f.ops.put({id:'image-'+String(i).repeat(40),kind:'tool',operation:'image_generate',projectId:f.projectId,
+      status:'failed',phase:'preparing',error:'image_reference_changed',...extra});
+  }
+  const views=f.store.imageGenerationViews(f.projectId,3);
+  assert.equal(views.length,3);
+  for(const row of views){
+    assert.equal(row.hasImageSubmission,true);
+    assert.equal(row.receipt,undefined);
+    assert.doesNotMatch(imageReferenceNotice(row),/重新发送|缺失|发生变化/);
+  }
+});
+
+test('remount / replay of an old preflight failure is neutral and read-only, a new turn can use the original',async t=>{
+  const {f,original,turn,card}=await runningCharacter(t,{legacy:true});
+  const prior=f.newTurn(askPose,{sessionId:'session-a'});
+  const failed={id:'image-'+'d'.repeat(40),kind:'tool',operation:'image_generate',tool:'image_generate',
+    requestId:prior.id,projectId:f.projectId,workspace:f.cwd,createdAt:Date.now(),
+    status:'failed',phase:'preparing',error:'image_reference_changed'};
+  f.ops.put(failed);
+  await f.reopen();
+  const result=await f.submit(follow('不应重新提交.png',{continuity:'pose'}));
+  assert.match(result.message,/原对话.*重新发送需求/);
+  assert.doesNotMatch(result.message,/缺失|发生变化|重新上传/);
+  assert.deepEqual(f.ops.get(failed.id),failed);
+  assert.equal(f.store.imageGenerationViews(f.projectId,1)[0].phase,'preparing');
+  const next=await turn(askPose,undefined,'session-a',follow('发起新需求.png',{continuity:'pose'}));
+  assert.equal(card(next).refs[0].id,original.id);
+  assert.deepEqual([f.reads.length,f.renders.length],[1,1]);
+  assert.deepEqual(f.ops.get(failed.id),failed);
 });

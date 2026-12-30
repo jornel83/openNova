@@ -4863,6 +4863,70 @@ const poseDraft=(changes={})=>redrawReady({method:'reference',poseChange:true,de
   referenceChoice:'original',referenceChoices:[{id:'original',name:'原始角色图'},{id:'current',name:'当前成图'}],
   roles:['角色外观'],...changes});
 
+for(const [code,hint] of [
+  ['image_reference_directory_unverified',/原项目目录.*磁盘.*原位置/],
+  ['image_reference_history_unverified',/来源或授权.*原会话.*引用记录/],
+  ['image_reference_file_changed',/图片已缺失或发生变化.*恢复原文件/],
+]){
+  test('project image reference failure is actionable before planning, on a retained draft and at confirmation: '+code,async t=>{
+    const {actions,previews,page}=mockDraftActions(t,{submit:()=>{throw Object.assign(Error('unavailable'),{code});}});
+    const failed={...proposedImage(),phase:'preparing',status:'failed',error:code};
+    delete failed.imagePlan;
+    const view=render(page(failed));
+    assert.ok(view.getByText('参考图待核对'));
+    assert.ok(view.getByText(hint));
+    assert.equal(view.queryByText('确认分析并生成'),null);
+    assert.deepEqual(previews,[]);
+    view.rerender(page(archeryImagePlan({error:{code},imagePlan:{reason:'旧错误提示',modelRevision:undefined}})));
+    assert.equal(view.getAllByText(hint).length,1);
+    assert.doesNotMatch(view.container.textContent,/旧错误提示|上传其他图片|重新上传/);
+    assert.ok(view.getByRole('button',{name:'重新检查'}));
+    assert.deepEqual(actions,[]);
+    view.rerender(page(poseDraft()));
+    await clickImageButton(view,'确认分析并生成');
+    assert.match(view.getByRole('alert').textContent,hint);
+    assert.deepEqual(actions.map(a=>a.action),['confirm']);
+  });
+}
+
+test('project image reference failure from a legacy preflight offers a neutral next step without replaying or mutating it',async t=>{
+  const {actions,previews,page}=mockDraftActions(t);
+  const failed=Object.freeze({...proposedImage(),tool:'image_generate',phase:'preparing',status:'failed',
+    imagePlan:undefined,error:'image_reference_changed'});
+  const view=render(page(failed));
+  assert.ok(view.getByText(/旧记录.*原对话.*重新发送需求/));
+  assert.doesNotMatch(view.container.textContent,/缺失|发生变化|重新上传|恢复原文件/);
+  assert.equal(view.queryByText('确认分析并生成'),null);
+  for(const patch of [{phase:undefined},{phase:'generating'},{generation:{taskId:'mock-job'}},{generation:{requestId:'mock-request'}},
+    {receipt:{id:'existing'}},{hasImageSubmission:true},{imagePlan:proposedImage({imagePlan:{refs:[]}}).imagePlan}]){
+    view.rerender(page({...failed,...patch}));
+    assert.doesNotMatch(view.container.textContent,/重新发送需求/);
+  }
+  assert.deepEqual(actions,[]);
+  assert.deepEqual(previews,[]);
+});
+
+test('project image reference failure remains understandable in related tasks without an active conversation',async t=>{
+  const project={id:'design-test',name:'临时项目'};
+  const failed={id:imageOperationId,createdAt:1,status:'failed',error:'image_reference_directory_unverified'};
+  const legacy={id:'legacy',createdAt:2,status:'failed',phase:'preparing',error:'image_reference_changed'};
+  const changed={...legacy,id:'changed',error:'image_reference_file_changed'};
+  t.mock.method(api,'events',async()=>{});
+  t.mock.method(api,'call',async name=>{
+    if(name==='project-detail')return {project,summary:{imageGenerations:[failed,legacy,changed]},tasks:[]};
+    if(name==='snapshot')return {messages:[],approvals:[],cursor:{seq:1}};
+    if(name==='model-settings')return {providers:[]};
+    throw Error(name);
+  });
+  const view=render(React.createElement(ProjectPage,{id:project.id,showInfo:'tasks'}));
+  await view.findByText(/旧记录.*原对话.*重新发送需求/);
+  assert.equal(view.getAllByText('参考图待核对').length,3);
+  assert.ok(view.getByText(/原项目目录.*原磁盘/));
+  assert.ok(view.getByText(/图片已缺失或发生变化.*恢复原文件/));
+  assert.doesNotMatch(view.container.querySelector('[data-operation-id="legacy"]').textContent,/缺失|发生变化|恢复原文件/);
+  assert.doesNotMatch(view.container.textContent,/重新上传|重新选择版本/);
+});
+
 test('project image pose switch only requests new bindings and previews the new version before confirmation',async t=>{
   const {actions,previews,page,state}=mockDraftActions(t);
   const view=render(page(poseDraft()));

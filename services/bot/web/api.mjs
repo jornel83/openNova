@@ -1,4 +1,6 @@
 import {sparkErrors} from '../spark-messages.mjs';
+import {chatImageReferenceErrors} from '../images/chat-image-messages.mjs';
+export {imageReferenceNotice} from '../images/chat-image-messages.mjs';
 import {readEvents} from './events.mjs';
 import {notifyModelSettingsChanged} from './model-settings-events.mjs';
 import {filmEditErrorText} from '../film-edit-messages.mjs';
@@ -6,6 +8,7 @@ import {diagnosticHint,diagnosticText,errorEvent} from '../../agent/errors.mjs';
 const voiceDeviceLabels={voice_device_settings_changed:'设备设置已在其他窗口更新，请刷新并核对后保存。',voice_device_not_available:'所选设备已断开或不支持这个方向，请刷新设备列表。',voice_control_unavailable:'音频正在准备，请稍后再操作。',voice_devices_unsupported:'设备选择目前支持 macOS，请使用系统声音设置。',voice_devices_build_failed:'音频设备组件准备失败，请检查终端中的提示后重试。',voice_devices_unavailable:'暂时无法读取设备列表，请确认设备连接后刷新。',voice_device_settings_save_failed:'设备选择保存失败，请检查本地数据目录后重试。',voice_device_settings_invalid:'已保存的设备设置无法读取，请检查本地配置。',invalid_voice_devices:'设备选择无效，请刷新后重新选择。'};
 export const labels={
   ...sparkErrors,
+  ...chatImageReferenceErrors,
   social_image_unavailable:'图片创作仅可在工作台中使用，请重新打开项目。',
   social_image_project_unavailable:'项目目录已更改或不可用，请恢复原目录后再试。',
   social_image_invalid:'请检查描述、参考图和画面设置，每轮可以生成 1～2 张图片。',
@@ -83,7 +86,7 @@ Object.assign(labels,{
 });
 Object.assign(labels,{image_artifact_changed:'这版文件已被移动或修改。请重新选择项目文件。',image_preview_unavailable:'找不到这版生成文件。',project_state_changed:'当前项目已切换，请刷新后再试。'});
 Object.assign(labels,{
-  edit_reference_required:'请先选择要修改的图片。',image_reference_changed:'参考图已更新，请重新选择版本。',
+  edit_reference_required:'请先选择要修改的图片。',
   image_model_unavailable:'所选图片模型暂不可用，请在「设置 → 媒体生成」检查连接和凭据。',
   image_model_changed:'图片模型设置已更改，请刷新后核对本轮模型，再决定是否生成。',
   image_model_ambiguous:'无法确定本轮使用的图片模型，请明确指定一个可用模型。',
