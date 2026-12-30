@@ -11,6 +11,7 @@ import {sparkImageModel} from './images/providers.mjs';
 import {exchangeSpark,sparkConnection,sparkMusicModel} from './images/spark-api.mjs';
 import {sparkErrors} from './spark-messages.mjs';
 import {sparkFunnelHost} from './spark-invite.mjs';
+import {verifySparkWaveHeader} from './projects/music-spark.mjs';
 
 const imageSize='2048x2048';
 const kinds={
@@ -83,6 +84,7 @@ function verify(job,data){
   if(status==='succeeded'){
     const {bytes,sha256}=data;
     check(Number.isSafeInteger(bytes)&&bytes>=12&&bytes<=max*1024**2&&typeof sha256==='string'&&/^[a-f0-9]{64}$/.test(sha256));
+    if(job.kind==='music')check(Number.isSafeInteger(data.frames)&&data.frames>0&&bytes===44+data.frames*6,'spark_music_output_invalid');
     if(job.sha256)check(bytes===job.bytes&&sha256===job.sha256);
     Object.assign(result,{bytes,sha256});
   }
@@ -95,6 +97,7 @@ async function download(job,downloads,call,current){
   const path=join(dir,job.id+'.'+ext),temp=join(dir,'.download');
   try{
     let head=Buffer.alloc(0);
+    const headerBytes=job.kind==='music'?44:24;
     await call('/outputs/0',{accept:mime,consume:async response=>{
       const headers=response.headers;
       check(headers['content-type']===mime&&headers['content-length']===String(job.bytes)&&
@@ -105,14 +108,14 @@ async function download(job,downloads,call,current){
         for await(const chunk of response){
           length+=chunk.length;
           check(length<=job.bytes);
-          if(head.length<24)head=Buffer.concat([head,chunk.subarray(0,24-head.length)]);
+          if(head.length<headerBytes)head=Buffer.concat([head,chunk.subarray(0,headerBytes-head.length)]);
           sha.update(chunk);
           await file.writeFile(chunk);
         }
         check(length===job.bytes&&sha.digest('hex')===job.sha256);
         if(job.kind==='video')check(head.toString('latin1',4,8)==='ftyp');
         if(job.kind==='image')check(head.toString('hex',0,8)==='89504e470d0a1a0a');
-        if(job.kind==='music')check(head.toString('latin1',0,4)==='RIFF'&&head.toString('latin1',8)==='WAVE');
+        if(job.kind==='music')verifySparkWaveHeader(head,job.bytes);
         await file.sync();
       }finally{await file.close();}
     }});

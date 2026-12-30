@@ -1,6 +1,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {api} from './workbench-data.mjs';
 import {sparkMessage} from './spark-access.jsx';
+import {friendsBeta} from './friends-beta.mjs';
 
 const choices = {
   image:{model:'minimax-h3-image', title:'图片', hint:'描述主体、环境和光线'},
@@ -51,6 +52,8 @@ export function SparkQuick({models, daily, onBusy, disabled}) {
 
   return <fieldset disabled={disabled || !!pending} className="sa-panel" aria-label="Spark 快速创作">
     <div className="sa-line"><strong className="sa-title">快速创作</strong><span className="ws-meta">直接使用 Spark，无需对话模型</span></div>
+    {friendsBeta && (selected === 'music' || job?.kind === 'music') &&
+      <small>音乐由 <a href="https://acemusic.ai" target="_blank" rel="noopener noreferrer">ACE Music</a> 生成</small>}
     {error && <p className="ws-error" role="alert">{error}</p>}
     {pending && <p className="ws-hint" role="status">{pending === 'download' ? '正在保存到下载目录…' : '正在核对任务…'}</p>}
     {!state && !pending && <button type="button" className="ws-button" onClick={() => send('state')}>读取原任务</button>}

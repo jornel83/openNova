@@ -3,10 +3,13 @@ import {spawnSync} from 'node:child_process';
 import {createHash,randomBytes} from 'node:crypto';
 import {join} from 'node:path';
 import {ROOT} from '../../runtime/sources.mjs';
-import {parseSparkInvite,sparkFunnelHost} from '../spark-invite.mjs';
+import {parseSparkInvite,sparkFunnelHost,sparkBetaConsentVersion} from '../spark-invite.mjs';
+import {friendsBeta} from '../friends-beta.mjs';
 
 const sha=value=>createHash('sha256').update(value).digest('hex');
-const purpose='OpenNova.Spark.Funnel.v1';
+// Seal the accepted privacy notice version with both pending and activated
+// credentials. The wire credential itself must still have exactly four fields.
+const purpose=friendsBeta?'OpenNova.Spark.FriendsBeta.Consent.v'+sparkBetaConsentVersion:'OpenNova.Spark.Funnel.v1';
 const digest=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
 const guest=value=>typeof value==='string'&&/^guest_[0-9a-f]{32}$/.test(value);
 
@@ -84,7 +87,8 @@ export async function activateGuest(inviteCode,{read,save,crypt,activate,probe})
       throw error;
     }
     if(['spark_api_settings_changed','spark_api_keychain','spark_api_rate_limited','spark_api_certificate_error',
-      'spark_api_identity_changed'].includes(error.message))throw error;
+      'spark_api_identity_changed','spark_api_beta_image_missing','spark_api_beta_video_missing',
+      'spark_api_beta_music_missing'].includes(error.message))throw error;
     throw Error('spark_api_invite_uncertain');
   }
 }

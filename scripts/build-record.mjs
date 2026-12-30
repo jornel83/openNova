@@ -48,12 +48,16 @@ export const BUILD_ARTIFACTS=[
 ];
 
 export function buildArtifacts(root=ROOT) {
-  const files=new Set(BUILD_ARTIFACTS);
+  // The invite-only app has a dedicated encryption helper, no SIWC login SDK.
+  const friendsBeta=existsSync(join(root,'packaging/macos/friends-beta.json'));
+  const included=file=>!friendsBeta||!file.startsWith('engine/siwc/');
+  const files=new Set(BUILD_ARTIFACTS.filter(included));
   if(process.platform==='darwin')files.add('output/bin/siwc-keychain');
   for(const pattern of ['engine/harness/apps/*/{lib,dist}/**/*','engine/harness/packages/*/*/lib/**/*',
     'engine/harness/vendor/*/lib/**/*','engine/harness/vendor/im/*/lib/**/*','engine/harness/native/system/packages/*/{lib,prebuilds}/**/*',
     'engine/harness/native/system/packages/*/bin/**/*.node','engine/harness/native/system/packages/*/*.node',
     'output/bot/web/**/*','engine/siwc/packages/local/dist/**/*']) {
+    if(!included(pattern))continue;
     for(const path of globSync(pattern,{cwd:root}))if(lstatSync(join(root,path)).isFile())files.add(path);
   }
   return [...files].sort();

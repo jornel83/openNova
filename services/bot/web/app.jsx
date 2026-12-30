@@ -1,4 +1,5 @@
 import {ComputerControls} from './computer-inline.jsx';
+import {friendsBeta} from './friends-beta.mjs';
 import React,{useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {Button,MarkdownDelegateProvider} from '@deepseek-ai/dsh-client-ui-primitives';
@@ -135,7 +136,7 @@ function App(){
   const novaState=presentation.state,novaStatus=presentation.label;
   const presenceTone=!online?'warn':novaState==='error'?'error':['listening','recognizing','thinking','playing','buffering'].includes(novaState)?'live':novaState==='paused'?'warn':'';
   const voiceActive=!presentation.standby&&presentation.canControl;
-  const showVoiceBar=voiceActive||presentation.starting;
+  const showVoiceBar=!friendsBeta&&(voiceActive||presentation.starting);
   const speechDraft=voice.connected&&voice.draft&&!messages.some(m=>m.id===voice.draft.requestId)?voice.draft:null;
   const bot={id:snapshot?.health.botId||'opennova',name:'OpenNova',color:'blue',avatar:{shape:'drop'}},sessionId=snapshot?.health.sessionId||bot.id;
   const roster={bots:[bot],byId:{[bot.id]:bot,[sessionId]:bot},roomsById:{}};
@@ -212,6 +213,7 @@ function App(){
     if(name==='image-select')input.current?.focus();
   }
   async function voiceControl(action){
+    if(typeof __OPENNOVA_FRIENDS_BETA__!=='undefined'&&__OPENNOVA_FRIENDS_BETA__)return;
     setVoicePending(true);setError('');
     try{
       const id=crypto.randomUUID();setLastControl(id);
@@ -224,7 +226,7 @@ function App(){
     try{
       const commands=[];
       if(presentation.stopRequestId)commands.push(api.call('cancel',{id:presentation.stopRequestId}));
-      if(needsVoiceStop(voice,presentation.stopRequestId))
+      if((typeof __OPENNOVA_FRIENDS_BETA__==='undefined'||!__OPENNOVA_FRIENDS_BETA__)&&needsVoiceStop(voice,presentation.stopRequestId))
         commands.push(api.call('voice-control',{id:crypto.randomUUID(),action:'stop',voiceInstanceId:voice.voiceInstanceId,generation:voice.generation,requestId:voice.requestId}));
       await Promise.all(commands);await refresh();
     }catch(e){setError(errorText(e));}finally{setVoicePending(false);}
@@ -242,7 +244,7 @@ function App(){
         <span className="cc-brand-dot" aria-hidden="true"/>
         <span className="cc-titlebar-label">OpenNova<span> · 伴随窗</span></span>
       </div>
-      <ComputerControls api={api} surface="chat" slot={approvalSlot}/>
+      {!friendsBeta&&<ComputerControls api={api} surface="chat" slot={approvalSlot}/>}
       <a className="open-work" href="/workbench" target="opennova-workbench" onClick={openWork} title="打开 OpenNova 工作台">
         <Icon name="open" width="12.5" height="12.5"/>
         <span>{openingWork?'正在打开':'工作台'}</span>
@@ -288,7 +290,7 @@ function App(){
             {snapshot&&!messages.length&&<div className="welcome">
               <NovaRing state={novaState} size="hero"/>
               <h2>一起把想法变成现实</h2>
-              <p>随时聊聊你的想法、开启语音交流，或引用工作台里的内容继续推进。</p>
+              <p>{friendsBeta?'在工作台设置中添加对话模型，或直接使用 Spark 快速创作。':'随时聊聊你的想法、开启语音交流，或引用工作台里的内容继续推进。'}</p>
               <div className="cc-welcome-chips">
                 {WELCOME_STARTERS.map(prompt=><button key={prompt} type="button" className="cc-starter" onClick={()=>{setDraft(prompt);input.current?.focus();}}>
                   <Icon name="arrowUpRight" width="12.5" height="12.5"/>
@@ -328,7 +330,7 @@ function App(){
             </div>}
           </div>}
 
-          {!showVoiceBar&&presentation.problem&&<div className="cc-voice-alert" role="status">{presentation.problem}</div>}
+          {!friendsBeta&&!showVoiceBar&&presentation.problem&&<div className="cc-voice-alert" role="status">{presentation.problem}</div>}
 
           <div className="composer-area">
             {error&&<div className="error cc-inline-error" role="alert">{error}</div>}
@@ -361,7 +363,7 @@ function App(){
                   <ComposerModelSelect api={api} disabled={!online||busy||sending||!!outbox} onSwitching={setSwitchingModel}/>
                 </div>
                 <div className="wb-bar-right">
-                  <VoiceDevices
+                  {!friendsBeta&&<><VoiceDevices
                     mode="dock"
                     open={openPopover==='audio'}
                     onOpenChange={next=>setOpenPopover(next?'audio':null)}
@@ -381,7 +383,7 @@ function App(){
                   >
                     <Icon name={voiceActive&&voice.capture==='muted'?'micOff':'mic'} width="14" height="14"/>
                     <span>{voiceQuickLabel}</span>
-                  </button>
+                  </button></>}
                   {presentation.canStop?(
                     <button
                       type="button"

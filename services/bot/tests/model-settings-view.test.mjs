@@ -897,6 +897,27 @@ async function invitationPanel(t, call) {
   return {view,card,calls,button,click,fill,confirm};
 }
 
+test('friends Beta presents only invitations, records consent and explains an incomplete model grant', async t => {
+  const {card,calls,button,click,fill,confirm} = await invitationPanel(t,name => {
+    if (name === 'media-credentials') return {configured:false,status:'missing',friendsBeta:true};
+    throw Object.assign(Error(inviteCode), {code:'spark_api_beta_music_missing'});
+  });
+  assert.equal(card.queryByText('高级连接设置'),null);
+  assert.equal(card.queryByLabelText('访问令牌'),null);
+  fill('一次性邀请码',inviteCode);
+  assert.ok(card.getByText('spark.example.ts.net'));
+  assert.ok(card.getByText(/钥匙串保护.*机主可查看/));
+  assert.ok(card.getByText(/7 天.*缓存.*撤销访问/));
+  assert.ok(button('激活并连接').disabled);
+  confirm();
+  await click('激活并连接');
+  assert.deepEqual(calls[1],['media-credential-save',{provider:'spark',inviteCode,consentVersion:1}]);
+  assert.match(card.getByRole('alert').textContent,/未获得 ACE Music/);
+  assert.equal(card.queryByText('管理受邀用户'),null);
+  assert.equal(card.getByLabelText('一次性邀请码').value,'');
+  assert.ok(button('激活并连接').disabled);
+});
+
 test('switching between invitation and advanced Spark settings discards drafts and private test results', async t => {
   const endpoint = 'https://private.example.ts.net:9443', token = '6'.repeat(64);
   const {card,calls,button,click,fill,confirm} = await invitationPanel(t,name => {

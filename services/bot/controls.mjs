@@ -21,6 +21,7 @@ import {experimentControl} from './experiments/service.mjs';
 import {isProjectResult,publicRequest} from './operations.mjs';
 import {modelSettingsRoutes} from './model-settings-controls.mjs';
 import {appVersion} from './tasks/feature-release.mjs';
+import {friendsBeta,betaRestricted} from './friends-beta.mjs';
 import {mediaCredentialControl,mediaCredentialRoutes} from './images/ark-credentials.mjs';
 import {sparkAccessControl} from './images/spark-api.mjs';
 import {sparkQuickControl} from './spark-quick.mjs';
@@ -74,6 +75,7 @@ function requestConversation(ops,limit,{projectId,unclassified,includeProjectEnt
 export function createControls({home,ops,requests,tasks,team,skills,notifications,memory,projects,health,memoryView,shutdown,desktopOpen,pickDirectory,context,documents,documentGenerator,imageEdit,aiEdit,music,socialImage,images,imagePipeline,shortVideo,events,voice,voiceDevices,research,replyStream,modelSettings,activeModelProvider,validateChatImage,browserState=()=>({connected:false}),voiceState=()=>({connected:false}),trash=new ProjectTrash({projects,tasks})}) {
   let deliveryInbox, teamBoard;
   return async function handle(path,body,interactiveWeb=false){
+    if(friendsBeta&&betaRestricted(path,body))throw Error('unknown_route');
     if(path==='/spark-quick'){
       if(interactiveWeb!==true)throw Error('spark_api_forbidden');
       return sparkQuickControl(body,home);

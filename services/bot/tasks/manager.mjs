@@ -1,5 +1,6 @@
 /** Durable Task / Run / Job records; command effects live in supervised workers. */
 import {withoutMediaCredentials} from '../launch-environment.mjs';
+import {friendsBeta} from '../friends-beta.mjs';
 import {isFixedRecast,generatesCandidateImage} from '../fixed-recast-policy.mjs';
 import {spawn} from 'node:child_process';
 import {randomUUID,randomBytes,createHash} from 'node:crypto';
@@ -133,7 +134,8 @@ export class TaskManager {
     return {...page,tasks:page.tasks.map(t=>this.summary(t)),problem:this.lastError?'task_scheduler_failed':null};
   }
   spec(input,root=this.workspace,check,managementReview){
-    if(input.selfDevelopment!==undefined&&typeof input.selfDevelopment!=='boolean')throw Error('invalid_self_development');
+    if((input.selfDevelopment!==undefined&&typeof input.selfDevelopment!=='boolean')||
+       (friendsBeta&&input.selfDevelopment))throw Error('invalid_self_development');
     if(input.selfDevelopment){
       if(input.kind!=='agent'||check||managementReview||input.candidateReview||input.media||input.filmProduction||
         input.workspaceMode&&input.workspaceMode!=='code'||input.permission==='read-only'||input.mode==='analysis'||

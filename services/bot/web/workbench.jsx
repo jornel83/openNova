@@ -1,4 +1,5 @@
 import {ComputerControls} from './computer-inline.jsx';
+import {friendsBeta} from './friends-beta.mjs';
 import { MarkdownDelegateProvider } from '@deepseek-ai/dsh-client-ui-primitives';
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -292,7 +293,7 @@ function Workbench() {
         e.preventDefault();
         setSearchOpen(false);
         setDrawer(false);
-        setSettingsSection(current => current ?? 'models');
+        setSettingsSection(current => current ?? (friendsBeta ? 'media' : 'models'));
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && !document.querySelector('dialog[open]')) {
         e.preventDefault();
         setSearchOpen((v) => !v);
@@ -448,7 +449,7 @@ function Workbench() {
         <div className="wb-rail-footer">
           <button type="button" className="wb-rail-item" title="设置 (⌘ / Ctrl + ,)" aria-haspopup="dialog" onClick={() => {
             setDrawer(false);
-            setSettingsSection('models');
+            setSettingsSection(friendsBeta ? 'media' : 'models');
           }}>
             <Icon name="settings" width="19" height="19" />
             <span>设置</span>
@@ -574,7 +575,7 @@ function Workbench() {
               </nav>
             </div>
             <div className="wb-topbar-right">
-              <ComputerControls api={api} surface="workbench" slot={approvalSlot} />
+              {!friendsBeta && <ComputerControls api={api} surface="workbench" slot={approvalSlot} />}
               {nativeWindow ? (
                 <button
                   type="button"

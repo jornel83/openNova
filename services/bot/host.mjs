@@ -74,7 +74,7 @@ import {TeamOutbox} from './team/outbox.mjs';
 import {ManagementDelivery} from './team/delivery.mjs';
 import {teamTools} from './team/tools.mjs';
 import {TaskManager,taskTools} from './tasks/manager.mjs';
-import {FeatureUpgrade} from './tasks/feature-upgrade.mjs';
+import {friendsBeta} from './friends-beta.mjs';
 import {taskClosureTools} from './tasks/closure-tools.mjs';
 import {createTaskHostTools,HOST_TOOL_NAMES} from './tasks/host-tools.mjs';
 import {createTaskRuntimeBridge} from './tasks/bridge.mjs';
@@ -126,6 +126,7 @@ export function createHostFileReaders({getProvider,modelProviderHome,nativeFileR
 }
 
 export async function apply(ctx,config) {
+  if(friendsBeta)config={...config,desktop:false,trackOpenDocuments:false};
   const resources=ownResources(ctx);
   try {
   const {createRuntime}=await import(pathToFileURL(join(config.plugin,'index.js')).href);
@@ -160,7 +161,10 @@ export async function apply(ctx,config) {
   recoverToolRuns(ops);
   resources.add(()=>ops.close());
   const tasks=new TaskManager({ops,home:config.home,workspace:config.workspace,events,agentProviderModule:config.agentProviderModule,eventOptions:{githubTokenPath:config.githubTokenPath},bridge:{url:config.url,tokenPath:config.tokenPath}});
-  tasks.featureUpgrade=new FeatureUpgrade(tasks);
+  if(!friendsBeta){
+    const {FeatureUpgrade}=await import('./tasks/feature-upgrade.mjs');
+    tasks.featureUpgrade=new FeatureUpgrade(tasks);
+  }
   resources.add(()=>tasks.close());
   const team=new TeamRegistry({rt,db:ops.db,events,workspace:config.workspace});
   team.tasks=tasks;tasks.team=team;await team.recover();
@@ -198,6 +202,7 @@ export async function apply(ctx,config) {
     resources.add(()=>openDocuments.close());
   }
   requests=new Requests(ops,run,{context,events,replyStream,admit:(entry,interactiveWeb)=>{
+    if(friendsBeta&&modelProviders.active().id==='chatgpt')throw Error('spark_beta_chat_model_required');
     const admitted=projects.admit(entry);
     if(admitted.shortVideoRef&&(!interactiveWeb||entry.source!=='web'))throw Error('short_video_feedback_invalid');
     assertRecastChatAllowed(tasks,projects,admitted.entryProject);
@@ -220,6 +225,7 @@ export async function apply(ctx,config) {
     googleSettings:()=>googleOAuthSettings(config.home),exclusive:fn=>requests.exclusive(fn)});
   const selectedModel=()=>{
     const {id,model}=modelProviders.snapshot().providers.find(provider=>provider.active);
+    if(friendsBeta&&id==='chatgpt')return 'unconfigured';
     return `${id==='chatgpt'?NOVA_PROVIDER:id}/${model}`;
   };
   const nativeFileReader=config.nativeFileReaderModule?(await import(pathToFileURL(config.nativeFileReaderModule).href)).createNativeFileReader:createNativeFileReader;
@@ -266,7 +272,7 @@ export async function apply(ctx,config) {
   const shortVideo=createShortVideoService({home:config.home,ops,projects,events,music,arkCredential:readVideoCredential,
     modelContext:{models:modelProviders,clientFactory:config.chatGPTClientFactory,readNative,readVisual:readSocialImage,
       observeVideo:request=>observeVideo({...request,bridge:desktop}),
-      videoBridge:()=>desktop,curateWeb:true,
+      videoBridge:friendsBeta?undefined:()=>desktop,curateWeb:true,
       webConfig:config.research,search:(request,signal)=>ctx.get('web').search(request,signal),harnessRoot:config.harnessRoot}});
   resources.add(()=>shortVideo.close());
   shortVideo.recover();
@@ -390,7 +396,7 @@ export async function apply(ctx,config) {
     createDocumentGenerateTool({generator:documentGenerator,getRequest:()=>requests.active}),
     createDocumentDecisionTool({generator:documentGenerator,getRequest:()=>requests.active,projects}),
     createResearchNoteTool(notes),
-    ...createBrowserTools({context,ops,getRequest:()=>requests.active,bridge:{execute:(...args)=>desktop?desktop.execute(...args):Promise.resolve({status:'failed',error:'browser_not_enabled'})}}),
+    ...(friendsBeta?[]:createBrowserTools({context,ops,getRequest:()=>requests.active,bridge:{execute:(...args)=>desktop?desktop.execute(...args):Promise.resolve({status:'failed',error:'browser_not_enabled'})}})),
     ['start_test_task','启动用于验证重连的独立计时任务，持续 1 到 120 秒；不是实际计算作业。',{label:{type:'string',required:true},seconds:{type:'number',required:true}},a=>ops.startTask(a.label,Math.round(a.seconds*1000))],
     ['task_status','查询计时任务的真实状态',{id:{type:'string',required:true}},a=>ops.task(a.id)],
     ['cancel_test_task','用户明确要求取消时，取消指定计时任务',{id:{type:'string',required:true}},a=>ops.cancelTask(a.id)],

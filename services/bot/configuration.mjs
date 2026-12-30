@@ -6,7 +6,9 @@ import {foregroundToolNames,MODEL_BUDGET} from './policy.mjs';
 import {publicResearchConfig} from './research/config.mjs';
 import {researchWebPatch} from './research/plugins.mjs';
 import {PROJECT_PLUGINS} from './project.mjs';
+import {friendsBeta} from './friends-beta.mjs';
 export function runtimePatch({bot:b,agent:s,webAssets,root=ROOT,desktop=false,research={}}) {
+if(friendsBeta)desktop=false;
 return [
   ...['llm-deepseek','llm-deepseek-account','llm-pi-ai','session-title-llm','hmr','ui-cua','cua-runtime'].map(id=>({id,disabled:true})),
   {id:'llm-retry',disabled:false},

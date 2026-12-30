@@ -3,11 +3,18 @@ import Security
 import CryptoKit
 import LocalAuthentication
 
-// Keep the existing service/account names so prior OpenNova authorizations remain usable.
+// The Beta app only stores its own device key. Select the service at build
+// time so a caller cannot change namespaces with a flag or an environment variable.
+#if FRIENDS_BETA
+private let keychainService = "local.opennova.friends-beta.device-key"
+#else
+private let keychainService = "OpenNova.SIWC.Probe"
+#endif
+
 // Secrets travel only over process pipes.
 func key() throws -> SymmetricKey {
     let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "OpenNova.SIWC.Probe", kSecAttrAccount as String: "encryption-v1"]
+        kSecAttrService as String: keychainService, kSecAttrAccount as String: "encryption-v1"]
     var lookup = query
     lookup[kSecReturnData as String] = true
     lookup[kSecMatchLimit as String] = kSecMatchLimitOne

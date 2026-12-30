@@ -5,6 +5,7 @@ import {open,readFile,realpath} from 'node:fs/promises';
 import {pipeline} from 'node:stream/promises';
 import {resolve,extname,sep} from 'node:path';
 import {modelSettingsRoutes} from './model-settings-controls.mjs';
+import {friendsBeta,betaRestricted} from './friends-beta.mjs';
 import {mediaCredentialRoutes} from './images/ark-credentials.mjs';
 
 const routes=new Set(['team','team-member','desktop-open','voice-control','snapshot','context-clear','document-open','ask','result','cancel','approvals','approve','reject']);
@@ -188,6 +189,9 @@ export function browserHandler({assets,events,computerUse,computerSummary,comput
       let body;
       try{body=JSON.parse(raw||'{}');}catch{throw Error('invalid_request');}
       if(!body||typeof body!=='object'||Array.isArray(body))throw Error('invalid_request');
+      if(friendsBeta&&(name==='voice-device-settings'||betaRestricted('/'+name,body))){
+        json(res,403,{error:'unknown_route'});return true;
+      }
       if(path==='/web/events'){if(!events)throw Error('events_not_enabled');streamEvents(events,body.cursor,res);return true;}
       if(name==='ask')body.source='web';
       if(['ask','background-task-start'].includes(name))body.webClient=true;

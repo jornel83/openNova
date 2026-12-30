@@ -25,10 +25,17 @@ function png(width,height){
     chunk('IHDR',Buffer.concat([uint(width),uint(height),Buffer.from([1,0,0,0,0])])),
     chunk('IDAT',deflateSync(Buffer.alloc((1+width/8)*height))),chunk('IEND',Buffer.alloc(0))]);
 }
+function wave(){
+  const bytes=Buffer.alloc(44+480*6);
+  bytes.write('RIFF');bytes.writeUInt32LE(bytes.length-8,4);bytes.write('WAVEfmt ',8);bytes.writeUInt32LE(16,16);
+  bytes.writeUInt16LE(1,20);bytes.writeUInt16LE(2,22);bytes.writeUInt32LE(48000,24);bytes.writeUInt32LE(288000,28);
+  bytes.writeUInt16LE(6,32);bytes.writeUInt16LE(24,34);bytes.write('data',36);bytes.writeUInt32LE(bytes.length-44,40);
+  return bytes;
+}
 const files=[
   [png(2048,2048),'image/png'],
   [Buffer.from('0000ftypisom'),'video/mp4'],
-  [Buffer.from('RIFF0000WAVE'),'audio/wav'],
+  [wave(),'audio/wav'],
 ];
 
 function fixture(t){
@@ -67,6 +74,7 @@ function fixture(t){
       }
       const status=body?'queued':seconds===4?'completed':'succeeded';
       reply({status,id,promptSha256:hash(prompt),mode:'create',referenceSha256:null,model,seed,seconds,lyricsSha256:hash(''),
+        ...(model===models[2]?{frames:remote.frames??(bytes.length-44)/6}:{}),
         memory_limit_gib:64,bytes:bytes.length,sha256:hash(bytes),size:remote.payload.size,
         samplingSize:body?undefined:remote.payload.size,...remote.receipt},body?202:200);
     };
@@ -116,6 +124,21 @@ for(const [idx,kind] of ['image','video','music'].entries()){
     await assert.rejects(run('download',{id}),/quick_changed/);
   });
 }
+
+test('quick music checks the full WAV header and frame count even when the hash is correct',async t=>{
+  const {remote,start,run,downloads}=fixture(t);
+  const {job:{id}}=await start('music');
+  remote.frames=1;
+  await assert.rejects(run('refresh',{id}),/spark_music_output_invalid/);
+  delete remote.frames;
+  const invalid=wave();
+  invalid.writeUInt32LE(44100,24);
+  remote.file=[invalid,'audio/wav'];
+  assert.equal((await run('refresh',{id})).job.status,'succeeded');
+  await assert.rejects(run('download',{id}),/spark_music_output_invalid/);
+  assert.deepEqual(readdirSync(downloads),[]);
+  assert.equal(remote.puts.length,1);
+});
 
 test('lost reply reserves ID and requires explicit same-ID retry after missing GET',async t=>{
   const {remote,run,start}=fixture(t);

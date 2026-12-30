@@ -1,5 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {supportsSelfDevelopment} from '../projects/scenes.mjs';
+import {friendsBeta} from './friends-beta.mjs';
 import {AssigneeSelect} from './team.jsx';
 import {EventRules} from './event-rules.jsx';
 import {ResearchSources} from './research-sources.jsx';
@@ -38,7 +39,7 @@ export function AgentTaskForm({api,action,onSelect,disabled,team,tasks=[],projec
   const binding=useTaskProjectBinding(projects);
   const budget=agentExecutionBudget(form);
   const research=form.workspaceMode==='research';
-  const selfDevelopment=form.workspaceMode==='self-development';
+  const selfDevelopment=!friendsBeta&&form.workspaceMode==='self-development';
   const sourceMissing=selfDevelopment&&(!binding.project?.directory||!supportsSelfDevelopment(binding.project.sceneId));
   const managementEnabled=selfDevelopment||(form.managementEnabled??true);
   const blocked=binding.blocked||sourceMissing||!budget||(!selfDevelopment&&!research&&form.skillMode==='explicit'&&!form.skillNames.length);
@@ -70,7 +71,7 @@ export function AgentTaskForm({api,action,onSelect,disabled,team,tasks=[],projec
   }
   return <details className="task-create"><summary>新建 Agent 工作任务</summary><form onSubmit={submit} onChangeCapture={binding.capture}>
     <TaskProjectNotice binding={binding} retrying={!!submission.current} disabled={disabled||submitting}/>
-    <label>任务模板<select value={form.workspaceMode} onChange={e=>field('workspaceMode',e.target.value)}><option value="general">通用工作（默认）</option><option value="research">文件研究（固定版本）</option><option value="code">代码工程</option><option value="self-development">OpenNova 自主开发</option><option value="documents">文本资料整理</option></select></label>
+    <label>任务模板<select value={form.workspaceMode} onChange={e=>field('workspaceMode',e.target.value)}><option value="general">通用工作（默认）</option><option value="research">文件研究（固定版本）</option><option value="code">代码工程</option>{!friendsBeta&&<option value="self-development">OpenNova 自主开发</option>}<option value="documents">文本资料整理</option></select></label>
     <p className="subtle">{selfDevelopment?'可为 OpenNova 工作台前端新增或修改功能。从「软件开发 → OpenNova 自主开发」打开源码，也可使用已关联本机 OpenNova Git 源码的通用项目。':research?'使用提交时的文件版本。切换项目不影响研究；重启后从已确认的进度继续。':form.workspaceMode==='code'?'复制当前代码工程到独立工作目录，可查看差异并按需应用成果。':form.workspaceMode==='documents'?'将指定的文本资料复制到独立工作目录，成果单独保存。':'创建独立工作目录，可按需带入文件，保存脚本、报告和其他成果。'}</p>
     {sourceMissing&&!binding.blocked&&!submission.current&&<p className="error" role="alert">{errorText({code:'self_development_source_required'})}</p>}
     <AssigneeSelect team={team} value={form.assignedBotId} onChange={v=>setForm({...form,assignedBotId:v,skillNames:[]})}/>
@@ -115,7 +116,7 @@ export function AgentTaskDetail({api,detail,currentRun,action,disabled,busy,onSe
   const retryInstall=release?.phase==='failed';
   const historicalInstall=release?.phase==='superseded';
   const currentAttempt=!currentRun||currentRun.id===task.runId;
-  const showRelease=selfDevelopment&&task.status==='completed'&&!taskUnavailable(task)&&currentAttempt&&
+  const showRelease=!friendsBeta&&selfDevelopment&&task.status==='completed'&&!taskUnavailable(task)&&currentAttempt&&
     !readonly&&codeWorkspace&&!awaitingAcceptance&&(!featureApplied||!!release);
   const canRecheck=selfDevelopment&&task.canContinue&&['failed','interrupted','completed'].includes(task.status)&&
     !['accepted','reviewing','queued'].includes(task.reviewStatus)&&currentReport?.runId===task.runId&&
