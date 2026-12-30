@@ -459,9 +459,16 @@ def _spark_step(record, path, *, submit, hook=None, cancel_check=None):
         if hook and not client:
             hook('after_reserve')
     task_id = gen['taskId']
+    resuming_output = 'sparkDownload' in record or gen.get('status') == 'downloading'
     if 'sparkApi' in record or gen.get('transport') == 'api':
         try:
             client = client or spark_api.Client.from_fd()
+            if resuming_output:
+                if record['stage'] != 'awaiting_provider':
+                    raise OperationError('image_operation_state_invalid')
+                # Older pending downloads have no pinned digest. They still
+                # need fresh authorization and the original receipt by GET.
+                client.image_output = record.get('sparkDownload', {})
             state = _api_state(record, path, client, inputs, hook, cancel_check)
         except spark_api.ApiError as error:
             if (gen.get('status') in ('uploading', 'not_submitted') and
@@ -476,6 +483,8 @@ def _spark_step(record, path, *, submit, hook=None, cancel_check=None):
             if error.code in ('spark_api_conflict', 'spark_api_expired', 'spark_api_invalid_response'):
                 return _record_unknown(record, path, reason=error.code)
             reason = error.code
+            if reason == 'spark_api_unavailable' and resuming_output and client is None:
+                reason = 'spark_api_disconnected'
             if reason == 'spark_api_unavailable' and gen.get('status') == 'submitted':
                 reason = 'spark_image_submit_unconfirmed'
             return _spark_pending(record, path, reason=reason)
@@ -507,6 +516,8 @@ def _spark_step(record, path, *, submit, hook=None, cancel_check=None):
     if status == 'missing':
         return _record_unknown(record, path)
     if status == 'submitting':
+        if client and resuming_output:
+            return _record_unknown(record, path, reason='spark_image_receipt_mismatch')
         return _spark_pending(record, path)
     native = record.get('sparkImageVersion') == 1
     if (state.get('mode') != req['mode'] or
@@ -531,6 +542,8 @@ def _spark_step(record, path, *, submit, hook=None, cancel_check=None):
         status = state['status']
     elif 'count' in state or 'outputs' in state:
         return _record_unknown(record, path, reason='spark_image_receipt_mismatch')
+    if client and resuming_output and status != 'succeeded':
+        return _record_unknown(record, path, reason='spark_image_receipt_mismatch')
     gen['status'] = status
     if client and status == 'running' and state.get('phase') == 'manual_check':
         return _record_unknown(record, path, reason='spark_image_submit_unconfirmed')
@@ -543,7 +556,7 @@ def _spark_step(record, path, *, submit, hook=None, cancel_check=None):
                           'spark_image_worker_start_failed', 'spark_image_output_publish_failed'):
             reason = 'spark_image_generation_failed'
         raise OperationError(reason)
-    if not re.fullmatch(r'[0-9a-f]{64}', str(state.get('sha256'))):
+    if not isinstance(state.get('sha256'), str) or not re.fullmatch(r'[0-9a-f]{64}', state['sha256']):
         raise OperationError('invalid_spark_image_receipt')
     if native:
         gen['samplingSize'] = sampling
@@ -551,6 +564,11 @@ def _spark_step(record, path, *, submit, hook=None, cancel_check=None):
     expected = state.get('bytes')
     if type(expected) is not int or not 0 < expected <= MAX_INPUT_BYTES:
         raise OperationError('invalid_generated_image')
+    if client:
+        output = {'bytes': expected, 'sha256': state['sha256']}
+        if 'sparkDownload' in record and record['sparkDownload'] != output:
+            return _record_unknown(record, path, reason='spark_image_receipt_mismatch')
+        client.image_output = output
     raw_path = path.parent / 'provider.png'
     staging = path.parent / 'spark-download.tmp'
     keep_partial = False
@@ -558,12 +576,27 @@ def _spark_step(record, path, *, submit, hook=None, cancel_check=None):
         if not raw_path.exists():
             try:
                 if client:
+                    # Pin the verified slot before the first byte. Even a
+                    # killed process may only continue this exact output.
+                    if 'sparkDownload' not in record:
+                        record['sparkDownload'] = output
+                        record.pop('error', None)
+                        atomic_json(path, {**record, 'status': 'pending',
+                                           'generation': {**gen, 'status': 'downloading'}})
                     client.download(task_id, series['index'] if series else 0, staging, expected)
                 else:
                     options = {'index': series['index']} if series else {}
                     spark.download(record['sparkHost'], task_id, staging, expected, **options)
+            except (KeyboardInterrupt, SystemExit):
+                keep_partial = client is not None
+                raise
             except OSError as error:
-                keep_partial = client is not None and isinstance(error, spark_api.ApiError)
+                if client:
+                    if not isinstance(error, spark_api.ApiError):
+                        raise OperationError('image_generation_io_error') from None
+                    if error.code in ('spark_image_output_mismatch', 'image_generation_io_error'):
+                        raise OperationError(error.code) from None
+                    keep_partial = True
                 gen['status'] = 'downloading'
                 reason = error.code if keep_partial else 'spark_image_download_pending'
                 return _spark_pending(record, path, reason=reason)
