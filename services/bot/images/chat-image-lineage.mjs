@@ -2,6 +2,7 @@
 // can suggest what a picture is for. It cannot name an upload from history.
 import {createHash} from 'node:crypto';
 import {ordinaryImageTurn} from './chat-image-drafts.mjs';
+import {directoryProof,directoryError,historyError,requiresRemountProof,verifyHistoryFiles} from './chat-image-evidence.mjs';
 import {validImageRoles} from '../projects/social-image-policy.mjs';
 import {socialMentions} from './social-image-spec.mjs';
 import {excludedSocialSource,missingSocialSlot} from './social-image-target.mjs';
@@ -69,47 +70,88 @@ export function freshRoles(slot,turn,input){
 // .107 already froze the ordered references, request ID and hash map. Read
 // those in place, following repair/source links only, never by matching a
 // basename, a previous prompt, or a coincidentally identical pixel hash.
-function trace(ops,slot,anchor){
+function trace(ops,projects,slot,anchor){
   const turn=ops.request(slot.requestId);
-  ensure(turn.sessionId&&ordinaryImageTurn(turn));
-  const chain=[],seen=new Set();
+  const live=directoryProof(slot.workspace);
+  const audit={live,seen:new Set(),entries:[],remounted:requiresRemountProof(slot.directoryProof,live)};
+  try{
+    ensure(turn.sessionId&&ordinaryImageTurn(turn)&&turn.projectId===slot.projectId&&
+      turn.binding.cwd===slot.workspace&&(!turn.binding.sessionId||turn.binding.sessionId===turn.sessionId)&&
+      (!slot.sessionId||turn.sessionId===slot.sessionId));
+    const value=follow(ops,slot,turn,anchor,audit);
+    if(audit.remounted){
+      verifyHistoryFiles(ops,projects,slot,audit.entries,live);
+      if(value)value.remounted=true;
+    }
+    return value;
+  }catch(error){
+    if([directoryError,historyError,'image_reference_file_changed'].includes(error.message))throw error;
+    throw Error(historyError);
+  }
+}
+
+function follow(ops,slot,turn,anchor,audit){
+  const {seen}=audit,chain=[],links=[];
   let id=anchor;
   for(;;){
     ensure(!seen.has(id)&&seen.size<64);
     seen.add(id);
     const row=ops.get(id),plan=ops.get('chat-image-plan-'+id);
     const request=ops.request(row.requestId),artifact=row.artifact;
-    ensure(row.kind==='tool'&&row.operation==='image_generate'&&row.status==='completed'&&
-      !row.imagePlan?.revoked&&!row.supersededBy&&row.projectId===slot.projectId&&row.workspace===slot.workspace&&
+    ensure(plan.workspace===slot.workspace&&row.workspace===slot.workspace&&request.binding?.cwd===slot.workspace,directoryError);
+    if(requiresRemountProof(plan.directoryProof,audit.live))audit.remounted=true;
+    ensure(row.id===id&&request.id===row.requestId&&row.kind==='tool'&&row.operation==='image_generate'&&row.status==='completed'&&
+      !row.imagePlan?.revoked&&!row.imagePlan?.supersededBy&&!row.supersededBy&&row.projectId===slot.projectId&&
       artifact?.path===row.targetPath&&artifact?.sha256&&plan.kind==='chat_image_plan'&&
       plan.operationId===id&&plan.requestId===row.requestId&&!plan.revoked&&plan.projectId===slot.projectId&&
-      plan.workspace===slot.workspace&&plan.targetPath===artifact.path&&plan.original===request.input&&
+      plan.targetPath===artifact.path&&plan.original===request.input&&
       ordinaryImageTurn(request)&&request.sessionId===turn.sessionId&&request.status==='completed'&&
-      request.projectId===slot.projectId&&request.binding.cwd===slot.workspace&&
-      (!plan.sessionId||plan.sessionId===turn.sessionId)&&hash(plan.directoryProof)===hash(slot.directoryProof));
-    const refs=plan.refs;
-    if(!refs?.length||plan.method==='redraw')return;
-    const envelope=plan.envelope,context=envelope?.context;
-    ensure(plan.allowVision===true&&row.imagePlan?.allowVision===true&&refs.length<=4&&
+      request.projectId===slot.projectId&&(!request.binding.sessionId||request.binding.sessionId===turn.sessionId)&&
+      (!plan.sessionId||plan.sessionId===turn.sessionId),historyError);
+    const refs=plan.refs,envelope=plan.envelope,context=envelope?.context;
+    ensure(Array.isArray(refs)&&(!plan.sourceId||refs.length===1)&&
       context?.operationId===id&&context.workspace===slot.workspace&&
-      context.binding?.requestId===row.requestId&&context.binding?.projectId===slot.projectId&&
+      context.binding?.requestId===row.requestId&&context.binding?.projectId===slot.projectId,historyError);
+    if(!refs.length||plan.method==='redraw'){
+      // A text-only generation ends the lineage. A method label alone
+      // cannot turn a historical image input into an unreferenced result.
+      ensure(!plan.sourceId&&envelope.arguments?.mode==='create'&&envelope.arguments.references?.length===0&&
+        row.inputs?.length===0&&row.imagePlan?.method===plan.method&&
+        (plan.method==='redraw'?refs.length>0:!refs.length&&row.imagePlan.refs?.length===0),historyError);
+      audit.entries.push({row,plan,request});
+      return;
+    }
+    ensure(plan.allowVision===true&&row.imagePlan?.allowVision===true&&refs.length<=4&&
       envelope.arguments?.references?.length===refs.length&&row.imagePlan.refs?.length===refs.length&&
       refs.every((f,i)=>f.path===envelope.arguments.references[i]&&f.sha256&&
         context.expectedReferenceHashes?.[f.path]===f.sha256&&row.imagePlan.refs[i].sha256===f.sha256&&
         (!f.attachment||f.id===row.imagePlan.refs[i].id&&
-          (f.sourceRequestId??row.requestId)===(row.imagePlan.refs[i].sourceRequestId??row.requestId))));
+          (f.sourceRequestId??row.requestId)===(row.imagePlan.refs[i].sourceRequestId??row.requestId))),historyError);
+    audit.entries.push({row,plan,request});
     chain.push([id,row.requestId,artifact.sha256,plan.planRevision,plan.sourceId,
       refs.map(f=>[f.operationId,f.sourceRequestId,f.id,f.sha256,f.path])]);
     if(refs.length===1&&refs[0].operationId){
       const parent=ops.get(refs[0].operationId);
       ensure((!plan.sourceId||plan.sourceId===parent.id)&&parent.artifact?.path===refs[0].path&&
-        parent.artifact.sha256===refs[0].sha256);
+        parent.artifact.sha256===refs[0].sha256,historyError);
+      if(plan.referenceChain){
+        ensure(plan.referenceChoice==='current'&&plan.referenceChain.anchor===parent.id,historyError);
+        links.push([chain.length,plan.referenceChain.proof]);
+      }
       id=parent.id;
       continue;
     }
     const selection=request.binding.context?.kind==='file'?request.binding.context.file:null;
-    if(plan.sourceId||!refs.every(f=>f.attachment||f.referenceId||f.slot||
-      selection?.path===f.path&&selection.sha256===f.sha256&&!selection.invalid&&!selection.imageOperationId))return;
+    ensure(!plan.sourceId,historyError);
+    if(!refs.every(f=>f.attachment||f.referenceId||f.slot||
+      selection?.path===f.path&&selection.sha256===f.sha256&&!selection.invalid&&!selection.imageOperationId)){
+      ensure(!audit.remounted,historyError);
+      return;
+    }
+    // .108 can stage the original upload anew. Its direct input is now an
+    // attachment, but its saved selection still depends on the prior chain.
+    if(plan.referenceChain)verifySelection(plan,follow(ops,slot,turn,plan.referenceChain.anchor,audit));
+    for(const [start,proof] of links)ensure(proof===hash(chain.slice(start)),historyError);
     const origins=refs.map(f=>{
       if(!f.attachment)return f;
       const {path,version,...file}=f;
@@ -123,18 +165,33 @@ function trace(ops,slot,anchor){
   }
 }
 
-export function verifyContinuity(ops,slot){
-  if(!slot.referenceChain||slot.referenceChoice==='current')return;
-  const {anchor,proof}=slot.referenceChain;
-  try{
-    const value=trace(ops,slot,anchor);
-    ensure(value&&value.proof===proof);
-    const expected=slot.referenceChoices.find(c=>c.id===slot.referenceChoice);
-    ensure(expected?.indices?.length===slot.refs.length&&expected.indices.every((n,i)=>{
-      const f=value.origins[n],r=slot.refs[i];
-      return f&&f.sha256===r.sha256&&(f.attachment?f.id===r.id&&f.sourceRequestId===r.sourceRequestId:f.path===r.path);
-    }));
-  }catch{throw Error('image_reference_changed');}
+function verifySelection(slot,value){
+  ensure(value&&value.proof===slot.referenceChain.proof,historyError);
+  if(slot.needsReferenceChoice&&!slot.refs.length)return;
+  if(slot.referenceChoice==='current'){
+    ensure(slot.refs.length===1&&slot.refs[0].operationId===value.anchor,historyError);
+    return;
+  }
+  const expected=slot.referenceChoices?.find(c=>c.id===slot.referenceChoice);
+  ensure(expected?.indices?.length===slot.refs.length&&expected.indices.every((n,i)=>{
+    const f=value.origins[n],r=slot.refs[i];
+    return f&&f.sha256===r.sha256&&(f.attachment?f.id===r.id&&f.sourceRequestId===r.sourceRequestId:f.path===r.path);
+  }),historyError);
+}
+
+export function verifyContinuity(ops,projects,slot){
+  if(!slot.referenceChain)return;
+  verifySelection(slot,trace(ops,projects,slot,slot.referenceChain.anchor));
+}
+
+export function verifyCardDirectory(ops,projects,slot){
+  if(!requiresRemountProof(slot.directoryProof,directoryProof(slot.workspace)))return;
+  // Only a proved continuity card or an already completed source can
+  // survive a changed device. Unrelated drafts and lookups stay strict.
+  const row=ops.get(slot.operationId);
+  if(slot.referenceChain&&row.status!=='completed')return verifyContinuity(ops,projects,slot);
+  ensure(row.status==='completed',directoryError);
+  ensure(trace(ops,projects,slot,row.id)?.remounted,historyError);
 }
 
 export function chooseReference(slot,id){
@@ -153,7 +210,7 @@ export function chooseReference(slot,id){
 // A choice is only a local proposal. No original preview or old action
 // description is sent while preparing it. The card displays the exact bound
 // inputs; changing the choice clears all grants via evaluateDraft.
-export function proposeContinuity(ops,slot,turn,input){
+export function proposeContinuity(ops,projects,slot,turn,input){
   const intent=pictureIntent(slot.text,input),t=plain(slot.text).replace(rejectPose,'');
   if(!turn.sessionId||!ordinaryImageTurn(turn)||slot.refs.length!==1||!slot.refs[0].operationId||intent==='new'){
     ensure(!missingSocialSlot(slot.text,slot.refs.length),'edit_reference_required');
@@ -163,12 +220,7 @@ export function proposeContinuity(ops,slot,turn,input){
   const changing=intent==='pose'||intent==='original'||original.test(t);
   if(excludedSocialSource(t))throw Error('image_authorization_required');
   const explicit=current.test(t)&&!original.test(t);
-  let value;
-  try{value=trace(ops,slot,anchor);}
-  catch{
-    if(changing&&!explicit||missingSocialSlot(slot.text,slot.refs.length))throw Error('image_reference_changed');
-    return;
-  }
+  const value=trace(ops,projects,slot,anchor);
   if(!value){
     ensure(!missingSocialSlot(slot.text,slot.refs.length),'edit_reference_required');
     return;

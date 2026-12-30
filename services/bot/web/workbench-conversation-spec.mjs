@@ -6,7 +6,7 @@ import { feedbackRetake } from '../recast-activity.mjs';
 import { computerReport, requestFailure, requestStatusLabel } from './request-view.mjs';
 import { canContinueProjectRequest } from '../projects/continuation.mjs';
 import { filmReportText, filmTaskSummary, projectTaskStatusLabel, taskUnavailable } from './task-view.mjs';
-import { errorText, labels } from './api.mjs';
+import { errorText, imageReferenceNotice, labels } from './api.mjs';
 import { imageDownload } from './project-image-download.mjs';
 import { arkCredentialNotice, operationLabel, operationStatus } from './operation-view.mjs';
 import { documentReadFailure, readOperationReceipt } from './file-state.mjs';
@@ -250,7 +250,8 @@ export function imageGenerationCard(record, { repeated = false } = {}) {
   const download = imageDownload(record);
   const explained=(record.imagePlan?.draft||record.imagePlan?.revoked)&&record.imagePlan?.reason;
   const reason = download?.reason || code;
-  const notice = download&&reason ? downloadNotice(reason) : code&&!explained&&errorText({message:code});
+  const referenceNotice = imageReferenceNotice(record);
+  const notice = referenceNotice || (download&&reason ? downloadNotice(reason) : code&&!explained&&errorText({message:code}));
   const diagnostics = [
     `操作编号　${record.id}`,
     generation?.taskId && `${spark ? 'Spark ' : ''}任务编号　${generation.taskId}`,
@@ -265,7 +266,7 @@ export function imageGenerationCard(record, { repeated = false } = {}) {
       ...(repeated ? { repeated: true } : {}),
       title: spark ? 'Spark 图片生成' : '图片生成',
       status,
-      statusLabel: download?.label ?? imageStatusLabel(record),
+      statusLabel: referenceNotice ? '参考图待核对' : download?.label ?? imageStatusLabel(record),
       ...(savedPath && record.projectId ? { projectId: record.projectId } : {}),
       ...(path ? { path, saved: Boolean(savedPath) } : {}),
       ...(notice ? {notice} : {}),

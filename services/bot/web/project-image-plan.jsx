@@ -1,6 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {api} from './workbench-data.mjs';
-import {errorText} from './api.mjs';
+import {errorText,imageReferenceNotice} from './api.mjs';
 import {downloadBytes,imageDownload} from './project-image-download.mjs';
 import {imageModelName} from '../images/static-image-spec.mjs';
 import {socialSizes} from '../images/social-image-spec.mjs';
@@ -50,7 +50,7 @@ function ConfirmGeneration({plan,check,setCheck,retry,locked,run}){
 
 // Only the host can bind a saved source to a plan or offer a native size.
 // A changed control removes the old approval buttons until a new version arrives.
-function EditablePlan({plan,locked,run,canDiscard,Reference,projectId,children}){
+function EditablePlan({plan,locked,run,canDiscard,Reference,projectId,referenceNotice,children}){
   const {method,text='',size='',sizes=[],editSizes,redrawSizes,referenceSizes,autoSizes,refs=[]}=plan;
   const [changes,change]=useState({});
   const [editing,setEditing]=useState(false);
@@ -134,7 +134,7 @@ function EditablePlan({plan,locked,run,canDiscard,Reference,projectId,children})
           根据角色描述重新构图，人物细节可能不同，无法保证透明背景。原图不会发给生成模型。
         </div>}
         {method==='edit'&&!!refs.length&&<div>原图修改仅等比缩放，保持原图比例。{direct&&'透明区域按白底处理。'}</div>}
-        {!!refs.length&&editSizes?.length===0&&!direct&&<div>当前无法直接修改原图。可在项目对话中上传其他图片。</div>}
+        {!referenceNotice&&!!refs.length&&editSizes?.length===0&&!direct&&<div>当前无法直接修改原图。可在项目对话中上传其他图片。</div>}
         {redraw&&plan.description&&<div className="wb-image-description">
           <strong>角色描述</strong><p>{plan.description}</p>
           {!!plan.prompts?.length&&<><strong>生成提示词</strong>{plan.prompts.map((p,i)=><p key={i}>{p}</p>)}</>}
@@ -180,6 +180,7 @@ export function ProjectImagePlan({record,Reference,projectId,drafts,disabled,onR
   const {provider,refs=[],frame,size,modelRevision,planRevision,method}=plan;
   const retry=status==='failed'&&plan.canRetry===true;
   const download=imageDownload(record);
+  const referenceNotice=imageReferenceNotice(record);
   const recover=plan.canRecover===true&&['pending','interrupted','unknown'].includes(status)&&
     (!plan.download||download?.state==='manual');
   const reviewRefs=!!refs.length&&method!=='redraw';
@@ -258,7 +259,7 @@ export function ProjectImagePlan({record,Reference,projectId,drafts,disabled,onR
       <ImageRoute provider={provider} refs={method!=='redraw'&&!!refs.length}/>}
     {!plan.needsReferenceChoice&&<div>{[methods[method],frame,plan.quality,pixels(size),plan.sourceId&&'基于上版修改',
       !open&&sourceName].filter(Boolean).join(' · ')}</div>}
-    {plan.reason&&(method!=='redraw'||open||plan.revoked)&&<div>{plan.reason}</div>}
+    {!referenceNotice&&plan.reason&&(method!=='redraw'||open||plan.revoked)&&<div>{plan.reason}</div>}
     {download&&<ImageDownload transfer={download}/>}
     {recover&&<div className="wb-image-buttons">
       <button type="button" className="wb-btn-secondary" disabled={locked} onClick={()=>run('recover')}>仅取回原结果</button>
@@ -269,7 +270,7 @@ export function ProjectImagePlan({record,Reference,projectId,drafts,disabled,onR
     </div>}
     {open&&<>
       {plan.text&&<strong>{plan.text}</strong>}
-      {planRevision?<EditablePlan {...{plan,locked,run,canDiscard,Reference,projectId}}>{approval}</EditablePlan>:
+      {planRevision?<EditablePlan {...{plan,locked,run,canDiscard,Reference,projectId,referenceNotice}}>{approval}</EditablePlan>:
         !plan.needsReferenceChoice&&<>
           <SourceImages {...{Reference,projectId,refs}} redraw={method==='redraw'}/>
           {plan.sameImage&&<div>这次上传与原图内容相同，已保留原来的创作要求。</div>}

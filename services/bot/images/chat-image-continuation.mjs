@@ -6,7 +6,8 @@ import {draftable,evaluateDraft,forgetConsent,inheritDraft,interpretTurn,offline
   sameAttachments,updateDraftBrief,validBrief} from './chat-image-drafts.mjs';
 import {socialMentions} from './social-image-spec.mjs';
 import {missingSocialSlot} from './social-image-target.mjs';
-import {chooseReference,freshRoles,pictureIntent,proposeContinuity,updateRoles} from './chat-image-lineage.mjs';
+import {chooseReference,freshRoles,pictureIntent,proposeContinuity,updateRoles,verifyCardDirectory} from './chat-image-lineage.mjs';
+import {chatImageReferenceErrors} from './chat-image-messages.mjs';
 
 const check=(ok,code='image_plan_changed')=>{if(!ok)throw Error(code);};
 const allowed=t=>ordinaryImageTurn(t)&&t.status==='completed';
@@ -17,7 +18,7 @@ const reason=code=>({
   image_model_changed:'模型或账号已更新，请重新检查方案。',
   image_model_unavailable:'图片模型暂不可用，请检查媒体生成设置。',
   image_model_ambiguous:'请在需求中明确使用一个图片模型。',
-  image_reference_changed:'原图已变化，请重新选择图片。',
+  ...chatImageReferenceErrors,
   image_analysis_failed:'未能完整提取角色描述。可重新授权看图，尚未提交生成。',
   unsupported_spark_image_size:'当前尺寸不可用，请重新检查画幅。',
   unsupported_seedream_size:'当前尺寸不可用，请重新检查画幅。',
@@ -144,7 +145,7 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
     if(base.historical)return;
     const original=load(base.operationId);
     check(sameDraft(original,base)&&resumable(ops.get(base.operationId),original)&&!active.has(base.operationId));
-    check(JSON.stringify(original.directoryProof)===JSON.stringify(slot.directoryProof));
+    verifyCardDirectory(ops,projects,original);
   }
   async function inherit(slot,base,delta,guard,abort,input){
     verifyBase(slot,base);
@@ -181,7 +182,7 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
       slot.text=validBrief(mapped.text);
       slot.poseChange=true;
       if(!attached&&slot.referenceChoice==='current'&&slot.refs[0]?.operationId)
-        proposeContinuity(ops,slot,ops.request(slot.requestId),input);
+        proposeContinuity(ops,projects,slot,ops.request(slot.requestId),input);
     }
     if(!slot.roles)freshRoles(slot,ops.request(slot.requestId),input??{});
     if(!base.historical&&!slot.sameImage&&slot.refs.some(f=>!f.attachment))verifyImageSources(ops,projects,base);
@@ -214,7 +215,7 @@ export function createImageContinuations({ops,projects,pipeline,signal,load,save
     if(!base||turn.images?.length){
       freshRoles(slot,turn,input);
       if(slot.lineage){
-        proposeContinuity(ops,slot,turn,input);
+        proposeContinuity(ops,projects,slot,turn,input);
         if(!slot.needsReferenceChoice&&slot.referenceChain)verifyImageSources(ops,projects,slot);
       }
       delete slot.lineage;
