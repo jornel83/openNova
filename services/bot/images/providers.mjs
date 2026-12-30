@@ -3,6 +3,14 @@ export const sparkImageModel='minimax-h3-image';
 // Re-authentication and throttling cannot be resolved by short polling.
 export const sparkApiPaused=code=>typeof code==='string'&&code.startsWith('spark_api_')&&code!=='spark_api_unavailable';
 
+// These codes describe a transport fault, not proof that a job succeeded.
+// Callers must check the receipt before treating it as a download.
+export const sparkTransferFault=code=>['spark_image_download_timeout','spark_image_connect_timeout',
+  'spark_image_network_interrupted','spark_image_service_unavailable','spark_image_download_pending',
+  'spark_api_unavailable'].includes(code);
+export const sparkFollowFault=code=>sparkTransferFault(code)||
+  code==='spark_image_status_unavailable'||code==='spark_image_submit_unconfirmed';
+
 export function usesSparkImage(args){
   return args?.provider==='spark'||args?.model===sparkImageModel;
 }

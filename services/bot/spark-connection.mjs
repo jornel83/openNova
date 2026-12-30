@@ -1,6 +1,6 @@
 // The executor's stdout remains a single durable result. Only accept small,
 // enumerated progress records from stderr. Never display other diagnostics.
-const phases=new Set(['connecting','retrying','submitting','checking','uploading','verifying']);
+const phases=new Set(['connecting','retrying','submitting','checking','uploading','verifying','downloading']);
 export function observeSpark(stream,onProgress){
   if(!onProgress){stream.on('data',()=>{});return;}
   let pending='';
@@ -16,7 +16,15 @@ export function observeSpark(stream,onProgress){
       const phase=value.phase==='retrying'||value.phase==='connecting'&&value.attempt
         ? 'reconnecting'+Math.max(1,value.attempt):value.phase;
       let transfer;
-      if(phase==='uploading'||phase==='verifying'){
+      if(phase==='downloading'){
+        // The host counts retries. This offset includes any verified bytes
+        // from an earlier download. A zero total means the size is unknown.
+        const {downloadedBytes,totalBytes,bytesPerSecond}=value;
+        if(value.attempt!==0||Object.keys(value).length!==5||
+            ![downloadedBytes,totalBytes,bytesPerSecond].every(n=>Number.isSafeInteger(n)&&n>=0)||
+            totalBytes>0&&downloadedBytes>totalBytes)continue;
+        transfer={downloadedBytes,totalBytes,bytesPerSecond};
+      }else if(phase==='uploading'||phase==='verifying'){
         const {uploadedBytes,totalBytes,bytesPerSecond}=value;
         if(![uploadedBytes,totalBytes,bytesPerSecond].every(Number.isSafeInteger)||
             uploadedBytes<0||totalBytes<=0||uploadedBytes>totalBytes||bytesPerSecond<0)continue;
@@ -37,6 +45,7 @@ export async function withSparkVideo(db,record,send){
   const current=active.get(db),entry={runId:record.runId};
   current.set(record.id,entry);
   try{return await send({spark:true,onSparkProgress:(phase,transfer)=>{
+    if(phase==='downloading')return; // Image counters cannot replace video connection state.
     entry.connection=transfer?{phase,...transfer}:phase;
   }});}
   finally{if(current.get(record.id)===entry)current.delete(record.id);}

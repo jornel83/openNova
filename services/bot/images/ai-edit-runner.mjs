@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {complete as completeImage,projectPath} from './generator.mjs';
 import {runImageGenerator} from './runner.mjs';
-import {hasSparkImageJob,sparkImageModel,sparkApiPaused} from './providers.mjs';
+import {hasSparkImageJob,sparkImageModel,sparkApiPaused,sparkTransferFault} from './providers.mjs';
 import {canSubmitSparkFrame} from './ai-edit-spec.mjs';
 import {h3ReceiptMatches} from './h3-native.mjs';
 import {sparkH3Image} from './spark-api.mjs';
@@ -180,8 +180,8 @@ export function createAiEditRunner({home,ops,projects,getRuntime,runner=runImage
         c.canRecover=false;return;
       }
       if(sparkApiPaused(result.error?.code))throw Error(result.error.code);
-      offline=result.error?.code==='spark_api_unavailable'?offline+1:0;
-      if(offline>=3)throw Error('spark_api_unavailable');
+      offline=sparkTransferFault(result.error?.code)?offline+1:0;
+      if(offline>=3)throw Error(result.error.code);
       if(result.status!=='pending'||!c.taskId||Date.now()>=deadline)throw Error('spark_image_pending');
       persist();
       recoverOnly=true;

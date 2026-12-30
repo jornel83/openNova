@@ -18,6 +18,39 @@ test('Spark executor forwards only bounded stages even when diagnostics or split
   assert.deepEqual(phases,['connecting','reconnecting2','checking']);
 });
 
+const download={downloadedBytes:65536,totalBytes:131072,bytesPerSecond:4096};
+const progressLine=patch=>'OPENNOVA_SPARK '+JSON.stringify({phase:'downloading',attempt:0,...download,...patch});
+
+test('Spark download reports absolute offsets and unknown totals across partial stderr writes',()=>{
+  const stream=new PassThrough(),events=[];
+  observeSpark(stream,(phase,transfer)=>events.push({phase,...transfer}));
+  const line=progressLine({}).padEnd(256);
+  stream.write(line.slice(0,37));
+  assert.deepEqual(events,[]);
+  stream.write(line.slice(37)+'\n'+progressLine({totalBytes:0,bytesPerSecond:0})+'\n');
+  stream.end(progressLine({downloadedBytes:download.totalBytes})+'\r\n');
+  assert.deepEqual(events,[
+    {phase:'downloading',...download},
+    {phase:'downloading',...download,totalBytes:0,bytesPerSecond:0},
+    {phase:'downloading',...download,downloadedBytes:download.totalBytes},
+  ]);
+});
+
+test('Spark download ignores unsafe counters, diagnostics, retry claims and overlong or incomplete lines',()=>{
+  const stream=new PassThrough(),events=[];
+  observeSpark(stream,(phase,transfer)=>events.push({phase,...transfer}));
+  for(const key of ['attempt',...Object.keys(download)])
+    for(const invalid of [undefined,null,false,{},[0],'1',0.5,-1,Number.MAX_SAFE_INTEGER+1])
+      stream.write(progressLine({[key]:invalid})+'\n');
+  for(const invalid of [{attempt:1},{downloadedBytes:download.totalBytes+1},{details:'private'}])
+    stream.write(progressLine(invalid)+'\n');
+  stream.write('private '+progressLine({})+'\nOPENNOVA_SPARK {broken}\n'+progressLine({}).padEnd(257)+'\n');
+  stream.write('x'.repeat(257));
+  stream.write(progressLine({})+'\n');
+  stream.end(progressLine({downloadedBytes:0})+'\n'+progressLine({}));
+  assert.deepEqual(events,[{phase:'downloading',...download,downloadedBytes:0}]);
+});
+
 test('connection labels belong to one transient job and clear when its observer settles',async()=>{
   const db={},record={id:'one',provider:'minimax-h3-veda',runId:'first'};
   await withSparkVideo(db,record,async({spark,onSparkProgress})=>{
@@ -60,6 +93,8 @@ test('Veda reports only validated transfer counters, separate from GPU progress 
     emit({phase:'verifying',uploadedBytes:2063826});
     assert.match(progress().label,/核验首帧/);
     assert.doesNotMatch(progress().label,/已接单|已生成/);
+    stream.write(progressLine({})+'\n');
+    assert.match(progress().label,/核验首帧/);
     stream.end('OPENNOVA_SPARK {"phase":"checking","attempt":0}\n');
     assert.equal(videoConnection(db,record),'checking');
     assert.equal(progress().upload,undefined);

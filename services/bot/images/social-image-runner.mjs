@@ -5,7 +5,7 @@ import {lstatSync,realpathSync,statSync} from 'node:fs';
 import {dirname,extname,join,relative} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {checkedMediaFile,complete,projectPath} from './generator.mjs';
-import {hasSparkImageJob,sparkApiPaused,sparkImageModel} from './providers.mjs';
+import {hasSparkImageJob,sparkApiPaused,sparkImageModel,sparkTransferFault} from './providers.mjs';
 import {runImageGenerator} from './runner.mjs';
 
 const MB=1024*1024;
@@ -184,7 +184,7 @@ export function createSocialImageRunner({home,projects,getRuntime,runner=runImag
         }
         if(result.status!=='pending')throw Error(errorCode(code,'spark_image_submit_unconfirmed'));
         if(sparkApiPaused(code))throw Error(code);
-        offline=code==='spark_api_unavailable'?offline+1:0;
+        offline=sparkTransferFault(code)?offline+1:0;
         if(offline>=3)throw Error(code);
         if(Date.now()>=deadline)throw Error('spark_image_pending');
         recovery=true;

@@ -7,6 +7,7 @@ import {ROOT} from '../../runtime/sources.mjs';
 import {archiveBundle,captureBundle} from '../skills/bundle.mjs';
 import {sameRatio} from './h3-native.mjs';
 import {usesSparkImage} from './providers.mjs';
+import {verifyDownloadJournal} from './chat-image-download.mjs';
 import {sparkGuestOnly,sparkImageConnection} from './spark-api.mjs';
 import {imageRuntimeEnv,legacyImagePython,pinImageRuntime} from './runtime.mjs';
 
@@ -25,12 +26,13 @@ function sparkJournal({stateDir,operationId,sparkSeries}={}){
   }catch{return false;}
 }
 
-export function runImageGenerator(envelope,{home,signal,recoverOnly=false,snapshot,onSparkProgress}={}){
+export function runImageGenerator(envelope,{home,signal,recoverOnly=false,snapshot,onSparkProgress,downloadTaskId,automaticDownload}={}){
   signal?.throwIfAborted();
   const spark=envelope.tool==='image_generate'&&usesSparkImage(envelope.arguments);
   const credentials=envelope.tool!=='media_export'&&!spark;
   let pin=snapshot?pinImageRuntime(snapshot,{credentials,spark}):undefined;
   const saved=spark&&recoverOnly&&sparkJournal(envelope.context);
+  if(downloadTaskId!==undefined)verifyDownloadJournal(saved,envelope,downloadTaskId,automaticDownload);
   const legacy=saved&&saved.generation.transport!=='api'&&!saved.sparkApi&&!!saved.sparkHost&&!!saved.generation.taskId;
   if(spark&&!recoverOnly&&pin&&!pin.native)throw Error('spark_api_upgrade_required');
   if(legacy&&sparkGuestOnly(home))throw Error('spark_api_legacy_denied');

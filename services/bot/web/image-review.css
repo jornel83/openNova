@@ -10,6 +10,9 @@
 .wb-image-review button,.wb-image-plan button { font-size:12px; }
 .wb-image-review>button { margin-top:7px; display:block; }
 .wb-image-confirm,.wb-image-plan { display:grid; gap:6px; margin-top:8px; }
+.wb-image-download { display:grid; gap:4px; min-width:0; font-variant-numeric:tabular-nums; }
+.wb-image-download progress { width:100%; min-width:0; height:6px; accent-color:var(--accent); }
+.wb-image-download span:empty { display:none; }
 .wb-image-buttons { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
 .wb-image-refs { display:flex; flex-wrap:wrap; gap:10px; }
 .wb-image-refs figure { width:114px; max-width:100%; margin:0; }
