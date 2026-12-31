@@ -13,6 +13,5 @@ export function betaRestricted(path,body) {
     path==='/voice-control'||path==='/voice-devices'||path==='/voice-devices-select'||
     path==='/short-video-state'&&body?.pairVideo===true||
     path==='/project-development-open'&&body?.kind==='opennova'||
-    path==='/background-task-start'&&body?.selfDevelopment===true||
-    path==='/model-chatgpt-account-select'||path.startsWith('/model-')&&body?.id==='chatgpt';
+    path==='/background-task-start'&&body?.selfDevelopment===true;
 }

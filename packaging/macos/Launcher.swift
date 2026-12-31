@@ -291,7 +291,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         var views: [NSView] = [title, intro, statusLabel]
         if friendsBeta {
             intro.stringValue = "在工作台的 Spark 连接设置中输入专属邀请码，即可使用本地图片、视频和音乐生成。"
-            instructions.stringValue = "快速创作无需登录对话账号。提示词、上传的素材和生成结果由邀请人的 Spark 设备处理。"
+            instructions.stringValue = "在工作台「设置 → 模型」中可授权自己的 ChatGPT 账号。Spark 快速创作只需邀请码。"
             footer.stringValue = "内测版单独保存项目和设备授权。按 ⌘Q 完全退出后，可用新版 DMG 手动更新。"
             views += [
                 row([button("启动服务", #selector(startService)), button("打开工作台", #selector(openWorkbench)), button("停止服务", #selector(stopService))]),

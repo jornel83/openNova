@@ -17,11 +17,17 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 build = runpy.run_path(str(ROOT / 'scripts/macos/build.py'))
 run, sha = build['run'], build['sha']
-OUT = ROOT / 'output/macos/friends-beta'
+OUT = ROOT / 'output/macos/friends-beta-chatgpt'
 APP = OUT / 'stage.noindex/OpenNova.payload'
 NAME = 'OpenNova Beta'
 ID = 'local.opennova.friends-beta'
 MARKER = 'packaging/macos/friends-beta.json'
+PROFILE = {'channel': 'friends-beta', 'version': 2, 'chatgptOAuth': True}
+SIWC_LOCAL = Path('packages/local')
+SIWC_DIST = SIWC_LOCAL / 'dist'
+SIWC_MODULES = ('index', 'items', 'errors', 'oauth', 'responses', 'storage', 'models', 'stream-transport')
+SIWC_DEPS = ('jose', 'openai', 'proper-lockfile', 'graceful-fs', 'retry', 'signal-exit')
+SIWC_NOTICES = ('LICENSE', 'THIRD_PARTY_NOTICES.md', 'docs/dependency-inventory.json')
 GUIDE = ROOT / 'packaging/macos/好友内测说明.txt'
 FIXED = ('package.json', 'upstream.lock.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml',
          'extensions/browser/video-player.mjs', 'extensions/browser/video-site.mjs',
@@ -29,8 +35,9 @@ FIXED = ('package.json', 'upstream.lock.json', 'pnpm-lock.yaml', 'pnpm-workspace
          'scripts/team-soak-lock.mjs', 'scripts/candidate/install.mjs', 'packaging/macos/runner.mjs')
 EXCLUDED = ('services/agent/authorize.mjs', 'services/bot/tasks/feature-upgrade.mjs',
             'services/bot/web/build.mjs', 'services/agent/keychain.swift')
-FORBIDDEN = ('deploy', 'patches', 'extensions/browser/manifest.json', 'config', 'scripts/macos', 'engine/siwc/node_modules',
-             'engine/siwc/packages', 'tools/setup', 'credentials', 'services/bot/web/spark-access.jsx',
+FORBIDDEN = ('deploy', 'patches', 'extensions/browser/manifest.json', 'config', 'scripts/macos',
+             'engine/siwc/packages/react', 'engine/siwc/packages/local/src', 'engine/siwc/examples',
+             'engine/siwc/scripts', 'tools/setup', 'credentials', 'services/bot/web/spark-access.jsx',
              'engine/harness/packages/computer-use/cua-macos/native/bin', *EXCLUDED)
 
 
@@ -91,7 +98,7 @@ def copy_source(code):
         build['copy'](source, code / name)
     require(all((code / name).is_file() for name in (*FIXED, 'services/bot/friends-beta.mjs')),
             '源码不完整，请检查 Git 清单。')
-    (code / MARKER).write_text(json.dumps({'channel': 'friends-beta', 'version': 1}) + '\n')
+    (code / MARKER).write_text(json.dumps(PROFILE) + '\n')
 
 
 def guest_only(code):
@@ -125,6 +132,66 @@ def sign(path):
     run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none', path], stderr=subprocess.PIPE)
 
 
+def runtime_file(path):
+    # Some dependencies keep vendor attribution only in their src trees.
+    if re.fullmatch(r'(license|notice|copying)(\.(txt|md))?', path.name, re.IGNORECASE):
+        return True
+    excluded = ('src', 'test', 'tests', 'example', 'examples', 'node_modules')
+    if any(part.startswith('.') or part in excluded for part in path.parts):
+        return False
+    return path == Path('package.json') or path.suffix in ('.js', '.mjs', '.cjs')
+
+
+def stage_siwc(app, code):
+    """Use only the pinned candidate's local SDK, never a developer installation."""
+    sdk, destination = app / 'engine/siwc', code / 'engine/siwc'
+    tracked = ROOT / 'engine/siwc'
+    artifacts = json.loads((app / 'output/build/manifest.json').read_text())['artifacts']
+
+    def include(relative):
+        source = sdk / relative
+        require(source.is_file() and source.resolve() == source, '无效的 SIWC 文件 ' + str(relative))
+        return build['copy'](source, destination / relative)
+
+    for relative in ('package.json', SIWC_LOCAL / 'package.json', SIWC_LOCAL / 'LICENSE', *SIWC_NOTICES):
+        require(sha(sdk / relative) == sha(tracked / relative), 'SIWC 依赖或声明有变更 ' + str(relative))
+        include(relative)
+    for name in SIWC_NOTICES:
+        require(sha(sdk / SIWC_DIST / name) == sha(tracked / name), 'SIWC 编译产物缺少上游声明 ' + name)
+        include(SIWC_DIST / name)
+    for name in SIWC_MODULES:
+        source, compiled = SIWC_LOCAL / 'src' / (name + '.ts'), SIWC_DIST / (name + '.js')
+        require(sha(sdk / source) == sha(tracked / source)
+                and sha(sdk / compiled) == artifacts.get('engine/siwc/' + str(compiled)),
+                'SIWC 源文件或编译产物与候选版本不符 ' + name)
+        target = include(compiled)
+        # TypeScript can strip comments attached to erased type-only imports.
+        header = (tracked / source).read_bytes().splitlines(keepends=True)[:2]
+        if header[0].startswith(b'// Modified by OpenNova'):
+            require(b'SIWC Noncommercial License' in header[1], '缺少修改声明 ' + name)
+            notice = b''.join(header)
+            data = target.read_bytes()
+            if not data.startswith(notice):
+                target.write_bytes(notice + data)
+
+    # Keep openai in its original resolution scope. The API-key transport also
+    # resolves openai/streaming from packages/local/package.json.
+    lock = json.loads((tracked / 'package-lock.json').read_text())['packages']
+    dependencies = set(lock[str(SIWC_LOCAL)]['dependencies'])
+    for name in SIWC_DEPS:
+        directory = Path('node_modules') / name
+        package = json.loads((sdk / directory / 'package.json').read_text())
+        require(package['name'] == name and package['version'] == lock[str(directory)]['version'],
+                'SIWC 依赖与锁文件不符 ' + name)
+        dependencies.update(package.get('dependencies', {}))
+        for path in (sdk / directory).rglob('*'):
+            if path.is_file() and runtime_file(path.relative_to(sdk / directory)):
+                include(path.relative_to(sdk))
+        require(any(p.name.lower().split('.')[0] == 'license' for p in (destination / directory).iterdir()),
+                'SIWC 运行依赖缺少许可证 ' + name)
+    require(dependencies == set(SIWC_DEPS), '请重新核对 SIWC 运行依赖。')
+
+
 def stage_dependencies(source, resources):
     # Reuse only immutable third-party dependencies and engine builds. Never
     # copy the owner launcher, app code, web UI, settings or release records.
@@ -134,12 +201,11 @@ def stage_dependencies(source, resources):
         (runtime / 'bin' / binary).unlink(missing_ok=True)
     (runtime / 'models/silero_vad.onnx').unlink(missing_ok=True)
     app = source / 'app'
-    for name in ('engine/harness', 'engine/bot', 'node_modules', 'services/bot/desktop/node_modules',
-                 'engine/siwc/LICENSE', 'engine/siwc/package.json'):
+    for name in ('engine/harness', 'engine/bot', 'node_modules', 'services/bot/desktop/node_modules'):
         clone(app / name, code / name)
     native = code / build['CUA_NATIVE']
     shutil.rmtree(native)
-    clone(app / 'engine/siwc/node_modules/openai', code / 'node_modules/openai')
+    stage_siwc(app, code)
     clone(source / 'OpenNova.icns', resources / 'OpenNova.icns')
     # The standalone interpreter carries an absolute LC_ID_DYLIB. Dependents
     # already use @loader_path, so remove the machine-specific install ID.
@@ -190,7 +256,8 @@ def compile_client(resources, info):
     run([node, ROOT / 'services/bot/web/build.mjs', '--friends-beta'], cwd=ROOT)
     scripts = b'\n'.join(path.read_bytes() for path in (web / 'assets').glob('*.js'))
     require(all(label.encode() not in scripts for label in ('高级连接设置', '批量创建邀请码', 'spark-access'))
-            and all(label.encode() in scripts for label in ('邀请码已激活', 'https://acemusic.ai', '关于 OpenNova Beta')),
+            and all(label.encode() in scripts for label in ('邀请码已激活', 'https://acemusic.ai', '关于 OpenNova Beta',
+                                                            '使用 ChatGPT 账号授权', 'model-chatgpt-account-select')),
             '内测网页包含机主入口或缺少访客功能。')
     clone(web, code / 'output/bot/web')
     swift = ['/usr/bin/xcrun', 'swiftc', '-O', '-D', 'FRIENDS_BETA', '-target', 'arm64-apple-macos15.0']
@@ -222,7 +289,8 @@ def assemble(base):
         run([runtime / 'bin/node', '--input-type=module', '-e',
              "import {recordBuild} from './scripts/build-record.mjs';recordBuild()"], cwd=code)
         receipt = json.loads((code / 'output/build/manifest.json').read_text())
-        release = dict(meta, product=NAME, channel='friends-beta', bundleIdentifier=ID, builtAt=datetime.now().astimezone().isoformat(),
+        release = dict(meta, product=NAME, channel='friends-beta', bundleIdentifier=ID, chatgptOAuth=True,
+                       builtAt=datetime.now().astimezone().isoformat(),
                        sourceDigest=receipt['sourceDigest'], sourceBase=build['capture'](['git', 'rev-parse', 'HEAD'], cwd=ROOT),
                        candidateManifest=sha(base / 'Contents/Resources/release.json'), notarized=False, developerID=False,
                        runtimeFiles={str(p.relative_to(runtime)): sha(p) for p in runtime.rglob('*')
@@ -244,8 +312,12 @@ def assemble(base):
 def verify(app):
     build['verify_application'](app, ID, 'OpenNova')
     meta = json.loads((app / 'Contents/Resources/release.json').read_text())
-    require(meta['channel'] == 'friends-beta' and meta['bundleIdentifier'] == ID
+    require(meta['channel'] == 'friends-beta' and meta['bundleIdentifier'] == ID and meta.get('chatgptOAuth') is True
             and not meta['notarized'] and not meta['developerID'], '外测版本标识不一致。')
+    resources = app / 'Contents/Resources'
+    with tempfile.TemporaryDirectory(dir=OUT) as home:
+        run([resources / 'runtime/bin/node', ROOT / 'scripts/macos/check_friends_beta_siwc.mjs', app],
+            cwd=home, env={'HOME': home, 'TMPDIR': home, 'PATH': '/usr/bin:/bin'}, timeout=45)
     raw = build['capture']([app / 'Contents/MacOS/OpenNova', '--diagnose'], timeout=40,
                            env={'PATH': '/usr/bin:/bin'})
     report = json.loads(raw)
@@ -262,7 +334,7 @@ def disk_image(base):
     release = OUT / 'release'
     require(release.resolve() == release, '外测输出目录不能经过符号链接。')
     release.mkdir(exist_ok=True)
-    target = release / f"OpenNova-Beta-{meta['version']}-mac-arm64.dmg"
+    target = release / f"OpenNova-Beta-{meta['version']}-ChatGPT-mac-arm64.dmg"
     with tempfile.TemporaryDirectory(dir=OUT, suffix='.noindex') as temporary:
         stage = Path(temporary) / 'image'
         stage.mkdir()

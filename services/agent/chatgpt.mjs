@@ -1,5 +1,7 @@
 /** OpenNova's independent SIWC connection, using the existing Keychain-backed store. */
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadSettings } from './settings.mjs';
 import { siwcModule } from './siwc.mjs';
@@ -7,6 +9,13 @@ import { siwcModule } from './siwc.mjs';
 const settings = loadSettings();
 export const siwcRoot = settings.siwcRoot;
 export const keychainPath = settings.keychainPath;
+
+// SIWC checks its encryption provider before reading an account file. A Beta
+// profile with no saved registration can answer read-only probes without that
+// check, which might otherwise provision a Keychain key on first launch.
+export function hasChatGPTStorage() {
+  return existsSync(join(settings.storageDir, 'chatgpt-auth.json'));
+}
 
 function secure(operation, input = Buffer.alloc(0)) {
   return new Promise((resolve, reject) => {

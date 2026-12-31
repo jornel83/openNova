@@ -3,7 +3,7 @@ import {friendsBeta} from './friends-beta.mjs';
 import { Icon } from './icons.jsx';
 import { api } from './workbench-data.mjs';
 import { errorText } from './api.mjs';
-import { modelProviderReady, watchModelSettings } from './model-settings-events.mjs';
+import { modelProviderReady, notifyModelSettingsChanged, watchModelSettings } from './model-settings-events.mjs';
 import './workbench-settings.css';
 import { SparkAccess, SparkUsage, sparkMessage } from './spark-access.jsx';
 import { SparkInvite, betaInviteError } from './spark-invite.jsx';
@@ -50,6 +50,16 @@ const settingErrors = {
 };
 function settingsError(cause) {
   return settingErrors[cause?.code || cause?.message] || errorText(cause);
+}
+
+function authorizationError(id, cause) {
+  if (!friendsBeta || id !== 'chatgpt') return settingsError(cause);
+  const code = cause?.code || cause?.message;
+  if (code === 'callback_port_unavailable')
+    return 'ChatGPT 授权回调端口 14555 不可用。请先完成或取消其他窗口或正式版中的登录，再重新发起授权。';
+  if (code === 'network' || code === 'network_error') return '无法连接授权服务，请检查网络后重试。';
+  if (code === 'siwc_build_missing') return '好友版缺少 ChatGPT 登录组件，请联系邀请人获取新版安装包。';
+  return Object.hasOwn(settingErrors, code) ? settingErrors[code] : settingErrors.model_oauth_failed;
 }
 
 function PrivateWindowLink({ url }) {
@@ -115,6 +125,7 @@ function AccountAuthorization({ provider, onConnected, onPendingChange }) {
         if (result.status !== 'connected') throw Error(result.error || '授权未完成，请重新登录。');
         await onConnected();
         if (stopped || pendingFlow.current !== flow.flowId) return;
+        if (friendsBeta && id === 'chatgpt') notifyModelSettingsChanged();
         setClientSecret('');
         setReplace(false);
         setNotice(flow.switchAccount ? 'ChatGPT 账号已切换。' : '账号已授权。');
@@ -125,7 +136,7 @@ function AccountAuthorization({ provider, onConnected, onPendingChange }) {
           timer = setTimeout(check, 3000);
           return;
         }
-        setError(settingsError(cause));
+        setError(authorizationError(id, cause));
       }
       pendingFlow.current = null;
       setFlow(null);
@@ -153,7 +164,7 @@ function AccountAuthorization({ provider, onConnected, onPendingChange }) {
       pendingFlow.current = result.flowId;
       setFlow({ ...result, switchAccount });
     } catch (cause) {
-      if (mounted.current) { setError(settingsError(cause)); onPendingChange(false); }
+      if (mounted.current) { setError(authorizationError(id, cause)); onPendingChange(false); }
     } finally {
       if (mounted.current) setStarting(false);
     }
@@ -169,18 +180,19 @@ function AccountAuthorization({ provider, onConnected, onPendingChange }) {
       if (result.status === 'connected') {
         await onConnected();
         if (!mounted.current) return;
+        if (friendsBeta && id === 'chatgpt') notifyModelSettingsChanged();
         setReplace(false);
         setClientSecret('');
         setNotice(flow.switchAccount ? 'ChatGPT 账号已切换。' : '账号已授权。');
       } else if (result.error && result.error !== 'oauth_cancelled') {
-        setError(settingsError(Error(result.error)));
+        setError(authorizationError(id, Error(result.error)));
       } else {
         setNotice('授权已取消。');
       }
       onPendingChange(false);
     } catch (cause) {
       if (!mounted.current) return;
-      setError(settingsError(cause));
+      setError(authorizationError(id, cause));
       if (!pendingFlow.current) onPendingChange(false);
     }
   }
@@ -193,7 +205,6 @@ function AccountAuthorization({ provider, onConnected, onPendingChange }) {
   }
 
   async function selectAccount(profileId) {
-    if (typeof __OPENNOVA_FRIENDS_BETA__ !== 'undefined' && __OPENNOVA_FRIENDS_BETA__) return;
     if (waiting) return;
     setSelectingAccount(true);
     onPendingChange(true);
@@ -206,7 +217,7 @@ function AccountAuthorization({ provider, onConnected, onPendingChange }) {
       setChoosingAccount(false);
       setNotice('ChatGPT 账号已切换。');
     } catch (cause) {
-      if (mounted.current) setError(settingsError(cause));
+      if (mounted.current) setError(authorizationError(id, cause));
     } finally {
       if (mounted.current) { setSelectingAccount(false); onPendingChange(false); }
     }
@@ -224,8 +235,8 @@ function AccountAuthorization({ provider, onConnected, onPendingChange }) {
       {google && connected && !replace && <button type="button" className="ws-link" onClick={() => { setReplace(true); setNotice(''); }}>重新授权</button>}
     </div>
     {!google && provider.accountLabel && <p className="ws-hint">当前账号 · {provider.accountLabel}</p>}
-    {!friendsBeta && choosingAccount &&
-      <div className="ws-account-choices" role="group" aria-label="选择 ChatGPT 账号">
+    {friendsBeta && !google && <p className="ws-hint">请在 OpenAI 授权页登录自己的 ChatGPT 账号并同意模型共享。对话和视觉分析会把所选内容发送给 OpenAI，使用该账号的额度。Spark 邀请码独立生效。</p>}
+    {choosingAccount && <div className="ws-account-choices" role="group" aria-label="选择 ChatGPT 账号">
       {accounts.map(account => <button type="button" key={account.id} className="ws-button" disabled={waiting} onClick={() => void selectAccount(account.id)}>{account.label}</button>)}
       <button type="button" className="ws-link" disabled={waiting} onClick={() => void start(true)}>使用其他 ChatGPT 账号</button>
       {selectingAccount && <span className="ws-hint" role="status">正在切换账号…</span>}
@@ -245,12 +256,12 @@ function AccountAuthorization({ provider, onConnected, onPendingChange }) {
     {flow ? <div className="ws-auth-wait">
       {flow.switchAccount && <PrivateWindowLink key={flow.flowId} url={flow.authorizationUrl} />}
       <a className={flow.switchAccount ? 'ws-link' : 'ws-button'} href={flow.authorizationUrl} target="_blank" rel="noopener noreferrer">
-        {flow.switchAccount ? '在默认浏览器中打开' : friendsBeta || google ? '打开 Google 授权页' : '打开 ChatGPT 授权页'} <Icon name="open" width="13" height="13" />
+        {flow.switchAccount ? '在默认浏览器中打开' : google ? '打开 Google 授权页' : '打开 ChatGPT 授权页'} <Icon name="open" width="13" height="13" />
       </a>
       <button type="button" className="ws-link" onClick={cancel}>取消授权</button>
       <span className="ws-hint" role="status">等待浏览器完成授权…</span>
     </div> : (starting || (needsLogin && !hasChatGPTAccount)) && <button type="button" className="ws-button ws-auth-start" disabled={starting || (google && (!projectId.trim() || !clientId.trim() || (!canReuseSecret && !clientSecret.trim())))} onClick={() => void start()}>
-      {starting ? '正在准备授权…' : friendsBeta || google ? '使用 Google 账号授权' : '使用 ChatGPT 账号授权'}
+      {starting ? '正在准备授权…' : google ? '使用 Google 账号授权' : '使用 ChatGPT 账号授权'}
     </button>}
     {connected && !needsLogin && google && provider.projectId && <p className="ws-hint">Cloud 项目 · {provider.projectId}</p>}
     {notice && <p className="ws-success" role="status">{notice}</p>}
@@ -304,7 +315,7 @@ function ProviderEditor({ provider, suggestDefault, onRefresh, onSave, onCancel,
     setError('');
     try {
       const body = { id: provider.id };
-      if (provider.active) body.fallbackProvider = 'chatgpt';
+      if (provider.active) body.fallbackProvider = friendsBeta ? null : 'chatgpt';
       const next = await api.call('model-provider-remove', body);
       onSave(next, '已移除提供商。');
     } catch (cause) { setError(settingsError(cause)); }
@@ -336,7 +347,9 @@ function ProviderEditor({ provider, suggestDefault, onRefresh, onSave, onCancel,
           <input type="url" value={baseUrl} onChange={e => setBaseUrl(e.target.value)} placeholder="https://example.com/v1" autoComplete="off" spellCheck={false} />
         </label>}
       </details>}
-      {!provider.active && <label className="ws-check"><input type="checkbox" checked={activate} onChange={e => setActivate(e.target.checked)} />保存后设为默认模型</label>}
+      {!provider.active && <label className="ws-check"><input type="checkbox" checked={activate}
+        disabled={friendsBeta && provider.id === 'chatgpt' && (!credentialsReady || authPending)}
+        onChange={e => setActivate(e.target.checked)} />保存后设为默认模型</label>}
       {error && <p className="ws-error" role="alert">{error}</p>}
       {confirmRemove ? <div className="ws-confirm">
         <span>{cli ? '从 OpenNova 移除这个提供商？' : oauth ? '断开本地授权并移除这个提供商？' : '移除这个提供商及已保存的密钥？'}{provider.active && (friendsBeta ? '移除后需要重新设置默认模型。' : '默认模型将切回 ChatGPT。')}</span>
@@ -364,9 +377,17 @@ function ModelSettings() {
   const busy = !!activating || writing;
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const order = useRef(0);
   const refresh = React.useCallback(async updated => {
-    setSettings(updated || await api.call('model-settings'));
-    setError('');
+    // A focus refresh from the browser callback can finish after a newer
+    // account selection. Never show the previous account as active again.
+    const version = ++order.current;
+    try {
+      const next = updated || await api.call('model-settings');
+      if (version === order.current) { setSettings(next); setError(''); }
+    } catch (cause) {
+      if (version === order.current) throw cause;
+    }
   }, []);
   const read = React.useCallback(() => { void refresh().catch(cause => setError(settingsError(cause))); }, [refresh]);
   useEffect(() => {
@@ -386,18 +407,20 @@ function ModelSettings() {
     setError('');
     try {
       const next = await api.call('model-provider-activate', { id: provider.id });
+      order.current++;
       setSettings(next);
       setNotice('默认模型已更新。');
     } catch (cause) { setError(settingsError(cause)); }
     finally { setActivating(''); }
   }
 
-  const providers = settings?.providers?.filter(p => !friendsBeta || p.id !== 'chatgpt') || [];
+  const providers = settings?.providers || [];
   const hasDefault = providers.some(p => p.active && modelProviderReady(p));
   const choices = providers.filter(p => !p.configured && !p.active && p.id !== editing);
   return <section aria-labelledby="ws-model-heading">
     <h2 id="ws-model-heading">模型</h2>
-    <p className="ws-description">{friendsBeta ? '对话、脚本策划和视觉分析需要自行配置模型。使用 Spark 快速创作无需配置对话模型。' : '连接模型提供商，选择对话使用的默认模型。'}</p>
+    <p className="ws-description">{friendsBeta ? '对话、脚本策划和视觉分析可使用你授权的 ChatGPT 或自配模型。Spark 快速创作无需配置对话模型。' : '连接模型提供商，选择对话使用的默认模型。'}</p>
+    {friendsBeta && settings && !hasDefault && <p className="ws-hint">尚未选择默认模型。授权或配置后，请将需要的模型设为默认。</p>}
     {error && <div className="ws-error" role="alert">{error} <button type="button" className="ws-link" onClick={read}>重新读取</button></div>}
     {!settings && !error && <p className="ws-hint" role="status">正在读取模型设置…</p>}
     <div className="ws-providers">
@@ -419,6 +442,7 @@ function ModelSettings() {
             </div>
           </div>
           {open && <ProviderEditor provider={provider} suggestDefault={!hasDefault} onWriting={setWriting} onRefresh={refresh} onCancel={() => edit('')} onSave={(next, message) => {
+            order.current++;
             setSettings(next);
             edit('');
             setNotice(message);

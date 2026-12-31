@@ -62,7 +62,8 @@ export function validateWritableLayout(layout){
   const paths=[layout.data,layout.config,layout.logs,layout.botHome,layout.workspace,layout.settings,layout.secrets,
     join(layout.data,'auth'),join(layout.data,'application.lock'),join(layout.logs,'application.log')];
   if(layout.friendsBeta)paths.push(...['application.lock/owner.json','config/veda.json','config/ark.key',
-    'config/github.token','bot/credentials','bot/client.token','bot/bridge.sqlite'].map(p=>join(layout.data,p)));
+    'config/github.token','bot/credentials','bot/client.token','bot/bridge.sqlite','bot/model-providers.json',
+    'auth/chatgpt-auth.json','auth/chatgpt-host.json','auth/.chatgpt-auth.lock'].map(p=>join(layout.data,p)));
   // Validate every destination before the first write, including existing symlinks.
   for(const path of paths){
     if(layout.friendsBeta){

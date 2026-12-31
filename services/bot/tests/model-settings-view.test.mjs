@@ -22,17 +22,23 @@ dialog.close ??= function() { this.open = false; };
 const React = require('react');
 const {render, fireEvent, act, cleanup, within} = require('@testing-library/react');
 const dir = mkdtempSync(join(tmpdir(), 'nova-model-settings-ui-'));
-const bundle = await build({
-  stdin: {contents:`export { WorkbenchSettings } from './services/bot/web/workbench-settings.jsx';
-    export { ComposerModelSelect } from './services/bot/web/composer-model-select.jsx';
-    export { api } from './services/bot/web/workbench-data.mjs';`, resolveDir:root},
-  bundle:true, write:false, platform:'node', format:'cjs', jsx:'automatic', loader:{'.css':'empty'},
-  plugins:[{name:'shared-react', setup(builder) {
-    builder.onResolve({filter:/^react(?:\/.*)?$/}, args => ({path:require.resolve(args.path), external:true}));
-  }}],
-});
-writeFileSync(join(dir, 'settings.cjs'), bundle.outputFiles[0].text);
-const {WorkbenchSettings, ComposerModelSelect, api} = require(join(dir, 'settings.cjs'));
+async function settingsBundle(friendsBeta) {
+  const bundle = await build({
+    stdin: {contents:`export { WorkbenchSettings } from './services/bot/web/workbench-settings.jsx';
+      export { ComposerModelSelect } from './services/bot/web/composer-model-select.jsx';
+      export { api } from './services/bot/web/workbench-data.mjs';`, resolveDir:root},
+    bundle:true, write:false, platform:'node', format:'cjs', jsx:'automatic', loader:{'.css':'empty'},
+    define:{__OPENNOVA_FRIENDS_BETA__:String(friendsBeta)},
+    plugins:[{name:'shared-react', setup(builder) {
+      builder.onResolve({filter:/^react(?:\/.*)?$/}, args => ({path:require.resolve(args.path), external:true}));
+    }}],
+  });
+  const file = join(dir, friendsBeta ? 'settings-beta.cjs' : 'settings.cjs');
+  writeFileSync(file, bundle.outputFiles[0].text);
+  return require(file);
+}
+const {WorkbenchSettings, ComposerModelSelect, api} = await settingsBundle(false);
+const beta = await settingsBundle(true);
 afterEach(cleanup);
 after(() => { dom.window.close(); rmSync(dir, {recursive:true, force:true}); });
 
@@ -40,6 +46,7 @@ const custom = {id:'compatible', name:'OpenAI 兼容 API', model:'local-chat', b
 const chatgpt = {id:'chatgpt', name:'ChatGPT', model:'gpt-test', authType:'oauth', configured:true, connected:false};
 const snapshot = {activeProvider:custom.id, providers:[chatgpt, custom]};
 const open = () => render(React.createElement(WorkbenchSettings, {theme:'light', onClose:()=>{}, onThemeChange:()=>{}}));
+const openBetaModels = () => render(React.createElement(beta.WorkbenchSettings, {initialSection:'models', onClose:()=>{}}));
 
 test('general settings display the packaged day without timezone shifts and copy only the public version', async t => {
   const version = '26.0109.85';
@@ -266,6 +273,111 @@ test('editing a saved provider omits its existing key and requires a replacement
   fireEvent.click(view.getByRole('button', {name:'编辑 OpenAI 兼容 API'}));
   assert.equal(view.getByLabelText('API 密钥').value, '');
   assert.equal(view.getByLabelText('API 地址').value, custom.baseUrl);
+});
+
+test('Beta waits for explicit ChatGPT consent, handles a busy callback and cancels before retrying', async t => {
+  const calls = [];
+  let attempt = 0;
+  let connected = false;
+  t.mock.method(beta.api, 'call', async (name, body) => {
+    if (name === 'model-settings') return {activeProvider:null, providers:[{...chatgpt, connected}]};
+    calls.push([name, body]);
+    if (name === 'model-oauth-start') {
+      attempt++;
+      if (attempt === 1) throw Object.assign(Error('private callback data'), {code:'callback_port_unavailable'});
+      return {flowId:'login-'+attempt, authorizationUrl:'https://auth.openai.com/test-login'};
+    }
+    if (name === 'model-oauth-cancel') return {status:'failed', error:'oauth_cancelled'};
+    if (name === 'model-oauth-status') {
+      connected = true;
+      return {status:'connected'};
+    }
+    if (name === 'model-provider-activate') return {activeProvider:body.id, providers:[{...chatgpt, connected, active:true}]};
+    throw Error(name);
+  });
+  const view = openBetaModels();
+  const compose = render(React.createElement(beta.ComposerModelSelect, {api:beta.api, onSwitching:()=>{}}));
+  await compose.findByRole('option', {name:'请在设置中添加模型'});
+  const select = compose.getByRole('combobox', {name:'默认对话模型'});
+  assert.ok(select.disabled);
+  fireEvent.click(await view.findByRole('button', {name:'编辑 ChatGPT'}));
+  assert.ok(view.getByText(/登录自己的 ChatGPT 账号/));
+  assert.equal(view.queryByRole('button', {name:'使用 Google 账号授权'}), null);
+  assert.equal(view.queryByRole('button', {name:'设为默认'}), null);
+  assert.equal(view.getByLabelText('保存后设为默认模型').disabled, true);
+  assert.ok(view.getByRole('button', {name:'保存'}).disabled);
+  assert.deepEqual(calls, []);
+  const click = name => act(async () => fireEvent.click(view.getByRole('button', {name})));
+  await click('使用 ChatGPT 账号授权');
+  assert.match(view.getByRole('alert').textContent, /14555.*取消.*重新发起授权/);
+  assert.doesNotMatch(view.container.textContent, /private callback data/);
+  assert.equal(view.queryByRole('link'), null);
+  await click('使用 ChatGPT 账号授权');
+  const link = view.getByRole('link', {name:'打开 ChatGPT 授权页'});
+  assert.equal(link.href, 'https://auth.openai.com/test-login');
+  assert.equal(link.target, '_blank');
+  assert.equal(link.rel, 'noopener noreferrer');
+  await click('取消授权');
+  assert.deepEqual(calls.at(-1), ['model-oauth-cancel', {id:'chatgpt',flowId:'login-2'}]);
+  assert.ok(view.getByText('授权已取消。'));
+  assert.equal(view.queryByRole('link'), null);
+  await click('使用 ChatGPT 账号授权');
+  await view.findByText('账号已授权。', {}, {timeout:5000});
+  assert.deepEqual(calls.at(-1), ['model-oauth-status', {id:'chatgpt',flowId:'login-3'}]);
+  assert.equal(view.getByLabelText('保存后设为默认模型').checked, false);
+  assert.equal(select.value, '');
+  assert.ok(compose.getByRole('option', {name:'请选择默认模型'}).selected);
+  assert.equal(compose.getByRole('option', {name:'gpt-test'}).disabled, false);
+  assert.ok(calls.every(([name,body]) => name.startsWith('model-oauth-') && body.id === 'chatgpt'));
+  await act(async () => fireEvent.change(select, {target:{value:'chatgpt'}}));
+  assert.equal(select.value, 'chatgpt');
+  assert.deepEqual(calls.at(-1), ['model-provider-activate', {id:'chatgpt'}]);
+});
+
+test('Beta keeps an existing API default across a failed switch and changing saved ChatGPT accounts', async t => {
+  const first = {...chatgpt, connected:true, accountLabel:'First user', accounts:[{id:'profile-two',label:'Second user'}]};
+  const second = {...first, accountLabel:'Second user', accounts:[{id:'profile-one',label:'First user'}]};
+  const calls = [];
+  const stale = Promise.withResolvers();
+  let delayed = false;
+  t.mock.method(beta.api, 'call', async (name, body) => {
+    if (name === 'model-settings') return delayed ? stale.promise : {activeProvider:custom.id, providers:[first,custom]};
+    calls.push([name,body]);
+    if (name === 'model-oauth-start') return {flowId:'switch',authorizationUrl:'https://auth.openai.com/switch'};
+    if (name === 'model-oauth-status') return {status:'failed',error:'access_denied'};
+    if (name === 'model-chatgpt-account-select') return {activeProvider:custom.id, providers:[second,custom]};
+    if (name === 'model-provider-remove') return {activeProvider:null, providers:[second]};
+    throw Error(name);
+  });
+  const view = openBetaModels();
+  const click = name => act(async () => fireEvent.click(view.getByRole('button', {name})));
+  fireEvent.click(await view.findByRole('button', {name:'编辑 ChatGPT'}));
+  await click('切换账号');
+  await click('使用其他 ChatGPT 账号');
+  assert.deepEqual(calls.at(-1), ['model-oauth-start', {id:'chatgpt',switchAccount:true}]);
+  assert.ok(view.getByRole('button', {name:'复制授权链接'}));
+  await view.findByText(/授权已取消或被拒绝/, {}, {timeout:5000});
+  assert.ok(view.getByText('当前账号 · First user'));
+  delayed = true;
+  fireEvent.focus(window);
+  await click('切换账号');
+  await click('Second user');
+  assert.deepEqual(calls.at(-1), ['model-chatgpt-account-select', {profileId:'profile-two'}]);
+  await act(async () => stale.resolve({activeProvider:custom.id, providers:[first,custom]}));
+  assert.ok(view.getByText('当前账号 · Second user'));
+  assert.equal(view.getByLabelText('保存后设为默认模型').checked, false);
+  const row = view.getByRole('button', {name:'编辑 OpenAI 兼容 API'}).closest('article');
+  assert.ok(within(row).getByText('默认'));
+  await click('编辑 OpenAI 兼容 API');
+  assert.ok(view.getByText('使用已保存的 API 密钥。'));
+  await click('移除提供商');
+  assert.ok(view.getByText(/移除后需要重新设置默认模型/));
+  await click('确认移除');
+  assert.deepEqual(calls.at(-1), ['model-provider-remove', {id:custom.id, fallbackProvider:null}]);
+  assert.equal(view.queryByText('默认'), null);
+  assert.ok(view.getByText(/尚未选择默认模型/));
+  assert.ok(view.getByRole('button', {name:'设为默认'}));
+  assert.equal(calls.some(([name])=>name==='model-provider-save'||name==='model-provider-activate'), false);
 });
 
 test('leaving the editor while sign-in starts cancels its newly allocated callback', async t => {
@@ -880,6 +992,47 @@ test('owner creates a one-time public invitation without sharing a private devic
 });
 
 const activated = {configured:true,status:'configured',channel:'funnel',endpoint:'https://spark.example.ts.net:8443'};
+test('Beta keeps Spark quick creation separate when leaving and reopening a ChatGPT login', async t => {
+  const calls = [];
+  let flow = 0;
+  t.mock.method(beta.api, 'call', async (name, body) => {
+    calls.push([name,body]);
+    if (name === 'model-settings') return {activeProvider:null, providers:[chatgpt]};
+    if (name === 'model-oauth-start') return {authorizationUrl:'https://auth.openai.com/test-login', flowId:'flow-'+ ++flow};
+    if (name === 'model-oauth-cancel') return {status:'failed', error:'oauth_cancelled'};
+    if (name === 'media-credentials') return body?.provider === 'spark' ? activated : {status:'missing',configured:false};
+    if (name === 'media-image-model') return {provider:'spark',revision:'1',available:{spark:true,ark:false}};
+    if (name === 'media-credential-check') return {...activated,...betaMember(1),role:'guest',check:'ok',running:0,queued:0,vedaMemoryGiB:64};
+    if (name === 'spark-quick') return {binding:ownerBinding,job:null};
+    throw Error(name);
+  });
+  const view = render(React.createElement(beta.WorkbenchSettings, {onClose:()=>{}}));
+  const click = name => act(async () => fireEvent.click(view.getByRole('button',{name})));
+  await view.findByText('邀请码已激活');
+  assert.ok(!calls.some(([name]) => name.startsWith('model-')));
+  await click('模型');
+  await click('编辑 ChatGPT');
+  await click('使用 ChatGPT 账号授权');
+  await click('媒体生成');
+  assert.ok(view.queryByRole('link', {name:'打开 ChatGPT 授权页'}) === null);
+  assert.deepEqual(calls.filter(([name])=>name==='model-oauth-cancel'), [
+    ['model-oauth-cancel',{id:'chatgpt',flowId:'flow-1'}],
+  ]);
+  const spark = within(view.getByRole('article', {name:'Spark'}));
+  await act(async () => fireEvent.click(spark.getByRole('button',{name:'测试连接'})));
+  assert.ok(spark.getByRole('button',{name:'图片'}));
+  assert.ok(spark.getByRole('button',{name:'视频 · 4 秒'}));
+  assert.ok(spark.getByRole('button',{name:'纯音乐 · 30 秒'}));
+  assert.equal(spark.queryByText(/管理受邀用户|高级连接设置/), null);
+  await click('模型');
+  await click('编辑 ChatGPT');
+  await click('使用 ChatGPT 账号授权');
+  await click('取消授权');
+  assert.deepEqual(calls.at(-1), ['model-oauth-cancel',{id:'chatgpt',flowId:'flow-2'}]);
+  assert.ok(calls.every(([name,body]) => !['spark-access','media-credential-save','media-credential-clear'].includes(name)
+    && (name!=='spark-quick'||body.action==='state')));
+});
+
 async function invitationPanel(t, call) {
   const calls = [];
   t.mock.method(api,'call',async(name,body) => {
