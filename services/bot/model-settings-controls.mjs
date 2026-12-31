@@ -1,5 +1,5 @@
 import {getAntigravityExecutable} from '../agent/antigravity.mjs';
-import {friendsBeta,betaRestricted} from './friends-beta.mjs';
+import {friendsBeta} from './friends-beta.mjs';
 
 /** The browser receives provider metadata. Credentials stay with the model runtime. */
 export const modelSettingsRoutes = [
@@ -11,13 +11,15 @@ const oauthProvider = id => id === 'chatgpt' || id === 'google';
 
 export function createModelSettingsControls({store, oauth, googleSettings, exclusive, antigravityExecutable=getAntigravityExecutable}) {
   async function view() {
-    const {connected,accountLabel,accounts} = friendsBeta ? {} : await oauth.chatGPTConnection();
+    const {connected,accountLabel,accounts} = await oauth.chatGPTConnection();
     const google = googleSettings();
     const {activeProvider, providers} = store.snapshot();
+    const disconnected = friendsBeta && activeProvider === 'chatgpt' && !connected;
     return {
-      activeProvider: friendsBeta && activeProvider === 'chatgpt' ? null : activeProvider,
-      providers: providers.filter(provider => !friendsBeta || provider.id !== 'chatgpt').map(provider => {
-        if (provider.id === 'chatgpt') return {...provider, connected, accounts, ...(accountLabel ? {accountLabel} : {})};
+      activeProvider: disconnected ? null : activeProvider,
+      providers: providers.map(provider => {
+        if (provider.id === 'chatgpt') return {...provider, active:provider.active && !disconnected,
+          connected, accounts, ...(accountLabel ? {accountLabel} : {})};
         if (provider.id === 'antigravity') return {...provider, installed:!!antigravityExecutable()};
         if (provider.id === 'google') return {
           ...provider, configured:provider.configured || google.connected,
@@ -35,7 +37,6 @@ export function createModelSettingsControls({store, oauth, googleSettings, exclu
   }
 
   return async (path, body) => {
-    if (friendsBeta && betaRestricted(path,body)) throw Error('unknown_model_provider');
     switch (path) {
       case '/model-settings':
         return view();
@@ -45,9 +46,9 @@ export function createModelSettingsControls({store, oauth, googleSettings, exclu
         return oauth.start(id, options);
       }
       case '/model-oauth-status':
-        return oauth.status(body.flowId);
+        return oauth.status(body.flowId,body.id);
       case '/model-oauth-cancel': {
-        const result = await oauth.cancel(body.flowId);
+        const result = await oauth.cancel(body.flowId,body.id);
         return {...result, cancelled:result.error === 'oauth_cancelled'};
       }
       case '/model-chatgpt-account-select':

@@ -76,7 +76,24 @@ test('Beta refuses a redirected profile or shared secrets before writing state',
   assert.equal(existsSync(layout.botHome),false);
 });
 
-test('Beta controller refuses login, browser pairing and secret writes even via stdin',t=>{
+test('Beta refuses shared model defaults, SIWC accounts, host IDs and callback storage locks',t=>{
+  const {home,layout}=fixture(t);
+  ensureConfiguration(layout);
+  const privateFile=join(home,'other-settings');
+  writeFileSync(privateFile,'fixture');
+  for(const name of ['auth/chatgpt-auth.json','auth/chatgpt-host.json','auth/.chatgpt-auth.lock','bot/model-providers.json']){
+    const target=join(layout.data,name);
+    symlinkSync(privateFile,target);
+    assert.throws(()=>appEnvironment(layout,{}),/链接/);
+    rmSync(target);
+    linkSync(privateFile,target);
+    assert.throws(()=>ensureConfiguration(layout),/链接/);
+    rmSync(target);
+  }
+  assert.equal(readFileSync(privateFile,'utf8'),'fixture');
+});
+
+test('Beta controller refuses the owner login CLI, browser pairing and secret writes even via stdin',t=>{
   const {home,root,layout}=fixture(t);
   const runner=join(root,'packaging/macos/runner.mjs');
   copyFileSync(new URL('../runner.mjs',import.meta.url),runner);

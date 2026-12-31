@@ -202,14 +202,14 @@ export async function apply(ctx,config) {
     resources.add(()=>openDocuments.close());
   }
   requests=new Requests(ops,run,{context,events,replyStream,admit:(entry,interactiveWeb)=>{
-    if(friendsBeta&&modelProviders.active().id==='chatgpt')throw Error('spark_beta_chat_model_required');
+    const foregroundProvider=modelProviders.active().id;
     const admitted=projects.admit(entry);
     if(admitted.shortVideoRef&&(!interactiveWeb||entry.source!=='web'))throw Error('short_video_feedback_invalid');
     assertRecastChatAllowed(tasks,projects,admitted.entryProject);
     const computerOnly=interactiveWeb&&!admitted.shortVideoRef&&!isFixedRecast(projects,admitted.entryProject)&&
       computerUse.admit(entry.source,admitted);
     if(entry.computerRetryOf&&!computerOnly)throw Error('computer_disabled');
-    return {...admitted,foregroundProvider:modelProviders.active().id,
+    return {...admitted,foregroundProvider,
       ...(computerOnly?{computerOnly:true,computerModelRef:modelProviders.activeRef()}:{})};
   },openDocuments,
     networkRecovery:{target:()=>{
@@ -218,14 +218,15 @@ export async function apply(ctx,config) {
     },reason:record=>projects.networkResumeReason(record)}});
   // The Harness's model variable names the stable adapter route. Give the
   // persona the upstream model ID that the adapter will send for this turn.
-  ctx.systemPrompt.variable('opennova_model',()=>modelProviders.active().model);
+  ctx.systemPrompt.variable('opennova_model',()=>modelProviders.selected()?.model??'unconfigured');
   const modelOAuth=createModelOAuth({home:config.home,clientFactory:config.chatGPTClientFactory});
   resources.add(()=>modelOAuth.close());
   const modelSettings=createModelSettingsControls({store:modelProviders,oauth:modelOAuth,
     googleSettings:()=>googleOAuthSettings(config.home),exclusive:fn=>requests.exclusive(fn)});
   const selectedModel=()=>{
-    const {id,model}=modelProviders.snapshot().providers.find(provider=>provider.active);
-    if(friendsBeta&&id==='chatgpt')return 'unconfigured';
+    const selected=modelProviders.selected();
+    if(!selected)return 'unconfigured';
+    const {id,model}=selected;
     return `${id==='chatgpt'?NOVA_PROVIDER:id}/${model}`;
   };
   const nativeFileReader=config.nativeFileReaderModule?(await import(pathToFileURL(config.nativeFileReaderModule).href)).createNativeFileReader:createNativeFileReader;

@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {mkdtempSync,readdirSync,rmSync,statSync} from 'node:fs';
+import {copyFileSync,mkdtempSync,readdirSync,rmSync,statSync,writeFileSync} from 'node:fs';
+import {createServer,get} from 'node:http';
+import {once} from 'node:events';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {setImmediate} from 'node:timers/promises';
 import {createModelOAuth,getGoogleModelAccess,googleOAuthSettings} from '../model-oauth.mjs';
+import {siwcModule} from '../siwc.mjs';
 
 const google = {projectId:'nova-demo',clientId:'test.apps.googleusercontent.com',clientSecret:'client-test-secret'};
 const grant = {access_token:'test-access',refresh_token:'test-refresh',scope:'https://www.googleapis.com/auth/cloud-platform',token_type:'Bearer',expires_in:3600};
@@ -177,4 +181,125 @@ test('the account picker exposes only usable alternatives and serializes selecti
   profiles[1].identity.email = profiles[0].identity.email;
   assert.deepEqual(await oauth.chatGPTConnection(),{connected:true,accountLabel:'first@example.test（Connection 2）',
     accounts:[{id:'first',label:'first@example.test（Connection 1）'}]});
+});
+
+test('empty Beta settings never initialize an SDK or a Keychain while inspecting account status',async t => {
+  const home=mkdtempSync(join(tmpdir(),'nova-empty-beta-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  for (const file of ['chatgpt.mjs','model-oauth.mjs','google-oauth.mjs'])
+    copyFileSync(new URL('../'+file,import.meta.url),join(home,file));
+  writeFileSync(join(home,'settings.mjs'),`
+    export const friendsBeta=true;
+    export const loadSettings=()=>({storageDir:import.meta.dirname});`);
+  writeFileSync(join(home,'siwc.mjs'),`
+    export let attempts=0;
+    export function siwcModule(){ attempts++;throw Error('siwc_build_missing'); }`);
+  const {createModelOAuth}=await import(pathToFileURL(join(home,'model-oauth.mjs')));
+  const sdk=await import(pathToFileURL(join(home,'siwc.mjs')));
+  const oauth=createModelOAuth({home});
+  t.after(()=>oauth.close());
+  assert.deepEqual(await oauth.chatGPTConnection(),{connected:false,accounts:[]});
+  assert.equal(await oauth.connected('chatgpt'),false);
+  await assert.rejects(oauth.selectChatGPTAccount('stale-profile'),/profile_not_found/);
+  assert.equal(sdk.attempts,0);
+  await assert.rejects(oauth.start('chatgpt'),/siwc_build_missing/);
+  assert.equal(sdk.attempts,1);
+  writeFileSync(join(home,'chatgpt-auth.json'),'{}');
+  assert.equal(await oauth.connected('chatgpt'),false);
+  assert.equal(sdk.attempts,2);
+});
+
+test('failed storage access and a cancelled setup never start a browser transaction',async t=>{
+  const gate=Promise.withResolvers();
+  let ready=false;
+  const {oauth}=setup(t,{clientFactory:()=>({
+    listProfiles:async()=>{
+      if (!ready) throw Object.assign(Error('private diagnostic'),{code:'storage_encryption_unavailable'});
+      return gate.promise;
+    },
+    signIn:assert.fail,
+  })});
+  await assert.rejects(oauth.start('chatgpt'),{message:'secure_storage_unavailable'});
+  ready=true;
+  const starting=oauth.start('chatgpt');
+  await setImmediate();
+  oauth.close();
+  gate.resolve([]);
+  await assert.rejects(starting,{message:'oauth_cancelled'});
+});
+
+test('ChatGPT disallows caller-provided registrations, unsafe browser URLs and stale sharing values',async t=>{
+  const issuer='https://auth.openai.com/authorize';
+  let link, attempts=0;
+  const {oauth}=setup(t,{clientFactory:({openBrowser})=>({
+    listProfiles:async()=>[],
+    signIn:async()=>{
+      attempts++;
+      openBrowser(link);
+      return {status:'connected',sharing:'false'};
+    },
+  })});
+  for (const options of [{switchAccount:'true'},{profileId:'other'},{redirectPort:0},{token:'private'}])
+    await assert.rejects(oauth.start('chatgpt',options),/invalid_model_settings/);
+  assert.equal(attempts,0);
+  for (link of ['https://example.invalid/authorize','blob:'+issuer,issuer+'#token',
+    issuer+'?id_token_hint=private',issuer+'?code_verifier=private',issuer+'?redirect_uri=https://example.invalid/']){
+    await assert.rejects(oauth.start('chatgpt'),{message:'model_oauth_failed'});
+  }
+  link=issuer;
+  const {flowId}=await oauth.start('chatgpt');
+  assert.deepEqual(await settled(oauth,flowId),{status:'failed',error:'sharing_not_enabled'});
+});
+
+test('SIWC loopback conflict, cancellation, restart and stale callback stay isolated with mock discovery',async t=>{
+  // Use a spare loopback port for the same SDK listener as the app. Neither
+  // the regular 14555 port nor any real identity, storage or browser is used.
+  const busy=createServer();
+  t.after(()=>busy.close());
+  busy.listen(0,'127.0.0.1');
+  await once(busy,'listening');
+  const port=busy.address().port;
+  const issuer='https://auth.openai.com';
+  const network=t.mock.method(globalThis,'fetch',async url=>{
+    assert.equal(String(url),issuer+'/.well-known/openid-configuration');
+    return Response.json({issuer,authorization_endpoint:issuer+'/authorize',token_endpoint:issuer+'/token',jwks_uri:issuer+'/keys'});
+  });
+  const {createChatGPT}=await import(pathToFileURL(siwcModule()));
+  const {oauth,home}=setup(t,{clientFactory:({openBrowser}={})=>createChatGPT({
+    appName:'Test',appId:'test',storageDir:home,redirectPort:port,openBrowser:openBrowser??assert.fail,
+    credentialEncryption:{id:'test',isAvailable:()=>true,encrypt:assert.fail,decrypt:assert.fail},
+  })});
+  assert.equal(await oauth.connected('chatgpt'),false);
+  assert.equal(network.mock.callCount(),0);
+  await assert.rejects(oauth.start('chatgpt'),{message:'callback_port_unavailable'});
+  assert.equal(busy.listening,true);
+  await new Promise(resolve=>busy.close(resolve));
+  const initial=await oauth.start('chatgpt');
+  assert.throws(()=>oauth.status(initial.flowId,'google'),/oauth_flow_not_found/);
+  await assert.rejects(oauth.cancel(initial.flowId,'google'),/oauth_flow_not_found/);
+  assert.equal(oauth.status(initial.flowId,'chatgpt').status,'pending');
+  assert.deepEqual(await oauth.cancel(initial.flowId,'chatgpt'),{status:'failed',error:'oauth_cancelled'});
+  const next=await oauth.start('chatgpt');
+  await assert.rejects(oauth.cancel(initial.flowId),/oauth_flow_not_found/);
+  const redirect='http://127.0.0.1:'+port+'/auth/callback';
+  async function deny({authorizationUrl}){
+    const params=new URL(authorizationUrl).searchParams;
+    assert.equal(params.get('redirect_uri'),redirect);
+    assert.equal(params.get('code_challenge_method'),'S256');
+    const query=new URLSearchParams({state:params.get('state'),error:'access_denied'});
+    return new Promise((resolve,reject)=>{
+      get(redirect+'?'+query,{agent:false},response=>{
+        response.on('error',reject);
+        response.on('end',()=>resolve(response.statusCode));
+        response.resume();
+      }).on('error',reject);
+    });
+  }
+  assert.equal(await deny(initial),400);
+  assert.equal(oauth.status(next.flowId).status,'pending');
+  assert.equal(await deny(next),200);
+  assert.deepEqual(await settled(oauth,next.flowId),{status:'failed',error:'access_denied'});
+  assert.equal(network.mock.callCount(),1);
+  assert.deepEqual(await oauth.chatGPTConnection(),{connected:false,accounts:[]});
+  assert.deepEqual(readdirSync(home),['chatgpt-host.json']);
 });

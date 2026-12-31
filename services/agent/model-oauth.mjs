@@ -1,6 +1,7 @@
 /** Renderer-facing OAuth transactions. Only the official authorization URL and safe status leave the host. */
 import {randomUUID} from 'node:crypto';
-import {createClient} from './chatgpt.mjs';
+import {createClient, hasChatGPTStorage} from './chatgpt.mjs';
+import {friendsBeta} from './settings.mjs';
 import {clearGoogleGrant, isGoogleConnected, signInGoogle} from './google-oauth.mjs';
 export {getGoogleModelAccess, googleOAuthSettings, isGoogleConnected} from './google-oauth.mjs';
 
@@ -12,12 +13,35 @@ const knownErrors = new Set([
   'invalid_client','access_denied','sharing_not_enabled','same_account_selected','siwc_build_missing','network_error','connection_busy','connection_changed',
   'model_authorization_required','profile_not_found',
 ]);
-const errorCode = error => [error?.code,error?.message].find(code => knownErrors.has(code)) || 'model_oauth_failed';
+function errorCode(error) {
+  if (['storage_encryption_unavailable','storage_encryption_failed','storage_provider_mismatch','storage_decryption_failed'].includes(error?.code))
+    return 'secure_storage_unavailable';
+  return [error?.code,error?.message].find(code => knownErrors.has(code)) || 'model_oauth_failed';
+}
+
+// The workbench can display and copy this URL. Never relay credentials, callback
+// results or opaque URLs whose embedded origin only appears to match the issuer.
+function browserLink(id, raw) {
+  const url = new URL(raw);
+  if (url.protocol !== 'https:' || url.origin !== origins.get(id) || url.username || url.password || url.hash)
+    throw Error('invalid_oauth_origin');
+  for (const key of ['access_token','refresh_token','id_token','id_token_hint','client_secret','code','code_verifier'])
+    if (url.searchParams.has(key)) throw Error('invalid_oauth_parameters');
+  if (id === 'chatgpt' && url.searchParams.has('redirect_uri')) {
+    const redirects = url.searchParams.getAll('redirect_uri');
+    const callback = new URL(redirects[0]);
+    if (redirects.length !== 1 || !callback.port || callback.port === '0' ||
+        callback.href !== `http://127.0.0.1:${callback.port}/auth/callback`) throw Error('invalid_oauth_callback');
+  }
+  return url.href;
+}
 
 const hasSharing = profile => profile?.status === 'connected' && profile.sharing === true;
 const accountLabel = profile => profile?.identity?.email || profile?.identity?.name || profile?.label;
+const emptyBeta = clientFactory => friendsBeta && clientFactory === createClient && !hasChatGPTStorage();
 
 async function chatGPTConnection(clientFactory) {
+  if (emptyBeta(clientFactory)) return {connected:false,accounts:[]};
   try {
     const client = await clientFactory();
     const profiles = (await client.listProfiles()).filter(profile => profile.active || (!profile.pending && hasSharing(profile)));
@@ -35,6 +59,7 @@ async function chatGPTConnection(clientFactory) {
 }
 
 export async function isChatGPTConnected(clientFactory=createClient) {
+  if (emptyBeta(clientFactory)) return false;
   try { return hasSharing(await (await clientFactory()).getSession()); }
   catch { return false; }
 }
@@ -54,16 +79,16 @@ async function signInChatGPT({clientFactory,openBrowser,signal,switchAccount}) {
   const account = switchAccount ? {newProfile:true,selectAccount:true} : await reconnectProfile(client);
   signal.throwIfAborted();
   const result = await client.signIn({...account,reconsent:true,signal});
-  if (result.status !== 'connected' || !result.sharing) throw Error('sharing_not_enabled');
+  if (!hasSharing(result)) throw Error('sharing_not_enabled');
 }
 
 export function createModelOAuth({home,clientFactory=createClient,fetchImpl=fetch}) {
   const flows = new Map(); // One latest transaction per provider, including its final result.
   let closed = false;
   let selectingChatGPT = false;
-  const find = flowId => {
+  const find = (flowId, provider) => {
     const flow = [...flows.values()].find(value => value.id === flowId);
-    if (!flow) throw Error('oauth_flow_not_found');
+    if (!flow || (provider !== undefined && flows.get(provider) !== flow)) throw Error('oauth_flow_not_found');
     return flow;
   };
   function cancelFlow(flow) {
@@ -73,6 +98,9 @@ export function createModelOAuth({home,clientFactory=createClient,fetchImpl=fetc
   return {
     async start(id, options={}) {
       if (closed || !origins.has(id)) throw Error('invalid_oauth_provider');
+      if (id === 'chatgpt' && (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => key !== 'switchAccount' || typeof options[key] !== 'boolean')))
+        throw Error('invalid_model_settings');
       if (id === 'chatgpt' && selectingChatGPT) throw Error('connection_busy');
       if (flows.get(id)?.result.status === 'pending') throw Error('oauth_in_progress');
       const ready = Promise.withResolvers();
@@ -85,10 +113,9 @@ export function createModelOAuth({home,clientFactory=createClient,fetchImpl=fetc
       function openBrowser(raw) {
         signal.throwIfAborted();
         if (opened) throw Error('oauth_retry_required');
-        const url = new URL(raw);
-        if (url.origin !== origins.get(id) || url.username || url.password) throw Error('invalid_oauth_origin');
+        const authorizationUrl = browserLink(id,raw);
         opened = true;
-        ready.resolve({flowId:flow.id,authorizationUrl:url.href});
+        ready.resolve({flowId:flow.id,authorizationUrl});
       }
       const run = id === 'google' ? signInGoogle({home,options,signal,openBrowser,fetchImpl})
         : signInChatGPT({clientFactory,openBrowser,signal,switchAccount:options.switchAccount === true});
@@ -104,9 +131,9 @@ export function createModelOAuth({home,clientFactory=createClient,fetchImpl=fetc
       }).finally(() => clearTimeout(timer));
       return ready.promise;
     },
-    status(flowId) { return {...find(flowId).result}; },
-    async cancel(flowId) {
-      const flow = find(flowId);
+    status(flowId, provider) { return {...find(flowId,provider).result}; },
+    async cancel(flowId, provider) {
+      const flow = find(flowId,provider);
       cancelFlow(flow);
       await flow.finished;
       return {...flow.result};
@@ -115,6 +142,7 @@ export function createModelOAuth({home,clientFactory=createClient,fetchImpl=fetc
     async selectChatGPTAccount(profileId) {
       if (closed || selectingChatGPT || flows.get('chatgpt')?.result.status === 'pending') throw Error('connection_busy');
       if (typeof profileId !== 'string' || !profileId) throw Error('invalid_model_settings');
+      if (emptyBeta(clientFactory)) throw Error('profile_not_found');
       selectingChatGPT = true;
       try {
         const client = await clientFactory();

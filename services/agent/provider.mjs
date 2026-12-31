@@ -8,6 +8,7 @@ import { responseToolChunks } from './responses-protocol.mjs';
 import {chatImageTarget,prepareVisionRequest,supportsChatImages} from './chat-vision.mjs';
 import {chatCompletionChunks} from './chat-completions.mjs';
 import {createModelProviderStore} from '../bot/model-providers.mjs';
+import {friendsBeta} from './settings.mjs';
 import {errorEvent} from './errors.mjs';
 import {toolFailureMessage} from './tool-diagnostic.mjs';
 import {MODEL_RETRY_POLICY} from './model-retry.mjs';
@@ -36,7 +37,17 @@ export async function apply(ctx, config) {
 export function createSubscriptionAdapter({LlmAdapter,LlmError},client,config,filter=options=>options,onPreview,getAttachments=()=>undefined){
   const store = config.modelProviderHome && createModelProviderStore(config.modelProviderHome);
   const pinned = config.pinModelProvider && (config.modelProviderRef ? store.resolveRef(config.modelProviderRef) : store?.active());
-  const selection = () => pinned || store?.active() || {id:'chatgpt',model:NOVA_MODEL};
+  const selection = (catalog=false) => {
+    if (pinned) return pinned;
+    if (store) {
+      // The Harness queries capabilities before a fresh Beta has a model.
+      // A catalog entry cannot authorize an actual request.
+      if (catalog) return store.selected() ?? {id:'unconfigured',model:'unconfigured'};
+      return store.active();
+    }
+    if (friendsBeta) throw Error('spark_beta_chat_model_required');
+    return {id:'chatgpt',model:NOVA_MODEL};
+  };
   return new class SubscriptionAdapter extends LlmAdapter {
     imageRequestTarget(_provider,_model,image) {
       return chatImageTarget(image);
@@ -44,7 +55,7 @@ export function createSubscriptionAdapter({LlmAdapter,LlmError},client,config,fi
     providerRetryPolicy(provider){
       return provider===NOVA_PROVIDER?MODEL_RETRY_POLICY:undefined;
     }
-    info(provider,id=NOVA_MODEL,selected=selection()) {
+    info(provider,id=NOVA_MODEL,selected=selection(true)) {
       const budget=config.modelBudget;
       const defaultMaxTokens=isGoogleNeon(selected) && budget?.googleNeonDefaultMaxTokens!==undefined
         ? budget.googleNeonDefaultMaxTokens : budget?.defaultMaxTokens;

@@ -17,6 +17,8 @@ Precise import commits, versions and preserved Harness patches are recorded in `
 
 SIWC is included at the revision in `upstream.lock.json`. It has a **noncommercial license**, including restrictions on commercial development, use and redistribution. The root Apache-2.0 license does not replace or expand those rights. Preserve `engine/siwc/LICENSE`, `engine/siwc/THIRD_PARTY_NOTICES.md`, package notices and upstream attribution. OpenNova's SIWC modifications carry source-file change notices and the same SIWC license; see `patches/siwc/README.md` and `patches/siwc/LICENSE`. Bundling source does not grant access to OpenAI services or rights to OpenAI trademarks and branded assets.
 
+OpenNova Beta with ChatGPT sign-in includes the local SIWC runtime under `engine/siwc/packages/local/dist/`. OpenNova modified the structured response and streaming support in `errors.js`, `index.js`, `items.js`, `responses.js` and `stream-transport.js`. The modified modules retain change notices and the SIWC Noncommercial License v1.0. The distribution includes `engine/siwc/LICENSE`, `engine/siwc/THIRD_PARTY_NOTICES.md`, `engine/siwc/docs/dependency-inventory.json` and the notices included with its runtime dependencies.
+
 Package dependencies are recorded in their respective lockfiles and retain their own licenses.
 
 Audio/model weights, cloud services and account authorization are not distributed with the source. Follow the selected provider or model's terms when obtaining and using them. Existing component-specific notices in `services/`, `tools/` and `videos/` continue to apply.

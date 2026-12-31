@@ -46,8 +46,7 @@ export function ComposerModelSelect({ api, disabled, onSwitching }) {
     }
   }
 
-  const choices = settings?.providers?.filter(p => (!friendsBeta || p.id !== 'chatgpt') &&
-    (p.active || (p.configured && modelProviderReady(p)))) || [];
+  const choices = settings?.providers?.filter(p => p.active || (p.configured && modelProviderReady(p))) || [];
   return <div className="composer-model">
     <label title="切换所有对话的默认模型">
       <span>默认模型</span>
