@@ -124,6 +124,7 @@ test('early planning allows only available stages and editing the brief returns 
   await click('选题调研',menu);
   await click('修改选题');
   assert.equal(view.getByLabelText('输入想法').value,'雨滴');
+  assert.equal(view.container.querySelector('a[href="#/work/new/social"]'),null);
   await click('返回项目');
   assert.ok(view.getByRole('heading',{name:'选题调研'}));
   assert.equal(requests.length,0);

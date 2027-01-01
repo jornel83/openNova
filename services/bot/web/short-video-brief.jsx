@@ -1,6 +1,7 @@
 import React,{useState,useEffect,useRef} from 'react';
 import {api,useWorkbenchRead} from './workbench-data.mjs';
 import {ProjectDirectoryField} from './ai-edit-studio.jsx';
+import {SocialBack} from './social-back.jsx';
 import {ideaTitle,linkedIdea} from './short-video-reference.mjs';
 import {Btn,FileButton,Media,Segment,Steps,VideoBrowserHint,explain,images,pixels,upload} from './short-video-shared.jsx';
 
@@ -112,9 +113,11 @@ export function ShortVideoStudio({onCreated,selectProject,w,back}){
     setRefs([...refs,...files.map(file=>({file,number:nextNumber.current++}))]);update({error:''});
   }
   return <section className="sv">
-    <main className="sv-wrap"><Steps page="brief"/>
+    <main className="sv-wrap">
+    {!w&&!back&&<SocialBack busy={!!draft.status}/>}
+    <Steps page="brief"/>
     <header className="sv-title"><div><h1>短视频创作</h1><p>输入想法、粘贴文章或视频链接，也可以从本地素材开始。</p></div>
-      {back?<Btn onClick={back}>返回项目</Btn>:<a href="#/work/new/social">返回自媒体</a>}</header>
+      {back&&<Btn onClick={back} disabled={!!draft.status}>返回项目</Btn>}</header>
     <fieldset className="sv-entry" disabled={!!draft.status}>
       <div className="sv-row sv-tabs"><Segment value={mode} onChange={select} label="选题来源" choices={[[0,'输入想法'],[1,'网页链接'],[2,'本地素材']]}/>
         <span className="sv-grow"/><FileButton accept={images} multiple choose={add}>添加参考图</FileButton></div>
