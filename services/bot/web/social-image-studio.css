@@ -16,6 +16,9 @@ html[data-theme="dark"] .si-studio {
 .si-studio button:disabled { opacity:.58; cursor:default; }
 .si-studio svg { flex:none; }
 .si-wrap { width:min(var(--si-content),calc(100% - 68px)); margin-inline:auto; }
+.si-back { flex:none; padding:clamp(8px,3cqh,20px) 0 4px; }
+.si-back + .si-flow { min-height:120px; }
+.si-back + .si-flow .si-intro { padding-top:clamp(12px,8.5vh - 52px,54px); }
 .si-flow { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; container:si-flow / size; }
 .si-intro { padding:clamp(24px,8.5vh,106px) 0 20px; }
 .si-intro h1 { margin-bottom:38px; font-size:26px; font-weight:540; letter-spacing:.02em; line-height:1.4; text-align:center; }

@@ -12,8 +12,9 @@ html[data-theme="dark"] .sv{--ink-muted:var(--ink-secondary)}
 .sv summary,.sv button{cursor:pointer}
 .sv button,.sv input,.sv select,.sv textarea{font:inherit;color:inherit}
 .sv button{border:none;padding:0;background:none}
-.sv a{color:var(--accent-ink);text-decoration:none}
-.sv a:hover{text-decoration:underline}
+.sv a:not(.wb-back){color:var(--accent-ink);text-decoration:none}
+.sv a:not(.wb-back):hover{text-decoration:underline}
+.sv-wrap:has(> .wb-social-back){padding-top:20px}
 .sv :is(button,input,select,textarea):disabled{opacity:.56;cursor:default}
 .sv :is(button,summary,a):focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .sv label{display:block;font-size:13px;font-weight:540}

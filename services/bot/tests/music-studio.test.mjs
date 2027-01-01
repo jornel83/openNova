@@ -67,6 +67,7 @@ test('the music creation route belongs to social and Spark settings list its dis
 
 test('new music project keeps the same confirmed request across a missing receipt and never calls chat',async t=>{
   const creations=[],sends=[],opened=[];
+  const pending=Promise.withResolvers();
   t.mock.method(api,'call',async(name,body)=>{
     if(name==='media-credentials')return {configured:true};
     if(name==='media-credential-check')return {check:'ok',models:['ace-music-v1-flash']};
@@ -75,13 +76,17 @@ test('new music project keeps the same confirmed request across a missing receip
     if(name==='music-state')return base;
     if(name==='music-action'){
       sends.push(body);
-      if(sends.length===1)throw Object.assign(Error('missing'),{code:'network'});
+      if(sends.length===1){await pending.promise;throw Object.assign(Error('missing'),{code:'network'});}
       return {...base,revision:1,versions:[{...first,status:'queued'}]};
     }
     assert.fail(name);
   });
   const view=render(React.createElement(NewProject,{scene:'social',mode:'music',onCreated:id=>opened.push(id)}));
   await act(async()=>{});
+  const back=view.getByRole('link',{name:'返回'});
+  assert.equal(back.getAttribute('href'),'#/work/new/social');
+  assert.equal(view.container.querySelector('a,button,input,textarea'),back);
+  assert.deepEqual([...view.container.querySelectorAll('a[href="#/work/new/social"]')],[back]);
   const create=()=>view.getByRole('button',{name:'创建项目并生成'});
   assert.ok(create().disabled);
   entered(view.getByLabelText('音乐描述'),'🍊'.repeat(4095));
@@ -104,6 +109,10 @@ test('new music project keeps the same confirmed request across a missing receip
   entered(view.getByLabelText('种子（可选）'),'0');
   assert.equal(sends.length,0);
   await click(view,'创建项目并生成');
+  assert.equal(back.getAttribute('aria-disabled'),'true');
+  assert.ok(!back.hasAttribute('href'));
+  await act(async()=>pending.resolve());
+  assert.equal(back.getAttribute('href'),'#/work/new/social');
   assert.equal(creations[0].sceneId,'social');
   assert.deepEqual(sends[0],{action:'generate',actionId:sends[0].actionId,expectedProject:await selected(),
     revision:0,prompt:'晨风',lyrics:'光',seconds:10,seed:0});

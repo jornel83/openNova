@@ -1,6 +1,7 @@
 import React,{useEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react';
 import {api,useWorkbenchRead} from './workbench-data.mjs';
 import {Icon} from './icons.jsx';
+import {SocialBack} from './social-back.jsx';
 import {formStore} from './ai-edit-studio.jsx';
 import {validSparkSource} from '../images/ai-edit-spec.mjs';
 import {localAsset} from './ai-edit-draft.mjs';
@@ -213,6 +214,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
       e.preventDefault();setDrag(false);
       if(!preview)void addFiles([...e.dataTransfer.files]);
     }}>
+    {!projectId&&<div className="si-wrap si-back"><SocialBack busy={busy}/></div>}
     <div className="si-flow" ref={flow}>
       {intro?<Inspiration {...{draft,samples,choose,history,busy,onBack}} count={rounds.length}/>:
         <div className="si-results si-wrap">

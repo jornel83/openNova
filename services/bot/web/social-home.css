@@ -1,4 +1,6 @@
 /* H2 自媒体新建页 */
+.wb-social-back { line-height:1.55; }
+.wb-social-back[aria-disabled="true"] { opacity:.55; pointer-events:none; }
 .wb-social-home {
   container: social-home / inline-size;
   padding: 28px clamp(18px, 3.4vw, 48px) 38px;

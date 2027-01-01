@@ -2,6 +2,7 @@ import React, {useContext, useEffect, useRef, useState, useSyncExternalStore} fr
 import {api, useWorkbenchRead} from './workbench-data.mjs';
 import {labels} from './api.mjs';
 import {Icon} from './icons.jsx';
+import {SocialBack} from './social-back.jsx';
 import {OpenSettingsContext} from './ark-credential-notice.jsx';
 import {formStore, ProjectDirectoryField} from './ai-edit-studio.jsx';
 import './music-studio.css';
@@ -330,9 +331,10 @@ export function MusicCard({projectId, drafts, read, selectProject, onChange, onC
 
 export function MusicStudio({selectProject,onCreated}) {
   const profile = useWorkbenchRead('media-credentials',{provider:'spark'});
+  const busy = useSyncExternalStore(home.subscribe,()=>!!home.get().status);
   return <section className="wb-page">
     <div className="wf-form-shell">
-      <a className="wb-back" href="#/work/new/social">‹ 返回自媒体</a>
+      <SocialBack busy={busy}/>
       <div>
         <h1 className="wb-page-title">音乐生成</h1>
         <p className="wb-page-desc">描述想要的情绪、节奏和乐器。选择歌曲后，还可以为自己的歌词谱曲。</p>

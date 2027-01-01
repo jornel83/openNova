@@ -166,12 +166,18 @@ test('new creation switches scenes, builds a prompt with uploads and three look 
     return {reference:{id:'upload-'+uploads.length}};
   });
   const view=await mount(SocialImageStudio,{mode:'write',selectProject,onCreated:id=>opened.push(id)});
+  const back=view.getByRole('link',{name:'返回'});
+  assert.equal(back.getAttribute('href'),'#/work/new/social');
+  assert.equal(view.container.querySelector('a,button,input,textarea'),back);
+  assert.ok(back.querySelector('svg[aria-hidden=true]'));
   const prompt=view.getByRole('textbox',{name:'图片描述'});
   assert.equal(prompt.placeholder,'上传参考图、输入文字或 @ 主体，描述你想生成的图片。');
   assert.equal(view.getByRole('button',{name:'生成图片'}).disabled,true);
   await click(view,'换一组');
   await click(view,'试一试插画头像');
   assert.match(prompt.value,/旧书店/);
+  assert.equal(view.getByRole('link',{name:'返回'}),back);
+  assert.deepEqual([...view.container.querySelectorAll('a[href="#/work/new/social"]')],[back]);
   await click(view,'换一组');
   await click(view,'试一试旅行笔记封面');
   assert.match(prompt.value,/秋日来信/);
@@ -225,6 +231,7 @@ test('a disconnected Spark account keeps the cover draft and creates no empty pr
   const calls=[];
   t.mock.method(api,'call',async method=>{calls.push(method);return {configured:false};});
   const view=await mount(SocialImageStudio,{mode:'cover',selectProject});
+  assert.equal(view.getByRole('link',{name:'返回'}).getAttribute('href'),'#/work/new/social');
   const prompt=view.getByRole('textbox').value;
   await click(view,'生成图片');
   assert.deepEqual(calls,['social-image-config']);
@@ -375,6 +382,7 @@ test('empty project, failed poll and project changes keep drafts isolated',async
   await click(view,'重新读取');
   assert.equal(reload.mock.callCount(),1);
   await updateProject(view,{drafts,read:read(null),onBack});
+  assert.equal(view.queryByRole('link',{name:'返回'}),null);
   await click(view,'项目对话');
   assert.equal(onBack.mock.callCount(),1);
   fireEvent.change(view.getByRole('textbox'),{target:{value:'项目甲的草稿'}});
@@ -638,6 +646,8 @@ test('a first text creation polls only its own action, ticks locally and cancels
   await typePrompt(view,prompt);
   await click(view,'生成图片');
   const status=view.getByRole('group',{name:'图片分析进度'});
+  assert.equal(view.getByRole('link',{name:'返回'}).getAttribute('aria-disabled'),'true');
+  assert.equal(view.container.querySelector('a[href="#/work/new/social"]'),null);
   assert.match(status.textContent,/正在等待模型返回方案.*已用 38 秒/);
   await act(async()=>{now+=2000;tick();});
   assert.equal(within(status).getByRole('timer').textContent,'已用 40 秒');
@@ -651,6 +661,7 @@ test('a first text creation polls only its own action, ticks locally and cancels
   assert.match(status.textContent,/正在取消分析/);
   await act(async()=>job.resolve({workflow:analysisWorkflow('failed',1,{code:'cancelled',canDirect:false})}));
   assert.deepEqual(opened,[projectId]);
+  assert.equal(view.getByRole('link',{name:'返回'}).getAttribute('href'),'#/work/new/social');
   assert.equal(view.queryByRole('timer'),null);
 });
 

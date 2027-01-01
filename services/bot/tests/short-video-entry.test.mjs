@@ -38,7 +38,7 @@ const {ShortVideoStudio,api}=require(join(directory,'entry.cjs'));
 const projectId='social-story',state={projectId:'previous-project',revision:7};
 const expectedProject={projectId,revision:8};
 const submit='开始调研';
-function studio(t,{w,rejectOnce=false,received=false,pairVideo,webAccess={read:true,search:true}}={}){
+function studio(t,{w,rejectOnce=false,received=false,pairVideo,research,webAccess={read:true,search:true}}={}){
   const creates=[],uploads=[],selections=[],requests=[],opened=[],reads=[],pairing=[];
   t.mock.method(api,'uploadProjectAsset',async upload=>{
     uploads.push(upload);
@@ -56,6 +56,7 @@ function studio(t,{w,rejectOnce=false,received=false,pairVideo,webAccess={read:t
     if(name==='projects')return {state};
     if(name==='short-video-action'){
       requests.push(body);
+      if(research)await research;
       if(rejectOnce&&requests.length===1)throw Error('short_video_plan_web');
       return {workflow:{revision:1}};
     }
@@ -81,7 +82,10 @@ test('short video entry belongs to social, and uses vertical 720p with AI durati
   assert.ok(sceneMeta.social.cardKeys.includes('short-video'));
   assert.equal(workflowModes['short-video'].title,'短视频创作');
   const {view,button,type,click,creates,requests,selections,opened,reads}=studio(t);
-  assert.equal(view.getByRole('link',{name:'返回自媒体'}).getAttribute('href'),'#/work/new/social');
+  const back=view.getByRole('link',{name:'返回'});
+  assert.equal(back.getAttribute('href'),'#/work/new/social');
+  assert.equal(view.getByRole('navigation',{name:'短视频制作阶段'}).previousElementSibling,back);
+  assert.deepEqual([...view.container.querySelectorAll('a[href="#/work/new/social"]')],[back]);
   assert.equal(view.getByLabelText('画面').value,'9:16');
   assert.equal(view.getByLabelText('时长').value,'auto');
   assert.equal(button('720p').getAttribute('aria-pressed'),'true');
@@ -98,6 +102,19 @@ test('short video entry belongs to social, and uses vertical 720p with AI durati
   assert.deepEqual(requests,[{action:'research',revision:0,expectedProject,actionId:requests[0].actionId,
     brief:{topic:'雨夜里的一扇窗',url:'',quality:720,ratio:'9:16',seconds:null,main:undefined,refs:[]}}]);
   assert.deepEqual(opened,[projectId]);
+});
+
+test('short video back link is unavailable until the pending project request settles',async t=>{
+  const pending=Promise.withResolvers();
+  const {view,type,click,requests}=studio(t,{research:pending.promise,rejectOnce:true});
+  type('输入想法','海上的晨雾');
+  await click(submit);
+  const back=view.getByRole('link',{name:'返回'});
+  assert.equal(back.getAttribute('aria-disabled'),'true');
+  assert.ok(!back.hasAttribute('href'));
+  await act(async()=>pending.resolve());
+  assert.equal(back.getAttribute('href'),'#/work/new/social');
+  assert.equal(requests.length,1);
 });
 
 test('link-only research accepts public web URLs, custom seconds and landscape delivery',async t=>{
