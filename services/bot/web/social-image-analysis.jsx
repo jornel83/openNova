@@ -9,16 +9,14 @@ const duration=ms=>Number.isFinite(ms)&&ms>=0?(ms/1000).toFixed(2)+' 秒':'';
 
 // Bound to a single project and action by the parent's React key. A late
 // cancel result cannot change the caller's report or start another request.
-export function AnalysisProgress({planning,reload,offline}){
+export function AnalysisProgress({planning,delivery,reload,offline}){
   const {projectId,id,stage,startedAt,elapsedMs}=planning;
   const mounted=useRef(false),cancelling=useRef(false);
-  const [now,tick]=useState(Date.now),[state,setState]=useState('');
+  const [state,setState]=useState('');
   useEffect(()=>{
     mounted.current=true;
-    tick(Date.now());
-    const timer=setInterval(()=>tick(Date.now()),1000);
-    return ()=>{clearInterval(timer);mounted.current=false;};
-  },[startedAt]);
+    return ()=>{mounted.current=false;};
+  },[]);
   async function cancel(){
     if(cancelling.current||!mounted.current)return;
     cancelling.current=true;
@@ -32,11 +30,11 @@ export function AnalysisProgress({planning,reload,offline}){
     }
     if(mounted.current)reload?.();
   }
-  const elapsed=Math.floor(Math.max(0,now-startedAt,elapsedMs||0)/1000);
   return <div className="si-info si-progress" role="group" aria-label="图片分析进度">
     <span className="si-loader" aria-hidden="true"/>
     <span role="status">{state==='waiting'?'正在取消分析':offline?'等待同步分析进度':stage}</span>
-    <span role="timer">已用 {elapsed} 秒</span>
+    {state!=='waiting'&&!offline&&(delivery?<Generating startedAt={delivery.startedAt}/>:
+      <Elapsed startedAt={startedAt} elapsedMs={elapsedMs}/>)}
     <button type="button" className="si-small" disabled={state==='waiting'} onClick={cancel}>取消分析</button>
     {state==='uncertain'&&<span role="alert" className="si-error">取消尚未确认，请核对进度或重试。</span>}
   </div>;
@@ -84,7 +82,7 @@ function PlanDetails({report,items,order}){
   </>;
 }
 
-function GenerationClock({startedAt,elapsedMs}){
+function Elapsed({startedAt,elapsedMs=0}){
   const [now,setNow]=useState(Date.now);
   useEffect(()=>{
     const update=()=>setNow(Date.now());
@@ -97,62 +95,55 @@ function GenerationClock({startedAt,elapsedMs}){
       window.removeEventListener('pageshow',update);
     };
   },[]);
-  return <span role="timer">已用 {Math.floor((elapsedMs+Math.max(0,now-startedAt))/1000)} 秒</span>;
+  return <span role="timer">已用 {Math.floor(Math.max(0,now-startedAt,elapsedMs)/1000)} 秒</span>;
 }
 
-function generationState(batch,{running,offline,stopped,reviewing}){
-  const has=status=>batch.some(c=>c.status===status);
-  if(stopped)return '已停止等待';
-  if(running)return offline?'等待同步':'生成中';
-  if(has('unknown'))return '待核对';
-  if(reviewing)return '审阅中';
-  if(has('pending'))return '等待生成';
-  if(has('failed'))return has('ready')?'部分生成失败':'生成失败';
-  if(has('cancelled'))return has('ready')?'部分已取消':'已取消';
-  if(batch.every(c=>c.status==='ready'))return batch.some(c=>c.generationTiming?.lookupOnly)?'已取回原图':'生成完成';
+export function Generating({startedAt}){
+  return <span>生成中 · <Elapsed key={startedAt} startedAt={startedAt}/></span>;
 }
 
-// The candidates run serially. Sum the executor intervals, not the gap
-// between them (which may include a review or a capability check).
-function GenerationSummary({items,retryIndex,offline}){
-  if(!items.length)return null;
+// Only the client that observed both ends can show a total. Executor times,
+// analysis telemetry and the time a round was created are not substitutes.
+export function GenerationSummary({items,retryIndex,offline,delivery}){
   const lookup=items.find(c=>c.status==='running'&&c.generationTiming?.lookupOnly);
-  if(lookup)return ' · '+(lookup.generationTiming.stopped?'已停止等待':offline?'等待同步':'正在取回原图');
+  if(lookup)return lookup.generationTiming.stopped?'已停止等待':offline?'等待同步':'正在取回原图';
   const retry=items.find(c=>c.index===retryIndex);
   const batch=retry?[retry]:items;
-  const prefix=retry?' · 第 '+(retry.index+1)+' 张重试 · ':' · ';
-  const running=batch.find(c=>c.status==='running');
-  const stopped=batch.some(c=>c.generationTiming?.stopped||c.error==='social_image_wait_stopped');
-  const reviewing=batch.some(c=>c.visualReview?.status==='pending');
-  const state=generationState(batch,{running,offline,stopped,reviewing});
-  if(!state)return null;
-  const label=prefix+state;
-  if(offline&&running||batch.some(c=>c.generationTiming?.lookupOnly))return label;
-  const active=running&&!stopped;
-  let elapsedMs=0,measured=false;
-  for(const c of batch){
-    const {startedAt,finishedAt}=c.generationTiming??{};
-    if(c.status==='pending'||c.status==='cancelled'&&startedAt===undefined)continue;
-    if(!Number.isSafeInteger(startedAt)||startedAt<0)return label;
-    if(c===running&&active)continue;
-    if(!Number.isSafeInteger(finishedAt)||finishedAt<startedAt)return label;
-    elapsedMs+=finishedAt-startedAt;
-    measured=true;
+  const has=status=>batch.some(c=>c.status===status);
+  function summary(){
+    if(batch.some(c=>c.generationTiming?.stopped||c.error==='social_image_wait_stopped'))return '已停止等待';
+    if(has('unknown'))return '待核对';
+    const active=has('pending')||has('running');
+    if(!active){
+      if(has('failed'))return has('ready')?'部分生成失败':'生成失败';
+      if(has('cancelled'))return has('ready')?'部分已取消':'已取消';
+      if(!batch.every(c=>c.status==='ready'&&c.file?.id))return '结果待核对';
+      if(batch.some(c=>c.generationTiming?.lookupOnly))return '已取回原图';
+    }
+    if(!delivery){
+      if(!active)return '生成完成';
+      if(offline)return '等待同步';
+      return has('running')?'生成中':'等待生成';
+    }
+    const files=batch.map(c=>delivery.files[c.index]);
+    if(files.some((file,i)=>file&&file.id!==batch[i].file?.id))return '结果待核对';
+    if(files.some(file=>file?.failed))return '图片读取失败';
+    if(!active&&files.every(file=>file?.at!==undefined)){
+      const elapsed=Math.max(...files.map(f=>f.at))-delivery.startedAt;
+      return elapsed<0?'生成完成':'生成完成 · 用时 '+Math.floor(elapsed/1000)+' 秒';
+    }
+    return offline?'等待同步':<Generating startedAt={delivery.startedAt}/>;
   }
-  if(active){
-    const {startedAt}=running.generationTiming;
-    return <>{label} · <GenerationClock key={startedAt} {...{startedAt,elapsedMs}}/></>;
-  }
-  return measured?label+' · '+(reviewing?'生成用时 ':'用时 ')+Math.floor(elapsedMs/1000)+' 秒':label;
+  return <>{retry&&'第 '+(retry.index+1)+' 张重试 · '}{summary()}</>;
 }
 
-export function ImageAnalysis({round,items,context,latest}){
+export function ImageAnalysis({round,items,context,latest,delivery}){
   const {report,refs,id:roundId}=round;
   const {busy,live,uncertain,run,provider}=context;
   const [confirming,confirm]=useState(false);
-  const generation=<GenerationSummary items={items} retryIndex={round.retryIndex} offline={context.offline}/>;
+  const generation=items.length?<GenerationSummary items={items} retryIndex={round.retryIndex} offline={context.offline} delivery={delivery}/>:'本轮分析与提示词';
   if(!report)return <details className="si-plan si-plan-history">
-    <summary>本轮分析与提示词{generation}</summary>
+    <summary>{generation}</summary>
     <div className="si-plan-note">{round.analysis==='fallback'?'旧版记录仅标注了降级，未保存原因。':'旧版记录未保存完整分析过程。'}</div>
     <Prompts items={items}/>
   </details>;
@@ -184,7 +175,7 @@ export function ImageAnalysis({round,items,context,latest}){
       </div>
     </div>:<>
       <details open={planned}>
-        <summary>{retrying?'上次分析与提示词':'本轮分析与提示词'}{generation}</summary>
+        <summary>{retrying?'上次分析与提示词':generation}</summary>
         <PlanDetails {...{report,items,order}}/>
       </details>
       {waiting&&latest&&<>

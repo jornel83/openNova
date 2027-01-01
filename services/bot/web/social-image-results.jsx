@@ -1,7 +1,8 @@
-import React,{useEffect,useRef,useState} from 'react';
+import React,{useEffect,useRef,useState,useSyncExternalStore} from 'react';
 import {api} from './workbench-data.mjs';
 import {labels} from './api.mjs';
 import {ImageAnalysis} from './social-image-analysis.jsx';
+import {imageDelivery,recordDelivery,subscribeDeliveries} from './social-image-delivery.mjs';
 import {ImageReview,ImageRoute} from './image-review.jsx';
 import {imageModelName} from '../images/static-image-spec.mjs';
 import {Icon} from './icons.jsx';
@@ -21,13 +22,13 @@ export const message=(error,fallback='请刷新图片记录后再试。')=>{
 async function verifiedMedia(projectId,id){
   if(!projectId||!id)throw Error('social_image_file_changed');
   const media=await api.call('social-image-media',{projectId,id});
-  if(!/^data:image\/(?:png|jpeg|webp);base64,/i.test(media?.url))throw Error('social_image_file_changed');
+  if(!/^data:image\/(?:png|jpeg|webp);base64,[a-z0-9+/]/i.test(media?.url))throw Error('social_image_file_changed');
   return media;
 }
 
 // Load only nearby rounds. A changed project, file or retry invalidates any
 // pending response and the previous preview is never used as a download.
-export function Photo({projectId,item,alt='',lazy=false,allowRetry=true}){
+export function Photo({projectId,item,alt='',lazy=false,allowRetry=true,generationId,slot}){
   const host=useRef(null);
   const [inside,show]=useState(!lazy||typeof IntersectionObserver==='undefined');
   const [result,setResult]=useState(null),[version,retry]=useState(0);
@@ -47,15 +48,25 @@ export function Photo({projectId,item,alt='',lazy=false,allowRetry=true}){
     }
     let ignore=false;
     verifiedMedia(projectId,item.id).then(({url})=>{
-      if(!ignore)setResult({key,url});
+      // The bytes reached this client even if the user left the project.
+      // Credit the request that initiated the read, never the current page.
+      const receipt=generationId&&recordDelivery(projectId,generationId,slot,item.id);
+      if(!ignore)setResult({key,url,receipt});
     },error=>{
-      if(!ignore)setResult({key,error:message(error,'暂时无法读取图片。')});
+      if(ignore)return;
+      if(generationId)recordDelivery(projectId,generationId,slot,item.id,true);
+      setResult({key,error:message(error,'暂时无法读取图片。')});
     });
     return ()=>{ignore=true;};
+    // Attribution is captured at read start. Retrying a sibling changes
+    // the round's generationId but must not reload this same file.
   },[key,projectId,item.file,item.id,inside,version]);
   const image=result?.key===key?result:null;
   return <span className="si-photo" ref={host}>
-    {image?.url?<img src={image.url} alt={alt} onError={()=>setResult({key,error:'图片无法显示。'})}/>:
+    {image?.url?<img src={image.url} alt={alt} onError={()=>{
+      if(image.receipt)recordDelivery(projectId,generationId,slot,item.id,true,image.receipt);
+      setResult({key,error:'图片无法显示。'});
+    }}/>:
       image?.error?<span title={image.error} className="si-photo-error">图片不可用</span>:
         <span className="si-loader" aria-label="正在读取图片"/>}
     {allowRetry&&image?.error&&<button className="si-reload" aria-label="重新读取图片" title={image.error} onClick={()=>{
@@ -187,6 +198,9 @@ const textModes={none:'无文字',preserve:'保留文字',add:'添加文字',rem
 export function ImageRound({round,group,context,latest}){
   const {projectId,open,busy,run,edit,live,uncertain}=context;
   const {scene,refs,ratio,quality,prompt,count,id}=round;
+  const delivery=useSyncExternalStore(subscribeDeliveries,()=>imageDelivery(projectId,round.generationId));
+  const belongs=item=>delivery&&!item.generationTiming?.lookupOnly&&
+    (round.retryIndex==null||round.retryIndex===item.index);
   const provider=round.provider||'spark';
   const route=context.routeFor('',provider);
   context={...context,canGenerate:!!route.caps,provider};
@@ -214,7 +228,9 @@ export function ImageRound({round,group,context,latest}){
       {items.map(item=><div key={item.index} className={'si-tile'+(round.selected===item.index?' si-chosen':'')}>
         {ready(item)?<>
           <div className="si-result">
-            <Photo projectId={projectId} item={item.file} lazy alt={'候选图 '+(item.index+1)}/>
+            <Photo projectId={projectId} item={item.file} alt={'候选图 '+(item.index+1)}
+              generationId={belongs(item)?delivery.id:undefined} slot={item.index}
+              lazy={!belongs(item)||!!delivery.files[item.index]}/>
             <button className="si-zoom" aria-label={'放大第 '+(item.index+1)+' 张'} onClick={()=>open(id,item.index)}/>
             <div className="si-actions">
               <CandidateActions round={round} item={item} context={context}/>
@@ -228,7 +244,7 @@ export function ImageRound({round,group,context,latest}){
         </>:<CandidateStatus round={round} item={item} context={context}/>}
       </div>)}
     </div>}
-    <ImageAnalysis key={items.length?'results':context.revision} {...{round,items,context,latest}}/>
+    <ImageAnalysis key={items.length?'results':context.revision} {...{round,items,context,latest,delivery}}/>
     {(!items.length&&latest||items.some(item=>['cancelled','failed'].includes(item.status)))&&<div className="si-model">
       <ImageRoute provider={provider} refs={!!refs.length}/>
     </div>}
