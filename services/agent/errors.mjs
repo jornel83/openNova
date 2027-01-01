@@ -36,6 +36,7 @@ const providerHints = {
   model_connection_interrupted:'请求模型服务时连接暂时中断。',
   model_endpoint_timeout:'本步骤等待模型服务响应超时。',
   model_network_unavailable:'当前网络无法到达模型服务。',
+  proxy_configuration_unavailable:'当前代理配置不可用，已暂停 ChatGPT 请求。请前往「设置与诊断 → 测试连接」检查代理，或选择直接连接后重试。',
   model_first_response_timeout:'模型服务在首响时限内没有返回正文、推理或工具调用内容。',
   model_stream_idle_timeout:'模型已开始回复，随后连续 3 分钟没有新的输出。',
   model_temporarily_overloaded:'模型服务暂时无法处理请求。',

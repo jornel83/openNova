@@ -1,22 +1,11 @@
 /** Renderer-facing OAuth transactions. Only the official authorization URL and safe status leave the host. */
 import {randomUUID} from 'node:crypto';
 import {createClient, hasChatGPTStorage} from './chatgpt.mjs';
+import {authorizationFailure} from './authorization-failure.mjs';
 import {clearGoogleGrant, isGoogleConnected, signInGoogle} from './google-oauth.mjs';
 export {getGoogleModelAccess, googleOAuthSettings, isGoogleConnected} from './google-oauth.mjs';
 
 const origins = new Map([['chatgpt','https://auth.openai.com'],['google','https://accounts.google.com']]);
-const knownErrors = new Set([
-  'google_oauth_client_required','google_credentials_unavailable','google_authorization_required','google_token_exchange_failed',
-  'google_authorization_denied','google_offline_access_required','oauth_cancelled','oauth_timeout','oauth_retry_required',
-  'callback_port_unavailable','secure_storage_unavailable','discovery_failed','registration_upgrade_required','account_mismatch',
-  'invalid_client','access_denied','sharing_not_enabled','same_account_selected','siwc_build_missing','network_error','connection_busy','connection_changed',
-  'model_authorization_required','profile_not_found',
-]);
-function errorCode(error) {
-  if (['storage_encryption_unavailable','storage_encryption_failed','storage_provider_mismatch','storage_decryption_failed'].includes(error?.code))
-    return 'secure_storage_unavailable';
-  return [error?.code,error?.message].find(code => knownErrors.has(code)) || 'model_oauth_failed';
-}
 
 // The workbench can display and copy this URL. Never relay credentials, callback
 // results or opaque URLs whose embedded origin only appears to match the issuer.
@@ -124,9 +113,9 @@ export function createModelOAuth({home,clientFactory=createClient,fetchImpl=fetc
         if (!opened) throw Error('model_oauth_failed');
         flow.result = {status:'connected'};
       }).catch(error => {
-        const code = errorCode(signal.aborted ? signal.reason : error);
-        flow.result = {status:'failed',error:code};
-        ready.reject(Error(code));
+        const failure = authorizationFailure(signal.aborted ? signal.reason : error);
+        flow.result = {status:'failed',...failure};
+        ready.reject(Object.assign(Error(failure.error),{code:failure.error,httpStatus:failure.httpStatus}));
       }).finally(() => clearTimeout(timer));
       return ready.promise;
     },
@@ -149,7 +138,7 @@ export function createModelOAuth({home,clientFactory=createClient,fetchImpl=fetc
         // selection, even when the caller's settings snapshot has gone stale.
         await client.selectProfile(profileId,{requireSharing:true});
       } catch (error) {
-        throw Error(errorCode(error));
+        throw Error(authorizationFailure(error).error);
       } finally { selectingChatGPT = false; }
     },
     connected(id) {

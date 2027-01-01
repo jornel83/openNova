@@ -1,6 +1,7 @@
 import {createServer} from 'node:http';
 import {timingSafeEqual} from 'node:crypto';
 import {browserHandler,streamEvents,sendArtifactBytes} from './web-http.mjs';
+import {authorizationFailure} from '../agent/authorization-failure.mjs';
 export function createBridge({token,handle,web,extension,events,taskRuntime}) {
   const browser=web?browserHandler(web,handle):null;
   return createServer(async(req,res)=>{
@@ -21,6 +22,7 @@ export function createBridge({token,handle,web,extension,events,taskRuntime}) {
       const result=await handle(req.url,body);
       if(['/delivery-preview','/background-video-preview','/project-edition-file','/experiment-evidence'].includes(req.url))sendArtifactBytes(res,result);
       else reply(200,result);
-    }catch(error){reply(error.message==='cursor_reset'?409:400,{error:String(error.message||'bot_error').slice(0,300)});}
+    }catch(error){reply(error.message==='cursor_reset'?409:400,req.url==='/model-oauth-start'
+      ? authorizationFailure(error) : {error:String(error.message||'bot_error').slice(0,300)});}
   });
 }

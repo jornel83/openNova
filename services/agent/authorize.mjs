@@ -4,6 +4,8 @@ import {fileURLToPath} from 'node:url';
 import {join,resolve} from 'node:path';
 import {createClient} from './chatgpt.mjs';
 import {accounts} from './settings.mjs';
+import {authorizationFailureText} from './authorization-failure.mjs';
+export {authorizationFailureText};
 
 export function parseAuthorizationArgs(args){
   if(!args.length)return {mode:'signin'};
@@ -61,6 +63,6 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   process.umask(0o077);const controller=new AbortController();
   for(const sig of ['SIGINT','SIGTERM'])process.once(sig,()=>controller.abort());
   try{await authorizeAccount(process.argv.slice(2),{signal:controller.signal});}
-  catch(error){const code=error.code??error.message;console.error('授权未完成：'+(/^[a-z_]{1,80}$/.test(code)?code:'authorization_failed'));process.exitCode=1;}
+  catch(error){console.error(authorizationFailureText(error));process.exitCode=1;}
   process.exit(process.exitCode??0);
 }

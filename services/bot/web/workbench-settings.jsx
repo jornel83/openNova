@@ -4,6 +4,7 @@ import { Icon } from './icons.jsx';
 import { useDeveloperMode } from './developer-mode.jsx';
 import { api } from './workbench-data.mjs';
 import { errorText } from './api.mjs';
+import { authorizationFailureText } from '../../agent/authorization-failure.mjs';
 import { modelProviderReady, notifyModelSettingsChanged, watchModelSettings } from './model-settings-events.mjs';
 import './workbench-settings.css';
 import { SparkAccess, SparkUsage, sparkMessage } from './spark-access.jsx';
@@ -58,9 +59,9 @@ function authorizationError(id, cause) {
   const code = cause?.code || cause?.message;
   if (code === 'callback_port_unavailable')
     return 'ChatGPT 授权回调端口 14555 不可用。请先完成或取消其他窗口中的登录，再重新发起授权。';
-  if (code === 'network' || code === 'network_error') return '无法连接授权服务，请检查网络后重试。';
-  if (code === 'siwc_build_missing') return '缺少 ChatGPT 登录组件，请检查 OpenNova 安装是否完整。';
-  return Object.hasOwn(settingErrors, code) ? settingErrors[code] : settingErrors.model_oauth_failed;
+  if (code === 'network') return '无法连接工作台，请检查 Bot 服务后重试。';
+  if (!cause?.httpStatus && Object.hasOwn(settingErrors, code)) return settingErrors[code];
+  return authorizationFailureText(cause);
 }
 
 function PrivateWindowLink({ url }) {
@@ -123,7 +124,7 @@ function AccountAuthorization({ provider, onConnected, onPendingChange }) {
           timer = setTimeout(check, 1500);
           return;
         }
-        if (result.status !== 'connected') throw Error(result.error || '授权未完成，请重新登录。');
+        if (result.status !== 'connected') throw Object.assign(Error(result.error || 'model_oauth_failed'), {httpStatus:result.httpStatus});
         await onConnected();
         if (stopped || pendingFlow.current !== flow.flowId) return;
         if (id === 'chatgpt') notifyModelSettingsChanged();
@@ -186,7 +187,7 @@ function AccountAuthorization({ provider, onConnected, onPendingChange }) {
         setClientSecret('');
         setNotice(flow.switchAccount ? 'ChatGPT 账号已切换。' : '账号已授权。');
       } else if (result.error && result.error !== 'oauth_cancelled') {
-        setError(authorizationError(id, Error(result.error)));
+        setError(authorizationError(id, {code:result.error,httpStatus:result.httpStatus}));
       } else {
         setNotice('授权已取消。');
       }

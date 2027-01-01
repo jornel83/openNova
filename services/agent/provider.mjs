@@ -8,7 +8,7 @@ import { responseToolChunks } from './responses-protocol.mjs';
 import {chatImageTarget,prepareVisionRequest,supportsChatImages} from './chat-vision.mjs';
 import {chatCompletionChunks} from './chat-completions.mjs';
 import {createModelProviderStore} from '../bot/model-providers.mjs';
-import {accounts,friendsBeta} from './settings.mjs';
+import {accounts,friendsBeta,refreshHarnessProxy} from './settings.mjs';
 import {errorEvent} from './errors.mjs';
 import {toolFailureMessage} from './tool-diagnostic.mjs';
 import {MODEL_RETRY_POLICY} from './model-retry.mjs';
@@ -19,6 +19,7 @@ export const inject = ['llm'];
 
 export async function apply(ctx, config) {
   if (!config?.harnessRoot) throw new Error('harnessRoot_required');
+  await refreshHarnessProxy();
   const llm = await import(pathToFileURL(join(config.harnessRoot, 'packages/llm/llm/lib/index.js')).href);
   let session;
   const getClient = () => session ??= createClient({capabilities:config.enableTools?'tools':'text'}).catch(error => {
@@ -77,6 +78,7 @@ export function createSubscriptionAdapter({LlmAdapter,LlmError},client,config,fi
     }
     async *stream(options,selected=selection()) {
       try{
+        await refreshHarnessProxy(selected.id);
         // Antigravity owns its agent loop. Internal model calls must never send its tasks to an API.
         if(selected.id==='antigravity')throw Error('antigravity_host_tools_unsupported');
         const filtered=filter(options,config,selected);

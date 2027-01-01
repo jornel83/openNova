@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createClient } from './chatgpt.mjs';
 import { completedReply } from './result.mjs';
-import { loadSettings } from './settings.mjs';
+import { loadSettings, prepareHarnessProxy, refreshHarnessProxy } from './settings.mjs';
 import { errorEvent } from './errors.mjs';
 
 process.umask(0o077);
@@ -28,6 +28,7 @@ try {
   const session = await chatgpt.getSession();
   if (session.status !== 'connected' || !session.sharing) throw new Error('chatgpt_authorization_required');
   stage = 'model_catalog';
+  await refreshHarnessProxy('chatgpt');
   const models = await chatgpt.listModels({signal:AbortSignal.timeout(30000)});
   if (!models.some(model => model.slug === NOVA_MODEL)) throw new Error(NOVA_MODEL_UNAVAILABLE);
   if (process.argv.includes('--check')) {
@@ -36,6 +37,7 @@ try {
     stage = 'harness_start';
     const {DeepSeekHarness} = await import(pathToFileURL(join(harnessRoot, 'packages/sdk/client/lib/index.js')).href);
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/KEY|TOKEN|SECRET|PASSWORD/.test(key)));
+    prepareHarnessProxy(env);
     harness = new DeepSeekHarness({
       profile:'sdk-minimal', patches:[join(here, 'voice.patch.yml')],
       provider:NOVA_PROVIDER, model:NOVA_MODEL,

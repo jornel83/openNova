@@ -1,7 +1,7 @@
 /** Per-launch module instances, local SIWC SDK, synthetic accounts and mock helpers only. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {copyFileSync,existsSync,linkSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {copyFileSync,existsSync,linkSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {pathToFileURL} from 'node:url';
@@ -28,7 +28,7 @@ async function accountFixture(t,profile,{oldMain=false}={}){
     OPENNOVA_SIWC_STORAGE:foreign,OPENNOVA_KEYCHAIN_HELPER:join(foreign,'helper'),OPENAI_API_KEY:'host-key',
     OPENNOVA_FRIENDS_BETA:'1',OPENNOVA_BOT_HOME:join(foreign,'bot')};
   for(const source of ['upstream.lock.json',...['runtime/sources','runtime/paths','agent/settings','agent/google-oauth',
-    'agent/model','agent/model-oauth','agent/chatgpt','agent/authorize','agent/siwc','agent/antigravity','bot/model-providers',
+    'agent/model','agent/model-oauth','agent/authorization-failure','agent/chatgpt','agent/authorize','agent/siwc','agent/antigravity','bot/model-providers',
     'bot/model-settings-controls','bot/tasks/agent-files','bot/spark-invite','bot/images/spark-funnel'].map(f=>'services/'+f+'.mjs')]){
     mkdirSync(dirname(join(root,source)),{recursive:true});
     copyFileSync(join(ROOT,source),join(root,source));
@@ -63,8 +63,57 @@ esac
   const store=createModelProviderStore(home);
   const controls=(client=oauth)=>createModelSettingsControls({store,oauth:client,
     googleSettings:()=>googleOAuthSettings(home),exclusive:fn=>fn(),antigravityExecutable:()=>null});
-  return {load,home,auth,foreign,helper,register,createModelProviderStore,modelBindingRef,store,controls,oauth,googleOAuthSettings};
+  return {root,load,home,auth,foreign,helper,register,createModelProviderStore,modelBindingRef,store,controls,oauth,googleOAuthSettings};
 }
+
+test('packaged workbench blocks ChatGPT login, chat and vision on a proxy warning and resumes after correction',async t=>{
+  const {root,home,controls,load,store}=await accountFixture(t,'test');
+  for(const file of readdirSync(join(ROOT,'services/agent')).filter(file=>file.endsWith('.mjs')))
+    copyFileSync(join(ROOT,'services/agent',file),join(root,'services/agent',file));
+  process.env.OPENNOVA_CONFIG=join(home,'voice.local.json');
+  writeFileSync(join(root,'services/agent/harness-proxy.mjs'),`
+    import {readFileSync} from 'node:fs';
+    export const refreshProxy=()=>JSON.parse(readFileSync(process.env.OPENNOVA_CONFIG)).app.proxyMode==='direct';`);
+  let attempts=0;
+  const api=controls({start:async()=>{attempts++;return {flowId:'test'};},chatGPTConnection:async()=>({connected:false})});
+  const {createNativeFileReader}=await load('agent/native-file-reader');
+  const {createTextCompletion}=await load('agent/text-completion');
+  const {createSubscriptionAdapter}=await load('agent/provider');
+  const {NOVA_MODEL}=await load('agent/model');
+  const {diagnosticHint}=await load('agent/errors');
+  const calls=[];
+  const client={
+    async streamResponse({onDelta}){calls.push('text');onDelta('reply');return {text:'reply'};},
+    async streamItems(){calls.push('vision');return {output:[{type:'message',role:'assistant',status:'completed',
+      content:[{type:'output_text',text:JSON.stringify({status:'read',content:'picture',limitation:null})}]}]};},
+  };
+  const read=createNativeFileReader({clientFactory:()=>client});
+  const complete=createTextCompletion({getProvider:()=>store.active(),clientFactory:()=>client});
+  const adapter=createSubscriptionAdapter({LlmAdapter:class {},LlmError:{fromFailure:({code})=>Error(code)}},client,{modelProviderHome:home});
+  const chat=()=>Array.fromAsync(adapter.stream({model:NOVA_MODEL,messages:[{role:'user',content:[{type:'text',text:'fixture'}]}]}));
+  const image=()=>read({bytes:Buffer.from('fixture'),filename:'fixture.png',mime:'image/png',question:'picture?'});
+  const text=()=>complete({system:'test',text:'question'});
+  writeFileSync(process.env.OPENNOVA_CONFIG,JSON.stringify({app:{proxyMode:'manual',proxy:'invalid'}}));
+  assert.equal((await api('/model-settings',{})).activeProvider,null);
+  await assert.rejects(api('/model-oauth-start',{id:'chatgpt'}),/proxy_configuration_unavailable/);
+  assert.equal(attempts,0);
+  store.activate('chatgpt');
+  for(const operation of [chat,text,image]){
+    await assert.rejects(operation(),error=>{
+      assert.equal(error.message,'proxy_configuration_unavailable');
+      assert.match(diagnosticHint(error),/设置与诊断 → 测试连接/);
+      return true;
+    });
+  }
+  assert.deepEqual(calls,[]);
+  writeFileSync(process.env.OPENNOVA_CONFIG,JSON.stringify({app:{proxyMode:'direct'}}));
+  assert.deepEqual(await api('/model-oauth-start',{id:'chatgpt'}),{flowId:'test'});
+  assert.equal(attempts,1);
+  assert.equal((await chat()).at(-1).reason.kind,'stop');
+  assert.equal(await text(),'reply');
+  assert.equal((await image()).content,'picture');
+  assert.deepEqual(calls,['text','text','vision']);
+});
 
 for(const [profile,[,,purpose]] of Object.entries(profiles)){
   test(profile+': first ChatGPT login, account switch, restart and removal never choose a fallback',async t=>{

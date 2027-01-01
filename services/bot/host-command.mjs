@@ -1,7 +1,7 @@
 import {mkdirSync,existsSync,writeFileSync} from 'node:fs';
 import {randomBytes} from 'node:crypto';
 import {join,dirname} from 'node:path';
-import {loadSettings} from '../agent/settings.mjs';
+import {loadSettings,prepareHarnessProxy} from '../agent/settings.mjs';
 import {botSettings,ROOT} from './settings.mjs';
 import {setup} from './setup.mjs';
 import {loadResearchConfig} from './research/config.mjs';
@@ -31,8 +31,10 @@ export function hostCommand(source,generation) {
     PATH:dirname(process.execPath)+':'+(env.PATH||'/usr/bin:/bin'),
     OPENNOVA_SIWC_ROOT:s.siwcRoot,OPENNOVA_SIWC_STORAGE:s.storageDir,OPENNOVA_KEYCHAIN_HELPER:s.keychainPath,
     NODE_OPTIONS:`--import=${JSON.stringify(join(ROOT,'services/bot/resolve.mjs'))}`});
-  if(env.OPENNOVA_PROXY){env.HTTPS_PROXY=env.OPENNOVA_PROXY;env.HTTP_PROXY=env.OPENNOVA_PROXY;}
-  if(env.HTTPS_PROXY||env.HTTP_PROXY){env.NODE_USE_ENV_PROXY='1';env.NO_PROXY='localhost,127.0.0.1'+(env.NO_PROXY?','+env.NO_PROXY:'');}
+  if(!prepareHarnessProxy(env)){
+    if(env.OPENNOVA_PROXY){env.HTTPS_PROXY=env.OPENNOVA_PROXY;env.HTTP_PROXY=env.OPENNOVA_PROXY;}
+    if(env.HTTPS_PROXY||env.HTTP_PROXY){env.NODE_USE_ENV_PROXY='1';env.NO_PROXY='localhost,127.0.0.1'+(env.NO_PROXY?','+env.NO_PROXY:'');}
+  }
   return {command:process.execPath,args:[join(s.harnessRoot,'apps/cli/lib/bin.js'),'--profile','web','--patch',patchPath,'--host','127.0.0.1','--port',String(b.webPort),'--no-open'],
     cwd:b.workspace,env};
 }

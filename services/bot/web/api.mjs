@@ -398,6 +398,7 @@ export class WebApi {
     if(retry&&sessionExpired(response,value)){await this.session();return this.call(name,body,false);}
     if(!response.ok){
       const error=Object.assign(Error(value.error||'请求失败'),{code:value.error||'request_failed'});
+      if(name==='model-oauth-start'&&Number.isInteger(value.httpStatus))error.httpStatus=value.httpStatus;
       if(name==='computer-use'&&body.action==='answer'&&error.code==='computer_expired'&&['allow','deny'].includes(value.acceptedDecision)){
         error.acceptedDecision=value.acceptedDecision;
       }

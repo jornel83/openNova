@@ -142,6 +142,9 @@ test('switching always requests an unbound registration and preserves the SDK re
     complete.reject(Object.assign(Error('Private provider message'),{code}));
     assert.deepEqual(await settled(oauth,flowId),{status:'failed',error:code});
   }
+  const late=await oauth.start('chatgpt',{switchAccount:true});
+  complete.reject(Object.assign(Error('private body'),{code:'api_error',status:429}));
+  assert.deepEqual(await settled(oauth,late.flowId),{status:'failed',error:'api_error',httpStatus:429});
   const cancelling = await oauth.start('chatgpt',{switchAccount:true});
   assert.deepEqual(await oauth.cancel(cancelling.flowId),{status:'failed',error:'oauth_cancelled'});
   const committed = await oauth.start('chatgpt',{switchAccount:true});
@@ -186,7 +189,7 @@ test('the account picker exposes only usable alternatives and serializes selecti
 test('empty Beta settings never initialize an SDK or a Keychain while inspecting account status',async t => {
   const home=mkdtempSync(join(tmpdir(),'nova-empty-beta-'));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
-  for (const file of ['chatgpt.mjs','model-oauth.mjs','google-oauth.mjs'])
+  for (const file of ['chatgpt.mjs','model-oauth.mjs','google-oauth.mjs','authorization-failure.mjs'])
     copyFileSync(new URL('../'+file,import.meta.url),join(home,file));
   writeFileSync(join(home,'settings.mjs'),`
     export const modelCredentialFile=()=>{ throw Error('unexpected Google grant access'); };
@@ -249,6 +252,37 @@ test('ChatGPT disallows caller-provided registrations, unsafe browser URLs and s
   link=issuer;
   const {flowId}=await oauth.start('chatgpt');
   assert.deepEqual(await settled(oauth,flowId),{status:'failed',error:'sharing_not_enabled'});
+});
+
+test('SIWC discovery failures preserve only the HTTP status and safe code before opening a browser',async t=>{
+  const {createChatGPT}=await import(pathToFileURL(siwcModule()));
+  let response;
+  const network=t.mock.method(globalThis,'fetch',async url=>{
+    assert.equal(String(url),'https://auth.openai.com/.well-known/openid-configuration');
+    return response();
+  });
+  const {oauth,home}=setup(t,{clientFactory:()=>createChatGPT({
+    appName:'Test',appId:'test',storageDir:home,redirectPort:0,openBrowser:assert.fail,
+    credentialEncryption:{id:'test',isAvailable:()=>true,encrypt:assert.fail,decrypt:assert.fail},
+  })});
+  const secret='https://private.invalid/?code=do-not-forward';
+  const cases=[
+    ...[403,429,503].map(status=>[()=>new Response(secret,{status}),'api_error',status]),
+    [()=>Response.json({error:secret},{status:502}),'discovery_failed',502],
+    [()=>Response.json({issuer:'https://auth.openai.com',authorization_endpoint:'broken'}),'discovery_failed',200],
+    [()=>new Response(secret),'invalid_response',200],
+    [()=>{throw Error(secret);},'network_error',undefined],
+  ];
+  for(const [simulate,code,status] of cases){
+    response=simulate;
+    await assert.rejects(oauth.start('chatgpt'),error=>{
+      assert.equal(error.message,code);
+      assert.equal(error.httpStatus,status);
+      assert.doesNotMatch(JSON.stringify(error),/private|do-not-forward/);
+      return true;
+    });
+  }
+  assert.equal(network.mock.callCount(),cases.length);
 });
 
 test('SIWC loopback conflict, cancellation, restart and stale callback stay isolated with mock discovery',async t=>{

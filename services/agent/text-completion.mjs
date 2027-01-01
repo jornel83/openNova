@@ -1,4 +1,5 @@
 import {createClient} from './chatgpt.mjs';
+import {refreshHarnessProxy} from './settings.mjs';
 import {chatCompletionChunks} from './chat-completions.mjs';
 import {safeError} from './errors.mjs';
 import {NOVA_MODEL} from './model.mjs';
@@ -17,6 +18,7 @@ export function createTextCompletion({getProvider,modelProviderHome,clientFactor
       const options={model:NOVA_MODEL,system,messages:[{role:'user',content:[{type:'text',text}]}],tools:[],signal};
       let stream;
       if(selected.id==='chatgpt'){
+        await refreshHarnessProxy('chatgpt');
         const client=await clientFactory({capabilities:'text'});
         signal?.throwIfAborted();
         stream=responseChunks(client,options,selected.model,observe);

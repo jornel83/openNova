@@ -4,6 +4,7 @@ import {mkdtempSync,writeFileSync,mkdirSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createBridge} from '../http.mjs';
+import {WebApi} from '../web/api.mjs';
 import {request} from 'node:http';
 import {createEvents} from '../desktop/events.mjs';
 
@@ -190,6 +191,30 @@ test('audio inventory and device selection require same-origin cookie and CSRF',
   assert.equal(calls.at(-1).path,'/'+route);
  }
 });
+test('OAuth start keeps upstream status separate from local HTTP errors and does not replay a 403',async t=>{
+ const server=createBridge({token:'test-only',web:{assets:tmpdir()},handle:async()=>{
+   calls++;
+   throw Object.assign(Error('private body https://secret.invalid'),{code:'api_error',httpStatus:403});
+ }});
+ let calls=0;
+ await new Promise(done=>server.listen(0,'127.0.0.1',done));
+ t.after(()=>{server.closeAllConnections();server.close();});
+ const origin='http://127.0.0.1:'+server.address().port;
+ const bearer=await fetch(origin+'/model-oauth-start',{method:'POST',headers:{Authorization:'Bearer test-only'},body:'{}'});
+ assert.equal(bearer.status,400);
+ assert.deepEqual(await bearer.json(),{error:'api_error',httpStatus:403});
+ const request=fetch;
+ let cookie;
+ t.mock.method(globalThis,'fetch',async(url,init)=>{
+   assert.equal(new URL(url).origin,origin);
+   const response=await request(url,{...init,headers:{...init.headers,Origin:origin,...(cookie?{Cookie:cookie}:{})}});
+   cookie??=response.headers.get('set-cookie').split(';')[0];
+   return response;
+ });
+ await assert.rejects(new WebApi(origin).call('model-oauth-start',{id:'chatgpt'}),{code:'api_error',message:'api_error',httpStatus:403});
+ assert.equal(calls,2);
+});
+
 test('model settings, credentials and account authorization require the workbench session and CSRF',async t=>{
  const {post,calls}=await fixture(t),login=await post('/web/session'),{csrf}=await login.json();
  const headers={Cookie:login.headers.get('set-cookie').split(';')[0],'X-OpenNova-CSRF':csrf};
