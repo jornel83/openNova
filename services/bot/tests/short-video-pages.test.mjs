@@ -57,11 +57,11 @@ const assets=Object.fromEntries(['portrait','rooftop','pool','ripple','cloud','c
 const base={projectId:'short-video-test',brief,originalResearch,research,groups,group:1,choice:2,
   direction:groups[1].options[2],board:{looks,shots},assets};
 
-async function openPage(t,Component,patch={},props={},webAccess){
+async function openPage(t,Component,patch={},props={},browser){
   const calls=[],navigation=[],reads=[],w=structuredClone({...base,...patch});
   t.mock.method(api,'call',async(name,body)=>{
     reads.push({name,...body});
-    if(name==='short-video-state'&&body.researchOnly)return {webAccess};
+    if(name==='browser-access')return browser?browser(body):{read:true,search:false,site:body.site,state:'ready'};
     return {url:'/preview/'+body.id};
   });
   const view=render(React.createElement(Component,{w,...props,act:(...args)=>calls.push(args),go:page=>navigation.push(page)}));
@@ -445,7 +445,7 @@ test('board blocks submissions above the five-minute project limit and accepts e
 test('video evidence reports the sampled scope and loads only requested project sheets',async t=>{
   const observation={status:'observed',message:'以可见字幕为准',duration:29.97,count:16,pages:2,sheets:['pool','ripple']};
   const videoNotes=[{id:'参考观察',text:'开场是慢动作',note:'画面可见'}];
-  const {view,reads}=await openPage(t,Research,{brief:{...brief,url:'https://example.test/video'},
+  const {view,reads}=await openPage(t,Research,{brief:{...brief,url:'https://www.xiaohongshu.com/explore/1234'},
     research:{...research,observation},originalResearch:{...originalResearch,videoNotes}});
   assert.ok(view.getByText('已分析参考视频'));
   assert.ok(view.getByText(/视频时长 30 秒.*抽取 16 帧.*拼图 2 页.*仅分析画面/));
@@ -460,7 +460,7 @@ test('video evidence reports the sampled scope and loads only requested project 
 
 test('blocked reference retries with the current edits and does not trigger directions',async t=>{
   const observation={status:'blocked',message:'需要登录后查看'};
-  const {view,button,change,click,calls}=await openPage(t,Research,{groups:[],board:null,brief:{...brief,url:'https://example.test/video'},
+  const {view,button,change,click,calls}=await openPage(t,Research,{groups:[],board:null,brief:{...brief,url:'https://www.xiaohongshu.com/explore/1234'},
     originalResearch:{...originalResearch,observation}});
   assert.ok(view.getByText('需要登录后查看'));
   change('调研结论与创作要求','');
@@ -476,13 +476,40 @@ test('an older protected-player result remains retryable in the current Chrome a
   const observation={status:'blocked',message:'播放器内容受保护，已停止观察。'};
   const {click,calls,view,reads}=await openPage(t,Research,{groups:[],board:null,
     brief:{...brief,url:'https://www.xiaohongshu.com/explore/1234'},research:{...research,observation}},
-    {},{read:true,browser:{paired:true,connected:true,videoObserve:1}});
+    {});
   assert.ok(view.getByText(/播放器内容受保护/));
   assert.ok(view.getByText(/保留当前调研文字.*当前 Chrome 的新标签页/));
   assert.doesNotMatch(view.container.textContent,/独立的 Chrome 窗口/);
-  assert.deepEqual(reads,[{name:'short-video-state',researchOnly:true}]);
+  assert.deepEqual(reads,[{name:'browser-access',action:'status',site:'www.xiaohongshu.com'}]);
   await click('重试视频观察');
   assert.deepEqual(calls,[['retryVideo',{summary:research.summary,seconds:18,selected:[1]}]]);
+});
+
+test('observation rechecks access before retry and keeps the edited draft after a revocation',async t=>{
+  let state='ready';
+  const {click,change,calls,view,button,reads}=await openPage(t,Research,{groups:[],board:null,
+    brief:{...brief,url:'https://xhslink.com/a/test?xsec_token=private'}},
+    {},body=>{
+      if(body.action==='connect')state='ready';
+      return {read:true,search:false,site:body.site,state};
+    });
+  change('调研结论与创作要求','只借鉴运镜');
+  state='denied';
+  await click('用浏览器查看视频');
+  assert.equal(calls.length,0);
+  assert.ok(button('用浏览器查看视频').disabled);
+  await click('重新授权');
+  assert.equal(calls.length,0);
+  await click('用浏览器查看视频');
+  assert.equal(view.getByLabelText('调研结论与创作要求').value,'只借鉴运镜');
+  assert.deepEqual(calls,[['retryVideo',{summary:'只借鉴运镜',seconds:18,selected:[1]}]]);
+  assert.deepEqual(reads,['status','status','connect','status'].map(action=>({name:'browser-access',action,site:'xhslink.com'})));
+});
+
+test('article-only legacy research never prompts for Chrome or starts a video retry',async t=>{
+  const {view,reads}=await openPage(t,Research,{groups:[],board:null,brief:{...brief,url:'https://example.test/video'}});
+  assert.equal(view.queryByRole('button',{name:'用浏览器查看视频'}),null);
+  assert.deepEqual(reads,[]);
 });
 
 test('saved observation sheets bypass Chrome checks when vision retries',async t=>{
@@ -497,7 +524,7 @@ test('saved observation sheets bypass Chrome checks when vision retries',async t
 });
 
 test('legacy text-only research can request a browser observation',async t=>{
-  const {click,calls}=await openPage(t,Research,{groups:[],board:null,brief:{...brief,url:'https://example.test/video'}});
+  const {click,calls}=await openPage(t,Research,{groups:[],board:null,brief:{...brief,url:'https://www.xiaohongshu.com/explore/1234'}});
   await click('用浏览器查看视频');
   assert.deepEqual(calls,[['retryVideo',{summary:research.summary,seconds:18,selected:[1]}]]);
 });
@@ -505,7 +532,7 @@ test('legacy text-only research can request a browser observation',async t=>{
 test('an inaccessible link without any text can retry in-place with optional requirements',async t=>{
   const waiting={...research,summary:'',needsVideo:true,sources:[],observation:{status:'blocked',message:'未能读取'}};
   const {button,click,calls,change,view}=await openPage(t,Research,{research:waiting,originalResearch:waiting,
-    groups:[],board:null,brief:{...brief,url:'https://example.test/video'}});
+    groups:[],board:null,brief:{...brief,url:'https://www.xiaohongshu.com/explore/1234'}});
   assert.equal(view.queryByRole('button',{name:'生成创意方向'}),null);
   assert.ok(!button('重试视频观察').disabled);
   change('补充创作要求','只参考运镜');
@@ -513,7 +540,7 @@ test('an inaccessible link without any text can retry in-place with optional req
   assert.deepEqual(calls,[['retryVideo',{summary:'只参考运镜',seconds:18,selected:[]}]]);
 });
 test('existing direction groups protect later work from browser retries',async t=>{
-  const {view}=await openPage(t,Research,{brief:{...brief,url:'https://example.test/video'},
+  const {view}=await openPage(t,Research,{brief:{...brief,url:'https://www.xiaohongshu.com/explore/1234'},
     research:{...research,observation:{status:'failed',message:'浏览器未启动'}}});
   assert.ok(view.getByText('浏览器未启动'));
   assert.equal(view.queryByRole('button',{name:'重试视频观察'}),null);

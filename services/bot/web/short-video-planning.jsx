@@ -1,6 +1,6 @@
 import React,{useState} from 'react';
-import {Btn,Dialog,Media,total,VideoBrowserHint} from './short-video-shared.jsx';
-import {useWorkbenchRead} from './workbench-data.mjs';
+import {Btn,Dialog,Media,total} from './short-video-shared.jsx';
+import {LinkAccess,useLinkAccess} from './short-video-access.jsx';
 import {OverlayEditor} from './short-video-overlays.jsx';
 import {normalizeOverlays} from '../projects/short-video-overlays.mjs';
 import {scriptFields,scriptSpeech,hasOverlayRequest} from '../projects/short-video-script.mjs';
@@ -9,16 +9,17 @@ const observationLabels={
   observed:'已分析参考视频',blocked:'视频访问受限',skipped:'已跳过视频观察',
   unavailable:'浏览器观察不可用',failed:'视频分析未完成',no_video:'未发现可播放的视频',
 };
-function RetryHint(){
-  const access=useWorkbenchRead('short-video-state',{researchOnly:true},15000);
-  return <VideoBrowserHint access={access} retry/>;
-}
 function Observation({w,retry,disabled}){
   const o=w.research.observation??w.originalResearch.observation;
   const [expanded,expand]=useState(false);
-  if(!o&&(!w.brief.url||w.canObserveVideo===false))return null;
   const sheets=o?.sheets||[],pages=o?.pages||sheets.length;
-  const canRetry=!!w.brief.url&&!w.board&&!w.groups.length&&(o?.status!=='observed'||w.research.needsVideo);
+  const canRetry=!!w.brief.url&&(sheets.length>0||w.canObserveVideo!==false)&&
+    !w.board&&!w.groups.length&&(o?.status!=='observed'||w.research.needsVideo);
+  const access=useLinkAccess(w.projectId,canRetry&&!sheets.length?w.brief.url:'',{videoOnly:true});
+  if(!o&&(!w.brief.url||w.canObserveVideo===false||access.invalid))return null;
+  async function observe(){
+    if(sheets.length||await access.request('status'))retry();
+  }
   const stats=[Number.isFinite(o?.duration)&&o.duration>0&&'视频时长 '+Number(o.duration.toFixed(1))+' 秒',
     o?.count>0&&'抽取 '+o.count+' 帧',pages>0&&'拼图 '+pages+' 页'].filter(Boolean);
   return <section className="sv-tip sv-stack sv-observation" aria-label="参考视频">
@@ -28,10 +29,10 @@ function Observation({w,retry,disabled}){
         {stats.length>0&&<p>{stats.join(' · ')} · 仅分析画面和可见字幕</p>}
         {o?.message&&<p>{o.message}</p>}
       </div>
-      {canRetry&&<Btn disabled={disabled} onClick={retry}>
+      {canRetry&&<Btn disabled={disabled||!sheets.length&&!access.ready} onClick={observe}>
         {o?'重试视频观察':'用浏览器查看视频'}</Btn>}
     </div>
-    {canRetry&&(sheets.length?<small>重试将复用已保存的拼图和调研文字，无需重新打开视频。</small>:<RetryHint/>)}
+    {canRetry&&(sheets.length?<small>重试将复用已保存的拼图和调研文字，无需重新打开视频。</small>:<LinkAccess access={access} retry/>)}
     {sheets.length>0&&<details onToggle={e=>expand(e.currentTarget.open)}>
       <summary>查看抽帧拼图（{sheets.length} 页）</summary>
       {expanded&&sheets.map((id,i)=><Media key={id} w={w} id={id} alt={'参考视频拼图 '+(i+1)}/>)}

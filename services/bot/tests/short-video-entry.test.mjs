@@ -38,13 +38,19 @@ const {ShortVideoStudio,api}=require(join(directory,'entry.cjs'));
 const projectId='social-story',state={projectId:'previous-project',revision:7};
 const expectedProject={projectId,revision:8};
 const submit='开始调研';
-function studio(t,{w,rejectOnce=false,received=false,pairVideo,research,webAccess={read:true,search:true}}={}){
-  const creates=[],uploads=[],selections=[],requests=[],opened=[],reads=[],pairing=[];
+function studio(t,{w,rejectOnce=false,received=false,pairVideo,research,browser,webAccess={read:true,search:true}}={}){
+  const creates=[],uploads=[],selections=[],requests=[],opened=[],reads=[],pairing=[],checks=[];
   t.mock.method(api,'uploadProjectAsset',async upload=>{
     uploads.push(upload);
     return {reference:{id:'asset-'+uploads.length}};
   });
   t.mock.method(api,'call',async(name,body)=>{
+    if(name==='browser-access'){
+      checks.push(body);
+      if(browser)return browser(body);
+      const {read,search}=webAccess;
+      return {read,search,state:read?(body.site?'ready':'readable'):'disabled',site:body.site};
+    }
     if(name==='short-video-media')return {url:'/preview/'+body.id};
     if(name==='project-action'){creates.push(body);return {result:{id:projectId}};}
     if(name==='short-video-state'){
@@ -73,7 +79,7 @@ function studio(t,{w,rejectOnce=false,received=false,pairVideo,research,webAcces
     fireEvent.change(input,{target:{files}});
     return input;
   };
-  return {view,creates,uploads,selections,requests,opened,reads,button,click,type,add,pairing};
+  return {view,creates,uploads,selections,requests,opened,reads,button,click,type,add,pairing,checks};
 }
 
 test('short video entry belongs to social, and uses vertical 720p with AI duration and no extra selectors',async t=>{
@@ -146,6 +152,7 @@ test('disabled link preflight blocks creation and uploads and lets the author ke
   type('网页链接','https://example.org/video');
   type('输入想法','麻婆豆腐');
   add(true,png('reference.png'));
+  await flush();
   assert.match(view.getByRole('alert').textContent,/无法读取网页/);
   assert.ok(button(submit).disabled);
   await click(submit);
@@ -162,17 +169,20 @@ test('a public article can be submitted with web fetch alone without any Chrome 
   const {view,type,click,requests}=studio(t,{webAccess:{read:true,search:false,browser:{paired:false,connected:false,videoObserve:0}}});
   await click('网页链接');
   type('网页链接','https://example.org/food');
+  await flush();
   assert.ok(view.getByText(/未启用主题搜索/));
   assert.ok(view.getByText(/读取网页正文/));
   assert.doesNotMatch(view.container.textContent,/Chrome|配对/);
   await click(submit);
   assert.equal(requests[0].brief.url,'https://example.org/food');
 });
+const flush=()=>act(async()=>{});
 const videoUrl='https://www.xiaohongshu.com/explore/1234?xsec_token=private';
 test('paired video links disclose the existing signed-in tab and frame-only analysis without extra controls',async t=>{
   const {view,type,click,requests,pairing}=studio(t,{webAccess:{read:true,search:true,browser:{paired:true,connected:true,videoObserve:1}}});
   await click('网页链接');
   type('网页链接',videoUrl);
+  await flush();
   assert.ok(view.getByText(/当前 Chrome 的新标签页.*沿用已有登录状态.*视频画面拼图.*视觉模型.*不复制登录信息.*不录音/));
   assert.doesNotMatch(view.container.textContent,/检查连接|配对码|独立的 Chrome 窗口|导入观察图/);
   await click(submit);
@@ -180,51 +190,67 @@ test('paired video links disclose the existing signed-in tab and frame-only anal
   assert.equal(pairing.length,0);
 });
 
-test('pair code only appears after a request and clears on reconnect without changing the brief',async t=>{
-  const webAccess={read:true,search:true,browser:{paired:false,connected:false,videoObserve:0}};
-  const {view,type,click,button,creates,requests,pairing}=studio(t,{webAccess,pairVideo:()=>({code:'fixture-secret',expiresAt:Date.now()+60000})});
+const site='www.xiaohongshu.com';
+const response=(state,host=site)=>({read:state!=='disabled',search:false,state,site:host});
+async function more(view){
+  const details=view.getByText('更多选项').closest('details');
+  await act(async()=>{details.open=true;fireEvent(details,new window.Event('toggle'));});
+}
+
+test('pair code is opt-in and clears on reconnect without changing the brief',async t=>{
+  let state='disconnected';
+  const {view,type,click,creates,requests,pairing}=studio(t,{browser:()=>response(state),
+    pairVideo:()=>({code:'fixture-secret',expiresAt:Date.now()+60000})});
   await click('网页链接');
   type('网页链接',videoUrl);type('输入想法','麻婆豆腐');
-  assert.ok(button('获取配对码'));
-  assert.ok(view.getByText(/授权小红书视频/));assert.equal(pairing.length,0);
+  await flush();
+  assert.equal(view.queryByText('获取配对码'),null);
+  assert.equal(pairing.length,0);
+  await more(view);
   await click('获取配对码');
   assert.deepEqual(pairing,[{pairVideo:true}]);
   assert.ok(view.getByText('fixture-secret'));
   assert.ok(view.getByText(/60 秒内有效/));
-  webAccess.browser={paired:true,connected:true,videoObserve:1};
-  await click('检查连接');
-  assert.doesNotMatch(view.container.textContent,/fixture-secret|配对码|检查连接/);
+  state='ready';
+  await click('重新检查');
+  assert.doesNotMatch(view.container.textContent,/fixture-secret|配对码/);
   assert.equal(view.getByLabelText('网页链接').value,videoUrl);
   assert.equal(view.getByLabelText('输入想法').value,'麻婆豆腐');
   assert.equal(creates.length+requests.length,0);
 });
 
-test('expired pairing and stale extensions show remedies without leaking credentials or blocking text research',async t=>{
-  const webAccess={read:true,search:true,browser:{paired:false,connected:false,videoObserve:0}};
-  const {view,type,click,button,requests,pairing}=studio(t,{webAccess,pairVideo:()=>({code:'fixture-expired',expiresAt:Date.now()-1})});
+test('expired pairing and legacy extensions cannot authorize video research, but text still works',async t=>{
+  let state='not_installed';
+  const {view,type,click,button,requests,pairing,checks}=studio(t,{browser:body=>response(state,body.site),
+    pairVideo:()=>({code:'fixture-expired',expiresAt:Date.now()-1})});
   await click('网页链接');
   type('网页链接','https://xhslink.com/a/123');
+  await flush();await more(view);
   await click('获取配对码');
   assert.equal(pairing.length,1);
   assert.match(view.getByRole('alert').textContent,/获取配对码失败/);
   assert.doesNotMatch(view.container.textContent,/fixture-expired/);
-  webAccess.browser={paired:true,connected:false,videoObserve:0};
-  await click('检查连接');
-  assert.ok(view.getByText(/扩展已断开.*重新连接/));assert.equal(button('获取配对码').disabled,false);
+  state='offline';
+  await click('重新检查');
+  assert.ok(view.getByText(/浏览器已离线/));assert.equal(button('重新连接').disabled,false);
   assert.doesNotMatch(view.container.textContent,/获取配对码失败/);
-  webAccess.browser={paired:true,connected:true,videoObserve:0};
-  await click('检查连接');
-  assert.ok(view.getByText(/扩展不支持自动取帧.*重新加载/));
-  assert.equal(button('获取配对码').disabled,false);
+  state='legacy';
+  await click('重新连接');
+  assert.ok(view.getByText(/扩展版本过旧/));
+  assert.equal(view.queryByText('获取配对码'),null);
+  await click('查看更新指引');
+  assert.deepEqual(checks.at(-1),{action:'install',site:'xhslink.com'});
   type('输入想法','麻婆豆腐');
-  assert.equal(button(submit).disabled,false);
-  await click(submit);assert.equal(requests.length,1);
+  assert.ok(button(submit).disabled);
+  await click(submit);assert.equal(requests.length,0);
+  await click('移除链接');await click(submit);assert.equal(requests.length,1);
 });
 
 test('a previously issued code is removed when it expires',async t=>{
-  const webAccess={read:true,search:true,browser:{paired:false,connected:false,videoObserve:0}};
-  const {view,type,click,button}=studio(t,{webAccess,pairVideo:()=>({code:'fixture-temporary',expiresAt:Date.now()+80})});
+  const {view,type,click,button}=studio(t,{browser:()=>response('disconnected'),
+    pairVideo:()=>({code:'fixture-temporary',expiresAt:Date.now()+80})});
   await click('网页链接');type('网页链接',videoUrl);
+  await flush();await more(view);
   await click('获取配对码');
   assert.ok(view.getByText('fixture-temporary'));
   await act(async()=>new Promise(resolve=>setTimeout(resolve,100)));
@@ -356,6 +382,7 @@ test('pasting a shared post into the URL field retains the original creative req
   await click('网页链接');
   const url='https://example.test/post?xsec_token=abc=&source=share';
   fireEvent.paste(view.getByLabelText('网页链接'),{clipboardData:{getData:()=>('麻婆豆腐 '+url)}});
+  await flush();
   await click('开始调研');
   assert.equal(requests[0].brief.url,url);
   assert.equal(requests[0].brief.topic,'沿用图1的角色\n麻婆豆腐');
@@ -381,4 +408,251 @@ test('manually typed links are covered by research preflight and can be removed 
   assert.equal(view.getByLabelText('输入想法').value,'保留对白');
   await click(submit);
   assert.equal(requests[0].brief.url,'');
+});
+
+test('pasted article enables only reading, can be disabled again, retains the draft and never opens Chrome',async t=>{
+  let read=false;
+  const {view,click,type,button,add,creates,checks,requests,uploads}=studio(t,{browser:({action})=>{
+    if(action==='enableRead')read=true;
+    if(action==='disableRead')read=false;
+    return {read,search:false,state:read?'readable':'disabled'};
+  }});
+  const url='https://zhuanlan.zhihu.com/p/987?token=sensitive';
+  type('时长','30');
+  add(true,png('illustration.png'));
+  fireEvent.paste(view.getByLabelText('输入想法'),{clipboardData:{getData:()=>('图1是主角 '+url)}});
+  await flush();
+  assert.ok(button(submit).disabled);
+  await click('启用网页读取');
+  assert.equal(button(submit).disabled,false);
+  assert.doesNotMatch(view.container.textContent,/Chrome|配对|一键连接|sensitive/);
+  await more(view);await click('关闭网页读取');
+  assert.ok(button(submit).disabled);
+  assert.equal(view.getByLabelText('时长').value,'30');
+  assert.equal(view.getByLabelText('网页链接').value,url);
+  assert.ok(button('插入图1'));
+  await click('启用网页读取');
+  assert.equal(creates.length+requests.length+uploads.length,0);
+  await click(submit);
+  assert.deepEqual(checks,['status','enableRead','disableRead','enableRead','status'].map(action=>({action})));
+  assert.equal(requests[0].brief.url,url);
+  assert.equal(requests[0].brief.topic,'图1是主角');
+  assert.doesNotMatch(JSON.stringify(creates),/sensitive/);
+});
+
+test('one click recovery for an undetected extension or failed registration, permission and install are explicit',async t=>{
+  let state='not_installed';
+  const {view,click,button,creates,checks,requests,pairing}=studio(t,{browser:body=>response(state,body.site)});
+  const url='http://XHSLink.COM/a/hero?xsec_token=not-for-probe#secret';
+  fireEvent.paste(view.getByLabelText('输入想法'),{clipboardData:{getData:()=>('主角的故事 '+url+' 复制后打开小红书')}});
+  await flush();
+  assert.deepEqual(checks,[{action:'status',site:'xhslink.com'}]);
+  assert.ok(button('查看安装指引'));
+  assert.ok(button(submit).disabled);
+  await click('一键连接浏览器');
+  assert.equal(view.queryByText('一键连接浏览器'),null);
+  assert.ok(view.getByText(/按指引检查安装/));
+  state='unavailable';
+  await click('查看安装指引');
+  assert.ok(button('重新检查'));
+  state='permission';await click('重新连接');
+  assert.ok(button(submit).disabled);
+  assert.ok(view.getByText(/确认此站点的访问权限/));
+  state='denied';await click('前往扩展确认');
+  assert.match(view.getByRole('alert').textContent,/已撤销/);
+  state='connecting';await click('重新授权');
+  assert.ok(button(submit).disabled);
+  state='ready';await act(async()=>window.dispatchEvent(new window.Event('focus')));
+  assert.equal(button(submit).disabled,false);
+  assert.equal(creates.length+requests.length+pairing.length,0);
+  await click(submit);
+  assert.deepEqual(checks,['status','connect','install','connect','connect','connect','status','status']
+    .map(action=>({action,site:'xhslink.com'})));
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].brief.url,url);
+  assert.doesNotMatch(requests[0].brief.topic,/http|xsec_token|secret/);
+});
+
+test('recheck on submit catches revoked permission before project creation, uploads or actions',async t=>{
+  let state='ready';
+  const {view,type,button,click,add,checks,requests,creates,uploads}=studio(t,{browser:()=>response(state)});
+  type('输入想法','一段开场 '+videoUrl);
+  add(true,png('role.png'));
+  await flush();
+  assert.equal(button(submit).disabled,false);
+  state='denied';await click(submit);
+  assert.ok(button(submit).disabled);
+  assert.equal(view.getByLabelText('输入想法').value,'一段开场 '+videoUrl);
+  assert.equal(creates.length+requests.length+uploads.length,0);
+  assert.deepEqual(checks,[{action:'status',site},{action:'status',site}]);
+});
+
+test('late read probes never overrule a disable or allow a submit during the change',async t=>{
+  const probe=Promise.withResolvers(),disable=Promise.withResolvers();
+  let next=response('ready');
+  const {type,button,click,view,checks,creates,requests}=studio(t,{browser:body=>
+    body.action==='disableRead'?disable.promise:next});
+  await click('网页链接');type('网页链接',videoUrl);
+  await flush();await more(view);
+  next=probe.promise;
+  await act(async()=>window.dispatchEvent(new window.Event('focus')));
+  await click('关闭网页读取');
+  assert.ok(button(submit).disabled);
+  await act(async()=>disable.resolve(response('disabled')));
+  await act(async()=>probe.resolve(response('ready')));
+  assert.ok(button(submit).disabled);
+  assert.ok(button('启用网页读取'));
+  assert.equal(creates.length+requests.length,0);
+  assert.deepEqual(checks.map(c=>c.action),['status','status','disableRead']);
+});
+
+test('switching links, removing them and changing projects invalidate pending connect and status requests',async t=>{
+  let delayed=Promise.withResolvers();
+  const {type,click,view,button,checks,creates,requests}=studio(t,{browser:({action})=>action==='connect'?
+    delayed.promise:response('disconnected')});
+  await click('网页链接');type('网页链接',videoUrl);await flush();
+  await click('一键连接浏览器');
+  type('网页链接',videoUrl+'2');await flush();
+  await act(async()=>delayed.resolve(response('ready')));
+  assert.ok(button(submit).disabled);
+  delayed=Promise.withResolvers();
+  await click('一键连接浏览器');await click('移除链接');
+  await act(async()=>delayed.resolve(response('ready')));
+  assert.equal(view.queryByText(/浏览器已连接/),null);
+  type('网页链接',videoUrl);await flush();
+  delayed=Promise.withResolvers();
+  await click('一键连接浏览器');
+  const w={projectId:'another',brief:{topic:'另一项目',url:videoUrl,files:[]}};
+  view.rerender(React.createElement(ShortVideoStudio,{w}));
+  await act(async()=>delayed.resolve(response('ready')));
+  assert.equal(view.getByLabelText('输入想法').value,'另一项目');
+  assert.ok(button(submit).disabled);
+  view.unmount();
+  const count=checks.length;
+  window.dispatchEvent(new window.Event('focus'));
+  assert.equal(checks.length,count);
+  assert.equal(creates.length+requests.length,0);
+});
+
+test('unsupported paths and spoofed sites have no extension actions, private or malformed URLs do not leave the form',async t=>{
+  const {type,click,button,view,checks,requests,creates}=studio(t);
+  await click('网页链接');
+  for(const url of ['https://www.xiaohongshu.com/user/profile/1234','https://not.xhslink.com/a/123',
+      'https://xhslink.com.example.org/a/123','https://www.xiaohongshu.com/explore/123/x']){
+    type('网页链接',url+'?xsec_token=test');
+    await flush();
+    assert.equal(view.queryByText('一键连接浏览器'),null);
+    assert.deepEqual(checks.at(-1),{action:'status'});
+  }
+  const count=checks.length;
+  for(const url of ['https://127.0.0.1/watch','https://[::1]/watch','https://localhost/watch',
+    'file:///Users/test','https://u:p@xhslink.com/a/1','https://xhslink.com:445/a/1',
+    'https://xhslink.com:443/a/1','https://%78hslink.com/a/1']){
+    type('网页链接',url);
+    await flush();
+    assert.ok(button(submit).disabled,url);
+  }
+  assert.equal(checks.length,count);
+  await click('移除链接');
+  for(const text of ['分享 https://a:b@xhslink.com/a/1','两个 '+videoUrl+' https://example.test/article',
+      '分享 '+videoUrl+' &xsec_token=private']){
+    type('输入想法',text);
+    await flush();
+    assert.ok(button(submit).disabled);
+  }
+  assert.equal(checks.length,count);
+  assert.equal(creates.length+requests.length,0);
+});
+
+test('local video takes precedence explicitly without Chrome, removing it checks the same video link',async t=>{
+  const {view,type,click,button,checks,add}=studio(t,{browser:({site})=>site?response('disconnected'):
+    {state:'readable',read:true,search:false}});
+  await click('本地素材');
+  add(false,new File(['video'],'film.mp4',{type:'video/mp4'}));
+  type('输入想法','抄录运镜 '+videoUrl);await flush();
+  assert.ok(view.getByText(/将使用本地视频/));
+  assert.equal(button(submit).disabled,false);
+  await click('移除素材');
+  assert.ok(button(submit).disabled);
+  assert.ok(button('一键连接浏览器'));
+  assert.deepEqual(checks,[{action:'status'},{action:'status',site}]);
+});
+
+test('waiting for extension confirmation refreshes by status only, expires, and can be rechecked',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date'],now:100000});
+  let result=response('connecting');
+  const {view,click,type,button,checks,requests}=studio(t,{browser:()=>result});
+  await click('网页链接');type('网页链接',videoUrl);await flush();
+  await act(async()=>t.mock.timers.tick(2000));
+  assert.equal(checks.length,2);
+  await act(async()=>t.mock.timers.tick(60000));
+  assert.ok(view.getByText(/等待确认超时/));
+  const count=checks.length;
+  await act(async()=>t.mock.timers.tick(90000));
+  assert.equal(checks.length,count);
+  assert.ok(button(submit).disabled);
+  result=response('ready');
+  await click('重新检查');
+  assert.equal(button(submit).disabled,false);
+  assert.ok(checks.every(c=>c.action==='status'));
+  assert.equal(requests.length,0);
+  view.unmount();
+});
+
+test('stalled or malformed replies never grant access, reveal technical details or override a later decision',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date'],now:100000});
+  const wait=Promise.withResolvers();
+  let result=wait.promise;
+  const {view,click,type,button,requests}=studio(t,{browser:()=>typeof result==='function'?result():result});
+  await click('网页链接');type('网页链接',videoUrl);await flush();
+  await act(async()=>t.mock.timers.tick(12001));
+  assert.ok(button(submit).disabled);
+  assert.ok(view.getByRole('alert'));
+  for(result of [response('ready','xhslink.com'),{...response('ready'),read:false},response('surprise'),
+    {state:'ready',read:true},()=>{throw Error('INTERNAL_KEY');}]){
+    await click('重新检查');
+    assert.ok(button(submit).disabled);
+    assert.doesNotMatch(view.container.textContent,/xhslink|surprise|INTERNAL_KEY/);
+  }
+  result=response('denied');await click('重新检查');
+  await act(async()=>wait.resolve(response('ready')));
+  assert.ok(button(submit).disabled);
+  assert.ok(button('重新授权'));
+  assert.equal(requests.length,0);
+  view.unmount();
+});
+
+test('a replacement URL waits for a pending space-wide read change and verifies its own site',async t=>{
+  const stop=Promise.withResolvers();
+  let read=true;
+  const {view,click,type,button,checks,creates}=studio(t,{browser:async body=>{
+    if(body.action==='disableRead'){await stop.promise;read=false;}
+    return response(read?'ready':'disabled',body.site);
+  }});
+  await click('网页链接');type('网页链接',videoUrl);
+  await flush();await more(view);await click('关闭网页读取');
+  type('网页链接','https://xhslink.com/a/new');
+  await flush();
+  assert.equal(checks.length,2);
+  assert.ok(button(submit).disabled);
+  await act(async()=>stop.resolve());
+  assert.deepEqual(checks.at(-1),{action:'status',site:'xhslink.com'});
+  assert.ok(button('启用网页读取'));
+  assert.ok(button(submit).disabled);
+  assert.equal(creates.length,0);
+});
+
+test('pending submit is cancelled on unmount, including an already authorized link',async t=>{
+  const wait=Promise.withResolvers();
+  let result=response('ready');
+  const {type,view,button,click,checks,creates,requests,uploads}=studio(t,{browser:()=>result});
+  type('输入想法','保留取景 '+videoUrl);
+  await flush();
+  assert.equal(button(submit).disabled,false);
+  result=wait.promise;
+  await click(submit);
+  assert.equal(checks.length,2);
+  view.unmount();
+  await act(async()=>wait.resolve(response('ready')));
+  assert.equal(creates.length+requests.length+uploads.length,0);
 });
