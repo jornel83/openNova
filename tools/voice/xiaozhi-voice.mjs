@@ -55,6 +55,7 @@ export async function startVoice({host, resumeUrl, mode, usb, wifi, station, mut
       current?.finish('ended');
       report('muted');
     } else if (action === 'unmute') {
+      endpoint.dismissNotice();
       muted = false;
       report('unmuted');
     } else if (action === 'end') {
@@ -105,7 +106,7 @@ export async function startVoice({host, resumeUrl, mode, usb, wifi, station, mut
     child.stdin.on('error', () => ws.terminate());
     child.on('error', () => ws.terminate());
     child.on('close', code => {
-      if (code) report('worker-failed');
+      if (code && current === connection && ws.readyState === ws.OPEN) report('worker-failed');
       if (ws.readyState === ws.OPEN) ws.terminate();
     });
     ws.once('close', () => {
@@ -200,6 +201,7 @@ export async function startVoice({host, resumeUrl, mode, usb, wifi, station, mut
     report:(event, ...args) => {
       // An OTA POST alone is not proof that the board returned its credential.
       if (event === 'ota' && (!current || wifi)) idlePhase = 'configured';
+      if (event === 'mute-notice') idlePhase = 'standby';
       if (event === 'usb-restart') idlePhase = 'waiting';
       if (event === 'usb-confirmed') idlePhase = 'standby';
       if (event === 'usb-timeout') idlePhase = 'usb-timeout';

@@ -101,7 +101,7 @@
       <p>断线后先检查 Mac 是否唤醒、两端网络能否互访。等服务就绪再唤醒小智。仍未恢复时，确认设备空闲且未升级，再单独短按 RST 重新获取配置。</p>
     </details>
   </article>
-  <footer><p>闭麦会断开对话，阻止语音进入识别。旧固件可能显示“连接失败”，板上仍可能检测唤醒词。</p></footer>
+  <footer><p>闭麦时按对话键，小智会收到“麦克风已关闭”提示。板上仍可检测唤醒词，Mac 不处理语音。</p></footer>
 </main>
 <script>
 const phases = {
@@ -114,7 +114,7 @@ const phases = {
   playing:['正在播报','呼唤“你好，小智”可以打断播报。'],
   resuming:['等待追问','等小智显示聆听后继续说话。'],
   closing:['正在结束','正在断开本次语音连接。'],
-  muted:['已闭麦','本机不接收语音。解除闭麦后需再次唤醒小智。'],
+  muted:['已闭麦','本机不处理语音。解除闭麦后需再次唤醒小智。'],
   unavailable:['无法确认状态','请检查 Mac 上的小智服务是否运行，然后重试。']
 };
 const networks = {
@@ -150,7 +150,7 @@ function voiceMessage(data, phase, mismatch) {
   if (!data) return phases.unavailable;
   if (data.muted) {
     if (data.lastRejection === 'muted') {
-      return ['已闭麦','刚才的连接已被闭麦拦截，语音未进入识别。解除闭麦后请重新唤醒小智。'];
+      return ['已闭麦','已向小智发送“麦克风已关闭”提示。解除闭麦后请重新唤醒小智。'];
     }
     if (data.network === 'ready' && data.paired && data.wifi === 'waiting') return phases.muted;
     if (data.network === 'ready' && data.wifi === 'waiting') return ['已闭麦',phases.waiting[1]];
