@@ -56,6 +56,68 @@ class GuestTransport(unittest.TestCase):
             run.assert_not_called()
 
 
+class SparkDirectTransport(unittest.TestCase):
+    def test_owner_and_guest_transfers_stay_on_origin_across_proxy_changes(self):
+        # Keep the real HTTPSConnection and HTTP parser. Intercept only the
+        # socket and TLS handshake so even an accidental proxy dial is visible.
+        payload = b'private reference'
+        key = digest(payload)
+        proxy = 'http://127.0.0.1:3128'
+        changed = 'http://127.0.0.1:3129'
+        for port, user in ((9443, 'owner'), (8443, 'guest_' + '3' * 32)):
+            with self.subTest(port=port), tempfile.TemporaryDirectory() as root, \
+                    patch.dict(os.environ, HOME=root, TMPDIR=root, clear=True,
+                               HTTP_PROXY=proxy, HTTPS_PROXY=proxy, ALL_PROXY=proxy):
+                host = 'gpu.example.ts.net'
+                client = spark_api.Client(dict(CONFIG, endpoint=f'https://{host}:{port}', userId=user))
+                caps = dict(client.binding, models=['minimax-h3-image'], role='guest' if port == 8443 else 'owner')
+                responses = iter((
+                    b'200 OK\r\n\r\n' + json.dumps(caps).encode(),
+                    b'404 Not Found\r\n\r\n',
+                    b'201 Created\r\n\r\n' + json.dumps(dict(offset=len(payload), complete=True)).encode(),
+                    b'206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nContent-Length: 2\r\n\r\ncd',
+                    b'307 Temporary Redirect\r\nLocation: https://other.example.ts.net:9443/\r\n\r\n',
+                ))
+                streams = []
+
+                def connect(address, *args, **kwargs):
+                    self.assertEqual(address, (host, port))
+                    stream = Mock(spec=socket.socket)
+                    stream.makefile.return_value = BytesIO(b'HTTP/1.1 ' + next(responses))
+                    streams.append(stream)
+                    return stream
+
+                tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                tls.wrap_socket = Mock(side_effect=lambda sock, server_hostname: sock)
+                with patch.object(socket, 'create_connection', connect), \
+                        patch.object(ssl, '_create_default_https_context', return_value=tls):
+                    with self.assertRaisesRegex(spark_api.ApiError, '^spark_api_identity_changed$'):
+                        client.check(dict(client.binding, userId='other'), 'minimax-h3-image')
+                    self.assertFalse(streams)
+                    client.check(client.binding, 'minimax-h3-image')
+                    client.upload(key, payload)
+                    os.environ.update(http_proxy=changed, https_proxy=changed, all_proxy=changed)
+                    output = Path(root) / 'partial'
+                    output.write_bytes(b'ab')
+                    client.image_output = dict(bytes=4, sha256=digest(b'abcd'))
+                    client.download('job', 0, output, 4)
+                    self.assertEqual(output.read_bytes(), b'abcd')
+                    with self.assertRaisesRegex(spark_api.ApiError, '^spark_api_invalid_response$'):
+                        client.download('job', 0, Path(root) / 'redirect', 4)
+
+                self.assertEqual([c.kwargs['server_hostname'] for c in tls.wrap_socket.call_args_list], [host] * 5)
+                requests = [b''.join(c.args[0] for c in s.sendall.call_args_list) for s in streams]
+                self.assertEqual([r.split(b' HTTP/')[0].decode() for r in requests], [
+                    'GET /v1/capabilities', f'GET /v1/uploads/{key}', f'PUT /v1/uploads/{key}/parts/0',
+                    'GET /v1/jobs/job/outputs/0', 'GET /v1/jobs/job/outputs/0'])
+                for request in requests:
+                    self.assertIn(f'Host: {host}:{port}\r\n'.encode(), request)
+                    self.assertIn(f"Authorization: Bearer {CONFIG['token']}\r\n".encode(), request)
+                    self.assertNotIn(b'proxy-authorization', request.lower())
+                self.assertTrue(requests[2].endswith(b'\r\n\r\n' + payload))
+                self.assertIn(b'Range: bytes=2-\r\n', requests[3])
+
+
 class SparkApiTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
