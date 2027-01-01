@@ -205,6 +205,7 @@ def verify(app):
     manifest, _ = CHECK['metadata'](app, BUILD['CANDIDATE'])
     require(manifest.get('dataProfiles') == list(HELPERS) and manifest.get('developerID') is False
             and manifest.get('notarized') is False, '请先用 --candidate 构建并验收统一版')
+    require('browserNative' in manifest, '请先用 --candidate 重新构建带浏览器本机助手的统一版')
     code = app / 'Contents/Resources/app'
     require(sha(code / GUIDE) == sha(ROOT / GUIDE), '安装说明已变更，请重新构建应用')
     CHECK['check'](app)
@@ -244,6 +245,7 @@ def create():
             require(os.readlink(mount / 'Applications') == '/Applications', '安装快捷方式异常')
             require(sha(mount / guide.name) == sha(guide), '安装说明校验失败')
             for path in (app, app / 'Contents/MacOS/OpenNova', app / 'Contents/Resources/runtime/bin/node',
+                         app / 'Contents/Resources/runtime' / BUILD['BROWSER_HOST'],
                          *(app / 'Contents/Resources/app' / relative for relative, _ in HELPERS.values())):
                 require(path.stat().st_mode & 0o007 == 0o005, '镜像中的应用权限异常')
         finally:

@@ -130,6 +130,15 @@ def check(bundle, release=False):
     unified = 'dataProfiles' in manifest
     if unified:
         BUILD['verify_keychains'](code, artifacts)
+    # Older signed candidates have no native host. A partial new bundle must
+    # never pass as one of those, even if the release record is missing.
+    native = BUILD['BROWSER_HOST']
+    runtime_files = manifest.get('runtimeFiles', {})
+    if ('browserNative' in manifest or native in runtime_files or (resources / 'runtime' / native).exists()
+            or (code / BUILD['BROWSER_ENTRY']).exists()):
+        require(unified and manifest.get('browserNative') == BUILD['browser_native_record'](resources)
+                and runtime_files.get(native) == BUILD['sha'](resources / 'runtime' / native),
+                '浏览器桥接与签名清单不符')
     for name in OUTPUTS:
         path = code / 'output' / name
         require(path.resolve() == path and path.is_file() and BUILD['sha'](path) == artifacts.get('output/' + name),

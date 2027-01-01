@@ -61,6 +61,23 @@ Keep the original build inputs available through the DMG check. A few locked par
 2. For interactive acceptance use a disposable macOS account with a synthetic old Beta library, a project outside the library, simulated services and a pending test receipt. Never copy a personal library or Keychain. Verify the first launch opens main. Cancel a switch, then confirm Beta. Verify the current session stays in main. Quit and reopen. Confirm that Beta shows the original project and receipt without resubmitting any jobs.
 3. Repeat with test and main. Confirm test starts empty and no space has acquired another space's account, cookies or settings. In the test fixture, hold the legacy library lock or either service port and check that opening the same space stops without changing its configuration. Release the fixture and retry. Check that a pending switch away from main blocks an in-app upgrade.
 
+### Chrome Native Messaging
+
+The unified app includes the unpacked extension in `Contents/Resources/app/extensions/browser` and the signed host in `Contents/Resources/runtime/bin/opennova-browser-native`. Keep the [public manifest key](https://developer.chrome.com/docs/extensions/reference/manifest/key) stable across upgrades. The unpacked extension ID is `cmdbmkpmhcgehnhjgdmhlogjlciapmnd`. A matching ID is only a routing constraint. The host also checks the launching Chrome process, and the Bridge requires a short-lived user intent before it can issue a pairing ticket.
+
+Only an explicit connect or install action in the running `/Applications/OpenNova.app` can create the per-user [Chrome host manifest](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging) at `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/local.opennova.browser.json`. This file contains the fixed path and the one allowed extension origin. An existing foreign file or alias blocks registration. Connecting activates Chrome without passing a URL. The extension initiates discovery at startup or on its reconnect alarm. Installing opens the [local instructions](浏览器扩展安装说明.txt) and reveals the extension folder in Finder. Chrome still requires the user to [load the unpacked directory](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world) and approve site access.
+
+The host accepts one length-prefixed discovery frame. It checks the current application lock, voice launcher, process ancestry and accepted socket before sending a local Bearer request to `/desktop/native` over that same socket. The response is limited to the active profile, its loopback base, the protocol version and optional site and one-use ticket. A switch scheduled for the next launch cannot redirect a live connection. Multiple active profiles, mismatched process identities, unsafe files or a changed owner fail closed.
+
+Offline verification uses a temporary HOME, the candidate Node 24 runtime and Python 3.11. Run these from the integrated checkout. The tests do not register with Chrome.
+
+```sh
+node --test packaging/macos/tests/browser-native*.test.mjs
+python3.11 -I -B -m unittest discover -s scripts/macos/tests -p test_browser_native.py
+```
+
+The [fixture](tests/fixtures/browser-native.mjs) provides synthetic process listings, a private registration tree and a random loopback port. The [Darwin test](tests/browser-native-process.test.mjs) also exercises real process listings and accepted sockets with a disposable process tree. The release check validates the helper signature, extension ID, worker wiring and packaged dependencies. Existing releases without the host retain their old preflight path.
+
 ### Install or upgrade the local workbench
 
 Finish or pause jobs, retain receipts and quit OpenNova and the old Beta with ⌘Q. Closing windows can leave services running. The local upgrade backs up the main profile only. For a data migration, take a separate [offline data backup](../../docs/research/opennova-team-recovery.md) first. Preview the target and check the channel and build number before installing.

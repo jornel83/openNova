@@ -104,6 +104,32 @@ class PreflightTests(unittest.TestCase):
         for call in self.run.call_args_list:
             self.assertEqual(call.kwargs['env'], {'HOME': '/nonexistent/opennova-preflight', 'PATH': '/usr/bin:/bin'})
 
+    def test_candidate_rejects_partial_or_inconsistent_browser_native_before_launch(self):
+        self.unified()
+        native = preflight.BUILD['BROWSER_HOST']
+        helper = self.resources / 'runtime' / native
+        helper.write_bytes(b'signed browser fixture')
+        record = {'version': 1, 'extensionId': 'a' * 32, 'files': {}}
+        with patch.dict(preflight.BUILD, browser_native_record=lambda _: record):
+            with self.assertRaisesRegex(ValueError, '浏览器'):
+                preflight.check(self.bundle)
+            self.manifest['runtimeFiles'][native] = preflight.BUILD['sha'](helper)
+            self.manifest['browserNative'] = {**record, 'extensionId': 'b' * 32}
+            self.save()
+            with self.assertRaisesRegex(ValueError, '浏览器'):
+                preflight.check(self.bundle)
+            self.manifest['browserNative'] = record
+            self.save()
+            helper.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, '浏览器'):
+                preflight.check(self.bundle)
+            self.probe.assert_not_called()
+            self.run.assert_not_called()
+            helper.write_bytes(b'signed browser fixture')
+            self.mock_diagnostics()
+            preflight.check(self.bundle)
+            self.assertEqual(self.run.call_count, 3)
+
     def test_previous_candidate_with_only_the_original_helper_still_checks_main_once(self):
         self.unified()
         del self.manifest['dataProfiles']

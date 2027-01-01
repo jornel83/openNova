@@ -290,6 +290,7 @@ class ImageTests(unittest.TestCase):
     def simulate(self, *, change=False):
         launcher = fixture(self.app / 'Contents/MacOS/OpenNova', mode=0o700)
         fixture(self.app / 'Contents/Resources/runtime/bin/node', mode=0o700)
+        fixture(self.app / 'Contents/Resources/runtime' / builder.BROWSER_HOST, mode=0o700)
         for path, _ in dmg.HELPERS.values():
             fixture(self.code / path, mode=0o700)
         steps = []
