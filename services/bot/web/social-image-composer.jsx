@@ -297,7 +297,9 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
           setOffset(e.currentTarget.offsetLeft+e.currentTarget.parentElement.offsetLeft);
           if(key==='style')showLooks('style');else setMenu(key);
         }}>
-        <Icon name={icon} width="18" height="18"/>
+        <Icon name={icon} width="16" height="16"/>
+        <span>{key==='style'?title:value}</span>
+        {key==='scene'&&<Icon name="caretDown" width="12" height="12"/>}
       </button>
       {!menu&&!busy&&tip?.key===key&&<span role="tooltip" className="si-tool-tip" style={{'--tip-left':tip.left+'px'}}>
         {title} · {value}
@@ -384,6 +386,9 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
           {referenceNote}
         </>}
       </div>}
+      {suggestion&&!suggestion.target&&!suggestion.targets?.length
+        ?<div className="si-analysis-note">选好原图后再提交修改</div>
+        :issue&&draft.prompt.trim()&&<div className="si-info si-error" role="alert">{issue}</div>}
       <div className="si-model si-model-bar">
         <ModelStatus {...{route,models,defaultModel,reload}} refs={!!resolved.refs.length} supported={canvas.supported}
           choice={draft.modelChoice} open={menu==='model'} toggle={show=>setMenu(show?'model':'')}
@@ -427,11 +432,5 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
           </>}
         </div>}
     </fieldset>
-    <div className="si-request-note">
-      {suggestion&&!suggestion.target&&!suggestion.targets?.length?<span>选好原图后再提交修改</span>:issue&&draft.prompt.trim()?<span role="alert">{issue}</span>:<>
-        {size&&canvas.supported&&<span>原生 {pixels(size)} px</span>}
-        {size&&canvas.supported&&<span>{resolved.count===2&&route.provider==='spark'?'Spark 分两次生成，结果逐张返回':'生成 '+resolved.count+' 张图片'}</span>}
-      </>}
-    </div>
   </div>;
 }
