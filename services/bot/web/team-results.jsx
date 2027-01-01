@@ -1,7 +1,8 @@
 import React,{useEffect,useRef,useState} from 'react';
+import {useDeveloperMode} from './developer-mode.jsx';
 import {ResearchSources} from './research-sources.jsx';
 import {AssigneeSelect} from './team.jsx';
-import {taskLabels,taskActivityText,taskUnavailable,taskMediaLabels,taskMediaStatus,filmReportText} from './task-view.mjs';
+import {developmentHistoryOnly,taskLabels,taskActivityText,taskUnavailable,taskMediaLabels,taskMediaStatus,filmReportText} from './task-view.mjs';
 import {errorText} from './api.mjs';
 import {reviewView,reviewLabels,priorityLabels,localDateValue,canEditDependencies,artifactLabel,employeeTask,dependencyReason} from './team-view.mjs';
 import {budgetInput,budgetMinutesInput,managementExecutionBudget,managementUsageLabel} from './task-budget.mjs';
@@ -59,7 +60,10 @@ function verificationIssue(view,readOnly){
 }
 
 export function TeamResults({api,detail,currentRun,action,disabled=false,busy=false}){
-  const view=reviewView(detail,currentRun?.id),{report,review,binding}=view,readOnly=taskUnavailable(detail.task);
+  const {enabled}=useDeveloperMode();
+  const view=reviewView(detail,currentRun?.id),{report,review,binding}=view;
+  const historyOnly=developmentHistoryOnly(detail.task,enabled)||(!enabled&&report?.evidence?.candidateReview?.kind==='workbench-feature');
+  const readOnly=historyOnly||taskUnavailable(detail.task);
   const [text,setText]=useState(''),send=useBoundAction(action);
   useEffect(()=>setText(''),[report?.id]);
   if(!report)return null;
@@ -86,7 +90,7 @@ export function TeamResults({api,detail,currentRun,action,disabled=false,busy=fa
     {shotNotice&&<p>{shotNotice.text}</p>}
     {!!view.manifestReads?.size&&<p className="subtle">未在子目录找到 package.json，随后已读取工程根目录的文件。这次查找不影响最终验证。</p>}
     {!readOnly&&view.latest&&review?.activity&&taskActivityText(review)&&<p className="subtle" aria-label="总管活动">总管：{taskActivityText(review)}</p>}
-    {!shotNotice&&<p className="subtle">{employeeTask(detail.task)?'员工交付。':'总管交付。'}{view.management?.enabled?(view.management.paused?'自动检查已暂停，可恢复跟进或手动验收。':'由独立检查核对成果与执行证据，需要你判断时再交给你处理。'):'自动检查已关闭，可启用跟进或手动验收。'}{report.delivery==='delivered'?' 汇报已送达管理记录。':''}</p>}
+    {!historyOnly&&!shotNotice&&<p className="subtle">{employeeTask(detail.task)?'员工交付。':'总管交付。'}{view.management?.enabled?(view.management.paused?'自动检查已暂停，可恢复跟进或手动验收。':'由独立检查核对成果与执行证据，需要你判断时再交给你处理。'):'自动检查已关闭，可启用跟进或手动验收。'}{report.delivery==='delivered'?' 汇报已送达管理记录。':''}</p>}
     {!view.latest&&<p className="team-callout">这是历史成果，仅供查看。{!readOnly&&'请切换到最新执行记录后处理。'}</p>}
     {media.length>0?<p className="subtle">{reviewed?'视觉结论仅覆盖已检查的帧；请打开 GIF 核对真实循环。':'已保存的回执包含生成与文件检查；画面需要另行查看。'}</p>:
       recoveredCommands.length>0?<p className="subtle">命令 {recoveredCommands.join('、')} 检查运行环境时失败。后续导出的成片已通过文件核验，该问题不再阻止验收。</p>:
@@ -100,7 +104,7 @@ export function TeamResults({api,detail,currentRun,action,disabled=false,busy=fa
     <p className="team-result-summary">{filmReportText(report.summary)||'尚无文字摘要，请查看执行证据。'}</p>
     {report.question&&<p className="task-question">{readOnly?'本轮问题：':'需要补充：'}{report.question}</p>}
     {detail.task.acceptanceCriteria&&<details className="task-command"><summary>验收标准</summary><p>{detail.task.acceptanceCriteria}</p></details>}
-    {(candidate||feature)&&<section aria-label="候选版技术验收"><h4>{feature?'工作台自主开发验收':'候选版技术验收'}</h4>
+    {!historyOnly&&(candidate||feature)&&<section aria-label="候选版技术验收"><h4>{feature?'工作台自主开发验收':'候选版技术验收'}</h4>
       <p>{candidateMessage(view,feature,incompleteFeature||candidate?.status!=='passed',detail.task.featureRelease)}</p>
       {candidate?.patchSha256&&<details><summary>查看补丁 SHA-256</summary><code>{candidate.patchSha256}</code></details>}
       {candidate?.reason&&<p>{errorText({message:candidate.reason})} <code>{candidate.reason}</code></p>}
@@ -143,7 +147,10 @@ export function TeamResults({api,detail,currentRun,action,disabled=false,busy=fa
 }
 
 export function TaskCoordination({detail,team,tasks=[],action,disabled=false}){
-  const {task}=detail,management=detail.teamReview?.management??task.management,readOnly=taskUnavailable(task);
+  const {enabled}=useDeveloperMode();
+  const {task}=detail,management=detail.teamReview?.management??task.management;
+  const historyOnly=developmentHistoryOnly(task,enabled);
+  const readOnly=historyOnly||taskUnavailable(task);
   const [maxReworks,setMaxReworks]=useState(management?.maxReworks??2),[assignee,setAssignee]=useState(task.assignedBotId??''),[handoff,setHandoff]=useState('');
   const [tokenBudget,setTokenBudget]=useState(budgetInput(management?.tokenBudget)),[budgetMinutes,setBudgetMinutes]=useState(budgetMinutesInput(management?.timeBudgetMs));
   const [schedule,setSchedule]=useState({dependsOn:task.dependsOn??[],priority:task.priority??'normal',dueAt:localDateValue(task.dueAt)});
@@ -160,13 +167,15 @@ export function TaskCoordination({detail,team,tasks=[],action,disabled=false}){
       {!readOnly&&<><label>最多自动返工次数<input type="number" min={0} max={5} value={maxReworks} onChange={e=>setMaxReworks(Number(e.target.value))}/></label>
       <details><summary>累计执行预算 · {budget&&Object.values(budget).every(value=>value===0)?'不限制':'自定义'}</summary><label>累计 Token 上限<input type="number" min={1000} max={3000000} placeholder="不限制" value={tokenBudget} onChange={e=>setTokenBudget(e.target.value)}/></label><label>累计运行时间（分钟）<input type="number" min={1/60} max={480} step="any" placeholder="不限制" value={budgetMinutes} onChange={e=>setBudgetMinutes(e.target.value)}/></label><p className="subtle">任务执行与独立检查共用累计预算。留空表示不限制；填写上限后，达到上限会停止自动跟进，等待你处理。修改用于后续轮次，当前执行保留本轮预算。</p></details>
       <div className="task-actions"><button type="button" disabled={disabled||!validBudgets} onClick={()=>void send('tasks/management',{...bound,maxReworks,...budget})}>保存跟进设置</button>{management.enabled&&<button type="button" disabled={disabled} onClick={()=>void send('tasks/management',{...bound,paused:!management.paused})}>{management.paused?'恢复总管跟进':'暂停总管跟进'}</button>}</div></>}
+      {historyOnly&&!taskUnavailable(task)&&management.enabled&&!management.paused&&<button type="button" disabled={disabled}
+        onClick={()=>void send('tasks/management',{...bound,paused:true})}>暂停总管跟进</button>}
       {management.paused&&<p className="team-callout">总管跟进已暂停。{!readOnly&&'恢复后会按当前成果和预算继续检查。'}</p>}
     </details>}
     <details className="task-command"><summary>优先级与依赖</summary><p>优先级：{priorityLabels[task.priority]||'普通'}{task.dueAt?` · 截止 ${new Date(task.dueAt).toLocaleString('zh-CN')}`:''}</p>
       {!!dependencies.length&&<ul>{dependencies.map(t=><li key={t.id}>{t.title}</li>)}</ul>}
       {task.blockedReason&&<p className="team-callout">暂未开始：{dependencyReason(task.blockedReason,tasks)}</p>}
       {!!task.inputsStale?.length&&<p className="team-callout">前置成果有更新，请核对后重新安排任务。</p>}
-      {!task.selfDevelopment&&canEditDependencies(detail)&&<><TaskPlanningFields value={schedule} tasks={tasks} taskId={task.id} disabled={disabled} onChange={patch=>setSchedule({...schedule,...patch})}/><button type="button" disabled={disabled} onClick={()=>void send('tasks/dependencies',{...bound,...schedule,dueAt:schedule.dueAt?new Date(schedule.dueAt).getTime():null})}>保存任务安排</button></>}
+      {!readOnly&&!task.selfDevelopment&&canEditDependencies(detail)&&<><TaskPlanningFields value={schedule} tasks={tasks} taskId={task.id} disabled={disabled} onChange={patch=>setSchedule({...schedule,...patch})}/><button type="button" disabled={disabled} onClick={()=>void send('tasks/dependencies',{...bound,...schedule,dueAt:schedule.dueAt?new Date(schedule.dueAt).getTime():null})}>保存任务安排</button></>}
     </details>
     {!readOnly&&team&&task.kind==='agent'&&<details className="task-handoff"><summary>交接给其他员工</summary><AssigneeSelect team={team} value={selected} onChange={setAssignee}/><label>交接说明<textarea rows={3} maxLength={4000} value={handoff} onChange={e=>setHandoff(e.target.value)} placeholder="交代当前进度、需要保留的成果和下一步要求"/></label>
       <button type="button" disabled={disabled||task.kind!=='agent'||!target||target===task.assignedBotId||!handoff.trim()||task.handoff?.status==='stopping'} onClick={()=>void send('tasks/reassign',{...bound,assignmentVersion:task.assignmentVersion,assignedBotId:target,summary:handoff.trim(),...(detail.teamReview?.current?.runId===task.runId?{reportId:detail.teamReview.current.id}:{})})}>提交交接</button>

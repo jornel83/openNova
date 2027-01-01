@@ -1,13 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {friendsBeta} from './friends-beta.mjs';
 import { Icon } from './icons.jsx';
+import { useDeveloperMode } from './developer-mode.jsx';
 import { api } from './workbench-data.mjs';
 import { errorText } from './api.mjs';
 import { modelProviderReady, notifyModelSettingsChanged, watchModelSettings } from './model-settings-events.mjs';
 import './workbench-settings.css';
 import { SparkAccess, SparkUsage, sparkMessage } from './spark-access.jsx';
 import { SparkInvite, betaInviteError } from './spark-invite.jsx';
-import { sparkBetaConsentVersion } from '../spark-invite.mjs';
+import { sparkBetaConsentVersion, sparkPrivateHost, sparkFunnelHost } from '../spark-invite.mjs';
 import { SparkQuick } from './spark-quick.jsx';
 import { imageModelName } from '../images/static-image-spec.mjs';
 import { imageDestination } from './image-review.jsx';
@@ -53,12 +54,12 @@ function settingsError(cause) {
 }
 
 function authorizationError(id, cause) {
-  if (!friendsBeta || id !== 'chatgpt') return settingsError(cause);
+  if (id !== 'chatgpt') return settingsError(cause);
   const code = cause?.code || cause?.message;
   if (code === 'callback_port_unavailable')
-    return 'ChatGPT 授权回调端口 14555 不可用。请先完成或取消其他窗口或正式版中的登录，再重新发起授权。';
+    return 'ChatGPT 授权回调端口 14555 不可用。请先完成或取消其他窗口中的登录，再重新发起授权。';
   if (code === 'network' || code === 'network_error') return '无法连接授权服务，请检查网络后重试。';
-  if (code === 'siwc_build_missing') return '好友版缺少 ChatGPT 登录组件，请联系邀请人获取新版安装包。';
+  if (code === 'siwc_build_missing') return '缺少 ChatGPT 登录组件，请检查 OpenNova 安装是否完整。';
   return Object.hasOwn(settingErrors, code) ? settingErrors[code] : settingErrors.model_oauth_failed;
 }
 
@@ -125,7 +126,7 @@ function AccountAuthorization({ provider, onConnected, onPendingChange }) {
         if (result.status !== 'connected') throw Error(result.error || '授权未完成，请重新登录。');
         await onConnected();
         if (stopped || pendingFlow.current !== flow.flowId) return;
-        if (friendsBeta && id === 'chatgpt') notifyModelSettingsChanged();
+        if (id === 'chatgpt') notifyModelSettingsChanged();
         setClientSecret('');
         setReplace(false);
         setNotice(flow.switchAccount ? 'ChatGPT 账号已切换。' : '账号已授权。');
@@ -180,7 +181,7 @@ function AccountAuthorization({ provider, onConnected, onPendingChange }) {
       if (result.status === 'connected') {
         await onConnected();
         if (!mounted.current) return;
-        if (friendsBeta && id === 'chatgpt') notifyModelSettingsChanged();
+        if (id === 'chatgpt') notifyModelSettingsChanged();
         setReplace(false);
         setClientSecret('');
         setNotice(flow.switchAccount ? 'ChatGPT 账号已切换。' : '账号已授权。');
@@ -235,7 +236,7 @@ function AccountAuthorization({ provider, onConnected, onPendingChange }) {
       {google && connected && !replace && <button type="button" className="ws-link" onClick={() => { setReplace(true); setNotice(''); }}>重新授权</button>}
     </div>
     {!google && provider.accountLabel && <p className="ws-hint">当前账号 · {provider.accountLabel}</p>}
-    {friendsBeta && !google && <p className="ws-hint">请在 OpenAI 授权页登录自己的 ChatGPT 账号并同意模型共享。对话和视觉分析会把所选内容发送给 OpenAI，使用该账号的额度。Spark 邀请码独立生效。</p>}
+    {!google && <p className="ws-hint">请在 OpenAI 授权页登录自己的 ChatGPT 账号并同意模型共享。对话和视觉分析会把所选内容发送给 OpenAI，使用该账号的额度。Spark 邀请码独立生效。</p>}
     {choosingAccount && <div className="ws-account-choices" role="group" aria-label="选择 ChatGPT 账号">
       {accounts.map(account => <button type="button" key={account.id} className="ws-button" disabled={waiting} onClick={() => void selectAccount(account.id)}>{account.label}</button>)}
       <button type="button" className="ws-link" disabled={waiting} onClick={() => void start(true)}>使用其他 ChatGPT 账号</button>
@@ -315,7 +316,7 @@ function ProviderEditor({ provider, suggestDefault, onRefresh, onSave, onCancel,
     setError('');
     try {
       const body = { id: provider.id };
-      if (provider.active) body.fallbackProvider = friendsBeta ? null : 'chatgpt';
+      if (provider.active) body.fallbackProvider = null;
       const next = await api.call('model-provider-remove', body);
       onSave(next, '已移除提供商。');
     } catch (cause) { setError(settingsError(cause)); }
@@ -348,11 +349,11 @@ function ProviderEditor({ provider, suggestDefault, onRefresh, onSave, onCancel,
         </label>}
       </details>}
       {!provider.active && <label className="ws-check"><input type="checkbox" checked={activate}
-        disabled={friendsBeta && provider.id === 'chatgpt' && (!credentialsReady || authPending)}
+        disabled={provider.id === 'chatgpt' && (!credentialsReady || authPending)}
         onChange={e => setActivate(e.target.checked)} />保存后设为默认模型</label>}
       {error && <p className="ws-error" role="alert">{error}</p>}
       {confirmRemove ? <div className="ws-confirm">
-        <span>{cli ? '从 OpenNova 移除这个提供商？' : oauth ? '断开本地授权并移除这个提供商？' : '移除这个提供商及已保存的密钥？'}{provider.active && (friendsBeta ? '移除后需要重新设置默认模型。' : '默认模型将切回 ChatGPT。')}</span>
+        <span>{cli ? '从 OpenNova 移除这个提供商？' : oauth ? '断开本地授权并移除这个提供商？' : '移除这个提供商及已保存的密钥？'}{provider.active && '移除后需要重新设置默认模型。'}</span>
         <div className="ws-actions">
           <button type="button" className="ws-button" onClick={() => setConfirmRemove(false)}>保留</button>
           <button type="button" className="ws-button ws-danger-button" onClick={remove}>{pending === 'remove' ? '正在移除…' : '确认移除'}</button>
@@ -419,8 +420,8 @@ function ModelSettings() {
   const choices = providers.filter(p => !p.configured && !p.active && p.id !== editing);
   return <section aria-labelledby="ws-model-heading">
     <h2 id="ws-model-heading">模型</h2>
-    <p className="ws-description">{friendsBeta ? '对话、脚本策划和视觉分析可使用你授权的 ChatGPT 或自配模型。Spark 快速创作无需配置对话模型。' : '连接模型提供商，选择对话使用的默认模型。'}</p>
-    {friendsBeta && settings && !hasDefault && <p className="ws-hint">尚未选择默认模型。授权或配置后，请将需要的模型设为默认。</p>}
+    <p className="ws-description">对话、脚本策划和视觉分析可使用你授权的 ChatGPT 或自配模型。Spark 快速创作无需配置对话模型。</p>
+    {settings && !settings.activeProvider && !hasDefault && <p className="ws-hint">尚未选择默认模型。授权或配置后，请将需要的模型设为默认。</p>}
     {error && <div className="ws-error" role="alert">{error} <button type="button" className="ws-link" onClick={read}>重新读取</button></div>}
     {!settings && !error && <p className="ws-hint" role="status">正在读取模型设置…</p>}
     <div className="ws-providers">
@@ -533,6 +534,14 @@ function MediaCredential({ provider, title, label, description, onUpdated }) {
   </article>;
 }
 
+// An invitation grants models, not all image sizes. Keep both signals intact so
+// quick creation can distinguish unavailable sizes from missing permissions.
+export function sparkQuickProps(profile, probe) {
+  if (!profile?.configured || !sparkFunnelHost.test(profile.endpoint) ||
+      probe?.check !== 'ok' || probe.role !== 'guest' || probe.endpoint !== profile.endpoint) return {};
+  return {models:probe.models, h3Image:probe.h3Image, daily:probe.quota?.daily};
+}
+
 function SparkConnection({ onUpdated }) {
   const [profile, setProfile] = useState(null);
   const [advanced, setAdvanced] = useState(false);
@@ -543,14 +552,17 @@ function SparkConnection({ onUpdated }) {
   const [probe, setProbe] = useState(null);
   const [managing, setManaging] = useState(false);
   const [error, setError] = useState('');
-  const funnel = profile?.channel === 'funnel';
+  const funnel = profile?.channel === 'funnel' || sparkFunnelHost.test(profile?.endpoint);
   const recovering = profile?.status === 'pending';
   const invalid = profile?.status === 'invalid';
-  const invitedOnly = friendsBeta || profile?.friendsBeta === true;
-  const canUsePrivate = !invitedOnly && profile && !invalid && !funnel && !recovering;
+  const canUsePrivate = profile && !invalid && !funnel && !recovering;
   const showInvite = profile && !profile.configured && !invalid && !advanced && !disconnecting;
   const changed = endpoint.trim() !== profile?.endpoint || Boolean(token.trim());
   const ready = endpoint.trim() && (token.trim() || !changed);
+  // Only a fresh check of the saved private connection can authorize management.
+  const verifiedOwner = canUsePrivate && profile.configured && !changed && !disconnecting &&
+    sparkPrivateHost.test(profile.endpoint) && probe?.endpoint === profile.endpoint &&
+    probe.role === 'owner' && /^[a-f0-9]{64}$/.test(probe.binding);
 
   function toggleAdvanced() {
     if (pending || managing) return;
@@ -574,8 +586,8 @@ function SparkConnection({ onUpdated }) {
       const body = {provider:'spark'};
       if (inviteCode) {
         body.inviteCode = inviteCode;
-        if (invitedOnly) body.consentVersion = sparkBetaConsentVersion;
-      } else if (!invitedOnly && !funnel && (action === 'check' || action === 'save')) {
+        body.consentVersion = sparkBetaConsentVersion;
+      } else if (canUsePrivate && (action === 'check' || action === 'save')) {
         body.endpoint = endpoint.trim();
         if (token.trim()) body.token = token.trim();
       }
@@ -588,7 +600,7 @@ function SparkConnection({ onUpdated }) {
         setEndpoint(state.endpoint || '');
         setToken('');
       }
-      setProbe(state.check === 'ok' ? state : null);
+      setProbe(action !== 'read' && state.check === 'ok' && Array.isArray(state.models) ? state : null);
     } catch (cause) {
       setProbe(null);
       if (inviteCode) {
@@ -601,7 +613,7 @@ function SparkConnection({ onUpdated }) {
           setAdvanced(false);
         }
       }
-      setError((invitedOnly && betaInviteError(cause)) ||
+      setError((inviteCode && betaInviteError(cause)) ||
         sparkMessage(cause, inviteCode ? '未能确认激活结果，请联系机主核对设备状态并重新签发。' : '无法更新 Spark 连接，请检查本机工作台。'));
     } finally {
       setPending('');
@@ -621,7 +633,7 @@ function SparkConnection({ onUpdated }) {
       <small>{showInvite ? (recovering ? '请再次粘贴原邀请码，核对这台设备的激活结果。' : '受邀用户无需安装 Tailscale，也无需填写 API Key。')
         : '生成时会将提示词、歌词、底图、参考图或视频首帧发送到这台 Spark。'}</small>
     </div>
-    {showInvite && <SparkInvite beta={invitedOnly} pending={!!pending} error={error} clearError={() => setError('')}
+    {showInvite && <SparkInvite beta pending={!!pending} error={error} clearError={() => setError('')}
       activate={code => run('save', code)} clearPending={recovering ? () => setDisconnecting(true) : null} />}
     {(typeof __OPENNOVA_FRIENDS_BETA__ === 'undefined' || !__OPENNOVA_FRIENDS_BETA__) &&
       canUsePrivate && <button type="button" className="ws-link sa-advanced" aria-expanded={advanced}
@@ -656,7 +668,7 @@ function SparkConnection({ onUpdated }) {
           <span>{probe.role ? `我的任务 · ${probe.running} 个运行中` : probe.running ? 'GPU 使用中' : 'GPU 空闲'} · {probe.queued} 个任务排队</span>
         </div>}
         {probe?.role === 'guest' && <SparkUsage account={probe} guest />}
-        {profile.configured && !probe && !changed && !error && <p className="ws-hint">{funnel ? '测试连接可查看可用模型和今日用量。' : '测试连接可查看个人用量或管理受邀用户。'}</p>}
+        {profile.configured && !probe && !changed && !error && <p className="ws-hint">{funnel ? '测试连接可查看可用模型和今日用量。' : '测试连接可核对当前账号和可用模型。'}</p>}
         {error && <p className="ws-error" role="alert">{error}</p>}
         {disconnecting ? <div className="ws-confirm">
           {invalid ? '清除后需要重新配置 Spark 凭据。' : '断开将清除本机凭据。重新连接需要机主签发新的邀请码，请先下载所需结果。'}
@@ -671,18 +683,18 @@ function SparkConnection({ onUpdated }) {
             : !profile.configured && <span className="ws-meta">测试连接不会启动生成</span>}
           {!recovering && !invalid && <div className="ws-actions">
             <button type="submit" className="ws-button" disabled={!ready}>{pending === 'check' ? '测试中…' : '测试连接'}</button>
-            {!invitedOnly && changed && <button type="button" className="ws-button ws-primary" disabled={!probe || !ready}
+            {canUsePrivate && changed && <button type="button" className="ws-button ws-primary" disabled={!probe || !ready}
               onClick={() => run('save')}>{pending === 'save' ? '启用中…' : '启用直连'}</button>}
           </div>}
         </div>}
       </fieldset>
     </form>}
-    {/* Compile out the account manager while retaining the shared guest usage display. */}
     {(typeof __OPENNOVA_FRIENDS_BETA__ === 'undefined' || !__OPENNOVA_FRIENDS_BETA__) &&
-      !invitedOnly && profile?.configured && !changed && probe?.role === 'owner' && probe.binding &&
+      verifiedOwner &&
       <SparkAccess key={probe.binding} binding={probe.binding} available={probe.models} endpoint={profile.endpoint}
         disabled={!!pending} onBusy={setManaging} />}
-    {profile?.configured && funnel && <SparkQuick key={profile.endpoint} models={probe?.models} daily={probe?.quota?.daily}
+    {profile?.configured && funnel && <SparkQuick key={profile.endpoint}
+      {...sparkQuickProps(profile, probe)}
       disabled={!!pending || disconnecting} onBusy={setManaging} />}
     {!profile && (error ? <p className="ws-error" role="alert">{error} <button className="ws-link" type="button"
       onClick={() => run('read')}>重试</button></p> : <p className="ws-hint">正在读取本机连接设置…</p>)}
@@ -761,7 +773,48 @@ function MediaSettings() {
   </section>;
 }
 
+function DeveloperSetting({mode, onDismiss}) {
+  const {enabled, saving, loading, error, reload, setEnabled} = mode;
+  const panel = useRef(null);
+  useEffect(() => { panel.current?.scrollIntoView?.({block:'nearest'}); }, []);
+  const title = enabled ? '开发者模式已开启' : '开启开发者模式？';
+  return <div ref={panel} className="ws-general-row ws-developer" role="group" aria-label="开发者模式">
+    {error ? <>
+      <p className="ws-error" role="alert">{error}</p>
+      <button type="button" className="ws-button" onClick={async () => { if (await reload()) onDismiss(); }}>重新读取</button>
+    </> : loading ? <p className="ws-hint" role="status">正在读取当前模式…</p> : <>
+      <strong>{title}</strong>
+      <p className="ws-hint">{enabled
+        ? '关闭后将隐藏 OpenNova 自主开发和构建升级入口，已有的项目和任务历史会保留。'
+        : '允许在当前数据空间关联 OpenNova 源码、发起自主开发任务和构建升级。应用修改和安装升级仍需单独确认。'}</p>
+      <p className="ws-hint">不影响普通代码项目、模型账号或 Spark 权限。</p>
+      <div className="ws-actions">
+        {!enabled && <button type="button" className="ws-button" disabled={saving} onClick={onDismiss}>取消</button>}
+        <button type="button" className={'ws-button' + (enabled ? '' : ' ws-primary')} disabled={saving}
+          onClick={async () => { if (await setEnabled(!enabled)) onDismiss(); }}>
+          {saving ? enabled ? '正在关闭…' : '请在系统弹窗中确认…' : enabled ? '关闭开发者模式' : '确认开启'}
+        </button>
+      </div>
+    </>}
+  </div>;
+}
+
 function AppVersion() {
+  const mode = useDeveloperMode();
+  const [revealed, setRevealed] = useState(false);
+  const taps = useRef(0);
+  const lastTap = useRef(0);
+  useEffect(() => { if (mode.enabled) { taps.current = 0; setRevealed(false); } }, [mode.enabled]);
+  function tapVersion() {
+    if (mode.enabled || mode.saving || revealed) return;
+    const now = performance.now();
+    taps.current = now - lastTap.current > 1500 ? 1 : taps.current + 1;
+    lastTap.current = now;
+    if (taps.current === 7) {
+      taps.current = 0;
+      setRevealed(true);
+    }
+  }
   const [release, setRelease] = useState(null);
   const [copyState, setCopyState] = useState('');
   useEffect(() => {
@@ -779,17 +832,21 @@ function AppVersion() {
       setCopyState('请手动复制');
     }
   }
-  return <div className="ws-general-row ws-about">
-    <div><strong>{friendsBeta ? '关于 OpenNova Beta' : '关于 OpenNova'}</strong>
-      {friendsBeta && <span>好友内测版 · 手动更新 · 未经 Apple 公证</span>}
-      {release?.version ? <>
-        <span>版本 {release.version}</span>
-        <time dateTime={release.releaseDate}>发布于 {year}年{month}月{day}日</time>
-      </> : <span>{release ? '暂无正式版信息' : '正在读取版本…'}</span>}
+  return <>
+    <div className="ws-general-row ws-about">
+      <div><strong>{friendsBeta ? '关于 OpenNova Beta' : '关于 OpenNova'}</strong>
+        {friendsBeta && <span>好友内测版 · 手动更新 · 未经 Apple 公证</span>}
+        {release?.version ? <>
+          <button type="button" className="ws-version" onClick={tapVersion}
+            onBlur={() => { taps.current = 0; }}>版本 {release.version}</button>
+          <time dateTime={release.releaseDate}>发布于 {year}年{month}月{day}日</time>
+        </> : <span>{release ? '暂无正式版信息' : '正在读取版本…'}</span>}
+      </div>
+      {release?.version && <button type="button" className="ws-button" onClick={copyVersion}
+        aria-live="polite">{copyState || '复制版本号'}</button>}
     </div>
-    {release?.version && <button type="button" className="ws-button" onClick={copyVersion}
-      aria-live="polite">{copyState || '复制版本号'}</button>}
-  </div>;
+    {(revealed || mode.enabled || mode.changeFailed) && <DeveloperSetting mode={mode} onDismiss={() => setRevealed(false)} />}
+  </>;
 }
 
 export function WorkbenchSettings({ theme, onThemeChange, onClose, initialSection = friendsBeta ? 'media' : 'models' }) {

@@ -3,6 +3,7 @@ import {defineCatalog} from '@json-render/core';
 import {defineRegistry,JSONUIProvider,Renderer} from '@json-render/react';
 import {schema} from '@json-render/react/schema';
 import {z} from 'zod';
+import {useDeveloperMode} from './developer-mode.jsx';
 import {projectTaskStatusLabel} from './task-view.mjs';
 
 const recordGroups=[
@@ -29,7 +30,7 @@ const {registry}=defineRegistry(catalog,{components:{
   TaskLink:({props,emit})=><button type="button" className={props.inline?'project-summary-task':undefined} onClick={()=>emit('press')}>{props.label}</button>,
 }});
 
-function summarySpec(summary){
+function summarySpec(summary,enabled){
   const root={type:'Summary',props:{},children:[]};
   const elements={summary:root};
   function addGroup(key,label,entries){
@@ -55,7 +56,7 @@ function summarySpec(summary){
     addGroup(key,label,(summary?.[key]||[]).map(record=>({text:typeof record==='string'?record:record.text})));
   }
   addGroup('tasks','任务进展',(summary?.tasks||[]).map(task=>({
-    link:{taskId:task.id,label:(task.title||task.id)+' · '+projectTaskStatusLabel(task)},
+    link:{taskId:task.id,label:(task.title||task.id)+' · '+projectTaskStatusLabel(task,enabled)},
   })));
   addGroup('reports','最近成果',(summary?.reports||[]).map(report=>({
     text:report.summary||report.title||'查看任务成果',
@@ -66,10 +67,11 @@ function summarySpec(summary){
 
 export function ProjectSummary({summary,onOpenTask}){
   // ActionProvider registers these handlers at mount. Follow the current host callback.
+  const {enabled}=useDeveloperMode();
   const openTask=useRef(onOpenTask);
   useEffect(()=>{openTask.current=onOpenTask;},[onOpenTask]);
   if(typeof summary==='string')return <p>{summary}</p>;
-  const spec=summarySpec(summary);
+  const spec=summarySpec(summary,enabled);
   return <>
     {spec?<JSONUIProvider handlers={{openTask:({taskId})=>openTask.current?.(taskId)}}>
       <Renderer spec={spec} registry={registry}/>

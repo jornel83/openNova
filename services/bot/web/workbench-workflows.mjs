@@ -32,7 +32,7 @@ export const sceneMeta = Object.freeze({
   development: {
     id: 'development',
     name: '软件开发',
-    summary: '打开本地项目，或改进 OpenNova 工作台',
+    summary: '打开本地项目，阅读和修改代码',
     icon: 'code',
   },
   general: {

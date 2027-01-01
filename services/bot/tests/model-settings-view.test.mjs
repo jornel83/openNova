@@ -24,7 +24,8 @@ const {render, fireEvent, act, cleanup, within} = require('@testing-library/reac
 const dir = mkdtempSync(join(tmpdir(), 'nova-model-settings-ui-'));
 async function settingsBundle(friendsBeta) {
   const bundle = await build({
-    stdin: {contents:`export { WorkbenchSettings } from './services/bot/web/workbench-settings.jsx';
+    stdin: {contents:`export { WorkbenchSettings, sparkQuickProps } from './services/bot/web/workbench-settings.jsx';
+      export { DeveloperModeProvider, useDeveloperMode } from './services/bot/web/developer-mode.jsx';
       export { ComposerModelSelect } from './services/bot/web/composer-model-select.jsx';
       export { api } from './services/bot/web/workbench-data.mjs';`, resolveDir:root},
     bundle:true, write:false, platform:'node', format:'cjs', jsx:'automatic', loader:{'.css':'empty'},
@@ -37,7 +38,7 @@ async function settingsBundle(friendsBeta) {
   writeFileSync(file, bundle.outputFiles[0].text);
   return require(file);
 }
-const {WorkbenchSettings, ComposerModelSelect, api} = await settingsBundle(false);
+const {WorkbenchSettings, sparkQuickProps, ComposerModelSelect, DeveloperModeProvider, useDeveloperMode, api} = await settingsBundle(false);
 const beta = await settingsBundle(true);
 afterEach(cleanup);
 after(() => { dom.window.close(); rmSync(dir, {recursive:true, force:true}); });
@@ -47,6 +48,131 @@ const chatgpt = {id:'chatgpt', name:'ChatGPT', model:'gpt-test', authType:'oauth
 const snapshot = {activeProvider:custom.id, providers:[chatgpt, custom]};
 const open = () => render(React.createElement(WorkbenchSettings, {theme:'light', onClose:()=>{}, onThemeChange:()=>{}}));
 const openBetaModels = () => render(React.createElement(beta.WorkbenchSettings, {initialSection:'models', onClose:()=>{}}));
+
+function ModeIndicator() {
+  return React.createElement('output', {'aria-label':'测试模式'}, useDeveloperMode().enabled ? '开发' : '标准');
+}
+
+function modeSettings(t, handler) {
+  const calls = [];
+  t.mock.method(api, 'call', async (name, body) => {
+    if (name === 'app-version') return {version:'26.0109.85',releaseDate:'2026-01-09'};
+    assert.equal(name, 'developer-mode');
+    calls.push(body);
+    return handler(body);
+  });
+  const openSettings = () => render(React.createElement(DeveloperModeProvider, {api},
+    React.createElement(ModeIndicator),
+    React.createElement(WorkbenchSettings,{initialSection:'general',onClose:()=>{}})));
+  return {calls, openSettings};
+}
+
+async function tapVersion(view, count = 7) {
+  const button = await view.findByRole('button',{name:'版本 26.0109.85'});
+  for (let i = 0; i < count; i++) fireEvent.click(button);
+  return button;
+}
+
+test('seven consecutive version clicks require confirmation, save once and restore only the current space', async t => {
+  let enabled = false;
+  const gate = Promise.withResolvers();
+  const {calls,openSettings} = modeSettings(t, async body => {
+    if ('enabled' in body) {
+      if (body.enabled) await gate.promise;
+      enabled = body.enabled;
+    }
+    return {enabled};
+  });
+  const view = openSettings();
+  const version = await tapVersion(view, 6);
+  assert.doesNotMatch(view.container.textContent, /开发者模式/);
+  fireEvent.blur(version);
+  await tapVersion(view, 1);
+  assert.doesNotMatch(view.container.textContent, /开发者模式/);
+  await tapVersion(view, 6);
+  fireEvent.click(view.getByRole('button', {name:'取消'}));
+  assert.deepEqual(calls,[{}]);
+  assert.doesNotMatch(view.container.textContent, /开发者模式/);
+  await tapVersion(view);
+  const confirm = view.getByRole('button',{name:'确认开启'});
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
+  assert.equal(view.getByLabelText('测试模式').textContent,'标准');
+  assert.deepEqual(calls,[{},{enabled:true}]);
+  await act(async () => gate.resolve());
+  assert.equal(view.getByLabelText('测试模式').textContent,'开发');
+  view.unmount();
+  const restored = openSettings();
+  const disable = await restored.findByRole('button',{name:'关闭开发者模式'});
+  await act(async () => fireEvent.click(disable));
+  assert.equal(restored.getByLabelText('测试模式').textContent,'标准');
+  assert.doesNotMatch(restored.container.textContent,/开发者模式/);
+  assert.deepEqual(calls,[{},{enabled:true},{},{enabled:false}]);
+});
+
+test('failed or malformed mode changes fail closed, reread without replay and ignore late reads', async t => {
+  const stale = Promise.withResolvers();
+  let reads = 0;
+  const {calls,openSettings} = modeSettings(t, body => {
+    if ('enabled' in body) throw Error('private error');
+    if (++reads === 1) return {enabled:'true'};
+    if (reads === 3) return stale.promise;
+    return {enabled:reads === 2};
+  });
+  const view = openSettings();
+  await tapVersion(view);
+  assert.equal(view.getByLabelText('测试模式').textContent,'标准');
+  const refresh = () => act(async () => fireEvent.click(view.getByRole('button',{name:'重新读取'})));
+  await refresh();
+  assert.equal(view.getByLabelText('测试模式').textContent,'开发');
+  fireEvent.focus(window);
+  await act(async () => fireEvent.click(view.getByRole('button',{name:'关闭开发者模式'})));
+  assert.match(view.getByRole('alert').textContent,/未能确认更改/);
+  assert.doesNotMatch(view.container.textContent,/private error/);
+  assert.equal(view.getByLabelText('测试模式').textContent,'标准');
+  await refresh();
+  await act(async () => stale.resolve({enabled:true}));
+  assert.equal(view.getByLabelText('测试模式').textContent,'标准');
+  assert.deepEqual(calls,[{},{},{},{enabled:false},{}]);
+});
+
+test('the host can decline consent and keep an in-flight development task protected', async t => {
+  let cancelled = true;
+  const {openSettings,calls} = modeSettings(t, body => {
+    if (!('enabled' in body)) return {enabled:false};
+    if (cancelled || !body.enabled) throw Object.assign(Error(),{code:cancelled ? 'developer_mode_cancelled' : 'developer_mode_busy'});
+    return {enabled:true};
+  });
+  const view = openSettings();
+  await tapVersion(view);
+  const click = name => act(async () => fireEvent.click(view.getByRole('button',{name})));
+  await click('确认开启');
+  assert.equal(view.getByLabelText('测试模式').textContent,'标准');
+  cancelled = false;
+  await click('确认开启');
+  await click('关闭开发者模式');
+  assert.match(view.getByRole('alert').textContent,/等待任务结束/);
+  assert.equal(view.getByLabelText('测试模式').textContent,'开发');
+  assert.deepEqual(calls,[{},{enabled:true},{enabled:true},{enabled:false}]);
+});
+
+test('window changes only trigger a host read and cannot grant developer access', async t => {
+  let enabled = false;
+  const {openSettings,calls} = modeSettings(t, () => ({enabled}));
+  const view = openSettings();
+  await view.findByText('版本 26.0109.85');
+  const change = () => act(async () => window.dispatchEvent(new window.StorageEvent('storage',
+    {key:'opennova.developer-mode.changed',newValue:'true'})));
+  await change();
+  assert.equal(view.getByLabelText('测试模式').textContent,'标准');
+  enabled = true;
+  await change();
+  assert.equal(view.getByLabelText('测试模式').textContent,'开发');
+  enabled = false;
+  await change();
+  assert.equal(view.getByLabelText('测试模式').textContent,'标准');
+  assert.deepEqual(calls,[{},{},{},{}]);
+});
 
 test('general settings display the packaged day without timezone shifts and copy only the public version', async t => {
   const version = '26.0109.85';
@@ -275,11 +401,11 @@ test('editing a saved provider omits its existing key and requires a replacement
   assert.equal(view.getByLabelText('API 地址').value, custom.baseUrl);
 });
 
-test('Beta waits for explicit ChatGPT consent, handles a busy callback and cancels before retrying', async t => {
+test('unified UI waits for explicit ChatGPT consent, handles a busy callback and cancels before retrying', async t => {
   const calls = [];
   let attempt = 0;
   let connected = false;
-  t.mock.method(beta.api, 'call', async (name, body) => {
+  t.mock.method(api, 'call', async (name, body) => {
     if (name === 'model-settings') return {activeProvider:null, providers:[{...chatgpt, connected}]};
     calls.push([name, body]);
     if (name === 'model-oauth-start') {
@@ -295,8 +421,8 @@ test('Beta waits for explicit ChatGPT consent, handles a busy callback and cance
     if (name === 'model-provider-activate') return {activeProvider:body.id, providers:[{...chatgpt, connected, active:true}]};
     throw Error(name);
   });
-  const view = openBetaModels();
-  const compose = render(React.createElement(beta.ComposerModelSelect, {api:beta.api, onSwitching:()=>{}}));
+  const view = open();
+  const compose = render(React.createElement(ComposerModelSelect, {api:api, onSwitching:()=>{}}));
   await compose.findByRole('option', {name:'请在设置中添加模型'});
   const select = compose.getByRole('combobox', {name:'默认对话模型'});
   assert.ok(select.disabled);
@@ -515,7 +641,7 @@ test('Google sign-in waits for the callback and refreshes authorization before e
 });
 
 for (const isDefault of [true, false]) {
-  test('removal consents to the ChatGPT fallback only for the current default: ' + isDefault, async t => {
+  test('removal clears the selected model without switching to ChatGPT: ' + isDefault, async t => {
     const removes = [];
     t.mock.method(api, 'call', async (name, body) => {
       if (name === 'model-provider-remove') removes.push(body);
@@ -527,12 +653,12 @@ for (const isDefault of [true, false]) {
     const view = open();
     fireEvent.click(await view.findByRole('button', {name:'编辑 OpenAI 兼容 API'}));
     fireEvent.click(view.getByRole('button', {name:'移除提供商'}));
-    assert.equal(!!view.queryByText(/默认模型将切回 ChatGPT/), isDefault);
+    assert.equal(!!view.queryByText(/移除后需要重新设置默认模型/), isDefault);
     fireEvent.click(view.getByRole('button', {name:'保留'}));
     assert.equal(removes.length, 0);
     fireEvent.click(view.getByRole('button', {name:'移除提供商'}));
     await act(async () => fireEvent.click(view.getByRole('button', {name:'确认移除'})));
-    assert.deepEqual(removes, [isDefault ? {id:custom.id, fallbackProvider:'chatgpt'} : {id:custom.id}]);
+    assert.deepEqual(removes, [isDefault ? {id:custom.id, fallbackProvider:null} : {id:custom.id}]);
   });
 }
 
@@ -991,6 +1117,7 @@ test('owner creates a one-time public invitation without sharing a private devic
   assert.ok(card.getByText(/用户及其邀请码均已撤销/));
 });
 
+const quickImage = {version:1,create:['2048x2048'],edit:[],multi:[]};
 const activated = {configured:true,status:'configured',channel:'funnel',endpoint:'https://spark.example.ts.net:8443'};
 test('Beta keeps Spark quick creation separate when leaving and reopening a ChatGPT login', async t => {
   const calls = [];
@@ -1002,7 +1129,7 @@ test('Beta keeps Spark quick creation separate when leaving and reopening a Chat
     if (name === 'model-oauth-cancel') return {status:'failed', error:'oauth_cancelled'};
     if (name === 'media-credentials') return body?.provider === 'spark' ? activated : {status:'missing',configured:false};
     if (name === 'media-image-model') return {provider:'spark',revision:'1',available:{spark:true,ark:false}};
-    if (name === 'media-credential-check') return {...activated,...betaMember(1),role:'guest',check:'ok',running:0,queued:0,vedaMemoryGiB:64};
+    if (name === 'media-credential-check') return {...activated,...betaMember(1),role:'guest',check:'ok',h3Image:quickImage,running:0,queued:0,vedaMemoryGiB:64};
     if (name === 'spark-quick') return {binding:ownerBinding,job:null};
     throw Error(name);
   });
@@ -1050,13 +1177,73 @@ async function invitationPanel(t, call) {
   return {view,card,calls,button,click,fill,confirm};
 }
 
-test('friends Beta presents only invitations, records consent and explains an incomplete model grant', async t => {
+for (const [reason,probe] of [
+  ['no binding',{binding:undefined}],
+  ['different endpoint',{endpoint:'https://another.example.ts.net:9443'}],
+  ['unverified role',{role:undefined}],
+  ['missing successful check',{check:undefined}],
+]) {
+  test('Spark management stays hidden for ' + reason, async t => {
+    const {card,calls} = await sparkPanel(t,null,probe);
+    assert.equal(card.queryByText('管理受邀用户'),null);
+    assert.deepEqual(calls,[]);
+  });
+}
+
+test('a saved access summary cannot grant owner access and a funnel probe cannot authorize management', async t => {
+  const checked = {...activated, check:'ok',role:'owner',binding:ownerBinding,
+    models:['minimax-h3-image'],running:0,queued:0};
+  const {card,calls,click} = await invitationPanel(t,name => name === 'spark-quick' ? {job:null} : checked);
+  assert.equal(card.queryByText('管理受邀用户'),null);
+  await click('测试连接');
+  assert.equal(card.queryByText('管理受邀用户'),null);
+  assert.ok(calls.every(([name]) => name !== 'spark-access'));
+});
+
+test('an unconfigured Spark never checks a host, loads a quick task or offers owner actions', async t => {
+  const {card, calls} = await invitationPanel(t, () => ({configured:false,status:'missing'}));
+  assertInviteDefault(card);
+  assert.equal(card.queryByText('快速创作'),null);
+  assert.equal(card.queryByText('管理受邀用户'),null);
+  assert.deepEqual(calls,[['media-credentials',{provider:'spark'}]]);
+});
+
+for (const [label,models,h3Image,expected] of [
+  ['1024 only',['minimax-h3-image'],{version:1,create:['1024x1024'],edit:['2048x2048'],multi:[]},null],
+  ['no size grant',['minimax-h3-image'],undefined,null],
+  ['video only',['minimax-h3-veda'],undefined,'视频 · 4 秒'],
+  ['2048 image only',['minimax-h3-image'],quickImage,'图片'],
+]) {
+  test('Spark settings only present checked quick creation capabilities for ' + label, async t => {
+    const probe = {...activated,...sparkUser(),role:'guest',check:'ok',models,h3Image,running:0,queued:0,vedaMemoryGiB:64};
+    assert.deepEqual(sparkQuickProps(activated,probe),{models,h3Image,daily:probe.quota.daily});
+    assert.deepEqual(sparkQuickProps(activated,{...probe,endpoint:'https://other.example.ts.net:8443'}),{});
+    const {card,click,calls} = await invitationPanel(t,(name,body) => {
+      if (name === 'media-credentials') return activated;
+      if (name === 'media-credential-check') return probe;
+      if (name === 'spark-quick' && body.action === 'state') return {binding:ownerBinding, job:null};
+      throw Error('unexpected action');
+    });
+    await card.findByText(/获取当前可用的模型/);
+    await click('测试连接');
+    const quick = within(card.getByRole('group',{name:'Spark 快速创作'}));
+    if (expected) assert.ok(quick.getByRole('button',{name:expected}));
+    if (models.includes('minimax-h3-image')) {
+      assert.equal(quick.queryByText(/^图片.*未获授权/),null);
+      assert.equal(quick.queryByRole('button',{name:'视频 · 4 秒'}),null);
+    } else assert.equal(quick.queryByRole('button',{name:'图片'}),null);
+    assert.equal(quick.queryByRole('button',{name:'纯音乐 · 30 秒'}),null);
+    assert.ok(calls.every(([name,body]) => name === 'media-credentials' || name === 'media-credential-check' ||
+      (name === 'spark-quick' && body.action === 'state')));
+  });
+}
+
+test('a legacy Beta marker preserves consent and never removes private Spark setup in the unified app', async t => {
   const {card,calls,button,click,fill,confirm} = await invitationPanel(t,name => {
     if (name === 'media-credentials') return {configured:false,status:'missing',friendsBeta:true};
     throw Object.assign(Error(inviteCode), {code:'spark_api_beta_music_missing'});
   });
-  assert.equal(card.queryByText('高级连接设置'),null);
-  assert.equal(card.queryByLabelText('访问令牌'),null);
+  assertPrivateCollapsed(card);
   fill('一次性邀请码',inviteCode);
   assert.ok(card.getByText('spark.example.ts.net'));
   assert.ok(card.getByText(/钥匙串保护.*机主可查看/));
@@ -1151,7 +1338,7 @@ test('invite activation reviews the domain and consent, shows only granted media
   confirm();
   assert.equal(calls.length,1);
   await click('激活并连接');
-  assert.deepEqual(calls[1],['media-credential-save',{provider:'spark',inviteCode}]);
+  assert.deepEqual(calls[1],['media-credential-save',{provider:'spark',inviteCode,consentVersion:1}]);
   assert.equal(view.container.innerHTML.includes(inviteCode),false);
   assert.equal(card.queryByLabelText('访问令牌'),null);
   assert.equal(card.queryByText('高级连接设置'),null);
@@ -1205,7 +1392,7 @@ test('lost activation response reloads local status without retry or leaking sub
 test('beta guest sees usage without deductions or old duration limits, including quick submission and retry', async t => {
   const {card,button,click,fill} = await invitationPanel(t,(name,body) => {
     if (name === 'media-credentials') return activated;
-    if (name === 'media-credential-check') return {...activated,...betaMember(1),role:'guest',check:'ok',
+    if (name === 'media-credential-check') return {...activated,...betaMember(1),role:'guest',check:'ok',h3Image:quickImage,
       running:0,queued:0,vedaMemoryGiB:64};
     if (body.action === 'state') return {binding:ownerBinding,job:null};
     return {binding:ownerBinding,job:{kind:'video',id:'beta-video',status:'missing'}};
@@ -1228,7 +1415,7 @@ test('Spark quick creation loads the original receipt and requires explicit refr
   const job = {kind:'video',id:'test-video'};
   const {card,button,click,fill,calls} = await invitationPanel(t,(name,body) => {
     if (name === 'media-credentials') return activated;
-    if (name === 'media-credential-check') return {...activated,...sparkUser(),role:'guest',check:'ok',
+    if (name === 'media-credential-check') return {...activated,...sparkUser(),role:'guest',check:'ok',h3Image:quickImage,
       models:['minimax-h3-veda','minimax-h3-image','ace-music-v1-flash'],running:0,queued:0,vedaMemoryGiB:64};
     if (body.action === 'state') return {binding:ownerBinding,job:null};
     const status = {start:'uncertain',refresh:'missing',retry:'succeeded',download:'saved'}[body.action];

@@ -27,6 +27,7 @@
   box-shadow: 0 6px 18px -12px rgba(15,23,42,.17);
   transition: transform .16s, border-color .16s, box-shadow .16s;
 }
+.wb-dev-card:only-child { grid-column: 1 / -1; width: min(100%, 360px); justify-self: center; }
 .wb-dev-card[data-kind="opennova"] {
   --tint: 99, 102, 241;
   --icon-bg: linear-gradient(140deg, #a68cff, #5a5cef 78%);

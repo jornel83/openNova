@@ -1,5 +1,6 @@
 import {ComputerControls} from './computer-inline.jsx';
 import {friendsBeta} from './friends-beta.mjs';
+import {DeveloperModeProvider,useDeveloperMode} from './developer-mode.jsx';
 import React,{useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {Button,MarkdownDelegateProvider} from '@deepseek-ai/dsh-client-ui-primitives';
@@ -19,7 +20,7 @@ import {documentProposal} from './file-state.mjs';
 import {emptyReplyStream,receiveReplyEvent,receiveReplySnapshot} from './reply-stream.mjs';
 import {ConversationMessage,TaskNotices} from './conversation-message.jsx';
 import {Icon} from './icons.jsx';
-import {ProjectContext,expectedProject,activeProjectContext} from './projects.jsx';
+import {ProjectContext,expectedProject,activeProjectContext,developmentHistory} from './projects.jsx';
 import './app.css';
 
 // The upstream components use a small locale service; retain their own Chinese copy.
@@ -120,6 +121,9 @@ function App(){
 
   const messages=snapshot?.messages||[];
   const project=snapshot?.projects?.state?.focus==='work'?expectedProject(snapshot.projects):null;
+  const {enabled}=useDeveloperMode();
+  const historyOnly=developmentHistory(snapshot?.projects,project?.projectId,enabled);
+  const heldRetry=developmentHistory(snapshot?.projects,outbox?.expectedProject?.projectId,enabled);
   const approvals=(snapshot?.approvals||[]).filter(record=>{
     if(record.operation==='document_proposal_decide'&&record.status==='completed')return false;
     const proposal=documentProposal(record);
@@ -151,7 +155,7 @@ function App(){
   },[]);
 
   async function send(event){
-    event?.preventDefault();if(inflight.current||busy||switchingModel||!online||(!outgoing.current&&!draft.trim()))return;
+    event?.preventDefault();if(historyOnly||heldRetry||inflight.current||busy||switchingModel||!online||(!outgoing.current&&!draft.trim()))return;
     inflight.current=true;setSending(true);setError('');setOpenPopover(null);
     const project=expectedProject(snapshot?.projects);
     const record=outgoing.current||{id:crypto.randomUUID(),text:draft,...(project?{expectedProject:project}:{})};setOutgoing(record);
@@ -298,7 +302,7 @@ function App(){
                 </button>)}
               </div>
             </div>}
-            {messages.map(message=><ConversationMessage key={message.id} message={message} replyStream={replyStream} roster={roster} botId={bot.id} sessionId={sessionId} actions={actions} tasks={snapshot?.tasks?.tasks} operations={operationsFor(message.id)} busy={busy} online={online} onAction={action} onOpenTask={openTask} onOpenWorkbench={openWork} api={api} project={project} onImageAction={imageAction} onRefresh={refresh} visibleReviewIds={visibleReviewIds}/>)}
+            {messages.map(message=><ConversationMessage key={message.id} message={message} replyStream={replyStream} roster={roster} botId={bot.id} sessionId={sessionId} actions={actions} tasks={snapshot?.tasks?.tasks} operations={operationsFor(message.id)} busy={busy||historyOnly} online={online} onAction={action} onOpenTask={openTask} onOpenWorkbench={openWork} api={api} project={project} onImageAction={imageAction} onRefresh={refresh} visibleReviewIds={visibleReviewIds}/>)}
             {speechDraft&&<div className="speech-draft" role="status" aria-label="实时语音转写">
               <div className="cc-speech-head">
                 <span className="cc-wave" aria-hidden="true"><i/><i/><i/><i/></span>
@@ -306,8 +310,8 @@ function App(){
               </div>
               <p>{speechDraft.text||'正在听你说…'}</p>
             </div>}
-            {!!earlierReviews.length&&<details className="other-operations"><summary>其他文档修改 · {earlierReviews.length}</summary>{earlierReviews.map(record=><OperationCard key={record.id} record={record} api={api} project={project} offline={!online} disabled={busy||!online} onRefresh={refresh} visibleReviewIds={visibleReviewIds}/>)}</details>}
-            {!!unlinked.length&&<details className="other-operations"><summary>其他操作记录 · {unlinked.length}</summary>{unlinked.map(record=><OperationCard key={record.id} record={record} disabled={busy||!online} onAction={action}/>)}</details>}
+            {!!earlierReviews.length&&<details className="other-operations"><summary>其他文档修改 · {earlierReviews.length}</summary>{earlierReviews.map(record=><OperationCard key={record.id} record={record} api={api} project={project} offline={!online} disabled={historyOnly||busy||!online} onRefresh={refresh} visibleReviewIds={visibleReviewIds}/>)}</details>}
+            {!!unlinked.length&&<details className="other-operations"><summary>其他操作记录 · {unlinked.length}</summary>{unlinked.map(record=><OperationCard key={record.id} record={record} disabled={historyOnly||busy||!online} onAction={action}/>)}</details>}
           </div>
         </div>
 
@@ -334,13 +338,17 @@ function App(){
 
           <div className="composer-area">
             {error&&<div className="error cc-inline-error" role="alert">{error}</div>}
-            {outbox&&!sending&&<p className="subtle cc-outbox-note">上一条消息的发送状态待确认。重试会发送原消息，新草稿会保留。</p>}
+            {historyOnly&&<p className="subtle cc-outbox-note">此项目仅可查看历史。请切换项目后继续对话。</p>}
+            {heldRetry&&!sending&&<p className="subtle cc-outbox-note">原项目仅可查看历史，请先核对上次发送结果。
+              <button type="button" onClick={()=>setOutgoing(null)}>放弃重试并保留草稿</button></p>}
+            {outbox&&!heldRetry&&!sending&&<p className="subtle cc-outbox-note">上一条消息的发送状态待确认。重试会发送原消息，新草稿会保留。</p>}
             <div className="wb-composer">
               <textarea
                 className="wb-composer-input"
                 ref={input}
                 aria-label="发送给 OpenNova"
-                placeholder="说说你的想法…（Enter 发送）"
+                disabled={historyOnly}
+                placeholder={historyOnly?'此项目仅可查看历史':'说说你的想法…（Enter 发送）'}
                 value={draft}
                 maxLength={8000}
                 rows={2}
@@ -401,7 +409,7 @@ function App(){
                       className="wb-send-btn"
                       title={outbox?'重试发送':'发送'}
                       aria-label={sending?'发送中':outbox?'重试发送':'发送'}
-                      disabled={!online||busy||sending||switchingModel||(!outbox&&!draft.trim())}
+                      disabled={historyOnly||heldRetry||!online||busy||sending||switchingModel||(!outbox&&!draft.trim())}
                       onClick={()=>void send()}
                     >
                       <Icon name="send" width="16" height="16"/>
@@ -420,6 +428,6 @@ function App(){
 // A verified delivery can supply a narrower per-file action in a nested provider.
 createRoot(document.getElementById('root')).render(
   <MarkdownDelegateProvider resolveFileAction={() => undefined}>
-    <App />
+    <DeveloperModeProvider api={api}><App /></DeveloperModeProvider>
   </MarkdownDelegateProvider>
 );

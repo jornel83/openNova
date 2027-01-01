@@ -1,6 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {supportsSelfDevelopment} from '../projects/scenes.mjs';
-import {friendsBeta} from './friends-beta.mjs';
+import {useDeveloperMode} from './developer-mode.jsx';
 import {AssigneeSelect} from './team.jsx';
 import {EventRules} from './event-rules.jsx';
 import {ResearchSources} from './research-sources.jsx';
@@ -8,7 +8,7 @@ import {TaskPlanningFields} from './team-results.jsx';
 import {errorText} from './api.mjs';
 import {arkCredentialNotice} from './operation-view.mjs';
 import {ArkCredentialNotice} from './ark-credential-notice.jsx';
-import {activeTask,taskLabels,appendTaskLog,taskUnavailable,taskMediaLabels,taskMediaStatus} from './task-view.mjs';
+import {activeTask,developmentHistoryOnly,taskLabels,appendTaskLog,taskUnavailable,taskMediaLabels,taskMediaStatus} from './task-view.mjs';
 import {agentExecutionBudget,executionBudgetLabel} from './task-budget.mjs';
 import {TaskSkillSelect,TaskSkillUsage,TaskVideoProgress} from './skills.jsx';
 import {skillSelection} from './skill-view.mjs';
@@ -18,15 +18,21 @@ import {FeaturePreview} from './feature-preview.jsx';
 const fresh={assignedBotId:'',workspaceMode:'general',inputs:'',title:'',goal:'',constraints:'',acceptanceCriteria:'',permission:'full',minutes:'',maxSteps:'',tokenBudget:'',autoContinue:0,managementEnabled:null,maxReworks:2,dependsOn:[],priority:'normal',dueAt:'',skillMode:'auto',skillNames:[]};
 const developmentScope='员工在独立工作树中修改工作台前端、添加测试并运行验证器。验收通过后，可选择只应用源码，或构建并升级正式版。未经你确认不会安装。';
 export function useTaskProjectBinding(projects){
+  const {enabled}=useDeveloperMode();
   const [draft,setDraft]=useState(null),captured=useRef(null),state=projects?.state;
-  const current=state?{projectId:state.projectId,revision:state.revision}:null;
-  const capture=()=>{if(!captured.current&&current){captured.current={...current};setDraft(captured.current);}return captured.current||current;};
-  const reset=()=>{captured.current=null;setDraft(null);};
-  const confirm=()=>{captured.current=current?{...current}:null;setDraft(captured.current);};
-  const stale=!!draft&&(!current||draft.projectId!==current.projectId||draft.revision!==current.revision);
   const project=projects?.projects?.find(project=>project.id===state?.projectId);
+  const historyOnly=!enabled&&!!project?.selfDevelopment;
+  const current=state?{projectId:state.projectId,revision:state.revision}:null;
+  // The local marker must not change the host's expectedProject payload.
+  const confirm=()=>{
+    captured.current=current;
+    setDraft(current?{...current,selfDevelopment:project?.selfDevelopment}:null);
+  };
+  const capture=()=>{if(!captured.current&&current)confirm();return captured.current;};
+  const reset=()=>{captured.current=null;setDraft(null);};
+  const stale=!!draft&&(!current||draft.projectId!==current.projectId||draft.revision!==current.revision);
   const unavailable=!!projects&&(!state?.projectId||!Number.isSafeInteger(state.revision)||state.focus!=='work'||project?.status==='archived');
-  return {capture,reset,confirm,stale,unavailable,blocked:stale||unavailable,project,name:project?.name||state?.projectId};
+  return {capture,reset,confirm,stale,unavailable,historyOnly,restrictedDraft:!enabled&&!!draft?.selfDevelopment,blocked:stale||unavailable||historyOnly,project,name:project?.name||state?.projectId};
 }
 export function TaskProjectNotice({binding,retrying,disabled}){
   if(retrying)return <p className="subtle" role="status">重试只核对原项目中的同一任务，当前项目和编辑内容不会替换原提交。</p>;
@@ -34,18 +40,28 @@ export function TaskProjectNotice({binding,retrying,disabled}){
   if(binding.stale)return <p className="subtle" role="status">当前项目已变化，任务草稿已保留。请核对后再提交到{binding.name}。<button type="button" disabled={disabled} onClick={binding.confirm}>确认使用当前项目</button></p>;
   return binding.name?<p className="subtle">任务所属项目：{binding.name}</p>:null;
 }
+export function RestrictedTaskDraft({retrying,disabled,discard}){
+  return <div className="task-create">
+    <p role="status">{retrying?'上次提交结果待核对，请先查看任务记录。':'这份任务草稿当前不可用。'}</p>
+    <button type="button" disabled={disabled} onClick={discard}>放弃草稿并新建</button>
+  </div>;
+}
 export function AgentTaskForm({api,action,onSelect,disabled,team,tasks=[],projects}){
   const [form,setForm]=useState(fresh),[submitting,setSubmitting]=useState(false),submission=useRef(null),inflight=useRef(false);
   const binding=useTaskProjectBinding(projects);
   const budget=agentExecutionBudget(form);
   const research=form.workspaceMode==='research';
-  const selfDevelopment=!friendsBeta&&form.workspaceMode==='self-development';
+  const {enabled}=useDeveloperMode();
+  const selfDevelopment=form.workspaceMode==='self-development';
+  // Never reinterpret a hidden template as a normal task, or replay its
+  // retained request after a lost response and a mode/project switch.
+  const restricted=binding.restrictedDraft||(!enabled&&(selfDevelopment||submission.current?.selfDevelopment));
   const sourceMissing=selfDevelopment&&(!binding.project?.directory||!supportsSelfDevelopment(binding.project.sceneId));
   const managementEnabled=selfDevelopment||(form.managementEnabled??true);
   const blocked=binding.blocked||sourceMissing||!budget||(!selfDevelopment&&!research&&form.skillMode==='explicit'&&!form.skillNames.length);
   const field=(key,value)=>setForm({...form,[key]:value});
   async function submit(e){
-    e.preventDefault();if(disabled||inflight.current||!submission.current&&blocked)return;
+    e.preventDefault();if(binding.historyOnly||restricted||disabled||inflight.current||!submission.current&&blocked)return;
     if(!submission.current){
       const {skillMode,skillNames,currentFile,documentOutputPath,...fields}=form,expectedProject=binding.capture();
       // Other templates may have retained drafts for files, dependencies and tools.
@@ -69,9 +85,12 @@ export function AgentTaskForm({api,action,onSelect,disabled,team,tasks=[],projec
       if(result){submission.current=null;binding.reset();setForm(fresh);onSelect(result.task.id);}
     }catch(error){if(error.code!=='network')submission.current=null;}finally{inflight.current=false;setSubmitting(false);}
   }
+  if(binding.historyOnly)return null;
+  if(restricted)return <RestrictedTaskDraft retrying={!!submission.current} disabled={disabled||submitting}
+    discard={()=>{submission.current=null;binding.reset();setForm(fresh);}}/>;
   return <details className="task-create"><summary>新建 Agent 工作任务</summary><form onSubmit={submit} onChangeCapture={binding.capture}>
     <TaskProjectNotice binding={binding} retrying={!!submission.current} disabled={disabled||submitting}/>
-    <label>任务模板<select value={form.workspaceMode} onChange={e=>field('workspaceMode',e.target.value)}><option value="general">通用工作（默认）</option><option value="research">文件研究（固定版本）</option><option value="code">代码工程</option>{!friendsBeta&&<option value="self-development">OpenNova 自主开发</option>}<option value="documents">文本资料整理</option></select></label>
+    <label>任务模板<select value={form.workspaceMode} onChange={e=>field('workspaceMode',e.target.value)}><option value="general">通用工作（默认）</option><option value="research">文件研究（固定版本）</option><option value="code">代码工程</option>{enabled&&<option value="self-development">OpenNova 自主开发</option>}<option value="documents">文本资料整理</option></select></label>
     <p className="subtle">{selfDevelopment?'可为 OpenNova 工作台前端新增或修改功能。从「软件开发 → OpenNova 自主开发」打开源码，也可使用已关联本机 OpenNova Git 源码的通用项目。':research?'使用提交时的文件版本。切换项目不影响研究；重启后从已确认的进度继续。':form.workspaceMode==='code'?'复制当前代码工程到独立工作目录，可查看差异并按需应用成果。':form.workspaceMode==='documents'?'将指定的文本资料复制到独立工作目录，成果单独保存。':'创建独立工作目录，可按需带入文件，保存脚本、报告和其他成果。'}</p>
     {sourceMissing&&!binding.blocked&&!submission.current&&<p className="error" role="alert">{errorText({code:'self_development_source_required'})}</p>}
     <AssigneeSelect team={team} value={form.assignedBotId} onChange={v=>setForm({...form,assignedBotId:v,skillNames:[]})}/>
@@ -99,8 +118,11 @@ export function AgentTaskForm({api,action,onSelect,disabled,team,tasks=[],projec
 const deliveryLabels={pending:'待处理',sending:'正在提交',delivered:'已接收',unknown:'接收情况待核对'};
 export function AgentTaskDetail({api,detail,currentRun,action,disabled,busy,onSelect,releaseSlot}){
   const {task}=detail,[text,setText]=useState(''),[diff,setDiff]=useState(null),[applied,setApplied]=useState(false);
+  const {enabled}=useDeveloperMode();
+  const historyOnly=developmentHistoryOnly(task,enabled);
   const featureApplied=task.selfDevelopment&&(applied||!!task.featureRelease||detail.applications?.some(record=>record.status==='applied'));
-  const unavailable=taskUnavailable(task)||featureApplied;
+  const stopped=taskUnavailable(task)||featureApplied;
+  const unavailable=stopped||historyOnly;
   const readonly=(task.permission??(task.mode==='analysis'?'read-only':'full'))==='read-only';
   const codeWorkspace=!task.workspaceMode||task.workspaceMode==='code';
   const selfDevelopment=task.selfDevelopment===true;
@@ -116,7 +138,7 @@ export function AgentTaskDetail({api,detail,currentRun,action,disabled,busy,onSe
   const retryInstall=release?.phase==='failed';
   const historicalInstall=release?.phase==='superseded';
   const currentAttempt=!currentRun||currentRun.id===task.runId;
-  const showRelease=!friendsBeta&&selfDevelopment&&task.status==='completed'&&!taskUnavailable(task)&&currentAttempt&&
+  const showRelease=enabled&&selfDevelopment&&task.status==='completed'&&!taskUnavailable(task)&&currentAttempt&&
     !readonly&&codeWorkspace&&!awaitingAcceptance&&(!featureApplied||!!release);
   const canRecheck=selfDevelopment&&task.canContinue&&['failed','interrupted','completed'].includes(task.status)&&
     !['accepted','reviewing','queued'].includes(task.reviewStatus)&&currentReport?.runId===task.runId&&
@@ -125,7 +147,7 @@ export function AgentTaskDetail({api,detail,currentRun,action,disabled,busy,onSe
   const hasReport=[detail.teamReview?.current,...(detail.teamReview?.history??[])].some(r=>r?.runId===currentRun?.id);
   const actions=useRef(new Map());
   useEffect(()=>{setDiff(null);setApplied(false);},[task.id,task.runId]);
-  useEffect(()=>{setDiff(null);},[currentReport?.id,release?.phase,currentAttempt]);
+  useEffect(()=>{setDiff(null);},[currentReport?.id,release?.phase,currentAttempt,historyOnly]);
   async function dispatch(name,extra={}){
     const key=JSON.stringify([name,task.runId,extra]);if(!actions.current.has(key))actions.current.set(key,crypto.randomUUID());
     return action(name,{id:task.id,runId:task.runId,actionId:actions.current.get(key),messageId:actions.current.get(key),...extra});
@@ -143,7 +165,7 @@ export function AgentTaskDetail({api,detail,currentRun,action,disabled,busy,onSe
         const value=await dispatch('background-task-apply',{revision:diff.revision});
         if(value?.application?.status==='applied')setApplied(true);
       }}>应用到原工程</button>;
-  const changes=!readonly&&codeWorkspace&&<>
+  const changes=!historyOnly&&!readonly&&codeWorkspace&&<>
     {showRelease?<DevelopmentRelease task={task} detail={detail} diff={diff} action={action} disabled={disabled||busy}>
       {showFiles}{applySource}
     </DevelopmentRelease>:<>
@@ -166,20 +188,20 @@ export function AgentTaskDetail({api,detail,currentRun,action,disabled,busy,onSe
     {!!detail.applications?.length&&<details className="task-command"><summary>应用记录</summary>{detail.applications.map(a=><p key={a.actionId}>{a.status==='applied'?'已应用':'应用结果待核对，请检查原文件'} · {new Date(a.createdAt).toLocaleString()}</p>)}</details>}
   </>;
   return <div className="agent-task">
-    <p className="task-intro">{selfDevelopment?'OpenNova 自主开发 · 工作台前端':permissionLabel+' · '+(research?'文件研究（固定版本）':({general:'通用工作',code:'代码工程',documents:'文本资料整理'})[task.workspaceMode??'code'])} · {executionBudgetLabel(task)}</p>
-    {selfDevelopment&&<p className="subtle">{developmentScope}</p>}
-    {!selfDevelopment&&!readonly&&!research&&task.policyVersion>=2&&<p className="subtle">可访问当前系统用户有权访问的任意目录；仍须遵守下方目标与约束，系统权限不会自动提升。</p>}
-    {!selfDevelopment&&!readonly&&!research&&!(task.policyVersion>=2)&&<p className="subtle">此任务保留创建时的工具权限。新建任务可使用通用执行能力。</p>}
+    <p className="task-intro">{historyOnly?'历史记录':selfDevelopment?'OpenNova 自主开发 · 工作台前端':permissionLabel+' · '+(research?'文件研究（固定版本）':({general:'通用工作',code:'代码工程',documents:'文本资料整理'})[task.workspaceMode??'code'])} · {executionBudgetLabel(task)}</p>
+    {!historyOnly&&selfDevelopment&&<p className="subtle">{developmentScope}</p>}
+    {!historyOnly&&!selfDevelopment&&!readonly&&!research&&task.policyVersion>=2&&<p className="subtle">可访问当前系统用户有权访问的任意目录；仍须遵守下方目标与约束，系统权限不会自动提升。</p>}
+    {!historyOnly&&!selfDevelopment&&!readonly&&!research&&!(task.policyVersion>=2)&&<p className="subtle">此任务保留创建时的工具权限。新建任务可使用通用执行能力。</p>}
     <details className="task-command" open><summary>目标与约束</summary><p>{task.goal}</p>{task.constraints&&<p>{task.constraints}</p>}</details>
     <TaskSkillUsage detail={detail} currentRun={currentRun}/>
     {(detail.filmProduction||task.awaiting?.kind!=='video'||currentRun?.id!==task.runId)&&<TaskVideoProgress api={api} detail={detail} currentRun={currentRun}/>}
     <TaskMediaProgress detail={detail} currentRun={currentRun}/>
     {currentRun?.researchResume&&<p className="subtle">服务重启后已接续本轮研究，沿用原文件版本和已确认的工具结果。</p>}
     {currentRun?.instruction&&<p className="task-intro">本轮接续要求：{currentRun.instruction}</p>}
-    {currentRun?.id===task.runId&&currentRun.summaryRecovery&&<p className="subtle">本轮仅补汇总。已收到的自动接续事件继续保留，等待你明确“接续任务”后再按原规则处理。</p>}
+    {!historyOnly&&currentRun?.id===task.runId&&currentRun.summaryRecovery&&<p className="subtle">本轮仅补汇总。已收到的自动接续事件继续保留，等待你明确“接续任务”后再按原规则处理。</p>}
     {task.question&&<p className="task-question" role="status">{unavailable?'本轮问题：':'需要补充信息：'}{task.question}</p>}
-    {!unavailable&&<><div className="task-actions">{(activeTask(task)||task.status==='waiting_event')&&!['cancelling','pausing'].includes(task.status)&&<button disabled={disabled} onClick={()=>void dispatch('background-task-pause')}>暂停任务</button>}</div>
-    <label>补充要求或接续说明<textarea rows={3} maxLength={4000} value={text} onChange={e=>setText(e.target.value)} placeholder="例如：保留原接口，并补充测试"/></label>
+    {!stopped&&(activeTask(task)||task.status==='waiting_event')&&!['cancelling','pausing'].includes(task.status)&&<div className="task-actions"><button disabled={disabled} onClick={()=>void dispatch('background-task-pause')}>暂停任务</button></div>}
+    {!unavailable&&<><label>补充要求或接续说明<textarea rows={3} maxLength={4000} value={text} onChange={e=>setText(e.target.value)} placeholder="例如：保留原接口，并补充测试"/></label>
     <p className="subtle">补充要求在当前轮次结束后处理。任务已停止时，请点击“接续任务”；需要立即停下请先暂停。</p>
     <div className="task-actions"><button disabled={disabled||!text.trim()} onClick={()=>void send('background-task-message')}>保存补充要求</button>{task.canContinue&&<button disabled={disabled} onClick={()=>void send('background-task-continue')}>接续任务</button>}{task.canRecoverSummary&&currentRun?.id===task.runId&&<button disabled={disabled||busy} onClick={()=>void dispatch('background-task-continue',{summaryOnly:true,reportId:detail.teamReview?.current?.id})}>仅补汇总</button>}</div>
     {canRecheck&&<div className="task-actions"><button type="button" disabled={disabled||busy||!!text.trim()}
@@ -188,7 +210,7 @@ export function AgentTaskDetail({api,detail,currentRun,action,disabled,busy,onSe
     {task.canRecoverSummary&&<p className="subtle">已保存的工具步骤成功，可仅补充汇总；该操作不运行命令或修改文件。继续做其他工作请使用“接续任务”。</p>}</>}
     {!!detail.messages?.length&&<details className="task-command"><summary>补充记录（{detail.messages.length}）</summary>{detail.messages.map(m=><p key={m.id}><strong>{Object.hasOwn(deliveryLabels,m.delivery?.status)?deliveryLabels[m.delivery.status]:deliveryLabels.unknown}</strong> · {m.text}</p>)}</details>}
     {currentRun?.progress&&<p className="subtle">本轮：{currentRun.progress.steps} 个模型步骤 · {currentRun.progress.toolCalls} 次工具调用 · {currentRun.progress.estimatedTokens?'约 ':''}{currentRun.progress.totalTokens||'暂未报告'} Token{currentRun.progress.estimatedTokens?'（估算）':''}</p>}
-    {!selfDevelopment&&(task.policyVersion>=2||task.workspaceMode!=='documents')&&<EventRules detail={detail} currentRun={currentRun} action={action} disabled={disabled} readOnly={unavailable} onSelect={onSelect}/>}
+    {!historyOnly&&!selfDevelopment&&(task.policyVersion>=2||task.workspaceMode!=='documents')&&<EventRules detail={detail} currentRun={currentRun} action={action} disabled={disabled} readOnly={unavailable} onSelect={onSelect}/>}
     <h4>执行步骤</h4>
     {currentRun?.jobs?.length?<ol className="agent-steps">{currentRun.jobs.map(j=><AgentStep key={j.id} api={api} taskId={task.id} runId={currentRun.id} job={j}/>)}</ol>:<p className="subtle">尚无工具执行记录。</p>}
     {!hasReport&&currentRun?.result&&<><h4>本轮报告</h4><pre className="task-report">{currentRun.result.text||errorText({message:currentRun.result.error})}</pre></>}

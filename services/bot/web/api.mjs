@@ -31,6 +31,7 @@ export const labels={
   computer_summary_stale:'总结状态已更新，请先查看最新记录。',
   invalid_project_edition:'这份成果引用无效，请重新打开原对话中的版本记录。',
   candidate_review_not_configured:'当前实例尚未登记候选版验收程序，请检查 Bot HOME 下的 candidate-review.json。',
+  developer_mode_required:'当前为标准模式，此项目只可查看历史。',
   self_development_source_required:'请在「软件开发」中选择 OpenNova 的 Git 源码根目录，或在通用项目中关联该目录。',
   self_development_git_unavailable:'Git 未能启动或校验超时，请重试。若仍失败，请检查 OpenNova 安装是否完整。',
   self_development_already_applied:'此修改已应用。请新建自主开发任务，从更新后的源码继续迭代。',

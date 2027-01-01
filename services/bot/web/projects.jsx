@@ -3,6 +3,7 @@ import {errorText} from './api.mjs';
 import {Icon} from './icons.jsx';
 import {ProjectExperiments} from './project-experiments.jsx';
 import {ProjectSummary} from './project-summary.jsx';
+import {useDeveloperMode} from './developer-mode.jsx';
 import {projectTaskStatusLabel} from './task-view.mjs';
 
 const recordTypes={decision:'已确认决定',option:'备选方案',question:'未决问题',next_step:'下一步'};
@@ -10,6 +11,9 @@ const referenceTypes={file:'文件',directory:'目录',url:'网页',selection:'�
 const projectErrors={project_changed:'项目已更新，请核对最新内容后重新编辑。',project_state_changed:'当前项目已变化，请核对后重试。',project_action_conflict:'这次操作与之前提交的内容不一致，请刷新后核对。',project_revision_conflict:'项目已更新，请核对最新内容后重新编辑。',stale_project:'当前项目已变化，请核对后重试。',unknown_project:'没有找到这个项目，请刷新项目列表。',project_archived:'这个项目已归档，恢复后可以继续编辑。'};
 const messageFor=error=>projectErrors[error?.code||error?.message]||errorText(error);
 export function expectedProject(view){return view?.state?{projectId:view.state.projectId??null,revision:view.state.revision}:undefined;}
+export function developmentHistory(view,projectId,enabled){
+  return !enabled && !!projectId && !!view?.projects?.some(p=>p.id===projectId&&p.selfDevelopment===true);
+}
 export function activeProjectContext(view,context){return view?.state?.focus==='daily'?null:context;}
 
 function StaleDraft({stale,onReload}){return stale?<p className="project-stale" role="status">内容已更新，当前草稿保留。<button type="button" onClick={onReload}>载入最新内容</button></p>:null;}
@@ -66,17 +70,19 @@ function referenceAccess(reference){
 function ProjectDetail({detail,currentContext,disabled,mutate,onOpenTask,onSelectProject}){
   const {project}=detail,[editor,setEditor]=useState(null);
   const records=detail.records||[],references=detail.references||[],tasks=Array.isArray(detail.tasks)?detail.tasks:detail.tasks?.tasks||[];
-  const editable=!disabled&&project.status!=='archived';
+  const {enabled}=useDeveloperMode();
+  const historyOnly=!enabled&&project.selfDevelopment;
+  const editable=!disabled&&!historyOnly&&project.status!=='archived';
   const submit=(name,body)=>mutate(name,{projectId:project.id,...body});
   const selectedReference=editor?.kind==='reference'&&references.find(item=>item.id===editor.id);
   const selectedRecord=editor?.kind==='record'&&records.find(item=>item.id===editor.id);
   return <div className="project-detail">
     <div className="project-detail-heading"><h3>{project.name}</h3>{project.status==='archived'&&<span>已归档</span>}</div>
     {project.goal&&<p className="project-goal">{project.goal}</p>}
-    <p className="project-location">{project.directory||'未关联外部目录'}</p>
-    {project.availability&&project.availability!=='available'&&<p className="project-error" role="status">项目目录暂时不可用。可编辑目录后继续，原项目记录仍保留。</p>}
+    {historyOnly?<p className="subtle">标准模式下可查看此项目的历史资料和关联任务。</p>:<p className="project-location">{project.directory||'未关联外部目录'}</p>}
+    {!historyOnly&&project.availability&&project.availability!=='available'&&<p className="project-error" role="status">项目目录暂时不可用。可编辑目录后继续，原项目记录仍保留。</p>}
     <div className="project-actions"><button type="button" disabled={!editable} onClick={()=>onSelectProject(project.id)}>接续项目</button><button type="button" disabled={!editable} onClick={()=>setEditor({kind:'project'})}>编辑项目信息</button><button type="button" disabled={disabled} onClick={()=>void submit('project-action',{action:project.status==='archived'?'restore':'archive',id:project.id,revision:project.revision})}>{project.status==='archived'?'恢复项目':'归档项目'}</button></div>
-    {editor?.kind==='project'&&<ProjectEditor project={project} disabled={!editable} onSave={value=>submit('project-action',{action:'update',id:project.id,...value})} onClose={()=>setEditor(null)}/>}
+    {!historyOnly&&editor?.kind==='project'&&<ProjectEditor project={project} disabled={!editable} onSave={value=>submit('project-action',{action:'update',id:project.id,...value})} onClose={()=>setEditor(null)}/>}
     <section className="project-summary"><h4>接续摘要</h4><ProjectSummary summary={detail.summary} onOpenTask={onOpenTask}/></section>
     <section><div className="project-section-heading"><h4>项目资料</h4><button type="button" disabled={!editable} onClick={()=>setEditor({kind:'reference'})}>添加资料</button></div>
       {!references.length&&<p className="subtle">可以关联文件、目录或网页，稍后也能补充。</p>}
@@ -88,11 +94,12 @@ function ProjectDetail({detail,currentContext,disabled,mutate,onOpenTask,onSelec
       <ul className="project-items">{records.filter(record=>!['retired','superseded'].includes(record.status)).map(record=><li key={record.id}><div><small>{recordTypes[record.type]||'项目记录'}</small><p>{record.text}</p></div><div className="project-actions"><button type="button" disabled={!editable} onClick={()=>setEditor({kind:'record',id:record.id})}>更正记录</button><button type="button" disabled={!editable} onClick={()=>void submit('project-record',{action:'retire',recordId:record.id,type:record.type,text:record.text,revision:project.revision})}>作废记录</button></div></li>)}</ul>
       {editor?.kind==='record'&&<RecordEditor key={editor.id||'new'} record={selectedRecord} project={project} disabled={!editable} onSave={value=>submit('project-record',{action:editor.id?'update':'add',...(editor.id?{recordId:editor.id}:{}),...value})} onClose={()=>setEditor(null)}/>}
     </section>
-    <section><h4>关联任务</h4>{!tasks.length?<p className="subtle">暂无关联任务，日常讨论不需要创建任务。</p>:<ul className="project-items">{tasks.map(task=><li key={task.id}><button type="button" className="project-task" onClick={()=>onOpenTask?.(task.id)}><strong>{task.title||task.name||task.id}</strong><span>{projectTaskStatusLabel(task)}</span></button></li>)}</ul>}</section>
+    <section><h4>关联任务</h4>{!tasks.length?<p className="subtle">暂无关联任务，日常讨论不需要创建任务。</p>:<ul className="project-items">{tasks.map(task=><li key={task.id}><button type="button" className="project-task" onClick={()=>onOpenTask?.(task.id)}><strong>{task.title||task.name||task.id}</strong><span>{projectTaskStatusLabel(task,enabled)}</span></button></li>)}</ul>}</section>
   </div>;
 }
 
 export function ProjectContext({api,view,currentContext,onRefresh,onOpenTask,disabled=false,mode='legacy',open:controlledOpen,onOpenChange}){
+  const {enabled}=useDeveloperMode();
   const [catalog,setCatalog]=useState(view),[internalOpen,setInternalOpen]=useState(false),[tab,setTab]=useState('switch'),[query,setQuery]=useState(''),[inspectId,setInspectId]=useState(view?.state?.projectId||''),[creating,setCreating]=useState(false);
   const [detail,setDetail]=useState(null),[loading,setLoading]=useState(false),[pending,setPending]=useState(false),[error,setError]=useState(''),[retry,setRetry]=useState(null),[refreshVersion,setRefreshVersion]=useState(0);
   const inflight=useRef(false),listOrder=useRef(0),detailOrder=useRef(0),panelId=useId(),triggerRef=useRef(),popoverRef=useRef(),searchRef=useRef();
@@ -105,6 +112,7 @@ export function ProjectContext({api,view,currentContext,onRefresh,onOpenTask,dis
   };
   useEffect(()=>{setCatalog(view);},[view]);
   const projects=catalog?.projects||[],state=catalog?.state,current=projects.find(project=>project.id===state?.projectId),inspected=projects.find(project=>project.id===inspectId);
+  const historyOnly=project=>!enabled&&project?.selfDevelopment;
   const locked=disabled||pending||!!retry;
   async function loadCatalog(){const order=++listOrder.current;const value=await api.call('projects');if(order===listOrder.current)setCatalog(value);return value;}
   useEffect(()=>{
@@ -137,7 +145,11 @@ export function ProjectContext({api,view,currentContext,onRefresh,onOpenTask,dis
     return()=>{document.removeEventListener('mousedown',onPointerDown);document.removeEventListener('keydown',onKeyDown);};
   },[mode,open,tab]);
   async function execute(request){
-    if(inflight.current||disabled)return false;inflight.current=true;setPending(true);setError('');
+    if(inflight.current||disabled)return false;
+    if(historyOnly(projects.find(p=>p.id===request.body.projectId))&&!['archive','restore'].includes(request.body.action)){
+      setRetry(null);setError(messageFor(Error('developer_mode_required')));return false;
+    }
+    inflight.current=true;setPending(true);setError('');
     try{
       await api.call(request.name,request.body);setRetry(null);
       if(request.body.action==='create')setCreating(false);
@@ -183,11 +195,12 @@ export function ProjectContext({api,view,currentContext,onRefresh,onOpenTask,dis
             {visibleProjects.map(project=>{
               const selected=project.id===state?.projectId;
               return <button key={project.id} type="button" role="option" className="cc-pop-opt" aria-selected={selected} disabled={locked} onClick={async()=>{
+                if(historyOnly(project)){setInspectId(project.id);setTab('overview');return;}
                 if(selected){setOpen(false);return;}
                 if(await mutate('project-action',{action:'select',projectId:project.id,revision:state.revision}))setOpen(false);
               }}>
                 <span className="cc-proj-icon"><Icon name="folder" width="14" height="14"/></span>
-                <span className="cc-pop-opt-copy"><strong>{project.name}</strong><small>{project.directory||project.goal||'未关联外部目录'}</small></span>
+                <span className="cc-pop-opt-copy"><strong>{project.name}</strong><small>{historyOnly(project)?'查看项目历史':project.directory||project.goal||'未关联外部目录'}</small></span>
                 <Icon name="check" width="14" height="14" className="cc-pop-check"/>
               </button>;
             })}
@@ -199,7 +212,7 @@ export function ProjectContext({api,view,currentContext,onRefresh,onOpenTask,dis
           <label className="project-browse">查看项目<select value={inspectId} onChange={event=>setInspectId(event.target.value)}><option value="">选择要查看的项目</option>{projects.map(project=><option key={project.id} value={project.id}>{project.name}{project.status==='archived'?'（已归档）':''}</option>)}</select></label>
           {loading&&<p className="subtle" role="status">正在加载项目…</p>}
           {detail?.project?.id===inspectId&&<ProjectDetail key={inspectId} detail={detail} currentContext={currentContext} disabled={locked||loading} mutate={mutate} onOpenTask={id=>{setOpen(false);onOpenTask?.(id);}} onSelectProject={async id=>{if(await mutate('project-action',{action:'select',projectId:id,revision:state.revision}))setOpen(false);}}/>}
-          {detail?.project?.id===inspectId&&state?.focus==='work'&&state.projectId===inspectId&&
+          {detail?.project?.id===inspectId&&!historyOnly(detail.project)&&state?.focus==='work'&&state.projectId===inspectId&&
             <ProjectExperiments key={state.projectId+'-'+state.revision} api={api} project={state} refreshKey={refreshVersion+'-'+disabled}/>}
           {!inspectId&&!loading&&<p className="subtle">选择一个项目查看背景，也可以先创建没有外部目录的项目。</p>}
         </div>}
@@ -209,7 +222,7 @@ export function ProjectContext({api,view,currentContext,onRefresh,onOpenTask,dis
 
   return <div className="project-context">
     <div className="project-context-row"><button type="button" className="project-toggle" aria-expanded={open} aria-controls={panelId} onClick={()=>{if(!open)setInspectId(state?.projectId||projects[0]?.id||'');setOpen(value=>!value);}}><span>{state?.focus==='daily'?'可接续项目':'当前项目'}</span><strong>{current?.name||'未选择'}</strong><span aria-hidden="true">{open?'⌃':'⌄'}</span></button>
-      <select aria-label="切换项目" disabled={locked} value={state?.projectId||''} onChange={event=>void mutate('project-action',{action:'select',projectId:event.target.value,revision:state.revision})}><option value="" disabled>选择项目</option>{projects.filter(project=>project.status!=='archived'||project.id===state?.projectId).map(project=><option key={project.id} value={project.id}>{project.name}</option>)}</select>
+      <select aria-label="切换项目" disabled={locked} value={state?.projectId||''} onChange={event=>void mutate('project-action',{action:'select',projectId:event.target.value,revision:state.revision})}><option value="" disabled>选择项目</option>{projects.filter(project=>project.status!=='archived'||project.id===state?.projectId).map(project=><option key={project.id} value={project.id} disabled={historyOnly(project)}>{project.name}</option>)}</select>
     </div>
     {error&&<p className="error" role="alert">{error}</p>}{retry&&<button type="button" disabled={pending||disabled} onClick={()=>void execute(retry)}>重试上次项目操作</button>}
     {open&&<section id={panelId} className="project-overview" aria-label="项目概览" aria-busy={loading||pending}>
@@ -218,7 +231,7 @@ export function ProjectContext({api,view,currentContext,onRefresh,onOpenTask,dis
       <label className="project-browse">查看项目<select value={inspectId} onChange={event=>setInspectId(event.target.value)}><option value="">选择要查看的项目</option>{projects.map(project=><option key={project.id} value={project.id}>{project.name}{project.status==='archived'?'（已归档）':''}</option>)}</select></label>
       {loading&&<p className="subtle" role="status">正在加载项目…</p>}
       {detail?.project?.id===inspectId&&<ProjectDetail key={inspectId} detail={detail} currentContext={currentContext} disabled={locked||loading} mutate={mutate} onOpenTask={onOpenTask} onSelectProject={id=>void mutate('project-action',{action:'select',projectId:id,revision:state.revision})}/>}
-      {detail?.project?.id===inspectId&&state?.focus==='work'&&state.projectId===inspectId&&
+      {detail?.project?.id===inspectId&&!historyOnly(detail.project)&&state?.focus==='work'&&state.projectId===inspectId&&
         <ProjectExperiments key={state.projectId+'-'+state.revision} api={api} project={state} refreshKey={refreshVersion+'-'+disabled}/>}
       {!inspectId&&!loading&&<p className="subtle">选择一个项目查看背景，也可以先创建没有外部目录的项目。</p>}
     </section>}

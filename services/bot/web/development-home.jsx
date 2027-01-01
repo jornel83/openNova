@@ -1,6 +1,6 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useLayoutEffect, useRef, useState} from 'react';
 import {Icon} from './icons.jsx';
-import {friendsBeta} from './friends-beta.mjs';
+import {useDeveloperMode} from './developer-mode.jsx';
 import {errorText} from './api.mjs';
 import {api} from './workbench-data.mjs';
 import './development-home.css';
@@ -12,16 +12,27 @@ export function pickProjectDirectory() {
 
 const choices = [
   {kind: 'local', icon: 'folder', title: '打开本地项目', text: '选择已有文件夹，和 Nova 一起读写代码。'},
-  ...friendsBeta?[]:[{kind: 'opennova', icon: 'code', title: 'OpenNova 自主开发', text: '自动关联源码，在对话中改进工作台。'}],
+  {kind: 'opennova', icon: 'code', title: 'OpenNova 自主开发', text: '自动关联源码，在对话中改进工作台。'},
 ];
 
 export function DevelopmentHome({catalogState, onCreated, onToast}) {
+  const {enabled} = useDeveloperMode();
   const [pending, setPending] = useState('');
   const [manual, setManual] = useState('');
   const [path, setPath] = useState('');
   const [error, setError] = useState('');
   const active = useRef(null);
-  useEffect(() => () => { active.current = null; }, []);
+  useLayoutEffect(() => () => { active.current = null; }, []);
+  // A native folder picker can outlive the setting that opened it.
+  useLayoutEffect(() => {
+    if (enabled) return;
+    if (pending === 'opennova') {
+      active.current = null;
+      setPending('');
+    }
+    if (manual === 'opennova') showForm('');
+    else if (error?.kind === 'opennova') setError('');
+  }, [enabled, pending, manual, error]);
   const revision = catalogState?.revision;
   const disabled = !!pending || !Number.isSafeInteger(revision);
 
@@ -32,7 +43,7 @@ export function DevelopmentHome({catalogState, onCreated, onToast}) {
   }
 
   async function open(kind, method) {
-    if (disabled || active.current) return;
+    if (disabled || active.current || (kind === 'opennova' && !enabled)) return;
     const actionId = crypto.randomUUID();
     active.current = actionId;
     setPending(kind);
@@ -59,9 +70,9 @@ export function DevelopmentHome({catalogState, onCreated, onToast}) {
         'invalid_project_directory', 'invalid_project_path', 'project_directory_unavailable'].includes(code)) {
         showForm(kind, directory);
       }
-      setError(code === 'self_development_source_required'
+      setError({kind, text:code === 'self_development_source_required'
         ? '请选择这台电脑上包含 .git 和 package.json 的 OpenNova 源码根目录。若只安装了应用，请先克隆或同步完整的 Git 仓库。'
-        : errorText(e));
+        : errorText(e)});
     } finally {
       if (active.current === actionId) {
         active.current = null;
@@ -75,7 +86,7 @@ export function DevelopmentHome({catalogState, onCreated, onToast}) {
       <div className="wb-hero-eyebrow">软件开发</div>
       <h1 className="wb-hero-title">你想开发哪个项目？</h1>
       <div className="wb-wf-grid">
-        {choices.map(({kind, icon, title, text}) => <button type="button" key={kind}
+        {choices.filter(({kind}) => kind === 'local' || enabled).map(({kind, icon, title, text}) => <button type="button" key={kind}
           className="wb-dev-card" data-kind={kind} aria-label={title} disabled={disabled}
           aria-busy={pending === kind} onClick={() => void open(kind, kind === 'local' ? 'pick' : 'auto')}>
           <span className="wb-dev-icon"><Icon name={icon} width="26" height="26"/></span>
@@ -84,8 +95,8 @@ export function DevelopmentHome({catalogState, onCreated, onToast}) {
           <span>{pending === kind ? (kind === 'opennova' ? '正在核对源码目录…' : '正在打开项目…') : text}</span>
         </button>)}
       </div>
-      {error && <p className="wb-error" role="alert">{error}</p>}
-      {manual ? <form className="wb-dev-path" onSubmit={e => { e.preventDefault(); void open(manual, 'manual'); }}>
+      {error && <p className="wb-error" role="alert">{error.text}</p>}
+      {manual && (manual === 'local' || enabled) ? <form className="wb-dev-path" onSubmit={e => { e.preventDefault(); void open(manual, 'manual'); }}>
         <label>{manual === 'opennova' ? 'OpenNova 源码目录' : '本地项目目录'}
           <input className="wb-field-control" placeholder="输入项目文件夹的绝对路径" value={path}
             autoFocus required disabled={disabled} onChange={e => setPath(e.target.value)}/>

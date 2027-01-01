@@ -1,10 +1,12 @@
 import React,{useRef,useState} from 'react';
 import {errorText} from './api.mjs';
+import {useDeveloperMode} from './developer-mode.jsx';
 import {taskStatusLabel} from './task-view.mjs';
 import {EmployeeSkills} from './skills.jsx';
 const fresh={name:'',role:'',instructions:'',enabled:true};
 const labels={idle:'空闲',working:'执行中',queued:'排队中',blocked:'等待前置条件',waiting_input:'等待信息',paused:'已暂停或等待事件'};
 export function TeamPanel({api,team,disabled,onSelect,onRefresh,createOnMount=false}){
+  const {enabled}=useDeveloperMode();
   const [edit,setEdit]=useState(()=>createOnMount&&team?.enabled?{...fresh}:null),[error,setError]=useState(''),[pending,setPending]=useState(false),submission=useRef(null);
   if(!team)return null;
   async function save(e){e.preventDefault();setPending(true);setError('');submission.current??={...edit,action:edit.id?'update':'create',actionId:crypto.randomUUID()};
@@ -14,7 +16,7 @@ export function TeamPanel({api,team,disabled,onSelect,onRefresh,createOnMount=fa
     <label className="task-check"><input type="checkbox" checked={team.enabled} disabled={disabled||pending} onChange={async e=>{setPending(true);setError('');try{await api.call('team-member',{actionId:crypto.randomUUID(),action:'toggle',enabled:e.target.checked});onRefresh?.();}catch(e){setError(errorText(e));}finally{setPending(false);}}}/>启用团队派工</label>
     {error&&<p role="alert" className="error">{error}</p>}
     <div className="team-members">{team.members.map(m=><article key={m.id} className="team-member"><strong>{m.name}{m.chief?' · 总管':''}</strong><span>{m.role} · {m.enabled?labels[m.status]:'已停用'}</span>
-      {m.tasks.map(t=><button key={t.id} onClick={()=>onSelect(t.id)}>{t.title} · {taskStatusLabel(t)||'待接续'}</button>)}
+      {m.tasks.map(t=><button key={t.id} onClick={()=>onSelect(t.id)}>{t.title} · {taskStatusLabel(t,enabled)||'待接续'}</button>)}
       {!m.chief&&<button disabled={disabled||pending||!team.enabled} onClick={()=>{submission.current=null;setEdit({id:m.id,revision:m.revision,name:m.name,role:m.role,instructions:m.instructions,enabled:m.enabled});}}>编辑员工</button>}
       <EmployeeSkills api={api} member={m} disabled={disabled||pending||!team.enabled}/></article>)}</div>
     {edit&&<form className="team-edit" onSubmit={save}><h4>{edit.id?'编辑员工':'添加员工'}</h4>
