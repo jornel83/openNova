@@ -12,6 +12,7 @@ export function createTaskRuntimeBridge({tasks,actors,hostTools,foregroundBusy})
     const actual=Buffer.from(createHash('sha256').update(token).digest('hex')),expected=Buffer.from(run.toolTokenHash??'');
     if(!token||expected.length!==actual.length||!timingSafeEqual(actual,expected))throw Error('task_runtime_unauthorized');
     if(tasks.closed||task.policyVersion!==2||task.status!=='running'||run.status!=='running'||task.runId!==run.id||run.taskId!==task.id||run.assignmentVersion!==task.assignmentVersion||body.assignmentVersion!==task.assignmentVersion)throw Error('task_runtime_stale');
+    if(tasks.developmentLocked(task))throw Error('developer_mode_required');
     return {task,run};
   }
   return async function handle(req,res){

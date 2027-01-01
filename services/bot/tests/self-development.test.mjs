@@ -39,8 +39,8 @@ test('development and legacy projects share the same OpenNova checkout validatio
 test('software development chat binds self-development to its checkout even after switching to a local project',async t=>{
   const {home,source}=fixture(t),workspace=join(home,'default'),other=join(home,'other');
   mkdirSync(join(source,'.git'));mkdirSync(other);
-  const ops=new Operations({home,workspace}),store=new ProjectStore({ops,home,workspace});
-  const tasks=new TaskManager({ops,home,workspace});
+  const ops=new Operations({home,workspace}),store=new ProjectStore({ops,home,workspace,developerMode:{enabled:true}});
+  const tasks=new TaskManager({ops,home,developerMode:{enabled:true},workspace});
   tasks.tick=()=>{};
   try{
     let session;
@@ -70,7 +70,7 @@ test('software development chat binds self-development to its checkout even afte
 
 test('foreground self-development pins the selected OpenNova checkout and cannot grant itself other tools',async t=>{
   const {home,source}=fixture(t),ops=new Operations({home,workspace:source});
-  const tasks=new TaskManager({ops,home,workspace:source});
+  const tasks=new TaskManager({ops,home,developerMode:{enabled:true},workspace:source});
   try{
     const [, ,fields,start]=taskTools(tasks,()=>({id:'request-dev'})).find(([name])=>name==='background_agent_start');
     assert.equal(fields.selfDevelopment.type,'boolean');
@@ -124,10 +124,11 @@ test('applying a feature requires user action, current acceptance and the exact 
   assert.equal(diff.patchSha256,patchSha256);
   const body={id:task.id,runId:task.runId,actionId:'confirm',revision:diff.revision};
   let reviewStatus='pending';
-  const host={row:()=>task,summary:()=>({canContinue:true}),workers:new Map(),agentHome:()=>home,changed(){},
+  const host={developerMode:{enabled:true},row:()=>task,summary:()=>({canContinue:true}),workers:new Map(),agentHome:()=>home,changed(){},
     supervisor:{summary:()=>({reviewStatus,reportId:'report'})},detail:()=>({}),
     reports:{assertCurrent:()=>({evidence:{candidateReview:{status:'passed',patchSha256}}})}};
-  const apply=(options)=>TaskManager.prototype.applyChanges.call(host,body,options);
+  const manager=Object.assign(Object.create(TaskManager.prototype),host);
+  const apply=(options)=>manager.applyChanges(body,options);
   await assert.rejects(apply(),/self_development_acceptance_required/);
   reviewStatus='accepted';
   await assert.rejects(apply({fromConversation:true}),/self_development_acceptance_required/);
@@ -136,7 +137,6 @@ test('applying a feature requires user action, current acceptance and the exact 
   assert.equal((await apply()).application.status,'applied');
   assert.equal(readFileSync(join(source,file),'utf8'),'tested\n');
   assert.equal((await apply()).application.patchSha256,patchSha256);
-  const manager=Object.assign(Object.create(TaskManager.prototype),host,{assertOpen(){}});
   assert.throws(()=>manager.continue({...body,actionId:'continue'}),/self_development_already_applied/);
   assert.throws(()=>manager.message({id:task.id,messageId:'message',text:'继续优化'}),/self_development_already_applied/);
   assert.throws(()=>manager.newRun(task,2),/self_development_already_applied/);

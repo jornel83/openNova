@@ -24,7 +24,7 @@ function fixture(t){
   };
   process.env.HOME=folder('user');
   const profile=folder('user','Library','Application Support','OpenNova Workbench Candidate');
-  const store=new ProjectStore({ops:{db},home:folder('user','Library','Application Support','OpenNova Workbench Candidate','bot'),
+  const store=new ProjectStore({ops:{db},developerMode:{enabled:true},home:folder('user','Library','Application Support','OpenNova Workbench Candidate','bot'),
     workspace:folder('user','Library','Application Support','OpenNova Workbench Candidate','Workspace')});
   const create=directory=>store.mutate({action:'create',actionId:randomUUID(),name:'普通项目',directory}).result;
   const modify=(project,patch)=>store.mutate({action:'update',actionId:randomUUID(),

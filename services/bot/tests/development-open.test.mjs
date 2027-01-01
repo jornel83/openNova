@@ -17,7 +17,7 @@ function fixture(t){
   const home=join(root,'bot'),workspace=join(root,'default'),config=join(root,'config');
   mkdirSync(config);
   const hint=join(config,'development-source.json');
-  const ops=new Operations({home,workspace}),store=new ProjectStore({ops,home,workspace});
+  const ops=new Operations({home,workspace}),store=new ProjectStore({ops,home,workspace,developerMode:{enabled:true}});
   t.after(()=>{ops.close();rmSync(root,{recursive:true,force:true});});
   const sessions={activate({project}){this.cwd=project.workspace;}};
   const projects=new ProjectService({store,ops,sessions,context:{capture:()=>({kind:'none'}),restore(){}}});

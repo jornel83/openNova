@@ -1,6 +1,7 @@
 /** Durable Task / Run / Job records; command effects live in supervised workers. */
 import {withoutMediaCredentials} from '../launch-environment.mjs';
-import {friendsBeta} from '../friends-beta.mjs';
+import {requireDeveloperMode} from '../developer-mode.mjs';
+import {isDevelopmentSource} from '../projects/development.mjs';
 import {isFixedRecast,generatesCandidateImage} from '../fixed-recast-policy.mjs';
 import {spawn} from 'node:child_process';
 import {randomUUID,randomBytes,createHash} from 'node:crypto';
@@ -55,8 +56,8 @@ function mediaWaiting(record){
   return {kind:'media',mediaOperationId:record.id,remoteTaskId:record.generation.taskId};
 }
 export class TaskManager {
-  constructor({ops,home,workspace,events,spawnWorker=spawn,agentProviderModule,agentPluginModule,agentResearchConfig,bridge,eventOptions}){
-    Object.assign(this,{ops,db:ops.db,workspace:realpathSync(workspace),events,spawnWorker,agentProviderModule,agentPluginModule,agentResearchConfig,bridge});
+  constructor({ops,home,workspace,developerMode,events,spawnWorker=spawn,agentProviderModule,agentPluginModule,agentResearchConfig,bridge,eventOptions}){
+    Object.assign(this,{ops,developerMode,db:ops.db,workspace:realpathSync(workspace),events,spawnWorker,agentProviderModule,agentPluginModule,agentResearchConfig,bridge});
     this.home=home;
     this.root=join(home,'tasks');mkdirSync(this.root,{recursive:true,mode:0o700});
     this.workers=new Map();this.closed=false;
@@ -97,10 +98,38 @@ export class TaskManager {
       seen.add(parentId);parentId=parent.parentTaskId??parent.managementReview?.targetTaskId;
     }
   }
+  // Checks and supervisor reviews may predate the flag on child tasks.
+  developmentTask(task,{checkSource=false}={}){
+    const seen=new Set();
+    while(task&&!seen.has(task.id)){
+      if(task.selfDevelopment||task.candidateReview||task.projectContext?.project?.selfDevelopment)return true;
+      if(checkSource){
+        const source=task.sourceWorkspace??task.specWorkspace??task.projectContext?.project?.directory;
+        if(isDevelopmentSource(source,this.home)||task.cwd!==source&&isDevelopmentSource(task.cwd,this.home))return true;
+      }
+      seen.add(task.id);
+      const parent=task.parentTaskId??task.managementReview?.targetTaskId;
+      task=parent&&this.row('task',parent);
+    }
+    return false;
+  }
+  developmentLocked(task){
+    return this.developerMode?.enabled!==true&&this.developmentTask(task,{checkSource:true});
+  }
+  developmentBusy(){
+    if(this.applying||this.queries.currentWork().some(({task})=>this.developmentTask(task,{checkSource:true})))return true;
+    for(const {body} of this.db.prepare("SELECT body FROM background_task WHERE json_extract(body,'$.status') IN ('queued','blocked') OR json_extract(body,'$.selfDevelopment')=1").iterate()){
+      const task=JSON.parse(body);
+      if(live.has(task.status)&&this.developmentTask(task,{checkSource:true})||
+         task.selfDevelopment&&this.featureUpgrade?.status(task)?.phase==='installing')return true;
+    }
+    return false;
+  }
   assertOpen(task){
     assertTaskOpen(task);
     if(this.closureAncestor(task))throw Error('task_closed');
     if(task.projectId&&this.projects?.store?.row?.('opennova_project',task.projectId)?.status==='deleted')throw Error('project_deleted');
+    if(this.developmentLocked(task))throw Error('developer_mode_required');
   }
   changed(task){this.events?.publish('task.updated',this.summary(task),task.requestId);this.notifications?.changed(task);}
   summary(task,{includeProjectContext=false,production}={}){
@@ -115,27 +144,28 @@ export class TaskManager {
     const waitingVideo=video?.following===true&&isCurrentFilmVideo(this.db,task,video);
     if(task.recastStoryboard&&['paused','cancelled'].includes(task.status))production??=this.filmStatus(task.id);
     const stoppedControls=['paused','cancelled'].includes(task.status)&&production?.controls;
-    const applied=appliedFeature(this,task);
-    const release=task.selfDevelopment&&featureRelease(applied,{upgrade:this.featureUpgrade?.status(task)});
+    const locked=this.developerMode?.enabled!==true&&this.developmentTask(task);
+    const applied=!locked&&appliedFeature(this,task);
+    const release=!locked&&task.selfDevelopment&&featureRelease(applied,{upgrade:this.featureUpgrade?.status(task)});
     return {...visibleTask,...(candidateReview?{candidateReview:true}:{}),...(includeProjectContext?{projectContext,inputSnapshot}:{}),...(projectName?{projectName}:{}),...(task.dependencyInputs?.length?{inputsStale:this.assignments.staleInputs(task)}:{}),...this.team?.owner(task),runNumber:run.number,startedAt:run.startedAt,finishedAt:run.finishedAt,exitCode:job.exitCode,error:job.error,
       ...(media?{mediaOperation:media.operation}:{}),...(filmProduction?{filmProduction:filmOverview(this.db,task,{cache:this.filmFileCache,status:production})}:{}),...(awaiting?{awaiting}:{}),
       cleanupConfirmed:job.cleanupConfirmed,logTruncated:job.truncated??false,
-      diagnostic:job.agentResult?.diagnostic,failurePhase:job.agentResult?.failurePhase,completedCommands:job.agentResult?.completedCommands,
-      canRecoverSummary:!closed&&task.status==='failed'&&canSummarizeFailure(task,job,this.reports.current(task)),
+      diagnostic:locked?undefined:job.agentResult?.diagnostic,failurePhase:job.agentResult?.failurePhase,completedCommands:job.agentResult?.completedCommands,
+      canRecoverSummary:!locked&&!closed&&task.status==='failed'&&canSummarizeFailure(task,job,this.reports.current(task)),
       ...(parentClosure?{parentClosure}:{}),canClose:!task.managementReview&&!closed,canReopen:!deleted&&!task.managementReview&&!parentClosure&&task.closure?.status==='closed',
       ...(release?{featureRelease:release}:{}),
-      canContinue:!closed&&task.kind==='agent'&&terminal.has(task.status)&&job.cleanupConfirmed===true&&awaiting?.kind!=='media'&&!waitingVideo&&!applied&&
+      canContinue:!locked&&!closed&&task.kind==='agent'&&terminal.has(task.status)&&job.cleanupConfirmed===true&&awaiting?.kind!=='media'&&!waitingVideo&&!applied&&
         (!stoppedControls||stoppedControls.canResume||stoppedControls.canRestart),
       question:job.agentResult?.question,...this.supervisor?.summary(task),
-      canRetry:!closed&&task.kind!=='agent'&&['failed','cancelled','interrupted'].includes(task.status)&&job.cleanupConfirmed===true};
+      canRetry:!locked&&!closed&&task.kind!=='agent'&&['failed','cancelled','interrupted'].includes(task.status)&&job.cleanupConfirmed===true};
   }
   list(options={}){
     const page=this.queries.page(options);
     return {...page,tasks:page.tasks.map(t=>this.summary(t)),problem:this.lastError?'task_scheduler_failed':null};
   }
   spec(input,root=this.workspace,check,managementReview){
-    if((input.selfDevelopment!==undefined&&typeof input.selfDevelopment!=='boolean')||
-       (friendsBeta&&input.selfDevelopment))throw Error('invalid_self_development');
+    if(input.selfDevelopment!==undefined&&typeof input.selfDevelopment!=='boolean')throw Error('invalid_self_development');
+    if(input.selfDevelopment||input.candidateReview)requireDeveloperMode(this.developerMode);
     if(input.selfDevelopment){
       if(input.kind!=='agent'||check||managementReview||input.candidateReview||input.media||input.filmProduction||
         input.workspaceMode&&input.workspaceMode!=='code'||input.permission==='read-only'||input.mode==='analysis'||
@@ -208,6 +238,7 @@ export class TaskManager {
   }
   create(input,{requestId,source='web',check,managementReview,inputVersions,fileReferences,filmConfirmation,recastStoryboard}={}){
     if(this.closed)throw Error('host_stopping');
+    if(input.selfDevelopment===true||input.candidateReview===true)requireDeveloperMode(this.developerMode);
     if(check)this.assertOpen(this.row('task',check.taskId));
     if(managementReview)this.assertOpen(this.row('task',managementReview.targetTaskId));
     const id=input.id;
@@ -232,6 +263,7 @@ export class TaskManager {
     const previous=old?JSON.parse(old.body):null,parent=check?this.row('task',check.taskId):managementReview?this.row('task',managementReview.targetTaskId):null;
     const submissionFingerprint=hash(JSON.stringify(input));
     if(filmBinding&&previous&&previous.projectId!==filmBinding.projectId)throw Error('film_project_mismatch');
+    if(previous&&this.developmentLocked(previous))throw Error('developer_mode_required');
     if(previous?.submissionFingerprint===submissionFingerprint)return this.detail(id);
     // A retry and a child inherit the original binding before validating paths.
     // Current frontend selection can never rebase a durable task's workspace.
@@ -242,6 +274,8 @@ export class TaskManager {
       if((input.filmProduction||input.skillNames?.includes('video-production'))&&!(source==='web'&&recastStoryboard))throw Error('recast_storyboard_confirmation_required');
     }
     const root=previous?.specWorkspace??check?.workspace??binding?.cwd??this.workspace;
+    if(this.developerMode?.enabled!==true&&(binding?.projectContext?.project?.selfDevelopment||isDevelopmentSource(root,this.home)))
+      throw Error('developer_mode_required');
     const spec=this.spec(input,root,check,managementReview),fingerprint=hash(JSON.stringify(spec));
     if(old){
       const task=previous;
@@ -378,6 +412,7 @@ export class TaskManager {
   importFilm(input){this.atomic(()=>importFilm(this.db,input));return this.filmStatus(input.id);}
   detail(id){
     const task=this.row('task',id),runs=this.db.prepare("SELECT body FROM background_run WHERE json_extract(body,'$.taskId')=? ORDER BY rowid").all(id).map(r=>JSON.parse(r.body));
+    const locked=this.developerMode?.enabled!==true&&this.developmentTask(task);
     const filmMasters=filmMastersForSource(this.db,task);
     const production=task.filmProduction&&this.filmStatus(id,{forReview:true});
     const teamReview={...this.reports.view(task),...this.supervisor?.view(task)};
@@ -387,11 +422,18 @@ export class TaskManager {
     }
     return {task:this.summary(task,{includeProjectContext:true,production}),...filmMasters.length?{filmMasters}:{},...production?{filmProduction:production}:{},skills:runs.find(run=>run.id===task.runId)?.skills??[],skillCandidates:this.skills?.candidates({taskId:id})??[],video:this.video?.view(id)??[],media:this.media?.view(id)??[],runs:runs.map(run=>{
       const job=this.row('job',run.jobId),directory=this.directory(job);
+      if(locked){
+        // Keep attempt history and outcomes without exposing live build diagnostics.
+        const {id,taskId,number,status,createdAt,startedAt,finishedAt,employee}=run;
+        return {id,taskId,number,status,createdAt,startedAt,finishedAt,employee,jobs:[],
+          result:job.agentResult&&{text:job.agentResult.text,question:job.agentResult.question},
+          job:{id:job.id,status:job.status,cleanupConfirmed:job.cleanupConfirmed,exitCode:job.exitCode,error:job.error}};
+      }
       if(run.eventContext)run.eventContext=this.automation.eventForView(task,run.eventContext);
       return {...run,activity:this.activity(task,run,job),job:{...job,logPath:join(directory,'output.log')},...(task.kind==='agent'?{
         jobs:readSteps(directory),progress:readJson(join(directory,'progress.json')),result:job.agentResult??readJson(join(directory,'agent-result.json')),
       }:{})};
-    }),teamReview,...(task.kind==='agent'?{automation:this.automation.view(task),checks:this.queries.related({parentTaskId:id}).map(t=>this.summary(t)),workspace:readJson(join(this.agentHome(task),'workspace.json')),messages:this.messages(task),applications:Object.values(readJson(join(this.agentHome(task),'applications.json'),{}))}:{})};
+    }),teamReview,...(task.kind==='agent'?{automation:this.automation.view(task),checks:this.queries.related({parentTaskId:id}).map(t=>this.summary(t)),workspace:locked?undefined:readJson(join(this.agentHome(task),'workspace.json')),messages:this.messages(task),applications:locked?[]:Object.values(readJson(join(this.agentHome(task),'applications.json'),{}))}:{})};
   }
   review(body,options){this.assertOpen(this.row('task',body.id));if(!this.supervisor)throw Error('team_supervisor_unavailable');const decision=this.supervisor.userDecision(body,options);return {...this.detail(body.id),decision};}
   closeTask(body){return this.closures.close(body);}
@@ -644,7 +686,7 @@ export class TaskManager {
     this.changed(task);queueMicrotask(()=>this.tick());return true;
   }
   async diff({id,runId}){
-    const task=this.row('task',id);if(task.runId!==runId)throw Error('task_run_changed');
+    const task=this.row('task',id);this.assertOpen(task);if(task.runId!==runId)throw Error('task_run_changed');
     if(plainWorkspace(task))throw Error('documents_no_git_diff');
     if(task.kind!=='agent'||!this.summary(task).canContinue||this.workers.size||this.applying)throw Error('task_workspace_busy');
     this.applying=true;
@@ -658,6 +700,7 @@ export class TaskManager {
     if(!idOk(body.actionId)||typeof body.revision!=='string')throw Error('invalid_task_id');
     const task=this.row('task',body.id);if(task.runId!==body.runId)throw Error('task_run_changed');
     if(plainWorkspace(task))throw Error('documents_no_git_diff');
+    this.assertOpen(task);
     const receipt=appliedFeature(this,task);
     if(receipt){
       if(receipt.status!=='applied')throw Error('task_apply_unknown');
@@ -872,7 +915,7 @@ export class TaskManager {
       const task=this.row('task',id);
       if(task.runId!==runId||task.status!=='interrupted'){this.restartResearch.delete(id);continue;}
       const run=this.row('run',runId),job=this.row('job',run.jobId);
-      if(!job.cleanupConfirmed||this.workers.has(job.id))continue;
+      if(!job.cleanupConfirmed||this.workers.has(job.id)||this.developmentLocked(task))continue;
       const plan=recoveryPlan(this,task,run,job);
       this.restartResearch.delete(id);
       if(!plan)continue;
@@ -998,6 +1041,7 @@ export class TaskManager {
   }
   jobFor(id,runId){const task=this.row('task',id),run=this.row('run',runId??task.runId);if(run.taskId!==id)throw Error('unknown_task');return this.row('job',run.jobId);}
   log({id,runId,stepId,offset=0,limit=32768}){
+    if(this.developmentLocked(this.row('task',id)))throw Error('developer_mode_required');
     if(!Number.isSafeInteger(offset)||offset<0||!Number.isInteger(limit)||limit<4||limit>65536)throw Error('invalid_log_range');
     const job=this.jobFor(id,runId);let directory=this.directory(job);
     if(stepId!==undefined){
@@ -1043,7 +1087,7 @@ export class TaskManager {
   }
 }
 
-export function taskTools(tasks,getRequest){
+export function taskTools(tasks,getRequest,{includeDevelopment=tasks.developerMode?.enabled===true}={}){
   const request=()=>{const r=getRequest();if(!r||r.cancelled||r.signal?.aborted)throw Error('bridge_request_required');return r;};
   return [
     ['background_task_review','用户明确验收、要求修改或回答员工问题时使用；先查询当前任务和成果版本。验收不应用代码或发布。',{id:{type:'string',required:true},runId:{type:'string',required:true},reportId:{type:'string',required:true},action:{type:'string',enum:['accept','request_changes','answer','needs_user'],required:true},text:{type:'string',required:true}},a=>tasks.review({...a,actionId:hash(request().id+'\0review\0'+JSON.stringify(a))})],
@@ -1054,8 +1098,10 @@ export function taskTools(tasks,getRequest){
     ['background_agent_automation','按用户要求暂停或恢复该任务的自动接续。暂停自动接续不停止已运行的轮次；要立即停止请用 background_agent_pause。',{id:{type:'string',required:true},paused:{type:'boolean',required:true}},a=>{request();return tasks.automationPause(a);}],
     ['background_agent_start','创建独立后台数字员工工作会话。承接前台决定时，把已选方案、用户给出的约束和交付要求写入目标。用户未指定实现方式时，具体工具、底稿格式和步骤由执行员工选择。明确只读时用 read-only。基于文件的后台研究设置 documentResearch=true、workspaceMode=documents，按用户点名的文件名/路径给 inputFiles；用户说当前文件传 currentFile=true。仅用户明确指定最终 Word/PDF 交付位置时传 documentOutputPath。启动时锁定输入字节，继续原任务不会重读原件。普通代码和通用任务使用对应模板。提交后主对话仍可交流。',{
       filmProduction:filmPlanParameter,
-      selfDevelopment:{type:'boolean',description:'用户要求改进 OpenNova 工作台本身时设为 true。须在关联 OpenNova Git 源码的软件开发或通用项目中使用 code 模板，仅改独立工作树前端和新增测试，由总管验收。普通本地项目不设置。'},
-      candidateReview:{type:'boolean',description:'用户要内部员工修复并验证 OpenNova 自身的无音频文字启动候选版时设 true，配合 workspaceMode=code。使用宿主登记的验收配置。'},
+      ...(includeDevelopment?{
+        selfDevelopment:{type:'boolean',description:'用户要求改进 OpenNova 工作台本身时设为 true。须在关联 OpenNova Git 源码的软件开发或通用项目中使用 code 模板，仅改独立工作树前端和新增测试，由总管验收。普通本地项目不设置。'},
+        candidateReview:{type:'boolean',description:'用户要内部员工修复并验证 OpenNova 自身的无音频文字启动候选版时设 true，配合 workspaceMode=code。使用宿主登记的验收配置。'},
+      }:{}),
       documentResearch:{type:'boolean',description:'按用户要求后台研究文件时设 true。'},currentFile:{type:'boolean',description:'把本轮绑定的当前文件纳入固定输入。'},documentOutputPath:{type:'string',description:'用户指定的最终 .docx/.pdf 本机目标路径，须不存在。'},
       acceptanceCriteria:{type:'string',description:'从用户目标提取的可验证交付标准，不添加用户未要求的工作。'},managementEnabled:{type:'boolean',description:'总管亲自执行及员工任务均默认启用独立成果检查与跟进；用户明确关闭时设false。'},maxReworks:{type:'integer',description:'默认最多两次自动返工，只有用户要求调整时填写，0–5。'},managementTokenBudget:{type:'integer',description:'可选累计Token预算，默认0表示不限制；只有用户明确要求设置上限时填写有限值。'},managementTimeBudgetMs:{type:'integer',description:'可选累计执行时长毫秒，默认0表示不限制；只有用户明确要求设置上限时填写有限值。'},dependsOn:{type:'array',items:{type:'string'},description:'用户明确指定的前置任务ID，等待其已验收成果。'},priority:{type:'string',enum:['low','normal','high']},dueAt:{type:'number',description:'用户明确的截止时间，Unix毫秒；用于排序提醒，独立于执行超时。'},
       assignedBotId:{type:'string',description:'team_list 返回的员工 ID；省略由总管负责。'},skillNames:{type:'array',items:{type:'string'},description:'指定该员工已绑定的技能名称；省略自动匹配，空数组不使用技能。'},workspaceMode:{type:'string',enum:['general','code','documents'],description:'任务模板，默认general；code准备Git快照，documents用于固定文件研究或普通文本任务。模板不限制工具权限。'},inputFiles:{type:'array',items:{type:'string'},description:'研究资料用项目内唯一文件名或相对路径；绝对路径须位于项目或是已关联文件。研究最多10份共40MiB，PDF/Word/Excel/图像单份20MiB，文本64KiB。普通general仍用项目相对路径。'},title:{type:'string',required:true},goal:{type:'string',required:true},constraints:{type:'string'},permission:{type:'string',enum:['full','read-only'],description:'执行权限，默认full；只有用户明确要求只读时选择read-only。完整执行使用已接入且已授权的工具，不新增外部账号。'},mode:{type:'string',enum:['analysis','edit'],description:'旧客户端兼容字段，优先使用permission；analysis对应read-only，edit对应full，不得冲突。'},timeoutMs:{type:'number',description:'每轮执行时限毫秒，默认0不限制；只有用户明确要求时设置有限值。'},maxSteps:{type:'number',description:'每轮模型步骤上限，默认0不限制；只有用户明确要求时设置有限值。'},tokenBudget:{type:'number',description:'每轮Token预算，默认0不限制；只有用户明确要求时设置有限值。'},autoContinue:{type:'number',description:'仅用户明确要求测试完成自动接续时设置，1–5 次；默认关闭。'},

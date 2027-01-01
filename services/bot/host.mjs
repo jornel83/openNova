@@ -73,6 +73,7 @@ import {TeamOverview} from './team/overview.mjs';
 import {TeamOutbox} from './team/outbox.mjs';
 import {ManagementDelivery} from './team/delivery.mjs';
 import {teamTools} from './team/tools.mjs';
+import {DeveloperMode} from './developer-mode.mjs';
 import {TaskManager,taskTools} from './tasks/manager.mjs';
 import {friendsBeta} from './friends-beta.mjs';
 import {taskClosureTools} from './tasks/closure-tools.mjs';
@@ -103,7 +104,7 @@ import {createModelProviderStore} from './model-providers.mjs';
 import {chatTranscript,recentChatTurns,runAntigravityChat} from './antigravity-chat.mjs';
 import {createModelSettingsControls} from './model-settings-controls.mjs';
 import {createModelOAuth,googleOAuthSettings} from '../agent/model-oauth.mjs';
-import {checkToolRegistration,foregroundToolNames,INSTRUCTIONS} from './policy.mjs';
+import {checkToolRegistration,foregroundToolNames,INSTRUCTIONS,DEVELOPMENT_INSTRUCTIONS} from './policy.mjs';
 import {UI_CARD_INSTRUCTIONS,FILM_SCENE_INSTRUCTIONS,FIXED_RECAST_INSTRUCTIONS} from './ui-protocol.mjs';
 import {readChatImage} from './projects/chat-images.mjs';
 import {projectHistoricalChatImages,projectImageContext} from './projects/chat-image-context.mjs';
@@ -160,7 +161,8 @@ export async function apply(ctx,config) {
   const ops=new Operations({...config,events,getRequestId:()=>requests?.active?.id});
   recoverToolRuns(ops);
   resources.add(()=>ops.close());
-  const tasks=new TaskManager({ops,home:config.home,workspace:config.workspace,events,agentProviderModule:config.agentProviderModule,eventOptions:{githubTokenPath:config.githubTokenPath},bridge:{url:config.url,tokenPath:config.tokenPath}});
+  const developerMode=new DeveloperMode(ops.db);
+  const tasks=new TaskManager({ops,developerMode,home:config.home,workspace:config.workspace,events,agentProviderModule:config.agentProviderModule,eventOptions:{githubTokenPath:config.githubTokenPath},bridge:{url:config.url,tokenPath:config.tokenPath}});
   if(!friendsBeta){
     const {FeatureUpgrade}=await import('./tasks/feature-upgrade.mjs');
     tasks.featureUpgrade=new FeatureUpgrade(tasks);
@@ -185,7 +187,7 @@ export async function apply(ctx,config) {
   const toolScope=new AsyncLocalStorage();
   const execution=()=>{const scope=toolScope.getStore();return scope&&requests?.active?.execution===scope?scope:null;};
   const context=Object.fromEntries(Object.keys(workContext).map(key=>[key,(...args)=>(execution()?.context??workContext)[key](...args)]));
-  const projectStore=new ProjectStore({ops,home:config.home,workspace:config.workspace,events});
+  const projectStore=new ProjectStore({ops,developerMode,home:config.home,workspace:config.workspace,events});
   const sessions=new ProjectSessions({ctx,rt,bot,workspace:config.workspace});
   const modelProviders=createModelProviderStore(config.home);
   tasks.modelProviderRef=modelProviders.activeRef;
@@ -368,7 +370,7 @@ export async function apply(ctx,config) {
     createHandoffTool(projects,()=>requests.active),
     createProjectEditionTool({ops,generator:documentGenerator,getRequest:()=>requests.active}),
     createExperimentTool({ops,getRequest:()=>requests.active}),
-    ...taskTools(tasks,()=>actors.request()),
+    ...taskTools(tasks,()=>actors.request(),{includeDevelopment:true}),
     ['film_production_review','用户本轮明确表示认可已交付的指定镜头或整片时，记录对实际文件版本的认可。先查 film_production_status 复制哈希；整片省略 shotId。',{
       id:{type:'string',required:true},shotId:{type:'string'},sha256:{type:'string',required:true},quote:{type:'string',required:true},
     },args=>{
@@ -407,7 +409,7 @@ export async function apply(ctx,config) {
   const foregroundTools=new Set([...HOST_TOOL_NAMES,'project_manage']);
   const dailyTools=new Set(['nova_show','web_search','web_fetch','research_sources','project_list','project_context','remember','forget','recall']);
   const managementTools=new Set(['nova_show','project_list','project_context','project_manage']);
-  for(const [name,description,parameters,execute] of moduleTools)ctx.effect(()=>ctx.tools.register(defineTool({name,description,parameters,output:{schema:{type:'string'},render:(_,value)=>[{type:'text',text:value}]},async execute(a,exec){
+  for(const [name,description,parameters,execute] of moduleTools)ctx.effect(()=>ctx.tools.register(developerMode.projectTool(defineTool({name,description,parameters,output:{schema:{type:'string'},render:(_,value)=>[{type:'text',text:value}]},async execute(a,exec){
     const sessionId=exec.agent?.session?.id??exec.agent?.id;
     if(sessionId!==rt.chatOf(bot.id)||!requests.active?.binding||requests.active.cancelled)throw Error('actor_denied');
     const actor=actors.issue({kind:'user',botId:bot.id,request:requests.active});
@@ -415,7 +417,7 @@ export async function apply(ctx,config) {
       const run=()=>actors.run(actor,()=>HOST_TOOL_NAMES.includes(name)?taskHostTools.foreground(()=>execute(a,exec),{signal:requests.active.signal}):execute(a,exec));
       return JSON.stringify(await toolScope.run(requests.active.execution,run));
     }finally{actors.revoke(actor);}
-  }})));
+  }}))));
   const selectTools=await installToolScope(ctx,config.harnessRoot,(agent,name)=>{
     // Discussion has no execution authority. Rendering and edits require a
     // separate, revision-checked action from the workbench's confirmation card.
@@ -446,6 +448,7 @@ export async function apply(ctx,config) {
     const isFilm=isFilmWork(binding),fixed=isFixedRecast(projects,binding);
     return [
       INSTRUCTIONS,
+      ...(developerMode.enabled?[DEVELOPMENT_INSTRUCTIONS]:[]),
       PROJECT_CONTEXT_INSTRUCTIONS,
       ...(!fixed?[GIF_GENERATION_INSTRUCTIONS]:[]),
       NOTE_INSTRUCTIONS,

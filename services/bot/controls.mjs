@@ -35,6 +35,7 @@ import {recastStoryboard} from './tasks/recast-storyboard.mjs';
 import {reviseRecastStoryboard} from './tasks/recast-revision.mjs';
 import {createEdition,discardEdition,editionOptions} from './tasks/recast-edition.mjs';
 import {PROJECT_CONTINUATION_TEXT} from './projects/continuation.mjs';
+import {requireDeveloperMode} from './developer-mode.mjs';
 import {openDevelopmentProject} from './projects/development.mjs';
 
 function approvalPreview(record) {
@@ -76,6 +77,7 @@ export function createControls({home,ops,requests,tasks,team,skills,notification
   let deliveryInbox, teamBoard;
   return async function handle(path,body,interactiveWeb=false){
     if(friendsBeta&&betaRestricted(path,body))throw Error('unknown_route');
+    if(path==='/developer-mode')return tasks.developerMode.control(body,{interactiveWeb,requests,tasks});
     if(path==='/spark-quick'){
       if(interactiveWeb!==true)throw Error('spark_api_forbidden');
       return sparkQuickControl(body,home);
@@ -305,6 +307,7 @@ export function createControls({home,ops,requests,tasks,team,skills,notification
     if(path==='/background-task-apply')return requests.exclusive(()=>tasks.applyChanges(body));
     if(path==='/background-task-feature-upgrade'){
       if(!interactiveWeb||!tasks.featureUpgrade)throw Error('feature_upgrade_unavailable');
+      requireDeveloperMode(tasks.developerMode);
       return requests.exclusive(()=>tasks.featureUpgrade.request(body));
     }
     if(path==='/tasks/review')return tasks.review(body,{trustedNativeSpecAnswer:true});

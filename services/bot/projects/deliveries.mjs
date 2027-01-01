@@ -109,7 +109,7 @@ function runReview(tasks, owner, report) {
   const decision = {reviewStatus,keep:review?.source === 'user'};
   const needsUser = ['needs_user','budget_exhausted','failed'].includes(reviewStatus) ||
     ((!owner.management?.enabled || owner.management.paused) && ['pending','paused'].includes(reviewStatus));
-  if (!latest || !needsUser || owner.closure?.status || !['completed','failed','waiting_input'].includes(owner.status)) return decision;
+  if (!latest || !needsUser || tasks.developmentLocked?.(owner) || owner.closure?.status || !['completed','failed','waiting_input'].includes(owner.status)) return decision;
   const current = tasks.reports.get(report.id);
   if (current.evidence?.candidateReview)
     current.evidence.candidateReview.patchCurrent = tasks.reports.candidatePatchCurrent(owner,current);

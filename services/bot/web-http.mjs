@@ -11,6 +11,7 @@ import {mediaCredentialRoutes} from './images/ark-credentials.mjs';
 const routes=new Set(['team','team-member','desktop-open','voice-control','snapshot','context-clear','document-open','ask','result','cancel','approvals','approve','reject']);
 routes.add('computer-use');
 routes.add('app-version');
+routes.add('developer-mode');
 routes.add('computer-summary');
 routes.add('computer-retry');
 routes.add('project-delivery-inbox');
@@ -222,7 +223,7 @@ export function browserHandler({assets,events,computerUse,computerSummary,comput
       const sparkControl=name==='spark-access'||name==='spark-quick'||activation;
       const uploadDraft=name==='project-detail'&&body?.uploadDraft===true;
       if(sparkControl||uploadDraft||modelSettingsRoutes.includes(name))res.setHeader('Cache-Control','no-store');
-      const interactive=sparkControl||name==='media-image-model'||name==='project-image-action'||name.startsWith('social-image-')||name==='short-video-state'||name==='short-video-action'||name==='ask'||name==='music-state'||name==='music-action'||name==='background-task-feature-upgrade'||
+      const interactive=name==='developer-mode'||sparkControl||name==='media-image-model'||name==='project-image-action'||name.startsWith('social-image-')||name==='short-video-state'||name==='short-video-action'||name==='ask'||name==='music-state'||name==='music-action'||name==='background-task-feature-upgrade'||
         uploadDraft||(name==='project-action'&&['prepare-delete','delete'].includes(body?.action));
       const result=await handle('/'+name,body,interactive);
       if(['delivery-preview','background-video-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview','project-chat-image-preview','background-film-production-preview'].includes(name))sendArtifactBytes(res,result);

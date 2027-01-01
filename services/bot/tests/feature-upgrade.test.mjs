@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {mkdtempSync,realpathSync,rmSync,mkdirSync,writeFileSync} from 'node:fs';
 import {readJson,saveJson} from '../tasks/agent-files.mjs';
@@ -12,11 +12,11 @@ import {taskStatusLabel,taskReason,projectTaskStatusLabel} from '../web/task-vie
 function setup(t){
   const root=realpathSync(mkdtempSync(join(tmpdir(),'feature-upgrade-')));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
-  const source=join(root,'source'),home=join(root,'bot'),agent=join(home,'agent');
+  const source=join(root,'source'),home=join(root,'main','bot'),agent=join(home,'agent');
   const path='services/bot/web/team-board.css',file=join(source,path);
   mkdirSync(join(source,'services/bot/web'),{recursive:true});
   writeFileSync(file,'old');
-  saveJson(join(root,'config/development-source.json'),{version:1,source});
+  saveJson(join(dirname(home),'config/development-source.json'),{version:1,source});
   saveJson(join(agent,'workspace.json'),{source});
   const body={id:'task',runId:'run',reportId:'report',patchSha256:'a'.repeat(64),revision:'b'.repeat(64),actionId:'user'};
   const candidateReview={status:'passed',patchSha256:body.patchSha256,source,kind:'workbench-feature'};
@@ -25,7 +25,7 @@ function setup(t){
   const files=[{path,sha256:createHash('sha256').update('new').digest('hex')}];
   const application={revision:body.revision,patchSha256:body.patchSha256,files,status:'applied'};
   const calls=[];
-  const tasks={home,row:()=>task,agentHome:()=>agent,assertOpen(){},workers:new Map(),
+  const tasks={home,developerMode:{enabled:true},row:()=>task,agentHome:()=>agent,assertOpen(){},workers:new Map(),
     reports:{assertCurrent:()=>({evidence:{candidateReview}})},supervisor:{summary:()=>review},
     diff:async()=>({revision:body.revision,patchSha256:body.patchSha256,empty:false}),
     applyChanges:async request=>{
@@ -44,6 +44,32 @@ function setup(t){
   }});
   return {upgrade,task,tasks,file,source,body,calls,review,application};
 }
+
+test('upgrade checks developer mode before prompting and again after local confirmation',async t=>{
+  const {upgrade,tasks,body,calls}=setup(t);
+  tasks.developerMode.enabled=false;
+  await assert.rejects(upgrade.request(body),/developer_mode_required/);
+  tasks.developerMode.enabled=true;
+  upgrade.confirm=async()=>{tasks.developerMode.enabled=false;return true;};
+  await assert.rejects(upgrade.request(body),/developer_mode_required/);
+  assert.deepEqual(calls,[]);
+});
+
+test('upgrade refuses other spaces and detects a next-launch change before applying a patch',async t=>{
+  const {upgrade,body,tasks,calls}=setup(t);
+  const original=process.env.OPENNOVA_DATA_PROFILE;
+  t.after(()=>{if(original===undefined)delete process.env.OPENNOVA_DATA_PROFILE;else process.env.OPENNOVA_DATA_PROFILE=original;});
+  for(const profile of ['beta','test','other']){
+    process.env.OPENNOVA_DATA_PROFILE=profile;
+    await assert.rejects(upgrade.request(body),/feature_upgrade_main_required/);
+  }
+  process.env.OPENNOVA_DATA_PROFILE='main';
+  const preference=join(dirname(dirname(tasks.home)),'OpenNova Data Space');
+  writeFileSync(preference,'main',{mode:0o600});
+  upgrade.confirm=async()=>{writeFileSync(preference,'beta');return true;};
+  await assert.rejects(upgrade.request(body),/feature_upgrade_main_required/);
+  assert.deepEqual(calls,[]);
+});
 
 test('reject mismatched runs, unaccepted reports and stale diffs before native approval',async t=>{
   const {upgrade,body,review,calls}=setup(t);

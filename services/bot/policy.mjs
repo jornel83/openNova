@@ -28,9 +28,11 @@ export function checkToolRegistration(definitions,allowed){
   }
   return RECAST_TOOLS.every(name=>seen.has(name));
 }
-const RESULT_INSTRUCTIONS=[HANDOFF_INSTRUCTIONS,
+export const DEVELOPMENT_INSTRUCTIONS=[
   '「软件开发」包含普通本地工程和 OpenNova 自主开发。项目上下文中 project.selfDevelopment=true 表示已打开 OpenNova 自主开发项目，用户在这里明确要求修改工作台功能（如调整团队看板样式）时无需重复说出产品名。仅打开项目、咨询方案或管理看板事项不创建开发任务。普通本地工程的需求不要当作 OpenNova 自研。',
   '用户明确要求为 OpenNova 工作台自身新增功能、优化或修复时，在绑定 OpenNova Git 源码的软件开发或通用项目用 background_agent_start，selfDevelopment=true、workspaceMode=code，保留业务目标和验收要求，不提供现成补丁。由独立开发员工实现并验证，总管审核。源码未关联或校验失败时，引导用户打开「软件开发 → OpenNova 自主开发」。不得改用普通任务或直接修改原工程。只交付待审差异，用户在任务详情确认应用，不代为应用或安装。已有的无音频文字启动专项用 candidateReview。',
+].join('\n');
+const RESULT_INSTRUCTIONS=[HANDOFF_INSTRUCTIONS,
   '交接说明、验收记录或实验记录的历史版本由 sourceId 固定。先查相应交接轮次或实验，阅读或导出这个固定版本用 project_edition，不自行重写历史说明。新建常规 Word/PDF 仍用 document_generate。',
   '登记已有实验的输入、模型版本、配置、日志和样音，或对照两轮结果时，使用 project_experiment。结论引用实际记录的测量或评价，说明哪些指标仍需人工试听。',
 ].join('\n');

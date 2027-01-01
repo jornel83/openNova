@@ -15,7 +15,7 @@ function fixture(t){
   for(const name of ['.git','services/bot/web','services/bot/tasks'])mkdirSync(join(workspace,name),{recursive:true});
   for(const file of ['services/bot/web/workbench.jsx','services/bot/tasks/manager.mjs','pnpm-lock.yaml'])writeFileSync(join(workspace,file),'');
   writeFileSync(join(workspace,'package.json'),'{"name":"opennova"}');
-  const ops=new Operations({home,workspace}),tasks=new TaskManager({ops,home,workspace});
+  const ops=new Operations({home,workspace}),tasks=new TaskManager({ops,home,developerMode:{enabled:true},workspace});
   tasks.tick=()=>{};
   t.after(async()=>{await tasks.close();ops.close();rmSync(home,{recursive:true,force:true});});
   const history=developmentHistory(tasks,home,workspace);
