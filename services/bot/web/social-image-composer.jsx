@@ -107,7 +107,6 @@ function ModelStatus({route,reload,refs,supported,models,defaultModel,choice,ope
   const ark=provider==='ark';
   const conflict=error==='image_model_ambiguous';
   const selectable=choice||models.some(m=>m.provider!==provider&&m.configured);
-  const destination=(refs?'提示词和引用图':'提示词')+'发往'+(ark?'火山方舟云端':' Spark');
   return <div className="si-provider">
     {selectable?<div className="si-picker"
       onBlur={e=>{if(open&&e.relatedTarget&&!e.currentTarget.contains(e.relatedTarget))toggle(false);}}
@@ -129,7 +128,7 @@ function ModelStatus({route,reload,refs,supported,models,defaultModel,choice,ope
         </button>)}
         <p>仅影响当前草稿，不更改全局设置。</p>
       </div>}
-    </div>:<strong title={destination}>{imageModelName(provider)}</strong>}
+    </div>:<strong>{imageModelName(provider)}</strong>}
     {!choice&&route.explicit&&<span>按描述指定</span>}
     {conflict?<span role="alert">描述中的模型与选择不一致，请修改描述或切换模型。</span>:<>
     <span className="si-connection" data-ready={!!caps} aria-live="polite">
@@ -139,7 +138,7 @@ function ModelStatus({route,reload,refs,supported,models,defaultModel,choice,ope
       </button>}
     </span>
     {!ark&&Object.hasOwn(sparkErrors,error)&&error!=='spark_image_capabilities_unavailable'
-      ?<span role="status">{sparkErrors[error]}</span>:(ark||refs)&&<span>{destination}</span>}
+      ?<span role="status">{sparkErrors[error]}</span>:refs&&<span>提示词和引用图发往{ark?'火山方舟云端':' Spark'}</span>}
     </>}
   </div>;
 }
@@ -194,13 +193,20 @@ function HistoryLink({projectId,suggestion,pick,draft,rounds,reconnect,children}
 
 export function Composer({projectId,draft,resolved,canvas,reload,suggestion,rounds,pick,reconnect,change,choose,addFiles,samples,idea,busy,submit,stop,stopLabel,blocked,route,models,defaultModel}){
   const [menu,setMenu]=useState(''),[tab,setTab]=useState('style'),[offset,setOffset]=useState(0);
+  const [tip,setTip]=useState(null),keyboardTool=useRef(null);
   const wrap=useRef(null),files=useRef(null),at=useRef(0),addAt=useRef(null);
   const dragging=useRef(null);
   const selected=selectedLooks(draft),issue=invalidDraft(resolved,rounds);
   const {size,options}=canvas;
   const ratioText=size?(canvas.ratio==='auto'&&(!resolved.refs.length||canvas.modes&&resolved.referenceMode!=='edit')&&options.length>1?'智能 · '+size.frame:size.frame):
     options.length?'选择画幅':'画幅不可用';
-  const close=()=>setMenu('');
+  const close=()=>{
+    if(keyboardTool.current&&wrap.current?.querySelector('.si-menu')?.contains(document.activeElement))
+      keyboardTool.current.focus();
+    keyboardTool.current=null;
+    setTip(null);
+    setMenu('');
+  };
   const finish=patch=>{change({...draft,...patch});close();};
   function chooseModel(modelChoice){
     const chosen={...draft.chosen};
@@ -233,10 +239,22 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
   const setLook=(key,value)=>change({...draft,[key]:value});
   const showLooks=key=>{setTab(key);setMenu('style');};
   const mention=position=>{at.current=position;setMenu('mention');setOffset(12);};
+  useLayoutEffect(()=>{
+    if(!menu||menu==='mention'||menu==='model')return;
+    const panel=wrap.current?.querySelector('.si-menu');
+    panel?.scrollIntoView?.({block:'nearest',inline:'nearest'});
+    if(keyboardTool.current)
+      (panel?.querySelector('button[aria-pressed=true]:enabled')||panel?.querySelector('button:enabled'))?.focus();
+  },[menu]);
   useEffect(()=>{
     if(!menu)return;
     const outside=e=>{if(!wrap.current?.contains(e.target))close();};
-    const escape=e=>{if(e.key==='Escape'){close();idea.current?.focus();}};
+    const escape=e=>{
+      if(e.key!=='Escape')return;
+      const trigger=wrap.current?.querySelector('.si-tool[aria-expanded=true]');
+      (trigger||idea.current)?.focus();
+      close();
+    };
     document.addEventListener('pointerdown',outside);
     document.addEventListener('keydown',escape);
     return ()=>{
@@ -262,16 +280,29 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
     if(!e.nativeEvent.isComposing&&prompt[pos-1]==='@'&&draft.prompt!==prompt)mention(pos-1);
     else close();
   }
-  function tool(key,title,icon,label){
-    const open=menu===key;
-    return <button className={'si-tool si-'+key+'-tool'} title={title} aria-label={title} aria-expanded={open}
-      onClick={e=>{
-        if(open)return close();
-        setOffset(e.currentTarget.offsetLeft);
-        if(key==='style')showLooks('style');else setMenu(key);
-      }}>
-      <Icon name={icon}/><span>{label}</span>{key==='scene'&&<Icon name="caretDown" width="12"/>}
-    </button>;
+  function tool(key,title,icon,value,unavailable=false){
+    const open=menu===key&&!unavailable;
+    const show=e=>setTip({key,left:e.currentTarget.offsetLeft});
+    const hide=()=>setTip(current=>current?.key===key?null:current);
+    return <>
+      <button type="button" className={'si-tool si-'+key+'-tool'} aria-label={title} aria-description={value}
+        aria-expanded={open} aria-disabled={unavailable||undefined}
+        onMouseEnter={show} onMouseLeave={hide} onFocus={show} onBlur={hide}
+        onKeyDown={e=>{if(e.key==='Escape')hide();}}
+        onClick={e=>{
+          if(unavailable)return;
+          if(open)return close();
+          setTip(null);
+          keyboardTool.current=e.detail===0?e.currentTarget:null;
+          setOffset(e.currentTarget.offsetLeft+e.currentTarget.parentElement.offsetLeft);
+          if(key==='style')showLooks('style');else setMenu(key);
+        }}>
+        <Icon name={icon} width="18" height="18"/>
+      </button>
+      {!menu&&!busy&&tip?.key===key&&<span role="tooltip" className="si-tool-tip" style={{'--tip-left':tip.left+'px'}}>
+        {title} · {value}
+      </span>}
+    </>;
   }
   return <div className="si-base si-wrap">
     <input type="file" ref={files} accept="image/jpeg,image/png,image/webp" multiple hidden
@@ -360,10 +391,9 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
       </div>
       <div className="si-controls">
         {tool('scene','创作场景','image',scenes[draft.scene]?.title||'图片生成')}
-        {options.length?tool('ratio','比例与清晰度','layout',<>{ratioText}{size&&<> · {size.quality}<small> · {size.size.replace('x','×')}</small></>}</>):
-          <span className="si-tool si-unavailable"><Icon name="layout"/>{ratioText}</span>}
+        {tool('ratio','比例与清晰度','layout',size?ratioText+' · '+size.quality+' · '+size.size.replace('x','×'):ratioText,!options.length)}
         {tool('count','生成张数','files',resolved.count+' 张')}
-        {tool('style','画面风格','tune','画面风格')}
+        {tool('style','画面风格','tune',selected.map(key=>looks[key][draft[key]]).join('、')||'未选择')}
         <button className="si-go" type="button" disabled={!stop&&(!!issue||blocked||!size)} title={stop?stopLabel:'生成图片'}
           aria-label={stop?stopLabel:'生成图片'} onClick={stop||submit}><Icon name={stop?'stop':'send'} width="20" height="20"/></button>
       </div>
