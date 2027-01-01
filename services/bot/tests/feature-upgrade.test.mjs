@@ -126,7 +126,7 @@ test('record the failed stage and running version, never confuse an interrupted 
   saveJson(join(dir,'status.json'),{stage:'backup',status:'failed',build:64,patchSha256:body.patchSha256,
     message:'磁盘空间不足，还需要 2 GiB。'});
   task.featureRelease=upgrade.status(task);
-  assert.equal(taskStatusLabel(task),'升级未完成');
+  assert.equal(taskStatusLabel(task,true),'升级未完成');
   assert.equal(task.featureRelease.currentBuild,63);
   assert.equal(task.featureRelease.targetBuild,64);
   assert.match(taskReason(task),/备份失败.*2 GiB/);
@@ -170,8 +170,8 @@ test('a newer build retires the old retry without asserting that a changed patch
   assert.equal(release.targetBuild,64);
   assert.equal(release.currentBuild,65);
   task.featureRelease=release;
-  assert.equal(taskStatusLabel(task),'已有更新版本');
-  assert.equal(projectTaskStatusLabel(task),'已有更新版本');
+  assert.equal(taskStatusLabel(task,true),'已有更新版本');
+  assert.equal(projectTaskStatusLabel(task,true),'已有更新版本');
   assert.match(taskReason(task),/当前版本已高于.*目标版本.*无需重新安装/);
   assert.doesNotMatch(JSON.stringify(release),/备份失败|已生效|private log details/);
   assert.equal(featureRelease(application,{root:source,build:65,upgrade:attempt}).phase,'installed');
@@ -220,16 +220,16 @@ test('ignore content of mismatched attempt metadata and refuse retries after acc
 test('application and build numbers alone do not prove a feature is live',t=>{
   const {source,application,file,task}=setup(t);
   const release=()=>featureRelease(application,{root:source,build:64});
-  assert.equal(taskStatusLabel(task),'开发完成 · 待验收');
-  assert.match(taskStatusLabel({...task,reviewStatus:'needs_user'}),/验收未完成/);
+  assert.equal(taskStatusLabel(task,true),'开发完成 · 待验收');
+  assert.match(taskStatusLabel({...task,reviewStatus:'needs_user'},true),/验收未完成/);
   task.reviewStatus='accepted';
-  assert.match(projectTaskStatusLabel(task),/待应用/);
+  assert.match(projectTaskStatusLabel(task,true),/待应用/);
   assert.equal(release().phase,'applied');
   writeFileSync(file,'new');
   assert.equal(featureRelease(application,{root:source}).phase,'applied');
   assert.equal(featureRelease({...application,files:[]},{root:source,build:64}).phase,'applied');
   task.featureRelease=release();
-  assert.equal(taskStatusLabel(task),'已生效');
+  assert.equal(taskStatusLabel(task,true),'已生效');
   assert.match(taskReason(task),/已包含/);
   assert.equal(taskStatusLabel({...task,selfDevelopment:false}),'已完成');
   assert.match(taskReason({...task,closure:{status:'closed'}}),/已从任务列表移除/);

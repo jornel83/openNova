@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {taskReason,appendTaskLog,taskDuration} from '../web/task-view.mjs';
+import {taskStatusLabel,projectTaskStatusLabel,taskReason,appendTaskLog,taskDuration} from '../web/task-view.mjs';
 import {errorText} from '../web/api.mjs';
 test('log replay and old run responses cannot duplicate or replace the selected log',()=>{
  const current={runId:'new',offset:4,text:'初始',earlier:false};
@@ -45,4 +45,14 @@ test('project and input conflicts explain recovery without inviting retries of o
 test('model failure shows preserved work and sanitized diagnostic without claiming command failure',()=>{
  const reason=taskReason({status:'failed',failurePhase:'model_after_tools',diagnostic:{code:'network_error',status:503,requestId:'req_example'},cleanupConfirmed:true});
  assert.match(reason,/工具步骤已保存/);assert.match(reason,/network_error/);assert.match(reason,/HTTP 503/);assert.match(reason,/req_example/);assert.doesNotMatch(reason,/命令执行失败/);
+});
+
+test('OpenNova release labels require an explicit developer flag even in list callbacks',()=>{
+  const task={selfDevelopment:true,status:'completed',reviewStatus:'accepted'};
+  for(const label of [taskStatusLabel,projectTaskStatusLabel]){
+    assert.equal(label(task),'已完成');
+    assert.equal(label(task,false),'已完成');
+    assert.deepEqual([task,task].map(label),['已完成','已完成']);
+    assert.match(label(task,true),/待应用/);
+  }
 });

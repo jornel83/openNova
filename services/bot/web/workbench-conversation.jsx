@@ -16,6 +16,8 @@ import { ArkCredentialNotice } from './ark-credential-notice.jsx';
 import { api } from './workbench-data.mjs';
 import { errorText } from './api.mjs';
 import { ComputerReport } from './computer-report.jsx';
+import { developmentHistoryOnly } from './task-view.mjs';
+import { useDeveloperMode } from './developer-mode.jsx';
 import { DevelopmentRelease } from './development-release.jsx';
 import { buildConversationSpec, filmReviewKey } from './workbench-conversation-spec.mjs';
 import { resolveAestheticVideoModelField } from '../aesthetic-video-models.mjs';
@@ -1312,17 +1314,17 @@ const { registry } = defineRegistry(conversationCatalog, {
 
 // The session owns the live controls. Only its verified edition participates in
 // ordering. Model-supplied cards cannot create workflow nodes or pass actions.
-function ConversationRenderer({project, sceneLabel, messages, tasks, approvals, deliveries,
+function ConversationRenderer({project, developerMode, sceneLabel, messages, tasks, approvals, deliveries,
   replyStream, busy, messageLocked, stopping, online, loading}) {
   const session = useContext(RecastStoryboardContext);
   const shortVideo = useContext(ShortVideoContext)?.workflow;
   const hasWorkflow = Boolean(session?.workflow);
   const started = session?.started;
   const spec = useMemo(() => buildConversationSpec({
-    project, sceneLabel, messages, tasks, approvals, deliveries, replyStream, busy, messageLocked, stopping, online, loading,
+    project, developerMode, sceneLabel, messages, tasks, approvals, deliveries, replyStream, busy, messageLocked, stopping, online, loading,
     shortVideo,
     recast: hasWorkflow ? started ?? {projectId:project.id} : null,
-  }), [project, sceneLabel, messages, tasks, approvals, deliveries, replyStream, busy, messageLocked,
+  }), [project, developerMode, sceneLabel, messages, tasks, approvals, deliveries, replyStream, busy, messageLocked,
     stopping, online, loading, hasWorkflow, started, shortVideo]);
   return spec && <Renderer spec={spec} registry={registry} />;
 }
@@ -1368,7 +1370,9 @@ export function ProjectConversationStream({
     };
   }, [onOpenTask, onSendPrompt, onFillDraft, onCancelRequest, onActivateProject, onContinueRequest, onApproveOperation, onRejectOperation]);
 
-  const messageLocked = filmReview?.productionBusy;
+  const {enabled:developerMode} = useDeveloperMode();
+  const historyOnly = !developerMode && project?.selfDevelopment === true;
+  const messageLocked = historyOnly || filmReview?.productionBusy;
   const handlers = useMemo(
     () => ({
       openTask: ({ taskId }) => callbacksRef.current.onOpenTask?.(taskId),
@@ -1383,7 +1387,17 @@ export function ProjectConversationStream({
     []
   );
 
-  const byId=useMemo(()=>new Map(deliveries.filter(item=>item.projectId===project?.id).map(item=>[item.id,item])),[deliveries,project?.id]);
+  // Older receipts can still advertise write actions after switching modes.
+  // Keep file previews and cancellation, including for self-development work
+  // that was originally started from an ordinary project.
+  const byId = useMemo(() => {
+    const restricted = new Set(tasks?.filter(t => developmentHistoryOnly(t, developerMode) && t.projectId === project?.id).map(t => t.id));
+    return new Map(deliveries.filter(item => item.projectId === project?.id).map(item => {
+      if (!historyOnly && !restricted.has(item.taskId ?? item.source?.taskId)) return [item.id, item];
+      const {open, preview, cancel} = item.capabilities ?? {};
+      return [item.id, {...item, capabilities:{open, preview, cancel}}];
+    }));
+  }, [deliveries, project?.id, developerMode, historyOnly, tasks]);
   const proposalIds=useMemo(()=>new Set([...byId.values()].map(item=>item.source?.proposalId).filter(Boolean)),[byId]);
   const records=useMemo(()=>new Map((approvals??[]).filter(record=>record.projectId===project?.id).map(record=>[record.id,record])),[approvals,project?.id]);
   const feedbackVersions=useMemo(()=>{
@@ -1410,7 +1424,7 @@ export function ProjectConversationStream({
         <ReportContext.Provider value={{messages,tasks,onOpenTask,onRefresh}}>
         <CardSubmissionContext.Provider value={{onSendPrompt,drafts:cardDrafts,messages,onRefresh}}>
         <JSONUIProvider handlers={handlers}>
-          <ConversationRenderer project={project} sceneLabel={sceneLabel} messages={messages} tasks={tasks}
+          <ConversationRenderer project={project} developerMode={developerMode} sceneLabel={sceneLabel} messages={messages} tasks={tasks}
             approvals={approvals} deliveries={deliveries} replyStream={replyStream} busy={busy}
             messageLocked={messageLocked} stopping={stopping} online={online} loading={loading}/>
         </JSONUIProvider>

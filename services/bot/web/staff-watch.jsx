@@ -1,4 +1,5 @@
 import React,{useState} from 'react';
+import {useDeveloperMode} from './developer-mode.jsx';
 import {taskStatusLabel} from './task-view.mjs';
 import {watchPolicyDraft,watchPolicyBody} from './team-overview-view.mjs';
 import {Glyph,Person,Pair,Hint,Empty,Dialog,Switch,Toolbar,matches,useStaffWrite} from './staff-controls.jsx';
@@ -39,6 +40,7 @@ function Rules({initial,close,write,disabled}){
 }
 
 export function StaffWatch({hub,projects,onTask}){
+  const {enabled}=useDeveloperMode();
   const {read,byId,tab,setTab,filters:f,setFilters}=hub;
   const {watch,tasks}=read.value,{alerts,observedAt:now,policy}=watch;
   const [side,setSide]=useState(null),[rules,setRules]=useState(null);
@@ -98,7 +100,7 @@ export function StaffWatch({hub,projects,onTask}){
     {side?.metric!=null&&<Dialog side title={metrics[side.metric][0]} close={close}>
       {metrics[side.metric][3].map(t=><button key={t.id} className="task-line" onClick={()=>onTask(t.id)}>
         <span className="summary"><strong>{t.title}</strong><small>{byId.get(t.ownerId)?.name} · {projectName(t)}</small></span>
-        <span className="badge slate">{side.metric===4?'已验收':taskStatusLabel(t)}</span><Glyph name="chevron"/></button>)}
+        <span className="badge slate">{side.metric===4?'已验收':taskStatusLabel(t,enabled)}</span><Glyph name="chevron"/></button>)}
       {!metrics[side.metric][3].length&&<p className="muted">当前没有这类任务。</p>}
     </Dialog>}
     {side?.id&&<Dialog side title="任务详情" close={close} write={write} footer={selected&&<>
@@ -108,7 +110,7 @@ export function StaffWatch({hub,projects,onTask}){
         <h2 className="task-heading">{selected.title}</h2><p className="muted">{projectName(task)}</p>
         <div className={'warning '+kinds[selected.type][2]}><Badge alert={selected}/><strong>{timeText(selected,now)}</strong></div>
         <section className="block"><h3>执行信息</h3><Pair label="负责人"><Person member={byId.get(selected.ownerId)}/></Pair>
-          {task&&<><Pair label="任务状态">{taskStatusLabel(task)}</Pair><Pair label="优先级">{{high:'高',low:'低'}[task.priority]??'普通'}</Pair></>}
+          {task&&<><Pair label="任务状态">{taskStatusLabel(task,enabled)}</Pair><Pair label="优先级">{{high:'高',low:'低'}[task.priority]??'普通'}</Pair></>}
           {selected.dueAt!=null&&<Pair label="截止时间">{new Date(selected.dueAt).toLocaleString('zh-CN')}</Pair>}
           <Pair label="首次提醒">{new Date(selected.createdAt).toLocaleString('zh-CN')}</Pair></section>
         <section className="block"><h3>最近进展</h3>

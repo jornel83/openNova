@@ -14,19 +14,21 @@ globalThis.window=dom.window;
 globalThis.document=dom.window.document;
 globalThis.HTMLElement=dom.window.HTMLElement;
 globalThis.IS_REACT_ACT_ENVIRONMENT=true;
-const React=require('react'),{render,fireEvent,act,cleanup}=require('@testing-library/react');
+const React=require('react'),{render:renderUI,fireEvent,act,cleanup}=require('@testing-library/react');
 const directory=mkdtempSync(join(tmpdir(),'nova-feature-form-'));
 afterEach(cleanup);
 after(()=>{dom.window.close();rmSync(directory,{recursive:true,force:true});});
 const bundle=await build({
-  stdin:{contents:"export {TaskPanel} from './tasks.jsx';export {DevelopmentExperience} from './development-experience.jsx';export {AgentTaskForm,AgentTaskDetail} from './agent-tasks.jsx';export {errorText} from './api.mjs';export {TeamResults,TaskCoordination} from './team-results.jsx';",resolveDir:join(root,'services/bot/web')},
+  stdin:{contents:"export {DeveloperModeContext} from './developer-mode.jsx';export {TaskPanel} from './tasks.jsx';export {DevelopmentExperience} from './development-experience.jsx';export {AgentTaskForm,AgentTaskDetail} from './agent-tasks.jsx';export {errorText} from './api.mjs';export {TeamResults,TaskCoordination} from './team-results.jsx';",resolveDir:join(root,'services/bot/web')},
   bundle:true,write:false,platform:'node',format:'cjs',jsx:'automatic',
   plugins:[{name:'shared-react',setup(builder){
     builder.onResolve({filter:/^react(?:\/.*)?$/},args=>({path:require.resolve(args.path),external:true}));
   }}],
 });
 writeFileSync(join(directory,'views.cjs'),bundle.outputFiles[0].text);
-const {TaskPanel,DevelopmentExperience,AgentTaskForm,AgentTaskDetail,errorText,TeamResults,TaskCoordination}=require(join(directory,'views.cjs'));
+const {DeveloperModeContext,TaskPanel,DevelopmentExperience,AgentTaskForm,AgentTaskDetail,errorText,TeamResults,TaskCoordination}=require(join(directory,'views.cjs'));
+const mode=(enabled,children)=>React.createElement(DeveloperModeContext.Provider,{value:{enabled}},children);
+const render=node=>renderUI(node,{wrapper:({children})=>mode(true,children)});
 const change=(ui,label,value)=>fireEvent.change(ui.getByLabelText(label),{target:{value}});
 const project={id:'local',status:'active',name:'测试工程',sceneId:'general',directory};
 const projects=(overrides={},revision=1)=>({
@@ -263,6 +265,10 @@ test('only an incomplete current feature suggests a verification-only continuati
   assert.equal(calls[0].name,'background-task-continue');
 });
 
+test('upgrade error directs the user to select the main space and fully relaunch',()=>{
+  assert.match(errorText({code:'feature_upgrade_main_required'}),/Mac.*OpenNova → 数据空间 → 主空间.*完全退出.*重新打开.*重试/);
+});
+
 test('the task header offers one verified upgrade without expanding the diff, only for the latest run',async()=>{
   const task={id:'dev',title:'优化卡片',kind:'agent',runId:'run',reportId:'report',status:'completed',workspaceMode:'code',
     permission:'full',selfDevelopment:true,canContinue:true,reviewStatus:'accepted'};
@@ -365,4 +371,104 @@ test('a failed update offers a confirmed retry with the receipt, without fresh e
   assert.ok(logs.parentElement.open);
   assert.ok(ui.getByText(failed.logPath));
   assert.equal(calls.length,1);
+});
+
+
+test('standard mode retains ordinary code tasks without exposing the development template',async()=>{
+  const calls=[];
+  const props={projects:projects({sceneId:'development'}),action:async(_,body)=>{calls.push(body);return {task:{id:'ordinary'}};},onSelect:()=>{}};
+  const ui=renderUI(React.createElement(AgentTaskForm,props));
+  assert.equal(ui.container.querySelector('option[value="self-development"]'),null);
+  change(ui,'任务模板','code');
+  change(ui,'任务名称','整理普通代码');
+  change(ui,'任务目标','检查项目');
+  await act(async()=>fireEvent.submit(ui.container.querySelector('form')));
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].workspaceMode,'code');
+  assert.ok(!Object.hasOwn(calls[0],'selfDevelopment'));
+  const task={id:'code',kind:'agent',runId:'run',workspaceMode:'code',canContinue:true,permission:'full',status:'completed'};
+  ui.rerender(React.createElement(AgentTaskDetail,{detail:{task},action:async name=>{
+    assert.equal(name,'background-task-diff');
+    return {files:['ordinary.txt'],patch:'+example',revision:'v1'};
+  }}));
+  await act(async()=>fireEvent.click(ui.getByText('查看文件差异')));
+  assert.equal(ui.getByText('应用到原工程').disabled,false);
+});
+
+test('turning off development cannot convert a draft or replay a lost submission after changing templates',async()=>{
+  const calls=[];
+  const props={projects:projects(),action:async(_,body)=>{calls.push(body);throw Object.assign(Error(),{code:'network'});},onSelect:()=>{}};
+  const form=enabled=>mode(enabled,React.createElement(AgentTaskForm,props));
+  const ui=renderUI(form(true));
+  change(ui,'任务模板','self-development');
+  change(ui,'任务名称','未完成的草稿');
+  change(ui,'任务目标','改工作台');
+  ui.rerender(form(false));
+  assert.equal(ui.container.querySelector('form'),null);
+  assert.equal(calls.length,0);
+  ui.rerender(form(true));
+  await act(async()=>fireEvent.submit(ui.container.querySelector('form')));
+  assert.equal(calls.length,1);
+  change(ui,'任务模板','general');
+  ui.rerender(form(false));
+  assert.equal(ui.container.querySelector('form'),null);
+  assert.ok(ui.getByText(/上次提交结果待核对/));
+  fireEvent.click(ui.getByText('放弃草稿并新建'));
+  assert.equal(ui.getByLabelText('任务名称').value,'');
+  assert.equal(ui.queryByText('重试原任务提交'),null);
+  assert.equal(calls.length,1);
+});
+
+test('old development projects block both task forms, including retrying their commands from a different project',async()=>{
+  const calls=[],old=projects({selfDevelopment:true,sceneId:'development'});
+  const api={call:async(name,body)=>{
+    if(name==='background-tasks')return {tasks:[{id:'previous',title:'已保存的任务',selfDevelopment:true,status:'completed',reviewStatus:'accepted'}]};
+    if(name==='background-task-start'){calls.push(body);throw Object.assign(Error(),{code:'network'});}
+    return {skills:[]};
+  }};
+  const summary={tasks:[]};
+  const panel=(enabled,data)=>mode(enabled,React.createElement(TaskPanel,{api,projects:data,summary,online:true,onSelect:()=>{},workbenchSection:'all'}));
+  const ui=renderUI(panel(false,old));
+  await ui.findByText('已保存的任务');
+  assert.doesNotMatch(ui.container.textContent,/直接运行命令|提交 Agent 任务|升级正式版|应用到原工程|待应用/);
+  assert.equal(ui.container.querySelector('form'),null);
+  await act(async()=>ui.rerender(panel(true,old)));
+  const command=ui.getByText('直接运行命令').closest('details').querySelector('form');
+  fireEvent.change(command.querySelector('textarea'),{target:{value:'printf mock'}});
+  await act(async()=>fireEvent.submit(command));
+  assert.equal(calls.length,1);
+  const next={state:{focus:'work',projectId:'different',revision:2},projects:[{...project,id:'different'}]};
+  await act(async()=>ui.rerender(panel(false,next)));
+  assert.equal(ui.queryByText('重试提交'),null);
+  assert.ok(ui.getByText(/上次提交结果待核对/));
+  assert.equal(calls.length,1);
+});
+
+test('standard mode keeps prior results, logs and stop controls but no review, retry or install actions',async()=>{
+  const task={id:'old',runId:'run',title:'旧任务',kind:'agent',status:'running',selfDevelopment:true,workspaceMode:'code',
+    permission:'full',canContinue:true,canRetry:true,management:{enabled:true},assignmentVersion:1};
+  const detail={task,runs:[{id:'run',number:1,status:'running',job:{logPath:'/log'},jobs:[]}],teamReview:{
+    current:{id:'report',runId:'run',status:'completed',version:1,summary:'旧的报告',evidence:{steps:[]},artifacts:[]},
+    reviews:[],history:[]}};
+  const calls=[];
+  const api={call:async(name,body)=>{
+    if(name==='background-tasks')return {tasks:[]};
+    if(name==='background-task')return detail;
+    if(name==='background-task-log')return {runId:body.runId,offset:body.offset,nextOffset:1,text:body.offset?'':'历史日志'};
+    calls.push({name,body});return {};
+  }};
+  const panel=React.createElement(TaskPanel,{api,summary:{tasks:[]},online:true,onSelect:()=>{},selectedId:'old',workbenchSection:'all'});
+  const ui=renderUI(panel);
+  await ui.findByText('旧的报告');
+  await ui.findByText('历史日志');
+  assert.ok(ui.getByText('取消执行'));
+  assert.ok(ui.getByText('暂停总管跟进'));
+  assert.doesNotMatch(ui.container.textContent,/自主开发|重新执行|接续任务|恢复总管跟进|验收通过|要求返工|查看文件差异|应用到原工程|升级正式版/);
+  await act(async()=>fireEvent.click(ui.getByText('暂停任务')));
+  assert.deepEqual(calls.map(c=>c.name),['background-task-pause']);
+  for(const marker of [{selfDevelopment:true},{candidateReview:true},{projectContext:{project:{selfDevelopment:true}}}]){
+    const closed={...detail,task:{...task,selfDevelopment:false,...marker,status:'completed',reviewStatus:'accepted'}};
+    ui.rerender(React.createElement(AgentTaskDetail,{detail:closed,action:async()=>assert.fail('read only')}));
+    assert.doesNotMatch(ui.container.textContent,/接续任务|查看文件差异|应用到原工程|升级正式版/);
+  }
 });

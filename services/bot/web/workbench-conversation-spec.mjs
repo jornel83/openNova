@@ -275,14 +275,14 @@ export function imageGenerationCard(record, { repeated = false } = {}) {
   };
 }
 
-function taskResultCard(task, { projectFilm = false } = {}){
+function taskResultCard(task, developerMode, { projectFilm = false } = {}){
   return {
     type: 'TaskResultCard',
     props: {
       taskId: task.id,
       ...(projectFilm ? { repeated: true } : {}),
       title: (projectFilm ? '项目影片 · ' : '') + (task.title || task.id),
-      statusLabel: task.filmProduction ? (task.filmProduction.progress?.label || '查看制作进度') : projectTaskStatusLabel(task),
+      statusLabel: task.filmProduction ? (task.filmProduction.progress?.label || '查看制作进度') : projectTaskStatusLabel(task, developerMode),
       summary: filmTaskSummary(task),
       ...(task.filmProduction?.progress ? { filmProgress: true } : {}),
       obsolete: false,
@@ -312,6 +312,7 @@ function recastMediaOrder(board, {shotId, recordId, sha256}) {
  */
 export function buildConversationSpec({
   project = null,
+  developerMode = false,
   recast = null,
   shortVideo = null,
   sceneLabel = '通用',
@@ -329,6 +330,8 @@ export function buildConversationSpec({
   const root = { type: 'ConversationStream', props: {}, children: [] };
   const elements = { stream: root };
   const activeProjectId = project?.id || null;
+  const historyOnly = project?.selfDevelopment === true && !developerMode;
+  messageLocked ||= historyOnly;
   const fixedRecast = project?.recastMode === 'fixed-template';
   const workflow = activeProjectId && project.sceneId === 'film' && recast?.projectId === activeProjectId ? recast : null;
   const video = activeProjectId && project.sceneId === 'social' && shortVideo?.projectId === activeProjectId ? shortVideo : null;
@@ -462,7 +465,7 @@ export function buildConversationSpec({
       const task = tasks[i];
       if (reviewTasks.has(task.id) || task.id === workflow?.taskId) continue;
       const taskNodeId = `intro-task-${i}`;
-      elements[taskNodeId] = taskResultCard(task);
+      elements[taskNodeId] = taskResultCard(task, developerMode);
       introChildren.push(taskNodeId);
     }
     elements['project-intro'] = {
@@ -470,7 +473,7 @@ export function buildConversationSpec({
       props: {
         title: project.name || '新项目',
         sceneLabel,
-        goal: project.sceneId === 'development' && project.directory
+        goal: historyOnly ? '此项目已保留，可在侧栏查看关联任务和项目资料。' : project.sceneId === 'development' && project.directory
           ? [project.directory, project.goal || (project.selfDevelopment
               ? '直接描述要改进的 OpenNova 工作台功能。验收通过后，由你确认是否应用源码修改。'
               : '可以先让 Nova 梳理项目结构，或直接描述想实现的功能。')].join('\n')
@@ -562,7 +565,7 @@ export function buildConversationSpec({
       if (message.taskId) {
         const cardId = `${base}-task`;
         const latest = !messages.slice(i + 1).some(m => m.kind === 'task_notification' && m.taskId === message.taskId);
-        const development = latest && activeProjectId && message.projectId === activeProjectId &&
+        const development = developerMode && latest && activeProjectId && message.projectId === activeProjectId &&
           !handled && !message.notificationObsolete && message.notificationStatus === 'accepted' &&
           message.runId && message.reportId && tasks.find(t => t.id === message.taskId &&
             t.projectId === activeProjectId && t.selfDevelopment === true && t.kind === 'agent' &&
@@ -597,7 +600,7 @@ export function buildConversationSpec({
             turnChildren.push(linkId);
           }
         } else if (!links.size && !development) {
-          elements[cardId] = filmTask && filmTask.id !== workflow?.taskId ? taskResultCard(filmTask) : {
+          elements[cardId] = filmTask && filmTask.id !== workflow?.taskId ? taskResultCard(filmTask, developerMode) : {
             type: 'TaskResultCard',
             props: {
               taskId: message.taskId,
@@ -677,7 +680,7 @@ export function buildConversationSpec({
       const taskNodeId = `${base}-task-${ti}`;
       const projected=[...byId.values()].find(item=>item.taskId===task.id && item.status==='working');
       if (!projected && task.id !== workflow?.taskId) {
-        elements[taskNodeId] = taskResultCard(task);
+        elements[taskNodeId] = taskResultCard(task, developerMode);
         turnChildren.push(taskNodeId);
       }
     }
@@ -720,7 +723,7 @@ export function buildConversationSpec({
             limitation: record.limitation || '',
           } } : {}),
           diffPreview: typeof record.diff === 'string' ? record.diff.slice(0, 1200) : '',
-          disabled: !awaitingApproval || busy || !online,
+          disabled: !awaitingApproval || busy || historyOnly || !online,
         },
         ...(awaitingApproval
           ? {
@@ -841,7 +844,7 @@ export function buildConversationSpec({
         turnChildren.push(statusId);
       }
       if (waiting && activeProjectId && message.projectId === activeProjectId) {
-        if (message.networkWait?.reason === 'project_inactive') {
+        if (!historyOnly && message.networkWait?.reason === 'project_inactive') {
           const activateId = `${base}-activate`;
           elements[activateId] = {
             type:'ActionChip', props:{label:'切回此项目',disabled:busy || !online},
@@ -856,7 +859,7 @@ export function buildConversationSpec({
         };
         turnChildren.push(cancelId);
       }
-      if (!hasReport && !message.computerSummary && message === latestRequest && canContinueProjectRequest(message, activeProjectId)) {
+      if (!historyOnly && !hasReport && !message.computerSummary && message === latestRequest && canContinueProjectRequest(message, activeProjectId)) {
         const continueId = `${base}-continue`;
         elements[continueId] = {
           type: 'ActionChip',
@@ -922,7 +925,7 @@ export function buildConversationSpec({
       if(task.id===workflow?.taskId||reviewTasks.has(task.id)||!task.filmProduction||task.filmProduction.progress?.hideFromDock||task.projectId!==activeProjectId||task.closure?.status||
         task.requestId===lastMessage.id||task.id===lastMessage.taskId)continue;
       const nodeId='film-task-'+task.id;
-      elements[nodeId]=taskResultCard(task,{projectFilm:true});
+      elements[nodeId]=taskResultCard(task,developerMode,{projectFilm:true});
       root.children.push(nodeId);
     }
 

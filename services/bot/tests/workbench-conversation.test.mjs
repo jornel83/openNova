@@ -23,9 +23,12 @@ test('release actions follow only the latest matching accepted host notification
     runId:'run',reportId:'report',reviewId:'v',assignmentVersion:1,text:'验收完成'};
   const file={id:'file',version:'v',projectId:'p',taskId:'dev',source:{type:'report',reportId:'report',runId:'run'},
     title:'changes.patch',kind:'file',status:'ready',createdAt:80};
-  const spec=(t={},m={},next=[])=>buildConversationSpec({project:{id:'p'},tasks:[{...task,...t}],
+  const spec=(t={},m={},next=[],developerMode=true)=>buildConversationSpec({developerMode,project:{id:'p'},tasks:[{...task,...t}],
     messages:[{...notice,...m},...next],deliveries:[file]}).elements;
   const release=(...args)=>nodeOfType(spec(...args),'DevelopmentRelease');
+  const standard=spec({},{},[],false);
+  assert.equal(nodeOfType(standard,'DevelopmentRelease'),undefined);
+  assert.equal(nodeOfType(standard,'DeliveryLink').props.id,file.id);
   const node=release();
   assert.equal(node.props.taskId,task.id);
   assert.equal(validateEmbeddedSpec({root:'x',elements:{x:node}}),null);
@@ -505,4 +508,26 @@ test('retaking a paused frame respects attachment budgets and follows the actual
   assert.equal(feedbackReference(board,frame,uploaded,['same-image','other']).imageIndex,0);
   assert.throws(()=>feedbackReference(board,frame,uploaded,['other']),/short_video_feedback_invalid/);
   assert.throws(()=>feedbackReference({...board,versions:[]},frame,uploaded,['same-image']),/short_video_feedback_invalid/);
+});
+
+test('standard mode keeps old development messages and task links without inviting further execution',()=>{
+  const project={id:'p',sceneId:'development',directory:'/dev/openNova',selfDevelopment:true};
+  const task={id:'dev',projectId:'p',selfDevelopment:true,kind:'agent',reportId:'report',runId:'run',reviewVersion:'v',
+    status:'completed',reviewStatus:'accepted'};
+  const notice={kind:'task_notification',id:'n',taskId:'dev',projectId:'p',notificationStatus:'accepted',createdAt:100,
+    runId:'run',reportId:'report',reviewId:'v',text:'验收完成'};
+  const failed={id:'m',projectId:'p',kind:'request',status:'failed',input:'查看布局',binding:{focus:'work'},error:'model_endpoint_timeout'};
+  const spec=opts=>buildConversationSpec({project,tasks:[task],messages:[notice,failed],...opts}).elements;
+  const standard=spec();
+  assert.equal(nodeOfType(standard,'DevelopmentRelease'),undefined);
+  assert.equal(nodeOfType(standard,'TaskResultCard').props.taskId,task.id);
+  assert.equal(nodeOfType(standard,'UserTurn').props.quoteDisabled,true);
+  assert.equal(nodeOfType(standard,'ActionChip'),undefined);
+  assert.match(nodeOfType(spec({messages:[]}),'ProjectIntroCard').props.goal,/已保留/);
+  assert.equal(nodeOfType(spec({messages:[]}),'TaskResultCard').props.statusLabel,'已完成');
+  assert.match(nodeOfType(spec({developerMode:true,messages:[]}),'TaskResultCard').props.statusLabel,/待应用/);
+  assert.match(nodeOfType(spec({developerMode:true,messages:[]}),'ProjectIntroCard').props.goal,/改进的 OpenNova/);
+  const local=spec({project:{...project,selfDevelopment:false}});
+  assert.equal(nodeOfType(local,'ActionChip').on.press.action,'continueRequest');
+  assert.match(nodeOfType(spec({project:{...project,selfDevelopment:false},messages:[]}),'ProjectIntroCard').props.goal,/梳理项目结构/);
 });

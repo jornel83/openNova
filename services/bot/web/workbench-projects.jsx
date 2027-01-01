@@ -4,6 +4,7 @@ import { PROJECT_CONTINUATION_TEXT } from '../projects/continuation.mjs';
 import { isRecastProductionBusy, isRecastTaskBusy } from '../recast-activity.mjs';
 import { visibleBriefFields } from '../projects/social-brief.mjs';
 import { projectScenes, supportsChatAttachments } from '../projects/scenes.mjs';
+import { useDeveloperMode } from './developer-mode.jsx';
 import { DevelopmentHome, pickProjectDirectory } from './development-home.jsx';
 import { Icon } from './icons.jsx';
 import { errorText } from './api.mjs';
@@ -1185,6 +1186,12 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
   const [progressSlot,setProgressSlot] = useState(null);
   const selected = project ?? conv.value?.projects?.projects?.find(item => item.id === id) ??
     (detail.loading && catalogProject?.id === id ? catalogProject : undefined);
+  const {enabled:developerMode} = useDeveloperMode();
+  const protectedProject = !developerMode && [selected, catalogProject].find(item => item?.id === id && item.selfDevelopment === true);
+  const historyOnly = !!protectedProject;
+  // A mode change can arrive while project selection or an upload is pending.
+  const historyLock = useRef(historyOnly);
+  useLayoutEffect(() => { historyLock.current = historyOnly; }, [historyOnly]);
   const revision = reviewState?.projectId === id && reviewState.focus === 'work' ? reviewState.revision : null;
   const productionBusy = Boolean(selected?.id === id && selected.recastMode === 'fixed-template' && (
     production?.id === id && production.revision === revision
@@ -1264,7 +1271,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
   const missingReview = boundDraft && !videoReview;
   const changedCut = videoLinked && !draftEntry.videoFrame && draftEntry.videoVersion !== undefined &&
     draftEntry.videoVersion !== currentCut;
-  const plainChat = projectChat && !!selected && !shortVideo && !awaitingVideo && !boundDraft &&
+  const plainChat = !historyOnly && projectChat && !!selected && !shortVideo && !awaitingVideo && !boundDraft &&
     !inStudio && !imageEditing && !aiEditing && !beautifying && !selected.recastMode;
   const missingPhotos = draftEntry.requiredImages ? Math.max(0,draftEntry.requiredImages-images.filter(isChatImage).length) : 0;
   const draftBlocked = missingReview || changedCut || (videoLinked && videoPending) ||
@@ -1292,7 +1299,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
   const sendingRequest = useRef(false);
   const mounted = useRef(false);
   useLayoutEffect(() => { mounted.current=true; return () => { mounted.current=false; }; }, []);
-  const canSendMessage = () => mounted.current && !productionLock.current;
+  const canSendMessage = () => mounted.current && !historyLock.current && !productionLock.current;
   const [interrupted,setInterrupted] = useState(null);
   const [restoring,setRestoring] = useState(false);
   const canRestore = plainChat && !draft && !images.length && !draftEntry.uploadScope;
@@ -1442,6 +1449,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
   }
 
   async function sendProjectMessage(text, fromComposer = false, continuationOf, card) {
+    if (historyLock.current) return {status:'rejected', error:errorText(Error('developer_mode_required'))};
     const clean = String(text || '').trim();
     const files=fromComposer?images:[];
     if (!clean && !files.length) return {status:'rejected', error:errorText(Error('invalid_request'))};
@@ -1481,7 +1489,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
         } catch (error) {
           if (target || deliveryRef || reviewing || continuationOf || files.length) throw error;
         }
-        if (!canSendMessage()) throw Error('recast_production_busy');
+        if (!canSendMessage()) throw Error(historyLock.current ? 'developer_mode_required' : 'recast_production_busy');
         if ((target || deliveryRef) && (state?.projectId !== id || state.focus !== 'work')) throw Error('project_state_changed');
         const expectedProject = await selectProjectForMessage(id, state, onChange);
         if (retryPhotos || entry.uploadScope) scopeRequest=getUploadScope(api,id);
@@ -1496,7 +1504,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
           ...(target ? {filmShot:{taskId:target.taskId, version:target.version, shotId:target.shotId, sha256:target.sha256}} : {}),
         };
       }
-      if (!canSendMessage()) throw Error('recast_production_busy');
+      if (!canSendMessage()) throw Error(historyLock.current ? 'developer_mode_required' : 'recast_production_busy');
       if (entry.uploadScope && entry.uploadScope!==await getUploadScope(api,id)) throw Object.assign(Error('project_state_changed'),{code:'project_state_changed'});
       if (!canSendMessage()) return;
       if (entry.uploadScope || entry.savedUpload) clearUploadDraft(id);
@@ -1699,7 +1707,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
         <div className="wb-chat-col">
           <ReadState read={detail} />
           {conv.error && !detail.error && <p className="wb-error" role="alert" style={{ margin: 0 }}>{conv.error}</p>}
-          {kickoff && !kickoffReceived && (
+          {!historyOnly && kickoff && !kickoffReceived && (
             <div className="wb-alert" role="alert">
               <span>项目已保存，{kickoff.unconfirmed ? '首条消息的送达状态待确认。' : '首条消息未能提交。'}{kickoff.error}</span>
               <button type="button" className="wb-btn-secondary" disabled={sending || busy || productionBusy} onClick={retryKickoff}>
@@ -1757,7 +1765,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
                   <strong>最近图片生成</strong>
                   {imageTasks.map(record => <ImageGenerationCardView key={record.id} props={imageGenerationCard(record).props}
                     record={record} controls={{projectId:id,drafts,onRefresh:()=>{conv.reload();detail.reload();},
-                      disabled:busy||sending||productionBusy||!conv.online||!!detail.error}}/>)}
+                      disabled:historyOnly||busy||sending||productionBusy||!conv.online||!!detail.error}}/>)}
                 </section>
               )}
               {showInfo === 'tasks' && !imageTasks.length && !tasks.length && <p className="subtle">项目还没有关联任务。</p>}
@@ -1793,7 +1801,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
             deliveries={delivery.items.filter(item => !item.source?.operationId?.match(/^(ai|crop)-/) || item.id === deliveryId)}
             onDeliveryFeedback={openDeliveryFeedback}
             onFocusDelivery={delivery.focus}
-            project={project}
+            project={protectedProject || project}
             sceneLabel={projectScenes[project?.sceneId] || '通用'}
             messages={messages}
             tasks={tasks}
@@ -1829,7 +1837,7 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
             cardDrafts={drafts}
             onSendPrompt={(text, card) => sendProjectMessage(text, false, undefined, card)}
             onFillDraft={(text) => {
-              if (productionLock.current) return;
+              if (!canSendMessage()) return;
               if (shot || deliveryTarget) {
                 drafts.set(normalKey, {...drafts.get(normalKey),text,requestId:undefined,submission:undefined});
                 if (deliveryTarget) leaveDeliveryFeedback(); else onEndFeedback?.();
@@ -1921,11 +1929,15 @@ export function ProjectPage({ id, deliveryId, showInfo, onCloseInfo, catalogProj
             <button type="button" className="wb-btn-secondary" disabled={sending||restoring} onClick={restorePhotos}>恢复图片草稿</button>
             <button type="button" className="wb-btn-secondary" disabled={sending||restoring} onClick={dismissPhotos}>放弃草稿</button>
           </div>}
-          {!!draftEntry.uploadScope && <div className="wb-muted" role="status">
+          {!historyOnly && !!draftEntry.uploadScope && <div className="wb-muted" role="status">
             {missingPhotos ? '还需重新选择 '+missingPhotos+' 张原图，补齐前不会发送。' : '已恢复图片草稿，请核对原图和需求后发送。'}
             <button type="button" className="wb-btn-secondary" disabled={sending} onClick={dismissPhotos}>放弃图片草稿</button>
           </div>}
-          {!aiEditor.draft && <WorkbenchComposer
+          {historyOnly ? <div className="wb-shot-feedback-context" role="status">
+            <span>标准模式下，此项目仅可查看历史对话和交付记录。</span>
+            {activeRequestId && conv.online && <button type="button" className="wb-btn-secondary" disabled={stopping}
+              onClick={() => void cancelProjectRequest(activeRequestId)}>停止</button>}
+          </div> : !aiEditor.draft && <WorkbenchComposer
             value={draft}
             onChange={(text)=>updateDraft(text,images)}
             images={images}

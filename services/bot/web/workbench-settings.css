@@ -113,6 +113,11 @@
 .ws-general-row { margin-top: 22px; padding: 14px; border: 1px solid var(--line-strong); border-radius: 12px; }
 .ws-about { margin-top: 10px; flex-wrap: wrap; }
 .ws-about > div { display: grid; gap: 4px; color: var(--ink-secondary); font-size: 12px; line-height: 1.45; }
+.ws-version { text-align: left; justify-self: start; font-variant-numeric: tabular-nums; touch-action: manipulation; }
+.ws-version:focus-visible { outline: 2px solid var(--ink-secondary); outline-offset: 2px; border-radius: 3px; }
+.ws-developer { margin-top: 10px; display: grid; align-items: start; justify-content: stretch; gap: 8px; }
+.ws-developer p { margin: 0; }
+.ws-developer .ws-actions, .ws-developer > button { justify-self: end; }
 .ws-about span, .ws-about time { -webkit-user-select: text; user-select: text; font-variant-numeric: tabular-nums; }
 @media (max-width: 620px) {
   .ws-dialog { width: calc(100vw - 18px); height: min(650px, calc(100dvh - 24px)); border-radius: 14px; }

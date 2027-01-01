@@ -20,7 +20,7 @@ const { render, fireEvent, act, cleanup, waitFor } = require('@testing-library/r
 const directory = mkdtempSync(join(tmpdir(), 'nova-chat-dock-view-'));
 const bundle = await build({
   stdin: {
-    contents: "export {ProjectContext} from './services/bot/web/projects.jsx'; export {VoiceDevices} from './services/bot/web/voice-devices.jsx'; export {NovaRing} from './services/bot/web/nova-ring.jsx';",
+    contents: "export {ProjectContext,developmentHistory} from './services/bot/web/projects.jsx'; export {VoiceDevices} from './services/bot/web/voice-devices.jsx'; export {NovaRing} from './services/bot/web/nova-ring.jsx';",
     resolveDir: root,
   },
   bundle: true,
@@ -41,12 +41,19 @@ const bundle = await build({
   ],
 });
 writeFileSync(join(directory, 'views.cjs'), bundle.outputFiles[0].text);
-const { ProjectContext, VoiceDevices, NovaRing } = require(join(directory, 'views.cjs'));
+const { ProjectContext, developmentHistory, VoiceDevices, NovaRing } = require(join(directory, 'views.cjs'));
 
 afterEach(() => cleanup());
 after(() => {
   dom.window.close();
   rmSync(directory, { recursive: true, force: true });
+});
+
+test('companion restricts only the flagged current project or original retry target in standard mode', () => {
+  const view = {projects:[{id:'old',selfDevelopment:true},{id:'local',sceneId:'development'},{id:'project-opennova'}]};
+  assert.equal(developmentHistory(view,'old',false),true);
+  assert.equal(developmentHistory(view,'old',true),false);
+  for (const id of ['local','project-opennova',null]) assert.equal(developmentHistory(view,id,false),false);
 });
 
 test('ProjectContext dock mode switches projects via search popover and exposes full overview tab', async () => {

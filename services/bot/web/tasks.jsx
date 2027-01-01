@@ -1,36 +1,42 @@
 import React,{useEffect,useRef,useState} from 'react';
+import {useDeveloperMode} from './developer-mode.jsx';
 import {TeamPanel,AssigneeSelect} from './team.jsx';
 import {TaskViewBoundary} from './task-view-boundary.jsx';
-import {AgentTaskForm,AgentTaskDetail,useTaskProjectBinding,TaskProjectNotice} from './agent-tasks.jsx';
+import {AgentTaskForm,AgentTaskDetail,useTaskProjectBinding,TaskProjectNotice,RestrictedTaskDraft} from './agent-tasks.jsx';
 import {TeamOverview,TeamWatch} from './team-overview.jsx';
 import {taskPages} from './team-overview-view.mjs';
 import {TeamResults,TaskCoordination} from './team-results.jsx';
 import {reviewLabels,reviewConflict,employeeTask} from './team-view.mjs';
 import {errorText} from './api.mjs';
-import {taskStatusLabel,taskLabels,activeTask,taskReason,taskDuration,appendTaskLog,taskActivityText,taskClosureStatus,taskClosureLabel,taskUnavailable,filmTaskSummary} from './task-view.mjs';
+import {developmentHistoryOnly,taskStatusLabel,taskLabels,activeTask,taskReason,taskDuration,appendTaskLog,taskActivityText,taskClosureStatus,taskClosureLabel,taskUnavailable,filmTaskSummary} from './task-view.mjs';
 import {SkillLibrary,TaskVideoProgress} from './skills.jsx';
 import {FilmProduction} from './film-production.jsx';
 import {DevelopmentExperience} from './development-experience.jsx';
 
-function statusClass(task){
-  const phase=task.featureRelease?.phase;
+const initialCommand={title:'',command:'',workdir:'.',artifacts:'',minutes:'30',managementEnabled:true};
+
+function statusClass(task,historyOnly){
+  const phase=!historyOnly&&task.featureRelease?.phase;
   if(phase==='superseded')return 'task-status superseded';
   return 'task-status '+(phase==='failed'?'failed':phase==='installing'?'running':task.status);
 }
 
 export function TaskCard({task,onOpen}){
+  const {enabled}=useDeveloperMode();
+  const historyOnly=developmentHistoryOnly(task,enabled);
   return <button type="button" className="task-card" onClick={()=>onOpen(task.id)}>
     <span className="task-card-title">{task.title}{task.unread&&<i aria-label="未读结果"/>}</span>
     {task.filmProduction&&<span className="task-card-hint">{task.filmProduction.progress?.label&&<strong>{task.filmProduction.progress.label} · </strong>}{filmTaskSummary(task)}</span>}
     {task.ownerName&&<span className="task-card-hint">负责人：{task.ownerName}{!employeeTask(task)?' · 总管亲自执行':''}{task.ownershipOrigin==='legacy'?' · 历史任务':''}</span>}
-    <span className={statusClass(task)}>{taskClosureLabel(task)&&taskClosureLabel(task)+' · '}{task.kind==='agent'?'Agent · ':''}{taskStatusLabel(task)} · {taskDuration(task)}</span>
+    <span className={statusClass(task,historyOnly)}>{taskClosureLabel(task)&&taskClosureLabel(task)+' · '}{task.kind==='agent'?'Agent · ':''}{taskStatusLabel(task,enabled)} · {taskDuration(task)}</span>
     {task.reviewStatus&&!(task.selfDevelopment&&task.featureRelease)&&<span className={'team-review-status '+task.reviewStatus}>{reviewLabels[task.reviewStatus]||task.reviewStatus}</span>}
     {task.blockedReason&&<span className="task-card-hint">等待前置任务或交接完成</span>}
-    <span className="task-card-hint">{taskReason(task)||'查看详情与日志'}<span aria-hidden="true"> →</span></span>
+    <span className="task-card-hint">{historyOnly?'查看历史记录与日志':taskReason(task)||'查看详情与日志'}<span aria-hidden="true"> →</span></span>
   </button>;
 }
 
 export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,projects,workbenchSection,onRequestShotChange}){
+  const {enabled}=useDeveloperMode();
   const [detail,setDetail]=useState(null),[error,setError]=useState(''),[pending,setPending]=useState(false);
   const [releaseSlot,setReleaseSlot]=useState(null);
   const [detailRetry,setDetailRetry]=useState(0);
@@ -40,11 +46,12 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
   const [overview,setOverview]=useState(null),[overviewError,setOverviewError]=useState(''),[overviewVersion,setOverviewVersion]=useState(0);
   const [historyOpen,setHistoryOpen]=useState(!!workbenchSection),[listLoading,setListLoading]=useState(false);
   const [runId,setRunId]=useState(null),[log,setLog]=useState(null),[clock,setClock]=useState(Date.now());
-  const [form,setForm]=useState({title:'',command:'',workdir:'.',artifacts:'',minutes:'30',managementEnabled:true});
+  const [form,setForm]=useState(initialCommand);
   const projectBinding=useTaskProjectBinding(projects),submitting=useRef(false);
   const submission=useRef(null),retryAction=useRef(null),closureAction=useRef(null),closureBusy=useRef(false),detailVersion=useRef(0),logRef=useRef(null),selectedRef=useRef(selectedId);
   selectedRef.current=selectedId;
   const projectState=useRef(projects?.state);projectState.current=projects?.state;
+  const historyOnly=developmentHistoryOnly(detail?.task,enabled);
   const detailProject=selectedId===detail?.task.id?detail?.task.projectId:null;
   useEffect(()=>{const timer=setInterval(()=>setClock(Date.now()),1000);return()=>clearInterval(timer);},[]);
   useEffect(()=>{
@@ -129,11 +136,11 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
     }finally{setPending(false);}
   }
   async function submit(event){
-    event.preventDefault();if(!online||pending||submitting.current||!submission.current&&projectBinding.blocked)return;
+    event.preventDefault();if(!online||pending||submitting.current||projectBinding.historyOnly||projectBinding.restrictedDraft||!submission.current&&projectBinding.blocked)return;
     if(!submission.current){const expectedProject=projectBinding.capture();submission.current={id:crypto.randomUUID(),assignedBotId:form.assignedBotId||undefined,title:form.title,command:form.command,workdir:form.workdir,timeoutMs:Number(form.minutes)*60000,artifacts:form.artifacts.split('\n').map(s=>s.trim()).filter(Boolean),managementEnabled:form.managementEnabled??true,...(expectedProject?{expectedProject:{...expectedProject}}:{})};}
     submitting.current=true;
     try{const value=await action('background-task-start',submission.current);
-      if(value){submission.current=null;projectBinding.reset();setForm({title:'',command:'',workdir:'.',artifacts:'',minutes:'30',managementEnabled:true});onSelect(value.task.id);}
+      if(value){submission.current=null;projectBinding.reset();setForm(initialCommand);onSelect(value.task.id);}
     }finally{submitting.current=false;}
   }
   async function retry(){
@@ -162,11 +169,12 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
   const currentOverview=overview?.owner===owner?overview:null;
   const chooseOwner=value=>{setOwner(value);setPageLimit(50);};
   const chooseFilter=value=>{setFilter(value);setPageLimit(50);setHistoryOpen(true);};
-  const createForms=!selectedId&&<>
+  const createForms=!selectedId&&!projectBinding.historyOnly&&<>
     <p className="task-intro">可以直接对 Nova 说任务要求，或补充员工需要的信息。任务执行期间，你可以继续聊天。</p>
     <AgentTaskForm api={api} projects={projects} team={team} tasks={choices} action={action} onSelect={onSelect} disabled={!online||pending}/>
     <details className="task-create"><summary>直接运行命令</summary>
-      <form onSubmit={submit} onChangeCapture={projectBinding.capture}>
+      {projectBinding.restrictedDraft?<RestrictedTaskDraft retrying={!!submission.current} disabled={!online||pending}
+        discard={()=>{submission.current=null;projectBinding.reset();setForm(initialCommand);}}/>:<form onSubmit={submit} onChangeCapture={projectBinding.capture}>
         <TaskProjectNotice binding={projectBinding} retrying={!!submission.current} disabled={!online||pending}/>
         <AssigneeSelect team={team} value={form.assignedBotId} onChange={v=>setForm({...form,assignedBotId:v})}/>
         <label>任务名称<input required maxLength={160} value={form.title} onChange={e=>setForm({...form,title:e.target.value})}/></label>
@@ -178,7 +186,7 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
         <p className="subtle">{(form.managementEnabled??true)?'独立检查命令结果与执行证据；失败或需要你判断时会提示，不会自动重放命令。':'自动检查已关闭，完成后由你查看结果。'}</p>
         {submission.current&&<p className="subtle">重试会核对上次提交的同一任务，当前编辑内容不会重新提交。</p>}
         <button className="task-primary" type="submit" disabled={!online||pending||!submission.current&&projectBinding.blocked}>{pending?'正在提交…':submission.current?'重试提交':'提交后台任务'}</button>
-      </form>
+      </form>}
     </details>
   </>;
   return <section className="task-panel" aria-label="后台任务">
@@ -187,7 +195,8 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
     {notice&&<p className="task-intro" role="status">{notice}</p>}
     {summary?.problem&&<p className="error" role="alert">任务调度暂时不可用，已保存的任务仍可查看。请检查服务日志。</p>}
     {!selectedId?<>
-      {workbenchSection&&<details className="wb-create-tasks"><summary>新建任务</summary>{createForms}</details>}
+      {projectBinding.historyOnly&&<p className="task-intro">当前项目仅供查看历史记录。请切换到其他项目后再新建任务。</p>}
+      {workbenchSection&&createForms&&<details className="wb-create-tasks"><summary>新建任务</summary>{createForms}</details>}
       {team&&<label className="team-owner-filter">按负责人筛选<select value={owner} onChange={e=>chooseOwner(e.target.value)}><option value="all">全部员工与总管</option>{team.members.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}</select></label>}
       {overviewError&&<p className="error" role="alert">团队总览暂时未能刷新：{overviewError}</p>}
       {!workbenchSection&&<><TeamOverview overview={currentOverview} owner={owner} onSelect={onSelect} onOwner={chooseOwner} onFilter={chooseFilter}/>
@@ -202,7 +211,7 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
       {!workbenchSection&&createForms}
     </>:detail?<TaskViewBoundary key={detail.task.id} title="任务详情" reload={()=>{setDetail(null);setDetailRetry(n=>n+1);}}>
       <h3 className="task-title">{detail.task.title}</h3>
-      {detail.task.selfDevelopment&&<div ref={setReleaseSlot}/>}
+      {enabled&&detail.task.selfDevelopment&&<div ref={setReleaseSlot}/>}
       {detail.filmProduction&&<FilmProduction key={detail.task.id+':'+detail.filmProduction.version} api={api} task={detail.task} production={detail.filmProduction} projects={projects} disabled={!online||pending} busy={busy} onRequestShotChange={onRequestShotChange} onUpdate={production=>{
         detailVersion.current++;
         setDetail(current=>current?.task.id===production.taskId?{...current,filmProduction:production}:current);
@@ -213,16 +222,16 @@ export function TaskPanel({api,summary,team,selectedId,onSelect,online,busy,proj
       {detail.task.ownerName&&<p>负责人：{detail.task.ownerName} · {employeeTask(detail.task)?'员工任务':'总管亲自执行'}</p>}
       {currentRun?.employee&&<details className="task-command"><summary>本轮职责快照</summary><p>{currentRun.employee.name} · {currentRun.employee.role}</p><p>{currentRun.employee.instructions}</p></details>}
       <DevelopmentExperience detail={detail} run={currentRun}/>
-      <p className={statusClass(detail.task)} role="status">{taskClosureLabel(detail.task)&&taskClosureLabel(detail.task)+' · '}{taskStatusLabel(detail.task)} · {taskDuration(detail.task,clock)}</p>
-      {taskReason(detail.task)&&<p className="task-intro">{taskReason(detail.task)}</p>}
+      <p className={statusClass(detail.task,historyOnly)} role="status">{taskClosureLabel(detail.task)&&taskClosureLabel(detail.task)+' · '}{taskStatusLabel(detail.task,enabled)} · {taskDuration(detail.task,clock)}</p>
+      {historyOnly?<p className="task-intro">当前模式仅可查看任务记录和停止执行。</p>:taskReason(detail.task)&&<p className="task-intro">{taskReason(detail.task)}</p>}
       {!detail.filmProduction&&detail.task.awaiting?.kind==='video'&&currentRun?.id===detail.task.runId&&<TaskVideoProgress api={api} detail={detail} currentRun={currentRun}/>}
       <div className="task-actions">
         {!taskUnavailable(detail.task)&&activeTask(detail.task)&&<button type="button" disabled={!online||pending||detail.task.status==='cancelling'} onClick={()=>void action('background-task-cancel',{id:detail.task.id,runId:detail.task.runId})}>{detail.task.status==='cancelling'?'正在停止…':'取消执行'}</button>}
-        {!taskUnavailable(detail.task)&&detail.task.canRetry&&<button type="button" disabled={!online||pending} onClick={()=>void retry()}>重新执行</button>}
-        {!detail.task.parentClosure&&(taskClosureStatus(detail.task)==='closed'?<button type="button" disabled={!online||pending||detail.task.canReopen===false||!!detail.task.parentClosure} onClick={()=>void changeClosure('background-task-reopen')}>恢复到任务列表</button>:taskClosureStatus(detail.task)==='closing'?<button type="button" disabled>正在关闭…</button>:!taskUnavailable(detail.task)&&!detail.task.managementReview&&detail.task.canClose!==false&&<button type="button" disabled={!online||pending} onClick={()=>void changeClosure('background-task-close')}>关闭任务</button>)}
+        {!historyOnly&&!taskUnavailable(detail.task)&&detail.task.canRetry&&<button type="button" disabled={!online||pending} onClick={()=>void retry()}>重新执行</button>}
+        {!historyOnly&&!detail.task.parentClosure&&(taskClosureStatus(detail.task)==='closed'?<button type="button" disabled={!online||pending||detail.task.canReopen===false||!!detail.task.parentClosure} onClick={()=>void changeClosure('background-task-reopen')}>恢复到任务列表</button>:taskClosureStatus(detail.task)==='closing'?<button type="button" disabled>正在关闭…</button>:!taskUnavailable(detail.task)&&!detail.task.managementReview&&detail.task.canClose!==false&&<button type="button" disabled={!online||pending} onClick={()=>void changeClosure('background-task-close')}>关闭任务</button>)}
         {detail.task.parentClosure&&<button type="button" onClick={()=>onSelect(detail.task.parentClosure.id)}>查看所属任务</button>}
       </div>
-      {!taskUnavailable(detail.task)&&!detail.task.managementReview&&detail.task.canClose!==false&&<p className="subtle">关闭会停止后续执行并移出任务列表，保留历史和成果，可在“已关闭”中恢复。</p>}
+      {!historyOnly&&!taskUnavailable(detail.task)&&!detail.task.managementReview&&detail.task.canClose!==false&&<p className="subtle">关闭会停止后续执行并移出任务列表，保留历史和成果，可在“已关闭”中恢复。</p>}
       {detail.task.kind!=='agent'&&<details className="task-command"><summary>执行命令与目录</summary><pre>{detail.task.command}</pre><p>{detail.task.cwd}</p><p>任务 ID：{detail.task.id}</p><p>执行 ID：{detail.task.runId}</p><p>最长运行 {detail.task.timeoutMs/60000} 分钟</p></details>}
       <label className="task-attempt">执行记录<select value={logRun||''} onChange={e=>setRunId(e.target.value)}>{detail.runs.map(run=><option key={run.id} value={run.id}>第 {run.number} 次 · {taskLabels[run.status]}</option>)}</select></label>
       {!taskUnavailable(detail.task)&&taskActivityText(currentRun,clock)&&<p className="task-intro" aria-label="执行活动">{taskActivityText(currentRun,clock)}</p>}

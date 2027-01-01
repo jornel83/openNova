@@ -22,6 +22,7 @@ const directory = mkdtempSync(join(tmpdir(), 'nova-gen-cards-view-'));
 const bundle = await build({
   stdin: {
     contents: [
+      "export { DeveloperModeContext } from './services/bot/web/developer-mode.jsx';",
       "export { ProjectConversationStream } from './services/bot/web/workbench-conversation.jsx';",
       "export { ConversationMessage } from './services/bot/web/conversation-message.jsx';",
       "export { NewProject, ProjectPage, ProjectNav } from './services/bot/web/workbench-projects.jsx';",
@@ -53,7 +54,7 @@ const bundle = await build({
   ],
 });
 writeFileSync(join(directory, 'views.cjs'), bundle.outputFiles[0].text);
-const { ProjectConversationStream, ConversationMessage, NewProject, ProjectPage, ProjectNav, ReviewVideo, api, useProjectConversation } = require(join(directory, 'views.cjs'));
+const { DeveloperModeContext, ProjectConversationStream, ConversationMessage, NewProject, ProjectPage, ProjectNav, ReviewVideo, api, useProjectConversation } = require(join(directory, 'views.cjs'));
 
 afterEach(() => cleanup());
 after(() => {
@@ -77,9 +78,12 @@ test('a verified report can open native upgrade directly, with live evidence and
     if(name==='background-task-feature-upgrade')return {cancelled:true};
     throw Error(name);
   });
-  const stream=(current=task,options={})=>React.createElement(ProjectConversationStream,{
-    project:{id:'p'},tasks:[current],messages:[message],online:true,onOpenTask:id=>opened.push(id),...options});
-  const view=render(stream());
+  const stream=(current=task,options={},enabled=true)=>React.createElement(DeveloperModeContext.Provider,{value:{enabled}},React.createElement(ProjectConversationStream,{
+    project:{id:'p'},tasks:[current],messages:[message],online:true,onOpenTask:id=>opened.push(id),...options}));
+  const view=render(stream(task,{},false));
+  assert.ok(view.getByText('查看关联任务'));
+  assert.equal(view.queryByRole('button',{name:/升级|安装/}),null);
+  view.rerender(stream());
   const button=()=>view.getByRole('button',{name:'应用并升级正式版…'});
   const click=()=>act(async()=>{fireEvent.click(button());});
   fireEvent.click(view.getByText('查看任务详情'));
@@ -137,6 +141,15 @@ test('a verified report can open native upgrade directly, with live evidence and
   fireEvent.click(view.getByText('查看任务详情'));
   assert.deepEqual(opened,['dev','dev']);
   assert.equal(calls.length,before);
+  detail={task,teamReview:{current:report},applications:[]};
+  view.rerender(stream());
+  diff=new Promise(resolve=>{resolveDiff=resolve;});
+  await click();
+  assert.ok(view.getByText('正在核对修改…'));
+  view.rerender(stream(task,{},false));
+  await act(async()=>resolveDiff(patch));
+  assert.equal(view.queryByRole('button',{name:/升级|安装/}),null);
+  assert.deepEqual(calls.slice(before).map(c=>c.name),['background-task','background-task-diff']);
 });
 
 test('a Spark card updates from queued to failed and the follow-up shows the receipt independently of the film task', () => {

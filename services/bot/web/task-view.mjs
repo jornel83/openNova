@@ -2,6 +2,10 @@ import {labels as errorLabels} from './api.mjs';
 import {diagnosticText} from '../../agent/errors.mjs';
 export const taskLabels={blocked:'等待前置条件',paused:'已暂停',pausing:'暂停中',waiting_input:'等待补充',waiting_event:'等待事件',queued:'排队中',running:'运行中',cancelling:'取消中',completed:'已完成',failed:'执行失败',cancelled:'已取消',interrupted:'异常中断'};
 const projectTaskStatuses={queued:'等待中',running:'进行中',completed:'已完成',failed:'失败',cancelled:'已取消',interrupted:'已中断',needs_user:'待补充',paused:'已暂停',timed_out:'已超时'};
+// Older builds also used candidateReview for OpenNova's own startup checks.
+export function developmentHistoryOnly(task,enabled){
+  return enabled!==true && !!(task?.selfDevelopment||task?.candidateReview||task?.projectContext?.project?.selfDevelopment);
+}
 // The employee's run can finish before review, source application or installation.
 export function featureStatusLabel(task){
   if(!task?.selfDevelopment||task.status!=='completed')return;
@@ -19,8 +23,8 @@ export function featureStatusLabel(task){
   if(task.reviewStatus==='reviewing')return '开发完成 · 验收中';
   return '开发完成 · 待验收';
 }
-export const taskStatusLabel=task=>featureStatusLabel(task)||taskLabels[task.status]||task.status;
-export const projectTaskStatusLabel=task=>featureStatusLabel(task)||projectTaskStatuses[task?.status??task]||'查看任务状态';
+export const taskStatusLabel=(task,enabled)=>enabled===true&&featureStatusLabel(task)||taskLabels[task.status]||task.status;
+export const projectTaskStatusLabel=(task,enabled)=>enabled===true&&featureStatusLabel(task)||projectTaskStatuses[task?.status??task]||'查看任务状态';
 // Older reports and notifications predate per-shot failure details.
 export function filmReportText(text) {
   return text?.replace(/(?:本轮镜头生成未完成。\s*)?film_generation_needs_review:([\w.-]+)/g,

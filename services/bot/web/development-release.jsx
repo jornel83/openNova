@@ -1,4 +1,5 @@
 import React, {useEffect, useRef, useState} from 'react';
+import {useDeveloperMode} from './developer-mode.jsx';
 import {errorText} from './api.mjs';
 import {Icon} from './icons.jsx';
 import {featureStatusLabel, taskUnavailable} from './task-view.mjs';
@@ -28,6 +29,8 @@ function reviewedChange(detail, diff) {
 // The chat summary is sufficient to show the shortcut, never to authorize a
 // write. Read the matching report on demand and keep native confirmation.
 export function DevelopmentRelease(props) {
+  const {enabled}=useDeveloperMode();
+  if (!enabled) return null;
   const {task, detail} = props;
   const key = JSON.stringify([task.projectId, task.id, task.runId, task.assignmentVersion,
     task.reportId ?? detail?.teamReview?.current?.id, task.reviewVersion, task.featureRelease?.phase]);
