@@ -1,9 +1,29 @@
 import {join} from 'node:path';
+import {existsSync,mkdirSync,writeFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {googleOAuthSettings} from '../agent/google-oauth.mjs';
 import {ANTIGRAVITY_MODEL,NOVA_MODEL} from '../agent/model.mjs';
 import {readJson,saveJson} from './tasks/agent-files.mjs';
-import {friendsBeta} from './friends-beta.mjs';
+import {accounts,modelCredentialFile} from '../agent/settings.mjs';
+
+const betaData = accounts.profile === 'beta';
+const allowEmpty = accounts.unified || betaData;
+
+function checkProfile(ref) {
+  if (ref.dataProfile === undefined ? accounts.profile === 'test' : ref.dataProfile !== accounts.profile)
+    throw Error('model_provider_changed');
+}
+
+// Only for hashing a binding already held inside this profile's database.
+// .109 hashed the exact JSON of the ref. Keep the scope on run specs and
+// on every actual credential lookup. Test has no .109 records to preserve.
+export function modelBindingRef(ref) {
+  if (ref?.dataProfile === undefined) return ref;
+  checkProfile(ref);
+  if (accounts.profile === 'test') return ref;
+  const {dataProfile,...binding}=ref;
+  return binding;
+}
 
 const templates = new Map([
   ['chatgpt', {name:'ChatGPT', authType:'oauth', model:NOVA_MODEL}],
@@ -34,16 +54,21 @@ function apiBase(value) {
 // The bot host is the sole writer. Workers read a complete file generation for
 // each model call, including after a settings change or a bot restart.
 export function createModelProviderStore(home) {
-  const file = join(home, 'model-providers.json');
+  const file = () => modelCredentialFile(home, 'model-providers.json');
+  // Older main installations may have SIWC but no provider file. A first
+  // login later in this session is not evidence of an earlier selection.
+  const legacyDefault = !allowEmpty || accounts.profile === 'main' &&
+    existsSync(join(accounts.dataRoot,'auth/chatgpt-auth.json'));
   function read() {
     try {
-      const state = readJson(file, {activeProvider:'chatgpt', entries:{chatgpt:{model:NOVA_MODEL}}});
-      if (!state?.entries?.chatgpt || (!(friendsBeta && state.activeProvider === null) &&
+      const state = readJson(file(), {activeProvider:legacyDefault?'chatgpt':null, entries:{chatgpt:{model:NOVA_MODEL}}});
+      if (!state?.entries?.chatgpt || (!(allowEmpty && state.activeProvider === null) &&
           (!templates.has(state.activeProvider) || !Object.hasOwn(state.entries, state.activeProvider)))) throw Error();
       // The first guest build stored 'chatgpt' as a placeholder for no
       // selection, including when removing a default API key. An OAuth
       // callback alone must never turn that placeholder into consent.
-      if (friendsBeta && state.activeProvider === 'chatgpt' && state.betaChatGPTSelected !== true)
+      if (state.activeProvider === 'chatgpt' &&
+          (betaData ? state.betaChatGPTSelected !== true : accounts.unified && state.chatGPTSelected === false))
         state.activeProvider = null;
       for (const [id, entry] of Object.entries(state.entries)) {
         const template = templateFor(id);
@@ -64,12 +89,18 @@ export function createModelProviderStore(home) {
     });
     return {activeProvider:state.activeProvider, providers};
   }
+  function persisted(state) {
+    // .109 expects a valid id on disk even when no provider is selected.
+    if (betaData) return {...state,activeProvider:state.activeProvider ?? 'chatgpt',
+      betaChatGPTSelected:state.activeProvider === 'chatgpt'};
+    if (accounts.unified && accounts.profile==='main') {
+      const {chatGPTSelected,...rest}=state;
+      return state.activeProvider===null ? {...rest,activeProvider:'chatgpt',chatGPTSelected:false} : rest;
+    }
+    return state;
+  }
   function persist(state) {
-    if (friendsBeta) {
-      // Older guest builds require an existing entry as the on-disk default.
-      saveJson(file,{...state,activeProvider:state.activeProvider ?? 'chatgpt',
-        betaChatGPTSelected:state.activeProvider === 'chatgpt'});
-    } else saveJson(file, state);
+    saveJson(file(),persisted(state));
     return snapshot(state);
   }
   function configured(state,id){
@@ -93,16 +124,31 @@ export function createModelProviderStore(home) {
   }
   return {
     snapshot:() => snapshot(),
+    // Persist the unselected state before SIWC can create its first pending
+    // registration. A restart after cancellation must not enable ChatGPT.
+    prepareChatGPTLogin() {
+      if (!accounts.unified || accounts.profile!=='main' || legacyDefault || existsSync(file())) return;
+      // The launcher can also start a native login child. Never replace a
+      // provider that the host saved concurrently with that child.
+      try {
+        mkdirSync(home,{recursive:true,mode:0o700});
+        writeFileSync(file(),JSON.stringify(persisted(read())),{flag:'wx',mode:0o600});
+      } catch (error) { if (error.code!=='EEXIST') throw Error('invalid_model_settings'); }
+    },
     // Private transport input. Only snapshot() may cross the HTTP boundary.
     active, selected,
     // Run specs carry only the destination identity. Resolve credentials privately at use time.
     activeRef(){
       const provider=active();
-      return {id:provider.id,model:provider.model,endpointKey:endpointKey(provider)};
+      return {id:provider.id,model:provider.model,endpointKey:endpointKey(provider),
+        ...(accounts.unified?{dataProfile:accounts.profile}:{})};
     },
     resolveRef(ref){
       const state=read();
-      if(friendsBeta&&ref.id==='chatgpt'&&state.activeProvider!=='chatgpt')throw Error('model_provider_changed');
+      // Old main and Beta runs have no profile field. Their saved bot home
+      // is checked above. Newly created runs cannot move across profiles.
+      checkProfile(ref);
+      if (allowEmpty && ref.id==='chatgpt' && state.activeProvider!=='chatgpt') throw Error('model_provider_changed');
       const provider=configured(state,ref.id);
       if(ref.endpointKey!==endpointKey(provider)||typeof ref.model!=='string'||!/^[\w][\w.:/-]{0,199}$/.test(ref.model))
         throw Error('model_provider_changed');
@@ -144,7 +190,7 @@ export function createModelProviderStore(home) {
       if (id === 'chatgpt') throw Error('default_provider_remove');
       const state = read();
       if (state.activeProvider === id) {
-        if (fallbackProvider !== (friendsBeta ? null : 'chatgpt')) throw Error('active_provider_remove');
+        if (fallbackProvider !== (allowEmpty ? null : 'chatgpt')) throw Error('active_provider_remove');
         state.activeProvider = fallbackProvider;
       }
       delete state.entries[id];

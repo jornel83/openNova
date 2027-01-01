@@ -15,7 +15,8 @@ function bundle(t,beta=true){
   t.after(()=>rmSync(temp,{recursive:true,force:true}));
   const root=join(temp,'app'),home=join(temp,'home');
   mkdirSync(home);
-  for(const name of ['runtime/sources','agent/antigravity','agent/model','agent/google-oauth','bot/model-providers','bot/web-http','bot/model-settings-controls',
+  for(const name of ['runtime/paths','agent/settings',
+    'runtime/sources','agent/antigravity','agent/model','agent/google-oauth','bot/model-providers','bot/web-http','bot/model-settings-controls',
     'bot/friends-beta','bot/tasks/agent-files','bot/tasks/feature-release','bot/images/ark-credentials',
     'bot/spark-invite','bot/aesthetic-video-models','bot/images/h3-native','bot/images/providers',
     'bot/images/spark-api','bot/images/spark-access','bot/images/spark-funnel']){

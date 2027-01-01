@@ -10,7 +10,7 @@ const settings = loadSettings();
 export const siwcRoot = settings.siwcRoot;
 export const keychainPath = settings.keychainPath;
 
-// SIWC checks its encryption provider before reading an account file. A Beta
+// SIWC checks its encryption provider before reading an account file. A fresh
 // profile with no saved registration can answer read-only probes without that
 // check, which might otherwise provision a Keychain key on first launch.
 export function hasChatGPTStorage() {
@@ -19,7 +19,7 @@ export function hasChatGPTStorage() {
 
 function secure(operation, input = Buffer.alloc(0)) {
   return new Promise((resolve, reject) => {
-    const child = spawn(keychainPath, [operation], {stdio:['pipe', 'pipe', 'ignore']});
+    const child = spawn(keychainPath, [operation], {stdio:['pipe', 'pipe', 'ignore'],env:{}});
     const parts = [];
     const timeout = setTimeout(() => child.kill('SIGKILL'), 15000);
     child.stdout.on('data', part => parts.push(part));

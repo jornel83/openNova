@@ -3,10 +3,14 @@ import Security
 import CryptoKit
 import LocalAuthentication
 
-// The Beta app only stores its own device key. Select the service at build
-// time so a caller cannot change namespaces with a flag or an environment variable.
-#if FRIENDS_BETA
+// Each bundled executable has exactly one service. Preserve both existing
+// services so upgrades can decrypt saved SIWC registrations and guest grants.
+#if FRIENDS_BETA && TEST_PROFILE
+#error("Choose exactly one data profile")
+#elseif FRIENDS_BETA
 private let keychainService = "local.opennova.friends-beta.device-key"
+#elseif TEST_PROFILE
+private let keychainService = "local.opennova.test.device-key"
 #else
 private let keychainService = "OpenNova.SIWC.Probe"
 #endif

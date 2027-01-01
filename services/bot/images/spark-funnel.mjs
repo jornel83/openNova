@@ -1,22 +1,24 @@
 /** One-use activation. No saved owner token, SSH credential or Tailscale identity is used here. */
 import {spawnSync} from 'node:child_process';
 import {createHash,randomBytes} from 'node:crypto';
-import {join} from 'node:path';
-import {ROOT} from '../../runtime/sources.mjs';
+import {accounts} from '../../agent/settings.mjs';
 import {parseSparkInvite,sparkFunnelHost,sparkBetaConsentVersion} from '../spark-invite.mjs';
-import {friendsBeta} from '../friends-beta.mjs';
 
 const sha=value=>createHash('sha256').update(value).digest('hex');
 // Seal the accepted privacy notice version with both pending and activated
 // credentials. The wire credential itself must still have exactly four fields.
-const purpose=friendsBeta?'OpenNova.Spark.FriendsBeta.Consent.v'+sparkBetaConsentVersion:'OpenNova.Spark.Funnel.v1';
+const purpose={
+  main:'OpenNova.Spark.Funnel.v1',
+  beta:'OpenNova.Spark.FriendsBeta.Consent.v'+sparkBetaConsentVersion,
+  test:'OpenNova.Spark.Test.Consent.v'+sparkBetaConsentVersion,
+}[accounts.profile];
 const digest=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
 const guest=value=>typeof value==='string'&&/^guest_[0-9a-f]{32}$/.test(value);
 
 // Use the same bundled, noninteractive macOS Keychain-backed envelope helper as the
 // workbench. Bind origin, identity and token together. No plaintext fallback.
 function keychain(operation,input){
-  const {error,status,stdout}=spawnSync(join(ROOT,'output/bin/siwc-keychain'),[operation],{
+  const {error,status,stdout}=spawnSync(accounts.keychainPath,[operation],{
     input,stdio:['pipe','pipe','ignore'],timeout:5000,maxBuffer:4096,env:{},
   });
   if(error||status!==0||!stdout?.length)throw Error('spark_api_keychain');

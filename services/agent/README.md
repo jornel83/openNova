@@ -15,7 +15,21 @@
 | 独立注册与授权 | `~/.config/opennova-siwc-probe/`，沿用本次用户授权的 OpenNova 注册；凭据加密保存 |
 | Harness 文字会话 | `~/.local/share/opennova/harness-home/sessions/`；不读取用户默认 Harness 配置 |
 
-模型适配配置可通过 `OPENNOVA_SIWC_STORAGE` 指定。`config/secrets.local.json` 中的豆包密钥不参与模型授权。不得读取或复用 Codex 的登录文件，也不自动使用环境中的其他模型 API Key。
+独立命令行工具可通过 `OPENNOVA_SIWC_STORAGE` 指定授权目录。`config/secrets.local.json` 中的豆包密钥不参与模型授权。不得读取或复用 Codex 的登录文件，也不自动使用环境中的其他模型 API Key。
+
+### 统一版工作台
+
+正式版启动器选定数据空间后，将 `OPENNOVA_DATA_PROFILE` 与 `OPENNOVA_APP_DATA` 一起传给宿主。切换空间需重新启动。ChatGPT 固定使用该空间的 `auth/`，模型配置和 Google OAuth 使用该空间的 `bot/`。命令行路径覆盖在统一版中不生效。
+
+| 空间 | 数据目录 | `output/bin/` 下的钥匙串助手 | Swift 编译标记 |
+| --- | --- | --- | --- |
+| main | OpenNova Workbench Candidate | `siwc-keychain` | 无 |
+| beta | OpenNova Beta | `siwc-keychain-beta` | `FRIENDS_BETA` |
+| test | OpenNova Test | `siwc-keychain-test` | `TEST_PROFILE` |
+
+模型配置优先沿用当前空间已保存的选择。旧主库若只有 ChatGPT 授权文件，保留原默认模型。旧 Beta 的 ChatGPT 占位项须有 `betaChatGPTSelected: true` 才生效。全新空间登录后需要主动设为默认，换号不会替换其他默认提供商。Spark 访客凭证保留各自的封装格式，模型登录和开发者模式均不授予 Spark 权限。
+
+### 独立命令行工具
 
 ```sh
 node services/agent/worker.mjs --check
@@ -93,6 +107,6 @@ JSONL ready 包含 `outputMode: incremental | settled-answer`。联网模式仅�
 
 从仓库根目录运行 `pnpm run setup -- --chatgpt`、`pnpm run build`。Harness/Bot/SIWC 源码随 OpenNova 分发，安装不再访问私人 SSH 仓库或相邻工程。`tools/setup/bootstrap.py` 只准备或检查 Keychain helper；三个上游版本统一由 `upstream.lock.json` 固定。已有 helper 与授权数据保留。
 
-旧 Harness/SIWC 外部源码路径设置不再生效。授权存储路径仍可配置，helper 固定使用工程内产物。默认 `pnpm test` 已包含 SIWC 协议测试，可通过 `pnpm run test:chatgpt` 单独运行。源码或补丁变化后需重建；构建摘要会检测陈旧产物。完整步骤见[开发说明](../../docs/development.md)。前面的日期段落记录历史验证，当前安装方式以本节和根 README 为准。
+旧 Harness/SIWC 外部源码路径设置不再生效。独立命令行工具的授权存储路径仍可配置，helper 固定使用工程内产物。默认 `pnpm test` 已包含 SIWC 协议测试，可通过 `pnpm run test:chatgpt` 单独运行。源码或补丁变化后需重建；构建摘要会检测陈旧产物。完整步骤见[开发说明](../../docs/development.md)。前面的日期段落记录历史验证，当前安装方式以本节和根 README 为准。
 
 Keychain helper 固定从仓库内加载，旧 `keychain_helper` / `OPENNOVA_KEYCHAIN_HELPER` 不再生效。macOS 构建自动生成此程序，不读取凭据。迁移已有机器时可保留已受系统信任的本机编译产物及其构建记录；Swift 源码更新后重新编译，系统可能要求重新允许该程序访问原 Keychain 条目，不应删除或重建现有授权。

@@ -1,7 +1,6 @@
 /** Renderer-facing OAuth transactions. Only the official authorization URL and safe status leave the host. */
 import {randomUUID} from 'node:crypto';
 import {createClient, hasChatGPTStorage} from './chatgpt.mjs';
-import {friendsBeta} from './settings.mjs';
 import {clearGoogleGrant, isGoogleConnected, signInGoogle} from './google-oauth.mjs';
 export {getGoogleModelAccess, googleOAuthSettings, isGoogleConnected} from './google-oauth.mjs';
 
@@ -38,10 +37,10 @@ function browserLink(id, raw) {
 
 const hasSharing = profile => profile?.status === 'connected' && profile.sharing === true;
 const accountLabel = profile => profile?.identity?.email || profile?.identity?.name || profile?.label;
-const emptyBeta = clientFactory => friendsBeta && clientFactory === createClient && !hasChatGPTStorage();
+const emptyStore = clientFactory => clientFactory === createClient && !hasChatGPTStorage();
 
 async function chatGPTConnection(clientFactory) {
-  if (emptyBeta(clientFactory)) return {connected:false,accounts:[]};
+  if (emptyStore(clientFactory)) return {connected:false,accounts:[]};
   try {
     const client = await clientFactory();
     const profiles = (await client.listProfiles()).filter(profile => profile.active || (!profile.pending && hasSharing(profile)));
@@ -59,7 +58,7 @@ async function chatGPTConnection(clientFactory) {
 }
 
 export async function isChatGPTConnected(clientFactory=createClient) {
-  if (emptyBeta(clientFactory)) return false;
+  if (emptyStore(clientFactory)) return false;
   try { return hasSharing(await (await clientFactory()).getSession()); }
   catch { return false; }
 }
@@ -142,7 +141,7 @@ export function createModelOAuth({home,clientFactory=createClient,fetchImpl=fetc
     async selectChatGPTAccount(profileId) {
       if (closed || selectingChatGPT || flows.get('chatgpt')?.result.status === 'pending') throw Error('connection_busy');
       if (typeof profileId !== 'string' || !profileId) throw Error('invalid_model_settings');
-      if (emptyBeta(clientFactory)) throw Error('profile_not_found');
+      if (emptyStore(clientFactory)) throw Error('profile_not_found');
       selectingChatGPT = true;
       try {
         const client = await clientFactory();

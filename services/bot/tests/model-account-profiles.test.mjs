@@ -1,0 +1,183 @@
+/** Per-launch module instances, local SIWC SDK, synthetic accounts and mock helpers only. */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {copyFileSync,existsSync,linkSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {dirname,join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {pathToFileURL} from 'node:url';
+import {ROOT} from '../../runtime/sources.mjs';
+
+const profiles={
+  main:['OpenNova Workbench Candidate','siwc-keychain','OpenNova.Spark.Funnel.v1'],
+  beta:['OpenNova Beta','siwc-keychain-beta','OpenNova.Spark.FriendsBeta.Consent.v1'],
+  test:['OpenNova Test','siwc-keychain-test','OpenNova.Spark.Test.Consent.v1'],
+};
+const encode=value=>Buffer.from(JSON.stringify(value)).toString('base64');
+
+async function accountFixture(t,profile,{oldMain=false}={}){
+  const temp=realpathSync(mkdtempSync(join(tmpdir(),'nova-accounts-')));
+  const previous=process.env;
+  t.after(()=>{process.env=previous;rmSync(temp,{recursive:true,force:true});});
+  t.mock.method(globalThis,'fetch',assert.fail);
+  const [folder,helperName]=profiles[profile];
+  const root=join(temp,'app'),data=join(temp,'Library/Application Support',folder);
+  const home=join(data,'bot'),auth=join(data,'auth'),foreign=join(temp,'other');
+  const helper=join(root,'output/bin',helperName),login=join(auth,'chatgpt-auth.json');
+  for(const dir of [home,auth,foreign,dirname(helper)])mkdirSync(dir,{recursive:true});
+  process.env={HOME:temp,OPENNOVA_PACKAGED:'1',OPENNOVA_DATA_PROFILE:profile,OPENNOVA_APP_DATA:data,
+    OPENNOVA_SIWC_STORAGE:foreign,OPENNOVA_KEYCHAIN_HELPER:join(foreign,'helper'),OPENAI_API_KEY:'host-key',
+    OPENNOVA_FRIENDS_BETA:'1',OPENNOVA_BOT_HOME:join(foreign,'bot')};
+  for(const source of ['upstream.lock.json',...['runtime/sources','runtime/paths','agent/settings','agent/google-oauth',
+    'agent/model','agent/model-oauth','agent/chatgpt','agent/authorize','agent/siwc','agent/antigravity','bot/model-providers',
+    'bot/model-settings-controls','bot/tasks/agent-files','bot/spark-invite','bot/images/spark-funnel'].map(f=>'services/'+f+'.mjs')]){
+    mkdirSync(dirname(join(root,source)),{recursive:true});
+    copyFileSync(join(ROOT,source),join(root,source));
+  }
+  const sdk='engine/siwc/packages/local/dist';
+  mkdirSync(dirname(join(root,sdk)),{recursive:true});
+  symlinkSync(join(ROOT,sdk),join(root,sdk));
+  // No executable elsewhere can satisfy a lookup. Treat fixture bytes as plaintext.
+  writeFileSync(helper,`#!/bin/sh
+[ -z "$OPENAI_API_KEY" ] || exit 1
+case "$1" in
+  check) echo available ;;
+  encrypt|decrypt) /bin/cat ;;
+  *) exit 1 ;;
+esac
+`,{mode:0o700});
+  const registration=id=>({version:1,id,label:id,clientId:'mock-'+id,status:'connected',savedAt:'2026-01-01',
+    scopes:['chatgpt.tokens.use.direct'],credentials:{accessToken:'fixture-only',expiresAt:Date.now()+86400000}});
+  const register=()=>writeFileSync(login,JSON.stringify({version:3,provider:'macos-keychain-aes-gcm-v1',
+    ciphertext:encode({version:2,activeProfileId:'first',profiles:['first','second'].map(registration),pendingRegistrations:[]})}),{mode:0o600});
+  if(oldMain)register();
+  const load=id=>import(pathToFileURL(join(root,'services',id+'.mjs')));
+  const {loadSettings,accounts}=await load('agent/settings');
+  assert.equal(accounts.unified,true);
+  assert.equal(loadSettings().storageDir,auth);
+  assert.equal(loadSettings().keychainPath,helper);
+  const {createModelProviderStore,modelBindingRef}=await load('bot/model-providers');
+  const {createModelSettingsControls}=await load('bot/model-settings-controls');
+  const {createModelOAuth,googleOAuthSettings}=await load('agent/model-oauth');
+  const oauth=createModelOAuth({home});
+  t.after(()=>oauth.close());
+  const store=createModelProviderStore(home);
+  const controls=(client=oauth)=>createModelSettingsControls({store,oauth:client,
+    googleSettings:()=>googleOAuthSettings(home),exclusive:fn=>fn(),antigravityExecutable:()=>null});
+  return {load,home,auth,foreign,helper,register,createModelProviderStore,modelBindingRef,store,controls,oauth,googleOAuthSettings};
+}
+
+for(const [profile,[,,purpose]] of Object.entries(profiles)){
+  test(profile+': first ChatGPT login, account switch, restart and removal never choose a fallback',async t=>{
+    const {home,foreign,store,register,controls,createModelProviderStore,modelBindingRef,googleOAuthSettings,helper}=await accountFixture(t,profile);
+    rmSync(home,{recursive:true});
+    const api=controls();
+    assert.equal(store.selected(),null);
+    assert.throws(()=>store.activeRef(),/spark_beta_chat_model_required/);
+    assert.deepEqual((await api('/model-settings',{})).providers.find(p=>p.id==='chatgpt').accounts,[]);
+    await assert.rejects(api('/model-provider-activate',{id:'chatgpt'}),/model_authorization_required/);
+    assert.throws(()=>store.save({id:'openai',active:true}),/model_api_key_required/);
+    const signIn=controls({start:async()=>register()});
+    await signIn('/model-oauth-start',{id:'chatgpt'});
+    assert.equal(store.selected(),null);
+    assert.equal(createModelProviderStore(home).selected(),null);
+    const chat=await api('/model-provider-activate',{id:'chatgpt'});
+    assert.equal(chat.providers.find(p=>p.id==='chatgpt').accountLabel,'first');
+    assert.equal(createModelProviderStore(home).active().id,'chatgpt');
+    for(const accounts of [[],undefined]){
+      const disconnected=controls({chatGPTConnection:async()=>({connected:false,accounts})});
+      const state=await disconnected('/model-settings',{});
+      assert.equal(state.activeProvider,null);
+      assert.ok(state.providers.every(p=>!p.active));
+    }
+    const apiKey='fixture-'+profile;
+    await api('/model-provider-save',{id:'openai',apiKey,active:true});
+    const changed=await api('/model-chatgpt-account-select',{profileId:'second'});
+    assert.equal(changed.activeProvider,'openai');
+    assert.equal(changed.providers.find(p=>p.id==='chatgpt').accountLabel,'second');
+    assert.ok(!JSON.stringify(changed).includes(apiKey));
+    const disconnected=controls({chatGPTConnection:async()=>({connected:false})});
+    assert.equal((await disconnected('/model-settings',{})).activeProvider,'openai');
+    assert.equal(createModelProviderStore(home).active().apiKey,apiKey);
+    const ref=store.activeRef(),other={...ref,dataProfile:profile==='main'?'beta':'main'};
+    assert.equal(store.resolveRef(JSON.parse(JSON.stringify(ref))).apiKey,apiKey);
+    assert.throws(()=>store.resolveRef(other),/model_provider_changed/);
+    assert.throws(()=>modelBindingRef(other),/model_provider_changed/);
+    const {dataProfile,...legacy}=ref;
+    assert.equal(dataProfile,profile);
+    if(profile!=='test'){
+      assert.equal(JSON.stringify(modelBindingRef(ref)),JSON.stringify(legacy));
+      assert.equal(store.resolveRef(legacy).apiKey,apiKey);
+    }else assert.throws(()=>store.resolveRef(legacy),/model_provider_changed/);
+    assert.throws(()=>createModelProviderStore(foreign).active(),/invalid_model_settings/);
+    assert.throws(()=>googleOAuthSettings(foreign),/google_credentials_unavailable/);
+    await api('/model-provider-remove',{id:'openai',fallbackProvider:null});
+    assert.equal(createModelProviderStore(home).selected(),null);
+    assert.throws(()=>store.resolveRef(ref),/model_provider_changed/);
+    rmSync(helper);
+    assert.equal((await api('/model-settings',{})).providers.find(p=>p.id==='chatgpt').connected,false);
+    await assert.rejects(api('/model-provider-activate',{id:'chatgpt'}),/model_authorization_required/);
+  });
+
+  test(profile+': Spark guest grants and interrupted invitations use only the matching helper and consent',async t=>{
+    const {load,helper}=await accountFixture(t,profile);
+    const {unsealGuest,activateGuest}=await load('bot/images/spark-funnel');
+    const endpoint='https://fixture.example.ts.net:8443',instanceId='1'.repeat(32),token='2'.repeat(64);
+    const userId='guest_'+'3'.repeat(32),guest={endpoint,instanceId,token,userId};
+    const sealedGuest=encode([purpose,guest]);
+    assert.deepEqual(unsealGuest({sealedGuest}),guest);
+    for(const [,,other] of Object.values(profiles))if(other!==purpose)
+      assert.throws(()=>unsealGuest({sealedGuest:encode([other,guest])}),/spark_api_keychain/);
+    const invite='ON6.fixture.example.ts.net.'+instanceId+'.'+'4'.repeat(64);
+    let stored,attempts=0;
+    const deps={read:()=>stored&&unsealGuest(stored),save:value=>{stored=value;},
+      activate:async()=>{attempts++;throw Error('reply lost');},
+      probe:async()=>({role:'guest',userId,instanceId})};
+    await assert.rejects(activateGuest(invite,deps),/spark_api_invite_uncertain/);
+    const pending=deps.read();
+    assert.ok(pending.pending);
+    await activateGuest(invite,deps);
+    assert.equal(attempts,1);
+    assert.deepEqual(deps.read(),{...guest,token:pending.token});
+    rmSync(helper);
+    assert.throws(deps.read,/spark_api_keychain/);
+  });
+}
+
+test('main preserves a pre-existing implicit ChatGPT default without rewriting the model file',async t=>{
+  const {home,store,controls}=await accountFixture(t,'main',{oldMain:true});
+  assert.equal(store.active().id,'chatgpt');
+  assert.equal((await controls()('/model-settings',{})).activeProvider,'chatgpt');
+  assert.equal(existsSync(join(home,'model-providers.json')),false);
+});
+
+test('native first login also keeps main unselected across a relaunch',async t=>{
+  const {load,register,home,createModelProviderStore}=await accountFixture(t,'main');
+  const {authorizeAccount}=await load('agent/authorize');
+  const clientFactory=()=>({getSession:async()=>({status:'disconnected'}),signIn:async()=>{
+    register();
+    return {status:'connected',sharing:true};
+  }});
+  await authorizeAccount([],{port:0,clientFactory,log:()=>{}});
+  assert.equal(createModelProviderStore(home).selected(),null);
+});
+
+test('Beta reads old choices without rewriting, and rejects model and Google credential aliases',async t=>{
+  const {home,store,foreign,googleOAuthSettings}=await accountFixture(t,'beta');
+  const file=join(home,'model-providers.json');
+  const entries={chatgpt:{model:'sample'},deepseek:{model:'deepseek-flash',apiKey:'fixture-key'}};
+  for(const [activeProvider,betaChatGPTSelected,expected] of [
+    ['chatgpt',undefined,null],['chatgpt',true,'chatgpt'],['deepseek',false,'deepseek'],[null,false,null],
+  ]){
+    const original=JSON.stringify({activeProvider,betaChatGPTSelected,entries});
+    writeFileSync(file,original,{mode:0o600});
+    assert.equal(store.snapshot().activeProvider,expected);
+    assert.equal(readFileSync(file,'utf8'),original);
+  }
+  const external=join(foreign,'other.json');
+  copyFileSync(file,external);
+  rmSync(file);
+  symlinkSync(external,file);
+  assert.throws(()=>store.active(),/invalid_model_settings/);
+  linkSync(external,join(home,'google-model-oauth.json'));
+  assert.throws(()=>googleOAuthSettings(home),/google_credentials_unavailable/);
+});

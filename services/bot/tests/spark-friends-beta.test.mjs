@@ -23,7 +23,8 @@ async function fixture(t){
   const temp=mkdtempSync(join(tmpdir(),'nova beta guest '));
   t.after(()=>rmSync(temp,{recursive:true,force:true}));
   const root=join(temp,'app'),home=join(temp,'profile');
-  for(const file of ['runtime/sources','bot/friends-beta','bot/spark-invite','bot/aesthetic-video-models',
+  for(const file of ['runtime/paths','agent/settings',
+    'runtime/sources','bot/friends-beta','bot/spark-invite','bot/aesthetic-video-models',
     'bot/images/h3-native','bot/images/providers','bot/images/spark-api','bot/images/spark-access','bot/images/spark-funnel']){
     const path='services/'+file+'.mjs';
     mkdirSync(dirname(join(root,path)),{recursive:true});
