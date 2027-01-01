@@ -5,6 +5,8 @@ import {execFileSync} from 'node:child_process';
 import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {ROOT} from '../../runtime/sources.mjs';
+import {archiveBundle,captureBundle} from '../skills/bundle.mjs';
 import {createSocialImageRunner} from '../images/social-image-runner.mjs';
 import {socialSizes} from '../images/social-image-spec.mjs';
 import {legacyImagePython} from '../images/runtime.mjs';
@@ -147,7 +149,7 @@ test('rejects a stale binding, wrong seed, series receipt, or unverified output'
 // Run the real local worker and its transaction journals. Only the provider
 // transport is replaced. No account, SSH process or socket is accessible.
 const offlineWorker=String.raw`
-import hashlib, io, json, socket, subprocess, sys
+import hashlib, io, json, os, socket, subprocess, sys
 from pathlib import Path
 from PIL import Image, ImageDraw
 def forbidden(*a, **k):
@@ -165,15 +167,14 @@ spark.host = lambda: 'offline-spark'
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 from tools import spark_api
-class OfflineClient:
-    binding={'userId':(home/'account').read_text() if (home/'account').exists() else 'owner','instanceId':'offline'}
-    @classmethod
-    def from_fd(cls):
-        return cls()
-    def check(self,binding,model):
-        if binding!=self.binding:
-            raise spark_api.ApiError('spark_api_identity_changed')
-        return {'h3ImageNative':dict(version=1,**{mode:sorted(values) for mode,values in spark.H3_SIZES.items()})}
+assert os.environ['OPENNOVA_SPARK_API_ONLY']=='1' and os.environ['OPENNOVA_SPARK_API_FD']=='3'
+assert not any(key in os.environ for key in ('SSH_AUTH_SOCK','OPENNOVA_SPARK_SSH_HOST','ARK_API_KEY'))
+class OfflineClient(spark_api.Client):
+    def _json(self,method,path,**options):
+        assert (method,path)==('GET','capabilities')
+        user=(home/'account').read_text() if (home/'account').exists() else 'owner'
+        return dict(self.binding,role='owner',userId=user,models=['minimax-h3-image'],
+            h3ImageNative=dict(version=1,**{mode:sorted(values) for mode,values in spark.H3_SIZES.items()}))
     def upload(self,digest,data):
         assert sha(data)==digest
         (home/digest).write_bytes(data)
@@ -218,7 +219,6 @@ class OfflineClient:
     def download(self,task_id,index,dest,expected):
         assert index==0
         dest.write_bytes((home/(task_id+'.png')).read_bytes())
-spark_api.configured=lambda: True
 spark_api.Client=OfflineClient
 sys.argv=sys.argv[3:]
 raise SystemExit(tool.main())
@@ -226,15 +226,20 @@ raise SystemExit(tool.main())
 function offline(t,home){
   const old=process.env.OPENNOVA_IMAGE_PYTHON,py=join(home,'offline.py'),shim=join(home,'python-offline');
   const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
+  const snapshot=archiveBundle(home,captureBundle(join(ROOT,'skills/image-production'),{root:ROOT,source:'bundled'}));
+  mkdirSync(join(home,'credentials'),{mode:0o700});
+  writeFileSync(join(home,'credentials','spark-api.json'),JSON.stringify({userId:'owner',instanceId:'a'.repeat(32),
+    endpoint:'https://images.example.ts.net:9443',token:'b'.repeat(64)}),{mode:0o600});
   writeFileSync(py,offlineWorker);
-  writeFileSync(shim,'#!/bin/sh\nexec '+quote(python)+' -I -B '+quote(py)+' "$@"\n',{mode:0o700});
+  writeFileSync(shim,'#!/bin/sh\nif [ "$3" = "-c" ]; then exec '+quote(python)+' "$@"; fi\nexec '+
+    quote(python)+' -I -B '+quote(py)+' "$@"\n',{mode:0o700});
   process.env.OPENNOVA_IMAGE_PYTHON=shim;
   t.after(()=>{if(old===undefined)delete process.env.OPENNOVA_IMAGE_PYTHON;else process.env.OPENNOVA_IMAGE_PYTHON=old;});
   const submissions=()=>readFileSync(join(home,'submitted.jsonl'),'utf8').trim().split('\n').map(s=>JSON.parse(s));
   const worker=(e,o)=>{
     assert.equal(process.env.OPENNOVA_IMAGE_PYTHON,shim);
     assert.equal(o.home,home);
-    return runImageGenerator(e,o);
+    return runImageGenerator(e,{...o,snapshot});
   };
   return {worker,submissions};
 }

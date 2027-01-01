@@ -51,7 +51,7 @@ test('a plain-text scoped /ask reaches image routing but cannot fall back to leg
   assert.equal(images.length,1);
   const [image]=images;
   assert.equal(image.status,'failed');
-  assert.equal(image.error,'image_model_unavailable');
+  assert.equal(image.error,'spark_api_disconnected');
   assert.deepEqual([image.requestId,image.projectId],[scoped.id,project.id]);
   assert.equal(existsSync(join(cwd,'s02-blue-v2.png')),false);
   assert.equal(existsSync(join(host.home,'image-events.jsonl')),false);

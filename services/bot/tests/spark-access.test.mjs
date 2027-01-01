@@ -79,7 +79,7 @@ function fixture(t){
 
 test('only a currently verified saved owner can list, issue or change access',async t=>{
   const {home,file,remote,call,save,run}=fixture(t);
-  assert.equal(sparkGuestOnly(home),false);
+  assert.ok(sparkGuestOnly(home));
   assert.equal((await call('-check',{endpoint,token})).binding,undefined);
   await assert.rejects(run({action:'list'}),/owner_required/);
   const profile=await save();
@@ -96,7 +96,7 @@ test('only a currently verified saved owner can list, issue or change access',as
   remote.beforeCheck=()=>writeFileSync(file,'{"disabled":true}');
   await assert.rejects(run(invite),/disconnected/);
   assert.equal(remote.calls.every(c=>c.path==='/v1/capabilities'),true);
-  assert.equal(sparkGuestOnly(home),false);
+  assert.ok(sparkGuestOnly(home));
   writeFileSync(file,JSON.stringify({instanceId,userId:'legacy_user',endpoint,token}));
   assert.ok(sparkGuestOnly(home));
   await assert.rejects(run(invite),/owner_required/);

@@ -120,8 +120,8 @@ export function BeautyStudio({selectProject,onCreated}) {
               <div><strong>先确认建议，再生成</strong>
                 {!base||local ? <p>可逐项增删建议、调整程度。默认用本地 Spark 生成美化版，保留原照尺寸。</p>
                   : !config ? <p>正在核对本地 Spark 画幅…</p>
-                  : <p>{config.h3Image?'当前 Spark 不支持原照画幅。':'暂时无法核对 Spark 画幅。'}
-                    可单独分析美化建议。如需本地生成，请更换原照或
+                  : <p>{config.sparkNotice||(config.h3Image?'当前 Spark 不支持原照画幅。':'暂时无法核对 Spark 画幅。')}
+                    可单独分析美化建议。{config.h3Image&&'如需本地生成，请更换原照或'}
                     <button className="ie-link" type="button" disabled={pending} onClick={reload}>刷新服务能力</button>。</p>}
               </div>
             </div>
@@ -191,7 +191,7 @@ function BeautyService({config,cloud,workflow,reload,busy,count,onSetup,onSwitch
     {canSpark && count > 1 && ' · 按同一方案依次生成 '+count+' 张'}
     <br/>
     {canSpark ? (sparkUpscale ? '生成后在本机放大至原照尺寸 ' : '保留原照尺寸 ')+dimensions
-      : !config?'正在读取可用尺寸…':!config.h3Image?'暂时无法核对 Spark 画幅。':'当前 Spark 不支持原照画幅，请更换原照或切换服务。'}
+      : !config?'正在读取可用尺寸…':!config.h3Image?config.sparkNotice||'暂时无法核对 Spark 画幅。':'当前 Spark 不支持原照画幅，请更换原照或切换服务。'}
     {sparkUpscale&&'，等比放大不会增加真实细节。'}
     {config&&!canSpark&&<button className="ie-link" disabled={busy} onClick={reload}>刷新服务能力</button>}
     {' '}<button className="ie-link" disabled={busy} onClick={onSwitch}>切换到云端</button>

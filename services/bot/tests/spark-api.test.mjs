@@ -54,7 +54,7 @@ test('Spark connection tests are read only and only public fields reach the work
   assert.equal(statSync(f.file).mode&0o777,0o600);
   assert.deepEqual(sparkImageConnection(f.home),connection);
   assert.deepEqual(await f.call('s'),{configured:true,endpoint,status:'configured'});
-  assert.equal(sparkImageConnection(fixture(t).home),null);
+  assert.throws(()=>sparkImageConnection(fixture(t).home),/spark_api_disconnected/);
   await assert.rejects(f.call('-check',{endpoint:'https://other.example.ts.net:9443'}),/invalid_token/);
   assert.equal(f.calls.length,2);
   await f.call('-clear');
@@ -211,6 +211,13 @@ test('H3 rollout grants are bound to the model and current identity, filtered by
   await assert.rejects(read({}),/disconnected/);
   await f.save();
   assert.deepEqual(await read({}),h3Image);
+  const frames=data=>sparkH3Image(f.home,{request:f.reply({...info,h3Image,...data}),requireVideo:true});
+  await assert.rejects(frames({}),/spark_api_video_not_granted/);
+  await assert.rejects(frames({models:['minimax-h3-veda'],vedaMemoryGiB:64}),/spark_api_image_not_granted/);
+  assert.deepEqual(await frames({models:[...info.models,'minimax-h3-veda'],vedaMemoryGiB:64}),h3Image);
+  await assert.rejects(read({role:'guest'}),/identity_changed/);
+  await assert.rejects(read({models:[...info.models,...info.models]}),/invalid_response/);
+  await assert.rejects(read({models:[...info.models,null]}),/invalid_response/);
   assert.deepEqual((await f.call('-check',{},f.reply({...info,h3Image}))).h3Image,h3Image);
   const h3ImageNative={version:1,create:['960x1280','864x1536'],edit:['1536x864'],multi:['1280x960']};
   assert.deepEqual(await read({h3ImageNative}),h3ImageNative);
@@ -233,7 +240,7 @@ test('H3 rollout grants are bound to the model and current identity, filtered by
     {...denied,multi:['960X1280']},{...denied,create:'960x1280'}]){
     await assert.rejects(read({h3ImageNative:invalid}),/spark_image_capabilities_unavailable/);
   }
-  await assert.rejects(read({h3ImageNative,models:['ace-music-v1-flash']}),/spark_api_forbidden/);
+  await assert.rejects(read({h3ImageNative,models:['ace-music-v1-flash']}),/spark_api_image_not_granted/);
   await assert.rejects(read({h3ImageNative,userId:'other'}),/spark_api_identity_changed/);
   assert.deepEqual(await read({}),h3Image);
   for(const invalid of [null,undefined,{...h3Image,edit:['960x1280']},{...h3Image,create:['1024x1024']},{...h3Image,version:2},{version:1,create:[]},{...h3Image,edit:'2048x2048'},
@@ -242,7 +249,7 @@ test('H3 rollout grants are bound to the model and current identity, filtered by
     await assert.rejects(read({h3Image:invalid}),/spark_image_capabilities_unavailable/);
   }
   await assert.rejects(read({userId:'other'}),/spark_api_identity_changed/);
-  await assert.rejects(read({models:['ace-music-v1-flash']}),/spark_api_forbidden/);
+  await assert.rejects(read({models:['ace-music-v1-flash']}),/spark_api_image_not_granted/);
   const request=(...args)=>{
     writeFileSync(f.file,JSON.stringify({...connection,token:'c'.repeat(64)}));
     return f.reply({...info,h3Image})(...args);
@@ -257,7 +264,7 @@ test('the host never hands independent references to pre-reference archives or S
   assert.equal(pinImageRuntime(current,{spark:true}).reference,true);
   const envelope={tool:'image_generate',arguments:{model:'minimax-h3-image',provider:'spark',mode:'reference'},
     context:{sparkReference:true,sparkEditFrame:true}};
-  assert.throws(()=>runImageGenerator(envelope,{home:f.home,snapshot:current}),/spark_api_upgrade_required/);
+  assert.throws(()=>runImageGenerator(envelope,{home:f.home,snapshot:current}),/spark_api_disconnected/);
   await f.save();
   const bundle=captureBundle(join(ROOT,'skills/image-production'),{root:ROOT,source:'bundled'});
   bundle.files.set(SPARK_API_RESOURCE,Buffer.from(bundle.files.get(SPARK_API_RESOURCE).toString().replaceAll('h3ImageReference','absent')));

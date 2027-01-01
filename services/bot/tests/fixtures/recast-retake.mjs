@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {mockVideoOwner} from './spark-video-api.mjs';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
@@ -47,6 +48,7 @@ function createStoryboard(root){
 export async function fixture(t,{failFirstRetake=false,initialRoutes={},videoModel,beforeConfirm}={}){
   const home=realpathSync(mkdtempSync(join(tmpdir(),'nova-recast-retake-'))),workspace=join(home,'work');
   mkdirSync(workspace);
+  mockVideoOwner(home);
   const ops=new Operations({home,workspace}),tasks=new TaskManager({ops,home,workspace});
   const project={id:'film',workspace,status:'active',sceneId:'film'},expectedProject={projectId:project.id,revision:1};
   const projects=tasks.projects={taskBinding:()=>({...expectedProject,cwd:workspace,projectRevision:1}),

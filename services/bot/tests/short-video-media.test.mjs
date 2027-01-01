@@ -63,6 +63,28 @@ function fixture(t,kind='video',count=0,ratio='9:16',seconds=3){
   return {home,workspace,output,options,references,receipts,images,videos,invoke,resume};
 }
 
+test('implicit first frames preflight both grants before billing, and standalone images only need image access',async t=>{
+  for(const reason of ['spark_api_video_not_granted','spark_api_image_not_granted','spark_api_identity_changed']){
+    const f=fixture(t,'video',2);
+    await assert.rejects(f.invoke({readH3Image:async(home,{requireVideo})=>{
+      assert.equal(requireVideo,true);
+      throw Error(reason);
+    }}),{code:'short_video_media_invalid',reason});
+    assert.deepEqual([f.images.length,f.videos.length,f.receipts.length],[0,0,0]);
+  }
+  const still=fixture(t,'image');
+  await still.invoke({readH3Image:async(home,{requireVideo})=>{
+    assert.equal(requireVideo,false);
+    return h3Image;
+  }});
+  assert.equal(still.images.length,1);
+  const shot=fixture(t,'video',1);
+  const readH3Image=()=>assert.fail('single-frame video must not depend on image access');
+  await shot.invoke({readH3Image});
+  await shot.resume({readH3Image});
+  assert.deepEqual([shot.images.length,shot.videos.length],[0,2]);
+});
+
 test('image creation uses the exact native canvas; changes edit the supplied image without a second create',async t=>{
   const f=fixture(t,'image',0,'16:9');
   const result=await f.invoke();

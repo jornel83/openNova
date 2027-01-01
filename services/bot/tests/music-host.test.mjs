@@ -168,6 +168,34 @@ test('a restart follows the original identity only, explicit resume never submit
   assert.equal(f.calls.filter(x=>x.method==='PUT').length,1);
 });
 
+test('music-only guests may generate and recover once after their grant is restored',async t=>{
+  const f=await fixture(t),userId='guest_'+'b'.repeat(32);
+  f.configure({...profile,userId});
+  f.settings.info={...info,userId,role:'guest',expiresAt:Math.floor(Date.now()/1000)+3600,
+    quota:{active:1,daily:10,storageMiB:256,uploadMiBPerMinute:60},usage:{daily:0,active:0,storageMiB:0}};
+  const checked=await sparkApiControl('/media-credential-check',{provider:'spark'},f.home,f.request);
+  assert.match(checked.mediaBinding,/^[a-f0-9]{64}$/);
+  f.settings.hold=true;
+  await f.action(f.input({mediaBinding:checked.mediaBinding}));
+  const v=await f.wait('running','song');
+  f.settings.info.models=['minimax-h3-image','minimax-h3-veda'];
+  await f.restart();
+  assert.equal((await f.wait('paused')).error,'spark_api_music_not_granted');
+  f.settings.hold=false;f.settings.info.models=[model];
+  await f.action({action:'resume',id:v.id,expectedProject:f.expectedProject,actionId:'resume',revision:f.state().revision});
+  assert.equal((await f.wait('succeeded')).id,v.id);
+  assert.equal(f.calls.filter(x=>x.method==='PUT').length,1);
+});
+
+test('an identity change invalidates a music approval before any remote job exists',async t=>{
+  const f=await fixture(t);
+  const checked=await sparkApiControl('/media-credential-check',{provider:'spark'},f.home,f.request);
+  f.configure({...profile,userId:'other'});
+  await assert.rejects(f.action(f.input({mediaBinding:checked.mediaBinding})),/spark_api_settings_changed/);
+  assert.equal(f.state().versions.length,0);
+  assert.equal(f.calls.filter(x=>x.method==='PUT').length,0);
+});
+
 test('unconfirmed handoff performs GET-only recovery even when the server has no matching job',async t=>{
   const f=await fixture(t);Object.assign(f.settings,{missing:true,lost:true});
   await f.action(f.input());
@@ -191,7 +219,7 @@ test('only the selected project and interactive workbench can dispatch bounded m
   assert.equal(f.calls.length,0);
   f.configure(profile);f.settings.info={...info,models:['minimax-h3-image']};
   await f.action(f.input());
-  assert.equal((await f.wait('failed')).error,'spark_api_model_unsupported');
+  assert.equal((await f.wait('failed')).error,'spark_api_music_not_granted');
   assert.equal(f.calls.length,1);
 });
 
@@ -200,7 +228,7 @@ for(const [name,settings,expected,status] of [
   ['daily limit',{refused:'quota_daily'},'spark_api_quota_daily','failed'],
   ['guest duration limit',{refused:'duration_limit'},'spark_api_duration_limit','failed'],
   ['unrecognized limit',{refused:profile.token},'spark_api_rate_limited','failed'],
-  ['ungranted guest model',{info:{...info,role:'guest',models:['minimax-h3-image']}},'spark_api_forbidden','failed'],
+  ['mismatched guest role',{info:{...info,role:'guest',models:['minimax-h3-image']}},'spark_api_identity_changed','failed'],
   ['preflight rejection',{failure:'spark_music_preflight_failed'},'spark_music_preflight_failed','failed'],
   ['mismatched seed',{override:{seed:885}},'spark_api_invalid_response','paused'],
   ['invalid header',{},'spark_music_output_invalid','paused'],

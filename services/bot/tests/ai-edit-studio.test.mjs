@@ -237,6 +237,21 @@ test('inline restart and continue use the selected branch, carry earlier refs by
   assert.equal(done[0].revision,10);
 });
 
+test('a denied Spark image grant explains the unavailable edit without sending a cloud request',async t=>{
+  const requests=[];
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='project-media-preview')return new Blob(['photo']);
+    requests.push([name,body]);
+    throw Object.assign(Error('private detail'),{code:'spark_api_image_not_granted'});
+  });
+  const draft={base:asset('d.png'),brief:'换成米色上衣'};
+  const view=render(React.createElement(AiEditForm,{projectId:'image',directory:'/mock',draft,selectProject,onComplete:()=>{}}));
+  await view.findByText(/未获 H3 Image 图片权限/);
+  assert.equal(button(view,'生成').disabled,true);
+  assert.doesNotMatch(view.container.textContent,/private detail/);
+  assert.deepEqual(requests,[['ai-edit-config',{action:'h3'}]]);
+});
+
 test('cloud key setup cannot trigger generation or leak a key into the workflow', async t=>{
   const writes=[],actions=[];
   t.mock.method(api,'call',async(name,body)=>{

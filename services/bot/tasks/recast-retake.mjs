@@ -13,6 +13,7 @@ import {filmFeedbackPrefix} from './film-production-evidence.mjs';
 import {mergeConstraints} from './recast-exclusions.mjs';
 import {motionInput,planMotion,routingVersion} from './recast-motion.mjs';
 import {retakeReferences} from './recast-retake-references.mjs';
+import {mediaModelBinding} from '../images/media-model-binding.mjs';
 
 const fields=['expectedProject','manifestSha256','taskId','runId','filmRevision','shotId','sha256','recordId','feedbackId','text','reviewFrames'];
 const identifier=value=>typeof value==='string'&&/^[\w-]{1,100}$/.test(value);
@@ -151,7 +152,7 @@ async function retakePrompt(tasks,task,recipe,text,sha256,timeline,feedbackId,pr
   try{
     refs=await retakeReferences(tasks,task,shot,{feedbackId,sha256,timeline,signal});
     if(refs.warnings.length)throw Error(refs.warnings[0]);
-    const contextId=filmPlanFingerprint([routingVersion,providerRef,feedbackId,refs.analysis,refs.templateTiming,
+    const contextId=filmPlanFingerprint([routingVersion,mediaModelBinding(providerRef),feedbackId,refs.analysis,refs.templateTiming,
       refs.images.map(({role,bytes})=>[role,createHash('sha256').update(bytes).digest('hex')])]);
     return await rewriteTake(tasks,task,shot,recipe,text,sha256,timeline,providerRef,signal,{...refs,attempts},contextId,recordId);
   }catch(error){

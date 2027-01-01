@@ -13,7 +13,9 @@ import {sparkPrivateHost,sparkFunnelHost,sparkBetaConsentVersion} from '../spark
 import {friendsBeta} from '../friends-beta.mjs';
 
 export const sparkMusicModel='ace-music-v1-flash';
-const supported=[sparkImageModel,sparkVeda.id,sparkMusicModel];
+const denied=new Map([[sparkImageModel,'spark_api_image_not_granted'],[sparkVeda.id,'spark_api_video_not_granted'],
+  [sparkMusicModel,'spark_api_music_not_granted']]);
+const supported=[...denied.keys()];
 
 function endpointOf(value){
   if(typeof value!=='string'||!sparkPrivateHost.test(value.trim()))throw Error('spark_api_invalid_endpoint');
@@ -35,7 +37,7 @@ function location(home){
 }
 function load(home,crypt){
   const {file}=location(home),info=entry(file);
-  // Only a never-configured owner profile uses the legacy transport by default.
+  // Absence is not evidence of either ownership or an invitation.
   if(!info)return null;
   if(!info.isFile())throw Error('spark_api_config_invalid');
   const fd=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
@@ -79,28 +81,27 @@ function sparkConnectionRecord(home,crypt){
 export function sparkConnection(home,crypt){
   const value=sparkConnectionRecord(home,crypt);
   if(value?.pending)throw Error('spark_api_invite_uncertain');
-  if(value?.disabled||friendsBeta&&!value)throw Error('spark_api_disconnected');
+  // A workbench with no account has no implicit access to the machine's
+  // SSH agent. Frozen SSH jobs are handled by their own recovery guards.
+  if(!value||value.disabled)throw Error('spark_api_disconnected');
   return value;
 }
 export {sparkConnection as sparkImageConnection};
 
-// Disconnection must not let a guest resume historical jobs over SSH.
+// Only a saved private owner may follow an existing SSH receipt. Missing
+// credentials and an explicit disconnect convey no such authority.
 export function sparkGuestOnly(home,crypt){
-  if(friendsBeta)return true;
-  if(!home)return false;
+  if(friendsBeta||!home)return true;
   try{
     const value=load(home,crypt);
-    // Unknown legacy account IDs have no authority over owner SSH receipts.
-    return value?.guest===true||Boolean(value?.pending||value?.userId&&value.userId!=='owner');
+    return value?.userId!=='owner'||!sparkPrivateHost.test(value.endpoint);
   }catch{return true;}
 }
 
-// An explicit disconnect or a damaged profile must not re-enable SSH options.
-// Model pickers do not need to read a credential.
+// A workbench home always requires the API for new jobs. An empty profile
+// must not make an SSH-only model selectable.
 export function hasSparkApiProfile(home){
-  if(friendsBeta)return true;
-  if(!home)return false;
-  try{return !!entry(location(home).file);}catch{return true;}
+  return friendsBeta||!!home;
 }
 
 const limited=new Set(['quota_daily','quota_video_daily','duration_limit','queue_full','upload_limit','upload_rate']);
@@ -124,7 +125,8 @@ export async function exchangeSpark(connection,path,{signal,request=httpsRequest
   const managing=path==='/v1/access',activating=path==='/v1/activate';
   const funnel=sparkFunnelHost.test(connection.endpoint);
   if(friendsBeta&&!funnel)throw Error('spark_api_forbidden');
-  if(activating&&(!funnel||connection.token||!body)||funnel&&managing)throw Error('spark_api_forbidden');
+  if(activating&&(!funnel||connection.token||!body)||managing&&
+    (connection.userId!=='owner'||!sparkPrivateHost.test(connection.endpoint)))throw Error('spark_api_forbidden');
   if(!activating&&!validToken(connection.token))throw Error('spark_api_invalid_token');
   const headers={Accept:consume?accept:'application/json'};
   if(!activating)headers.Authorization='Bearer '+connection.token;
@@ -188,17 +190,27 @@ function summary(value){
   const result=profileSummary(value);
   return friendsBeta?{...result,friendsBeta:true}:result;
 }
-function checkBetaModels(data){
-  if(!friendsBeta)return;
-  if(data?.role!=='guest')throw Error('spark_api_identity_changed');
-  if(!Array.isArray(data.models))throw Error('spark_api_invalid_response');
-  if(!data.models.includes(sparkImageModel))throw Error('spark_api_beta_image_missing');
-  if(!data.models.includes(sparkVeda.id))throw Error('spark_api_beta_video_missing');
-  if(!data.models.includes(sparkMusicModel))throw Error('spark_api_beta_music_missing');
+function modelList(data){
+  const list=data?.models;
+  if(data?.version!==1||!Array.isArray(list)||!list.every(id=>typeof id==='string'&&id&&id.trim()===id)||
+     new Set(list).size!==list.length)throw Error('spark_api_invalid_response');
+  return supported.filter(id=>list.includes(id));
+}
+// Verify the response for the credential that initiated this request. Older
+// private servers have no role field and cannot confer administrative access.
+export function assertSparkGrant(data,connection,model){
+  const models=modelList(data);
+  const guest=/^guest_[a-f0-9]{32}$/.test(connection.userId);
+  if(data.instanceId!==connection.instanceId||data.userId!==connection.userId||
+     (sparkFunnelHost.test(connection.endpoint)||connection.userId.startsWith('guest_'))&&!guest||
+     (guest?data.role!=='guest':data.role!==undefined&&(data.role!=='owner'||connection.userId!=='owner')))
+    throw Error('spark_api_identity_changed');
+  if(!models.includes(model))throw Error(denied.get(model)??'spark_api_forbidden');
+  if(model===sparkVeda.id&&data.vedaMemoryGiB!==64)throw Error('spark_api_invalid_response');
 }
 function capabilities(data,connection){
-  if(data?.version!==1||!Array.isArray(data.models))throw Error('spark_api_invalid_response');
-  const models=supported.filter(id=>data.models.includes(id));
+  const models=modelList(data);
+  if(sparkFunnelHost.test(connection.endpoint)&&data.role!=='guest')throw Error('spark_api_identity_changed');
   if(!models.length)throw Error('spark_api_forbidden');
   const result={...queue(data),models,...accessProfile(data,connection)};
   const h3Image=models.includes(sparkImageModel)&&h3Advertised(data);
@@ -210,18 +222,18 @@ function capabilities(data,connection){
   return result;
 }
 // Never cache admission across accounts, deployments or separate candidates.
-export async function sparkH3Image(home,{signal,request=httpsRequest,crypt}={}){
+export async function sparkH3Image(home,{signal,request=httpsRequest,crypt,requireVideo=false}={}){
   const connection=sparkConnection(home,crypt);
   if(!connection)throw Error('spark_api_disconnected');
   const timeout=AbortSignal.timeout(10000);
   const data=await readSpark(connection,'/v1/capabilities',signal?AbortSignal.any([signal,timeout]):timeout,request);
   signal?.throwIfAborted();
   if(JSON.stringify(sparkConnection(home,crypt))!==JSON.stringify(connection))throw Error('spark_api_settings_changed');
-  if(data?.instanceId!==connection.instanceId||data.userId!==connection.userId)throw Error('spark_api_identity_changed');
-  const profile=capabilities(data,connection);
-  if(!profile.models.includes(sparkImageModel))throw Error('spark_api_forbidden');
-  if(!profile.h3Image)throw Error('spark_image_capabilities_unavailable');
-  return profile.h3Image;
+  assertSparkGrant(data,connection,sparkImageModel);
+  if(requireVideo)assertSparkGrant(data,connection,sparkVeda.id);
+  const caps=h3Advertised(data);
+  if(!caps)throw Error('spark_image_capabilities_unavailable');
+  return caps;
 }
 const activations=new Set();
 async function activateProfile(home,inviteCode,request,crypt){
@@ -235,7 +247,6 @@ async function activateProfile(home,inviteCode,request,crypt){
       probe:async connection=>{
         const data=await readSpark(connection,'/v1/capabilities',AbortSignal.timeout(15000),request);
         const binding=identity(data??{});
-        checkBetaModels(data);
         return {...capabilities(data,{...binding,endpoint:connection.endpoint}),...binding,...summary(connection)};
       },
     });
@@ -246,8 +257,8 @@ async function activateProfile(home,inviteCode,request,crypt){
 export async function sparkApiControl(path,body,home,request=httpsRequest,crypt){
   const save=path==='/media-credential-save',check=path==='/media-credential-check';
   if(save&&body?.provider==='spark'&&Object.hasOwn(body,'inviteCode')){
-    if(friendsBeta&&body.consentVersion!==sparkBetaConsentVersion)throw Error('spark_api_consent_required');
-    if(Object.keys(body).length!==(friendsBeta?3:2))throw Error('invalid_media_credential');
+    if(body.consentVersion!==sparkBetaConsentVersion)throw Error('spark_api_consent_required');
+    if(Object.keys(body).length!==3)throw Error('invalid_media_credential');
     return activateProfile(home,body.inviteCode,request,crypt);
   }
   if(friendsBeta&&(save||body?.endpoint!==undefined||body?.token!==undefined))throw Error('spark_api_forbidden');
@@ -264,6 +275,10 @@ export async function sparkApiControl(path,body,home,request=httpsRequest,crypt)
   if(path==='/media-credentials')return summary(previous);
   if(!save&&!check)throw Error('unknown_route');
   if(previous?.pending)throw Error('spark_api_invite_uncertain');
+  if(check&&body.endpoint===undefined&&body.token===undefined){
+    if(previous?.invalid)throw Error(friendsBeta?'spark_api_disconnected':'spark_api_config_invalid');
+    if(!previous||previous.disabled)throw Error('spark_api_disconnected');
+  }
   const funnel=sparkFunnelHost.test(previous?.endpoint);
   if(friendsBeta&&!funnel)throw Error('spark_api_disconnected');
   if(funnel&&(!check||body.token!==undefined||body.endpoint!==undefined&&body.endpoint!==previous.endpoint))
@@ -277,21 +292,22 @@ export async function sparkApiControl(path,body,home,request=httpsRequest,crypt)
   Object.assign(next,identity(data??{}));
   if(next.userId===token)throw Error('spark_api_invalid_response');
   if(reuse&&(previous.userId!==next.userId||previous.instanceId!==next.instanceId))throw Error('spark_api_identity_changed');
-  checkBetaModels(data);
   const result=capabilities(data,next);
   // A stale probe must not bring a disconnected profile back online.
   let current;
   try{current=load(home,crypt);}catch{current={invalid:true};}
   if(JSON.stringify(previous)!==JSON.stringify(current))throw Error('spark_api_settings_changed');
   if(save)store(home,next);
+  if(check&&reuse)result.mediaBinding=ownerBinding(next);
   if(result.role==='owner'&&(save||reuse))result.binding=ownerBinding(next);
   return {...summary(save?next:previous?.invalid?null:previous),...result,check:'ok'};
 }
 
 export async function sparkAccessControl(body,home,request=httpsRequest){
   if(friendsBeta)throw Error('spark_api_owner_required');
-  const owner=sparkConnection(home);
-  if(owner?.userId!=='owner')throw Error('spark_api_owner_required');
+  let owner;
+  try{owner=sparkConnection(home);}catch{throw Error('spark_api_owner_required');}
+  if(owner?.userId!=='owner'||!sparkPrivateHost.test(owner.endpoint))throw Error('spark_api_owner_required');
   if(body?.binding!==ownerBinding(owner))throw Error('spark_api_settings_changed');
   const operation=accessRequest(body,supported);
   const signal=AbortSignal.timeout(15000);

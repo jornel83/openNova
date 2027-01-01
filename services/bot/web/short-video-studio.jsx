@@ -1,5 +1,6 @@
 import React,{useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {api} from './workbench-data.mjs';
+import {sparkErrors} from '../spark-messages.mjs';
 import {videoEditScope} from './short-video-discussion.mjs';
 import {Btn,Dialog,Steps,explain,upload,Media,MediaSource} from './short-video-shared.jsx';
 import {VisualBadge,VisualResult} from './short-video-visual.jsx';
@@ -57,7 +58,7 @@ export function Progress({w,act}){
     spark_frame_result:'Spark 返回尺寸或采样画布不符。已保留原任务，未裁切或重新提交。',
     spark_image_capabilities_unavailable:'无法核对 Spark 图片生成能力，请检查连接和服务版本。',
     spark_veda_oom:'Spark 可用显存不足，请释放显存后重试。',spark_image_output_empty:'本次出图为空，请检查图片模型。',
-  }[j.reason];
+  }[j.reason]??(Object.hasOwn(sparkErrors,j.reason)?sparkErrors[j.reason]:undefined);
   const failedModel=j.seedance&&!j.cloud?'Seedance 生成失败，请检查火山方舟配置和服务状态。':
     j.cloud&&!j.seedance?'HappyWan 生成失败，请检查百炼配置和服务状态。':'';
   const paid=['looks','candidate','shots','compose','frames','pickups'].includes(j.kind);

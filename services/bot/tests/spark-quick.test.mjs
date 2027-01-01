@@ -48,7 +48,8 @@ function fixture(t){
     writeFileSync(join(home,'credentials/spark-api.json'),JSON.stringify(value.disabled?value:{sealedGuest}),{mode:0o600});
   }
   install();
-  const remote={profile:{...connection,models,role:'guest',h3Image:{version:1,create:[size],edit:[],multi:[]}},puts:[]};
+  const remote={profile:{...connection,version:1,models,role:'guest',vedaMemoryGiB:64,
+    h3Image:{version:1,create:[size],edit:[],multi:[]}},puts:[]};
   const request=(url,opts,callback)=>{
     const req=new EventEmitter();
     req.end=body=>{
@@ -102,6 +103,61 @@ test('quick creation is interactive-only and restricted to the activated user',a
   await assert.rejects(run('refresh',{id:job.id}),/quick_changed/);
   install({disabled:true,guest:true});
   await assert.rejects(run('state'),/disconnected/);
+});
+
+for(let mask=1;mask<=7;mask++){
+  const granted=models.filter((_,i)=>mask&(1<<i));
+  test('quick grants are independent for '+granted.join('+'),async t=>{
+    const {remote,start,run}=fixture(t);
+    remote.profile.models=granted;
+    if(!granted.includes(models[0]))delete remote.profile.h3Image;
+    if(!granted.includes(models[1]))delete remote.profile.vedaMemoryGiB;
+    for(const [idx,kind] of ['image','video','music'].entries()){
+      const before=await run('state');
+      if(!granted.includes(models[idx])){
+        await assert.rejects(start(kind),/forbidden/);
+        assert.deepEqual(await run('state'),before);
+        continue;
+      }
+      const {job:{id}}=await start(kind);
+      assert.equal((await run('refresh',{id})).job.status,'succeeded');
+      assert.equal((await run('download',{id})).job.status,'saved');
+    }
+    assert.deepEqual(remote.puts.map(x=>x.body.model),granted);
+  });
+}
+
+test('quick creation verifies the current guest, list and selected capabilities before reservation',async t=>{
+  const {remote,start,run}=fixture(t);
+  const verified=remote.profile;
+  for(const changes of [{role:'owner'},{instanceId:'f'.repeat(32)},{userId:'owner'},
+    {version:2},{models:[models[0],null]},{models:[models[0],models[0]]},{models:[]},{models:'not-an-array'}]){
+    remote.profile={...verified,...changes};
+    await assert.rejects(start('image'),/identity_changed|invalid_response/);
+  }
+  remote.profile={...verified,vedaMemoryGiB:undefined,h3ImageNative:null};
+  await assert.rejects(start('video'),/invalid_response/);
+  assert.equal((await run('state')).job,null);
+  const {job}=await start('music');
+  assert.equal(job.kind,'music');
+  assert.deepEqual(remote.puts.map(x=>x.body.model),[models[2]]);
+});
+
+test('a partial grant change cannot replay a missing job or rewrite its receipt',async t=>{
+  const {remote,start,run}=fixture(t);
+  remote.fail=true;
+  await assert.rejects(start('video'),/unavailable/);
+  remote.fail=false;
+  const {job:{id}}=await run('state');
+  const missing=await run('refresh',{id});
+  remote.profile.models=[models[2]];
+  await assert.rejects(run('retry',{id,confirmed:true}),/forbidden/);
+  assert.equal(remote.puts.length,1);
+  assert.deepEqual(await run('state'),missing);
+  remote.profile.models=[models[1]];
+  await run('retry',{id,confirmed:true});
+  assert.equal(remote.puts.length,2);
+  assert.deepEqual(remote.puts[1],remote.puts[0]);
 });
 
 for(const [idx,kind] of ['image','video','music'].entries()){

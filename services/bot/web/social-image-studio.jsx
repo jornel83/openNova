@@ -190,6 +190,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
       const code=e.code||e.message;
       const changed=code==='social_image_changed'||code==='project_state_changed';
       if(active()&&['unsupported_spark_image_size','spark_image_capabilities_unavailable','spark_api_disconnected',
+          'spark_api_image_not_granted','spark_api_identity_changed','spark_api_unauthorized','spark_api_forbidden',
           'image_model_changed','image_model_unavailable','unsupported_seedream_size'].includes(code))config.reload();
       if(code==='social_image_recheck')update({screen:'history'});
       update({error:code==='social_image_recheck'?'上次操作后记录已更新，本次未重复提交。请先核对结果。':changed?'项目已更新，请刷新后核对当前结果，再决定是否继续。':

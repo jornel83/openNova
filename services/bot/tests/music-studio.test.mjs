@@ -69,6 +69,7 @@ test('new music project keeps the same confirmed request across a missing receip
   const creations=[],sends=[],opened=[];
   t.mock.method(api,'call',async(name,body)=>{
     if(name==='media-credentials')return {configured:true};
+    if(name==='media-credential-check')return {check:'ok',models:['ace-music-v1-flash']};
     if(name==='project-action'){creations.push(body);return {result:{id:projectId}};}
     if(name==='projects')return {state};
     if(name==='music-state')return base;
@@ -113,6 +114,57 @@ test('new music project keeps the same confirmed request across a missing receip
   assert.deepEqual(sends[1],sends[0]);
   assert.deepEqual(opened,[projectId]);
 });
+
+test('music creation requires a verified ACE grant, keeps the draft offline and binds the confirmed identity',async t=>{
+  const mediaBinding='b'.repeat(64),sends=[];
+  let attempt=0;
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='media-credential-check'){
+      assert.deepEqual(body,{provider:'spark'});
+      attempt++;
+      if(attempt===1)return {check:'ok',models:['minimax-h3-veda','minimax-h3-image']};
+      if(attempt===2)throw Object.assign(Error('offline'),{code:'spark_api_unavailable'});
+      return {check:'ok',models:['ace-music-v1-flash'],mediaBinding,channel:'funnel',role:'guest'};
+    }
+    if(name==='projects')return {state};
+    if(name==='music-action'){sends.push(body);return {...base,revision:1,versions:[{...first,status:'queued'}]};}
+    assert.fail(name);
+  });
+  const view=render(React.createElement(MusicCard,{projectId,selectProject:selected,drafts:new Map(),read:read(base)}));
+  await click(view,'创作音乐');
+  entered(view.getByLabelText('音乐描述'),'山谷里的鸟鸣');
+  entered(view.getByLabelText('目标时长（秒）'),'120');
+  const submit=()=>view.getByRole('button',{name:'生成音乐'});
+  assert.match(view.getByRole('alert').textContent,/未获 ACE Music/);
+  assert.ok(submit().disabled);
+  await click(view,'重新核对授权');
+  assert.ok(submit().disabled);
+  assert.equal(sends.length,0);
+  await click(view,'重新核对授权');
+  assert.equal(view.getByLabelText('目标时长（秒）').value,'120');
+  assert.match(view.getByRole('alert').textContent,/10～60/);
+  assert.ok(submit().disabled);
+  entered(view.getByLabelText('目标时长（秒）'),'60');
+  assert.ok(!submit().disabled);
+  await click(view,'生成音乐');
+  assert.equal(sends.length,1);
+  assert.equal(sends[0].mediaBinding,mediaBinding);
+  assert.equal(sends[0].prompt,'山谷里的鸟鸣');
+});
+
+for(const profile of [{role:'guest',channel:'funnel',beta:true},{role:'guest'},{role:'owner'}]){
+  test('music duration depends on the verified access policy '+JSON.stringify(profile),async t=>{
+    t.mock.method(api,'call',async name=>{
+      assert.equal(name,'media-credential-check');
+      return {check:'ok',models:['ace-music-v1-flash'],...profile};
+    });
+    const view=render(React.createElement(MusicCard,{projectId,selectProject:selected,drafts:new Map(),read:read(base)}));
+    await click(view,'创作音乐');
+    entered(view.getByLabelText('音乐描述'),'溪水');
+    entered(view.getByLabelText('目标时长（秒）'),'600');
+    assert.ok(!view.getByRole('button',{name:'生成音乐'}).disabled);
+  });
+}
 
 test('project music versions play local audio and save exactly the selected file without generating on reopen',async t=>{
   const reads=[],sends=[],drafts=new Map();
@@ -178,9 +230,10 @@ test('retry after a failed song creates a separate instrumental with no hidden l
   t.mock.method(api,'call',async(name,body)=>{
     if(name==='projects')return {state};
     if(name==='music-media')return {url:'https://example.test/untrusted.wav'};
+    if(name==='media-credential-check')return {check:'ok',models:['ace-music-v1-flash']};
     if(name==='music-action'){
       editions.push(body);
-      return {...base,revision:11,versions:[{...first,version:2},...failed.versions]};
+      return {...base,revision:11,versions:[{...first,id:'music_'+'d'.repeat(32),version:2},...failed.versions]};
     }
     assert.fail(name);
   });

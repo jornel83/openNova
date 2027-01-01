@@ -12,6 +12,8 @@ import {validImageRoles} from '../projects/social-image-policy.mjs';
 import {withinImageBudget,imageAnalysisTimeoutMs} from '../projects/social-image-timing.mjs';
 import {staticPreviews,reviewStaticImage,uncertainReview} from './static-image-review.mjs';
 import {chatImageUnderstanding} from './chat-image-understanding.mjs';
+import {sparkErrors} from '../spark-messages.mjs';
+import {mediaModelBinding} from './media-model-binding.mjs';
 
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 function profile(home){
@@ -41,28 +43,43 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
   function active(){
     try{return models?.activeRef()??null;}catch{return null;}
   }
-  function settings(body={}){
+  async function settings(body={}){
     if(!body||typeof body!=='object'||Array.isArray(body))throw Error('image_model_invalid');
+    let checked;
     if(Object.keys(body).length){
       if(Object.keys(body).length!==2||typeof body.provider!=='string'||!Object.hasOwn(staticModels,body.provider)||
         typeof body.revision!=='string')throw Error('image_model_invalid');
       if(body.revision!==preference().revision)changed();
-      if(!available(body.provider))unavailable();
+      if(body.provider==='spark'){
+        checked=await config();
+        if(body.revision!==preference().revision)changed();
+        if(!checked.available.spark)throw Error(checked.sparkError??'image_model_unavailable');
+      }else if(!available('ark'))unavailable();
       const result=db.prepare("INSERT INTO opennova_image_default VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider,revision=excluded.revision WHERE revision=?")
         .run(body.provider,randomUUID(),body.revision);
       if(!result.changes)changed();
     }
-    return {...preference(),available:{spark:available('spark'),ark:available('ark')}};
+    const {available:usable,sparkError}=checked??await config();
+    return {...preference(),available:usable,...sparkError&&{sparkError}};
   }
   async function config(){
-    const pref=settings();
-    let h3Image=null;
-    if(pref.available.spark)try{
-      const key=identity('spark'),caps=await readH3Image();
-      if(identity('spark')===key)h3Image=h3Capabilities(caps);
-    }catch{/* Keep both the draft and offline history accessible. */}
+    const pref=preference();
+    let h3Image=null,sparkError;
+    try{
+      const key=sparkIdentity();
+      if(!key)throw Error('spark_api_disconnected');
+      const caps=await readH3Image();
+      if(sparkIdentity()!==key)throw Error('spark_api_settings_changed');
+      h3Image=h3Capabilities(caps);
+      if(!h3Image)throw Error('spark_image_capabilities_unavailable');
+    }catch(error){
+      // Never publish raw transport errors. A denied Spark account does not
+      // change the selected provider or disable independent Ark credentials.
+      sparkError=Object.hasOwn(sparkErrors,error?.message)?error.message:'spark_image_capabilities_unavailable';
+    }
     if(pref.revision!==preference().revision)changed();
-    return {...pref,h3Image,configured:pref.available[pref.provider]};
+    const usable={spark:!!h3Image,ark:available('ark')};
+    return {...pref,h3Image,available:usable,configured:usable[pref.provider],...sparkError&&{sparkError}};
   }
   function bind({text,provider,modelRevision,frozen=false}){
     const pref=preference();
@@ -73,12 +90,12 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
     if(provider!==undefined&&target!==provider)changed();
     const analysis=active();
     return {provider:target,model:staticModels[target],modelRevision:pref.revision,identity:identity(target),
-      analysisModel:analysis?.model??'',analysisBinding:hash(analysis)};
+      analysisModel:analysis?.model??'',analysisBinding:hash(mediaModelBinding(analysis))};
   }
   function assert(route){
     if(!route||!Object.hasOwn(staticModels,route.provider)||route.model!==staticModels[route.provider]||
        route.modelRevision!==preference().revision||identity(route.provider)!==route.identity||
-       route.analysisBinding!==hash(active()))changed();
+       route.analysisBinding!==hash(mediaModelBinding(active())))changed();
   }
   async function resolve({text,provider,modelRevision,refs=[],signal,width,height,size,ratio,quality,scene=-1,frozen,
     referenceMode,imageMode}){
@@ -164,5 +181,5 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
   // production model for follow-ups when it has no delta implementation.
   const understanding=chatImageUnderstanding({home,models,clientFactory,readNative,active,assert,
     completeDelta:completeDelta??(plan?async()=>null:undefined)});
-  return {settings,config,bind,resolve,identity,assert,verify,plan:planRound,review,...understanding};
+  return {settings,preference,config,bind,resolve,identity,assert,verify,plan:planRound,review,...understanding};
 }

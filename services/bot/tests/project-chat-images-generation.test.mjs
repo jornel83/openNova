@@ -111,6 +111,35 @@ function fixture(t,overrides={}){
     change:patch=>state={...state,...patch},get generator(){return g;},reopen:async()=>{await g.close();open();await g.recover();await g.idle();}};
 }
 
+test('partial Spark access blocks new drafts and revoked confirmations while an explicit Ark choice still works',async t=>{
+  let permission=false;
+  const f=fixture(t,{readH3Image:async()=>{
+    if(!permission)throw Error('spark_api_image_not_granted');
+    return caps;
+  }});
+  const config=await f.pipeline.settings({});
+  assert.equal(config.provider,'spark');
+  assert.deepEqual(config.available,{spark:false,ark:true});
+  await assert.rejects(f.pipeline.settings({provider:'spark',revision:'initial'}),/spark_api_image_not_granted/);
+  f.newTurn('画一张果汁海报');
+  const failed=await f.submit(create);
+  assert.equal(failed.error,'spark_api_image_not_granted');
+  assert.match(failed.message,/未获 H3 Image 图片权限/);
+  permission=true;
+  f.newTurn('画一张全新果园海报');
+  const next=await f.submit({...create,continuity:'new'});
+  assert.equal(next.status,'awaiting_confirmation');
+  permission=false;
+  const blocked=await f.confirm(next.id);
+  assert.equal(blocked.error,'spark_api_image_not_granted');
+  assert.deepEqual([f.renders.length,f.reads.length,f.plans.length],[0,0,0]);
+  await f.pipeline.settings({provider:'ark',revision:'initial'});
+  f.newTurn('画一张饮料海报');
+  const ark=await f.submit({...create,continuity:'new'});
+  assert.equal((await f.confirm(ark.id)).status,'completed');
+  assert.deepEqual(f.renders.map(r=>r.env.arguments.provider),['ark']);
+});
+
 test('selected historical 888×1184 receives one native planned edit after explicit consent, never on the tool loop',async t=>{
   const f=fixture(t),a=f.bind(),b=f.bind('选定封面.png',73);
   f.social(1,[a,b]);f.newTurn();
@@ -226,7 +255,7 @@ test('plain text follows the default Ark route and a changed default cannot disp
   const f=fixture(t);
   f.newTurn('画一张饮料广告');
   const old=await f.submit(create);
-  f.pipeline.settings({provider:'ark',revision:'initial'});
+  await f.pipeline.settings({provider:'ark',revision:'initial'});
   await assert.rejects(f.confirm(old.id),/image_model_changed/);
   f.newTurn('画一张饮料广告');
   const {id}=await f.submit({...create,provider:'spark',model:'minimax-h3-image'});
@@ -436,7 +465,7 @@ for(const stage of ['responded','succeeded','rejected','submitting']){
     const f=fixture(t,{runner:env=>({tool:env.tool,operationId:env.context.operationId,
       binding:env.context.binding,status:'failed',error:{code:error},
       generation:{provider:'ark',model:env.arguments.model,size:env.arguments.size,status:stage,remoteCalls:1,requestId:'receipt-1'}})});
-    f.pipeline.settings({provider:'ark',revision:'initial'});
+    await f.pipeline.settings({provider:'ark',revision:'initial'});
     f.newTurn('画一张海报');
     const {id}=await f.submit(create);
     const result=await f.confirm(id);
@@ -503,7 +532,7 @@ test('chat honors precise 1K pixels, user tiers, and legacy defaults without imp
   await assert.rejects(resolve({text:'生成960x1280'}),/unsupported_spark_image_size/);
   await assert.rejects(resolve({refs:[{width:960,height:1280,slot:{index:1}}]}),/unsupported_spark_image_size/);
   grants.caps=expanded;
-  f.pipeline.settings({provider:'ark',revision:'initial'});
+  await f.pipeline.settings({provider:'ark',revision:'initial'});
   for(const size of Object.values(native1K)){
     await assert.rejects(resolve({text:'生成 '+size}),/unsupported_seedream_size/);
     await assert.rejects(resolve({size}),/unsupported_seedream_size/);
@@ -1015,7 +1044,7 @@ test('native reference / missing source echo or wrong mode, seed or sampling can
 
 test('native reference / a provider change never grants independent reference to Ark',async t=>{
   const {f,act,card,attach,turn}=characterFixture(t,{caps:independent});
-  f.pipeline.settings({provider:'ark',revision:'initial'});
+  await f.pipeline.settings({provider:'ark',revision:'initial'});
   const id=await turn(archery,await attach());
   assert.equal(card(id).method,'redraw');
   assert.deepEqual(card(id).referenceSizes,[]);
@@ -1470,7 +1499,7 @@ async function pendingReference(t,{allowReview=true,readNative=directVision,sess
   const id=await turn('参考角色外观，重新设计蹲姿动作',await attach());
   await act(id,'confirm',{allowReview});
   assert.equal(f.ops.get(id).imagePlan.canRecover,true,f.ops.get(id).error);
-  return {...fixture,id,ready:(beforeReturn=()=>{})=>{lookup=(env,done)=>{beforeReturn();return done(env);};}};
+  return {...fixture,id,ready:(beforeReturn=()=>{})=>{lookup=async(env,done)=>{await beforeReturn();return done(env);};}};
 }
 
 test('manual lookup: a .107 reference receipt after restart reviews once and reports an incorrect pose before repair',async t=>{
@@ -1539,7 +1568,7 @@ test('manual lookup: a lost or narrowed grant, source, session, project or model
       const row=f.ops.get(id);
       if(reason==='session')sessionId='other';
       if(reason==='project')f.change({revision:f.store.state().revision+1});
-      if(reason==='model')f.pipeline.settings({revision:f.pipeline.settings().revision,provider:'ark'});
+      if(reason==='model')return f.pipeline.settings({revision:f.pipeline.preference().revision,provider:'ark'});
       if(reason==='source')f.ops.finish(row.requestId,{images:[]});
       if(reason==='cancelled')f.ops.finish(row.requestId,{status:'cancelled'});
       if(reason==='revoked')f.ops.put({...f.ops.get('chat-image-plan-'+id),allowReview:false});

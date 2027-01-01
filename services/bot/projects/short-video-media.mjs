@@ -109,12 +109,15 @@ function imageContext(ctx,id,paths,hashes){
 // consults the current deployment and never changes its operation ID.
 async function frameSizes(ctx){
   try{
-    const capabilities=await (ctx.readH3Image??sparkH3Image)(ctx.home,{signal:ctx.signal});
+    // An implicit first frame is a separate paid operation. Do not start
+    // one without both grants. Existing image receipts bypass this path.
+    const capabilities=await (ctx.readH3Image??sparkH3Image)(ctx.home,{signal:ctx.signal,requireVideo:ctx.kind==='video'});
     const mode=h3Mode(ctx.files.length),[w,h]=ctx.ratio.split(':').map(Number);
     const sizes=h3Capabilities(capabilities)?.[mode].filter(size=>sameRatio(w,h,size));
     if(sizes?.length)return sizes;
-  }catch{
+  }catch(error){
     ctx.signal.throwIfAborted();
+    if(Object.hasOwn(sparkErrors,error.message))throw fault('invalid',error.message);
     throw fault('invalid','spark_image_capabilities_unavailable');
   }
   throw fault('invalid','spark_frame_size');

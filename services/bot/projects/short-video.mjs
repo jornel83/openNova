@@ -13,6 +13,7 @@ import {chatFeedback,editFeedback,shotSeconds,unsavedCut as hasUnsavedCut} from 
 import {planShortVideo} from './short-video-plan.mjs';
 import {shortVideoWebAccess,materialBytes} from './short-video-plan-sources.mjs';
 import {generateShortVideoMedia} from './short-video-media.mjs';
+import {sparkErrors} from '../spark-messages.mjs';
 import {selectedShot,changeFrame,preparePickups,normalizeInsert,durationOf,anchorFor,pickupSpec,timelineShot,timingRecord} from './short-video-assembly.mjs';
 import {clearClip,frameSpec,isGeneratedShot,retakeMethod,supportsKeyframe} from './short-video-model.mjs';
 import {auditShortVideoShot} from './short-video-audit.mjs';
@@ -905,8 +906,8 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
             continue;
           }
         }
-        if(track.status==='paused')throw Error('short_video_music_paused');
-        if(track.status==='failed'){delete j.musicAction;throw Error('short_video_music_failed');}
+        if(track.status==='paused')throw Object.assign(Error('short_video_music_paused'),{reason:track.error});
+        if(track.status==='failed'){delete j.musicAction;throw Object.assign(Error('short_video_music_failed'),{reason:track.error});}
         await delay(1500,undefined,{signal});
       }
     }
@@ -1014,7 +1015,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
         browsers.get(w.projectId)?.abort();
       }
       const code=w.error=errorName(e);
-      if(['bailian_credentials_unavailable','happywan_credentials','spark_veda_oom','spark_image_output_empty',
+      if(Object.hasOwn(sparkErrors,e.reason)||['bailian_credentials_unavailable','happywan_credentials','spark_veda_oom','spark_image_output_empty',
         'spark_frame_size','spark_frame_result','spark_image_capabilities_unavailable',
         'video_credentials_unavailable','seedance_credentials','seedance_submit_unconfirmed','seedance_first_frame',
         'seedance_reference_rejected'].includes(e.reason))w.job.reason=e.reason;

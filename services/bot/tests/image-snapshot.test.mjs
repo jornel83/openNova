@@ -60,10 +60,13 @@ test('lock changes select a different environment and override cannot bypass ver
   assert.ok(!['ARK_API_KEY','OPENNOVA_IMAGE_ARK_KEY_FILE','OPENNOVA_IMAGE_REPOSITORY_ROOT'].some(key=>key in local.env));
 });
 
-test('Spark uses SSH connection settings, while Ark credentials stay scoped to the cloud provider',()=>{
+test('only legacy owner recovery gets SSH settings, Ark credentials stay scoped to the cloud provider',()=>{
   const source={ARK_API_KEY:'fixture-cloud-key',OPENNOVA_IMAGE_ARK_KEY_FILE:'fixture-key-file',
     OPENNOVA_SPARK_SSH_HOST:'fixture-spark',SSH_AUTH_SOCK:'/tmp/test-agent'};
-  const local=imageRuntimeEnv({spark:true,source}),cloud=imageRuntimeEnv({source});
+  const api=imageRuntimeEnv({spark:true,source}),cloud=imageRuntimeEnv({source});
+  assert.equal(api.OPENNOVA_SPARK_API_ONLY,'1');
+  assert.ok(!('SSH_AUTH_SOCK' in api)&&!('OPENNOVA_SPARK_SSH_HOST' in api)&&!('ARK_API_KEY' in api));
+  const local=imageRuntimeEnv({spark:true,legacySSH:true,source});
   assert.equal(local.SSH_AUTH_SOCK,source.SSH_AUTH_SOCK);assert.equal(local.OPENNOVA_SPARK_SSH_HOST,source.OPENNOVA_SPARK_SSH_HOST);
   assert.ok(!('ARK_API_KEY' in local)&&!('OPENNOVA_IMAGE_ARK_KEY_FILE' in local));
   assert.equal(cloud.ARK_API_KEY,source.ARK_API_KEY);assert.ok(!('SSH_AUTH_SOCK' in cloud));
@@ -152,6 +155,11 @@ test('pre-native API snapshots keep the original four profile files for recovery
       width:888,height:1184,prompt:'旧图',outputPath:join(home,'result.png')}};
   // The old archive stub cannot run an executor. The bundled reader must
   // stop on a missing journal before doing any remote work or local crop.
+  assert.throws(()=>runImageGenerator(request,options),/spark_api_disconnected/);
+  mkdirSync(join(home,'credentials'),{mode:0o700,recursive:true});
+  writeFileSync(join(home,'credentials','spark-api.json'),JSON.stringify({
+    endpoint:'https://fixture.invalid.ts.net:9443',instanceId:'a'.repeat(32),userId:'owner',token:'b'.repeat(64),
+  }),{mode:0o600});
   await assert.rejects(runImageGenerator(request,options),/image_operation_state_missing/);
   mkdirSync(join(stateDir,operationId),{recursive:true});
   writeFileSync(join(stateDir,operationId,'operation.json'),JSON.stringify({

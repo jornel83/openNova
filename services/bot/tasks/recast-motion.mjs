@@ -8,6 +8,7 @@ import {join} from 'node:path';
 import {readJson,saveJson} from './agent-files.mjs';
 import {recastMediaFor,sparkVeda} from '../aesthetic-video-models.mjs';
 import {rewriteMotionPlan} from './recast-prompt.mjs';
+import {mediaModelBinding} from '../images/media-model-binding.mjs';
 
 export const routingVersion='recast-route-v1';
 
@@ -49,7 +50,7 @@ export function planMotion(tasks,task,shot,input,providerRef=tasks.modelProvider
 // but cannot supply a prompt cache or edit a prior approval receipt.
 const progress=new WeakMap();
 function journal(tasks,projectId,manifestSha256,providerRef,model=sparkVeda.id){
-  const key=filmPlanFingerprint([routingVersion,recastMediaFor(model).motion,projectId,manifestSha256,providerRef]);
+  const key=filmPlanFingerprint([routingVersion,recastMediaFor(model).motion,projectId,manifestSha256,mediaModelBinding(providerRef)]);
   const file=tasks.home&&join(tasks.home,'recast-planning',key+'.json');
   return {key,file};
 }

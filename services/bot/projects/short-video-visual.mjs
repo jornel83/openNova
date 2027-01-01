@@ -1,6 +1,7 @@
 /** A review never reserves a generation. Targets are resolved on the host. */
 import {supportsChatImages} from '../../agent/chat-vision.mjs';
 import {reviewVisualMedia} from '../images/visual-review.mjs';
+import {mediaModelBinding} from '../images/media-model-binding.mjs';
 import {digest,ensure,requireLook,shotLooks} from './short-video-model.mjs';
 import {selectedShot} from './short-video-assembly.mjs';
 import {mergeShotVisual,reviewedText} from './short-video-audit-vision.mjs';
@@ -130,7 +131,7 @@ export function createVisualWorkflow({modelContext,projects,signal,persist,queue
     const ref=provider();
     return ref&&supportsChatImages(ref)&&/^[\w][\w.:/-]{0,199}$/u.test(ref.model??'')?ref.model:null;
   }
-  const modelKey=()=>digest(provider()??null);
+  const modelKey=()=>digest(mediaModelBinding(provider()??null));
   const enabled=w=>!!w.visualAuto&&w.visualAuto===modelKey()&&!!name();
   function prepare(w,b,lib){
     if(b.expectedVisualModel!==undefined&&b.allowAnalysis===true)ensure(b.expectedVisualModel===modelKey(),consent);

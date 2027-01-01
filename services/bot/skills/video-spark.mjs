@@ -1,5 +1,4 @@
 import {createHash} from 'node:crypto';
-import {existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {sparkVeda} from '../aesthetic-video-models.mjs';
 import {sparkConnection,sparkGuestOnly} from '../images/spark-api.mjs';
@@ -39,17 +38,14 @@ function readOriginal(provider,args,record,uploadResume){
 
 export function videoSparkConnection({home,toolRoot,provider,args,record,uploadResume,localReplay}){
   let original;
-  if(args.task_id&&(home||record||args.output_dir&&existsSync(join(args.output_dir,'task.json')))){
+  if(args.task_id){
     original=readOriginal(provider,args,record,uploadResume);
     if(!original&&sparkGuestOnly(home))throw Error('spark_api_legacy_denied');
     if(!original||localReplay)return null;
   }
   if(record&&!home)throw Error('spark_api_config_invalid');
   const api=home&&sparkConnection(home);
-  if(!api){
-    if(original||record?.sparkApiDigest)throw Error('spark_api_disconnected');
-    return null;
-  }
+  if(!api)throw Error('spark_api_disconnected');
   if(provider!==sparkVeda.id)throw Error('spark_api_model_unsupported');
   if(!supportsSparkVideoApi(toolRoot))throw Error('spark_api_upgrade_required');
   const digest=identityDigest(api);

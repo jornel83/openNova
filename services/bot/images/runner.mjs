@@ -62,7 +62,9 @@ export function runImageGenerator(envelope,{home,signal,recoverOnly=false,snapsh
     if(!isAbsolute(python))throw Error();
     accessSync(python,constants.X_OK);
   }catch{throw Error('image_python_unavailable');}
-  const env=pin?.env??imageRuntimeEnv({credentials,spark}),root=pin?.archiveRoot??ROOT;
+  const env=legacy?imageRuntimeEnv({credentials:false,spark:true,legacySSH:true}):
+    pin?.env??imageRuntimeEnv({credentials,spark});
+  const root=pin?.archiveRoot??ROOT;
   if(api){
     delete env.OPENNOVA_SPARK_SSH_HOST;
     delete env.SSH_AUTH_SOCK;

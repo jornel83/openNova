@@ -90,7 +90,7 @@ async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,a
       }
       const id='music_'+randomUUID().replaceAll('-','');
       writeFileSync(scoreFile,Buffer.alloc(16));
-      tracks.push({id,status:hooks.music??'succeeded',seconds:request.seconds,sha256:digest(readFileSync(scoreFile))});
+      tracks.push({id,status:hooks.music??'succeeded',error:hooks.musicError,seconds:request.seconds,sha256:digest(readFileSync(scoreFile))});
       ops.put({kind:'music_action',id:'music-action-'+digest(request.actionId),projectId,jobId:id});
     },
     media:({projectId:id,id:jobId,sha256})=>{
@@ -433,6 +433,21 @@ test('short video: pausing finishes the current shot and returning to a directio
   assert.equal(renders.length,3);
 });
 
+test('short video: a denied Spark grant survives reopening, unknown transport details never reach the workflow',async t=>{
+  const {board,act,hooks,state,restart,renders}=await fixture(t);
+  const w=await board();
+  for(const reason of ['spark_api_image_not_granted','private:token']){
+    hooks.generate=async()=>{throw Object.assign(Error('short_video_media_invalid'),{reason});};
+    const failed=await act('looks',{shots:w.board.shots,allowGeneration:true},'failed');
+    assert.equal(failed.job.reason,reason==='private:token'?undefined:reason);
+    await restart();
+    assert.equal(state().job.reason,failed.job.reason);
+    assert.equal(JSON.stringify(state()).includes('private:token'),false);
+    await act('dismiss');
+  }
+  assert.equal(renders.length,2);
+});
+
 test('short video: reuse a paused soundtrack receipt on restart and retry local export without new generation',async t=>{
   const {board,act,renders,hooks,scores,tracks,scoreFile,cuts,restart,projectId}=await fixture(t);
   let w=await board();
@@ -440,9 +455,10 @@ test('short video: reuse a paused soundtrack receipt on restart and retry local 
   w=await act('confirm',{looks:w.board.looks});
   w=await act('render',{shots:w.board.shots,allowGeneration:true});
   await assert.rejects(act('compose',{music:true}),/short_video_confirmation/);
-  hooks.music='paused';
+  hooks.music='paused';hooks.musicError='spark_api_music_not_granted';
   w=await act('compose',{captions:false,music:true,allowGeneration:true},'paused');
   assert.equal(w.error,'short_video_music_paused');
+  assert.equal(w.job.reason,'spark_api_music_not_granted');
   assert.equal(scores[0].expectedProject.projectId,projectId);
   assert.equal(scores[0].seconds,12);
   assert.equal(scores[0].lyrics,'[Instrumental]');
@@ -452,6 +468,7 @@ test('short video: reuse a paused soundtrack receipt on restart and retry local 
   hooks.cutError='short_video_cut_encode';
   w=await act('resume',{allowGeneration:true},'failed');
   assert.equal(w.error,hooks.cutError);
+  assert.equal(w.job.reason,undefined);
   assert.equal(w.versions.length,0);
   hooks.cutError=null;
   w=await act('resume',{allowGeneration:true});
