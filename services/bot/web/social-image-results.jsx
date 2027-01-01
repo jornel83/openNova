@@ -2,7 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import {api} from './workbench-data.mjs';
 import {labels} from './api.mjs';
 import {ImageAnalysis} from './social-image-analysis.jsx';
-import {ImageReview,ImageRoute,ReviewPermission} from './image-review.jsx';
+import {ImageReview,ImageRoute} from './image-review.jsx';
 import {imageModelName} from '../images/static-image-spec.mjs';
 import {Icon} from './icons.jsx';
 import {imageAnalysisNote,looks,ratioLabel,referenceLabels,referenceNote,scenes,selectedLooks,reviewing,running} from './social-image-draft.mjs';
@@ -173,7 +173,7 @@ function CandidateStatus({round,item,context}){
     {recover&&<small>仅查询原任务，不会重复生成。</small>}
     {(recover||retry)&&<button className="wb-btn-secondary"
       disabled={context.busy||!!context.live||(!recover&&!context.canGenerate)}
-      onClick={()=>context.run({action:recover?'recover':'retry',roundId:round.id,index:item.index,...retry&&{allowReview:context.allowReview}})}>
+      onClick={()=>context.run({action:recover?'recover':'retry',roundId:round.id,index:item.index})}>
       {recover?'取回结果':'重试第 '+(item.index+1)+' 张'}
     </button>}
   </div>;
@@ -185,10 +185,9 @@ const textModes={none:'无文字',preserve:'保留文字',add:'添加文字',rem
 export function ImageRound({round,group,context,latest}){
   const {projectId,open,busy,run,edit,live,uncertain}=context;
   const {scene,refs,ratio,quality,prompt,count,id}=round;
-  const [allowReview,setReview]=useState(round.allowReview===true);
   const provider=round.provider||'spark';
   const route=context.routeFor('',provider);
-  context={...context,canGenerate:!!route.caps,allowReview,provider};
+  context={...context,canGenerate:!!route.caps,provider};
   const items=[...round.candidates].sort((a,b)=>a.index-b.index);
   const chosen=items.find(item=>item.index===round.selected && ready(item));
   const auditing=items.some(reviewing);
@@ -221,26 +220,23 @@ export function ImageRound({round,group,context,latest}){
           </div>
           <span className="si-pixels">图 {item.index+1} · {pixels(item.file)}</span>
           <ImageReview key={JSON.stringify([item.file.id,item.visualReview])} review={item.visualReview} provider={provider}
-            allowReview={allowReview} disabled={busy||!!live||uncertain||!context.canGenerate}
-            onRepair={item.repairId||item.canRepair===false?null:check=>run({action:'repair',roundId:id,index:item.index,
-              confirmed:true,allowVision:true,allowReview:check})}/>
+            offerReview={false} disabled={busy||!!live||uncertain||!context.canGenerate}
+            onRepair={item.repairId||item.canRepair===false?null:()=>run({action:'repair',roundId:id,index:item.index,
+              confirmed:true,allowVision:true})}/>
         </>:<CandidateStatus round={round} item={item} context={context}/>}
       </div>)}
     </div>}
     <ImageAnalysis key={items.length?'results':context.revision} {...{round,items,context,latest}}/>
     {(!items.length&&latest||items.some(item=>['cancelled','failed'].includes(item.status)))&&<div className="si-model">
       <ImageRoute provider={provider} refs={!!refs.length}/>
-      <ReviewPermission checked={allowReview} onChange={setReview} disabled={busy||!!live} refs={!!refs.length}/>
     </div>}
     {route.error&&latest&&provider!==context.composerProvider&&<div className="si-analysis-note">{message(route.error)}</div>}
     <div className="si-round-actions">
       <button className="si-small" disabled={busy} onClick={()=>edit(round)}><Icon name="compose"/>重新编辑</button>
-      {!!items.length&&<button className="si-small" disabled={busy||!!live||uncertain||!route.caps} title={refs.length?imageAnalysisNote:undefined} onClick={()=>run(null,{...round,allowReview})}>
+      {!!items.length&&<button className="si-small" disabled={busy||!!live||uncertain||!route.caps} title={refs.length?imageAnalysisNote:undefined} onClick={()=>run(null,round)}>
         <Icon name="refresh"/>再来一组
       </button>}
       {!!items.length&&provider!==context.composerProvider&&<span className="si-analysis-note">再生成将使用{imageModelName(provider)}</span>}
-      {!!items.length&&!items.some(item=>['cancelled','failed'].includes(item.status))&&
-        <ReviewPermission checked={allowReview} onChange={setReview} disabled={busy||!!live} refs={!!refs.length}/>}
       {auditing&&<span className="si-meta">停止审阅会取消本轮未提交的图片，保留已出图。</span>}
       {items.some(running)&&<button className="si-small" disabled={busy}
         aria-label={auditing?'停止审阅':items.some(i=>i.status==='running')?'停止等待本轮生成':'取消本轮排队'}

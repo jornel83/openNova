@@ -82,7 +82,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   const enlarged=preview&&rounds.find(r=>r.id===preview.id);
   const active=()=>mounted.current;
   const focus=()=>requestAnimationFrame(()=>idea.current?.focus());
-  const change=form=>update({form:form.allowReview===undefined&&draft.allowReview===false?{...form,allowReview:false}:form,error:'',notice:'',
+  const change=form=>update({form,error:'',notice:'',
     choices:form.prompt===draft.prompt&&!form.refs.length&&form.detached===draft.detached?choices:null});
   const choose=index=>{change(useExample(draft,index));focus();};
   const history=()=>update({screen:'history'});
@@ -185,7 +185,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
         if(active())onCreated(next.projectId);
         return;
       }
-      if(generation)update({screen:'history',...(get().form===generation?{form:{...newDraft(),allowReview:generation.allowReview},choices:null}:{})});
+      if(generation)update({screen:'history',...(get().form===generation?{form:newDraft(),choices:null}:{})});
       if(!active())return;
       setReceipt(next);
       if(fields?.action==='stop'){

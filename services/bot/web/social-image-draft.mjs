@@ -47,7 +47,7 @@ export function restoredDraft(round){
   return {scene,prompt,refs:[...refs],ratio:round.frame||ratio,quality,count:count===1?1:2,camera,tone,style,
     ...refs.length&&{referenceMode:round.referenceMode??round.imageMode??'edit'},
     modelChoice:round.provider??'spark',chosen:{ratio:round.frame||ratio,quality},
-    detached:!refs.length,allowReview:round.allowReview===true};
+    detached:!refs.length};
 }
 
 // Keep inferred references out of the user's draft while typing. A different
@@ -268,8 +268,9 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
     const {provider,modelRevision,caps,error}=imageRoute(config,draft?.prompt,resumes&&(round?.provider||'spark'),draft?.modelChoice);
     if(route&&(route.provider!==provider||route.modelRevision!==modelRevision))throw Error('image_model_changed');
     if(error)throw Error(error);
-    authorization={provider,modelRevision,...draft?.modelChoice&&{modelChoice:draft.modelChoice},
-      allowReview:draft?draft.allowReview!==false:(fields.allowReview??round?.allowReview)===true};
+    // A previous review grant never authorizes sending a new result. Source
+    // previews used to plan edits have their own permission (allowVision).
+    authorization={provider,modelRevision,...draft?.modelChoice&&{modelChoice:draft.modelChoice},allowReview:false};
     if(draft){
       referenceMode=modeFor(draft,caps);
       if(route&&modeFor(draft,route.caps)!==referenceMode)throw Error('unsupported_spark_image_size');

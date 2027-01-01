@@ -82,6 +82,10 @@ async function mount(Component,props){
 async function click(view,name){
   await act(async()=>fireEvent.click(view.getByRole('button',{name})));
 }
+function noReviewControls(view){
+  assert.equal(view.container.querySelector('.si-review-control,.wb-image-opt,[aria-label="AI 审图说明"]'),null);
+  assert.doesNotMatch(view.container.textContent,/AI 审图|成图审阅|不发送成图预览/);
+}
 const updateProject=(view,props)=>act(async()=>{
   view.rerender(React.createElement(SocialImageProject,{projectId,selectProject,...props}));
 });
@@ -165,6 +169,7 @@ test('new creation switches scenes, builds a prompt with uploads and three look 
     return {reference:{id:'upload-'+uploads.length}};
   });
   const view=await mount(SocialImageStudio,{mode:'write',selectProject,onCreated:id=>opened.push(id)});
+  noReviewControls(view);
   const back=view.getByRole('link',{name:'返回'});
   assert.equal(back.getAttribute('href'),'#/work/new/social');
   assert.equal(view.container.querySelector('a,button,input,textarea'),back);
@@ -219,6 +224,7 @@ test('new creation switches scenes, builds a prompt with uploads and three look 
   const [request]=requests;
   assert.deepEqual(request.refs,['upload-1','upload-2']);
   assert.equal(request.allowVision,true);
+  assert.equal(request.allowReview,false);
   assert.deepEqual(request.expectedProject,binding);
   assert.equal(request.revision,0);
   assert.equal(request.prompt,'文字为「春天」 @图2 ');
@@ -230,6 +236,7 @@ test('a disconnected Spark account keeps the cover draft and creates no empty pr
   const calls=[];
   t.mock.method(api,'call',async method=>{calls.push(method);return {configured:false};});
   const view=await mount(SocialImageStudio,{mode:'cover',selectProject});
+  noReviewControls(view);
   assert.equal(view.getByRole('link',{name:'返回'}).getAttribute('href'),'#/work/new/social');
   const prompt=view.getByRole('textbox').value;
   await click(view,'生成图片');
@@ -341,7 +348,9 @@ test('only a viewable text-removal result asks for review, without scheduling an
 test('stop waiting, recover unknown by original task, retry only the cancelled candidate',async t=>{
   const {requests}=mockProject(t,body=>{
     const results={stop:['unknown','cancelled'],recover:['ready','cancelled'],retry:['ready','running']};
-    return workflow(results[body.action],body.revision+1);
+    const w=workflow(results[body.action],body.revision+1);
+    w.rounds[0].allowReview=true;
+    return w;
   });
   const view=await mount(SocialImageProject,{projectId,selectProject,read:read(workflow(['running','pending']))});
   assert.equal(view.getByRole('button',{name:'再来一组'}).disabled,true);
@@ -349,7 +358,9 @@ test('stop waiting, recover unknown by original task, retry only the cancelled c
   assert.equal(view.getByRole('button',{name:'再来一组'}).disabled,true);
   assert.equal(view.queryByRole('button',{name:'重试第 1 张'}),null);
   await click(view,'取回结果');
+  noReviewControls(view);
   await click(view,'重试第 2 张');
+  assert.deepEqual(requests.map(r=>r.allowReview),[undefined,undefined,false]);
   assert.deepEqual(requests.map(x=>[x.action,x.roundId,x.index,x.revision]),[
     ['stop','round-a',undefined,3],['recover','round-a',0,4],['retry','round-a',1,5],
   ]);
@@ -429,7 +440,7 @@ const typePrompt=(view,value)=>act(async()=>fireEvent.change(view.getByRole('tex
 function analysisWorkflow(state='failed',revision=10,patch={}){
   const w=workflow([],revision),r=w.rounds[0];
   const failed=state==='failed';
-  Object.assign(r,{count:1,prompt:'在图1里加一句表达清爽的广告语',refs:[file(8)],report:{
+  Object.assign(r,{count:1,allowReview:true,prompt:'在图1里加一句表达清爽的广告语',refs:[file(8)],report:{
     state,attempted:true,model:'Astra 测试模型',executionModel:'minimax-h3-image',
     stage:failed?'读取参考图':'核对修改范围',reason:failed?'只读取了部分画面。':'',
     canDirect:failed,direct:false,summary:'给产品图加一句广告语',visible:'蓝色瓶身和天空',
@@ -444,6 +455,7 @@ test('retry analyzes the saved references only; a separate confirmation submits 
   const service=mockProject(t,body=>analysisWorkflow(body.action==='reanalyze'?'planned':'submitted',body.revision+1));
   const view=await mount(SocialImageProject,{projectId,selectProject,read:read(analysisWorkflow())});
   const plan=()=>view.container.querySelector('.si-plan');
+  noReviewControls(view);
   assert.match(plan().textContent,/分析未通过.*尚未提交生成.*只读取了部分画面/);
   assert.ok(view.queryByRole('button',{name:'再来一组'})===null);
   assert.ok(!view.container.querySelector('.si-grid'));
@@ -461,8 +473,10 @@ test('retry analyzes the saved references only; a separate confirmation submits 
   assert.doesNotMatch(plan().textContent,/已发送/);
   assert.equal(view.queryByRole('button',{name:'直接生成'}),null);
   assert.equal(view.getByRole('textbox').value,'下一轮想做一张贺卡');
+  noReviewControls(view);
   await click(view,'确认方案并生成');
   assert.deepEqual(service.requests.map(r=>[r.action,r.revision]),[['reanalyze',10],['confirmPlan',11]]);
+  assert.deepEqual(service.requests.map(r=>r.allowReview),[false,false]);
   assert.match(plan().textContent,/图 1 · 已发送.*已发送的最终指令/);
   assert.doesNotMatch(plan().textContent,/拟用提示词|在上方写「清爽一夏」/);
   assert.equal(view.getByRole('textbox').value,'下一轮想做一张贺卡');
@@ -495,6 +509,7 @@ test('direct generation displays exact prompts and needs a second confirmation t
   const view=await mount(SocialImageProject,{projectId,selectProject,read:read(analysisWorkflow())});
   await click(view,'直接生成');
   const check=view.getByRole('group',{name:'核对直接生成'});
+  noReviewControls(view);
   assert.match(check.textContent,/可能产生费用.*拟用提示词，未发送.*添加一行清爽广告语/);
   await click(view,'取消');
   assert.equal(requests.length,0);
@@ -506,6 +521,7 @@ test('direct generation displays exact prompts and needs a second confirmation t
   await click(view,'确认直接生成');
   assert.equal(requests.length,1);
   const [{action,confirmed,roundId,revision,allowVision}]=requests;
+  assert.equal(requests[0].allowReview,false);
   assert.deepEqual({action,confirmed,roundId,revision,allowVision},{action:'direct',confirmed:true,roundId:'round-a',revision:11,allowVision:undefined});
   assert.match(view.container.querySelector('.si-plan').textContent,/已确认跳过分析.*未能读取参考图/);
 });
@@ -1917,18 +1933,15 @@ test('repair and retry check the original tier and mode; recovery remains read-o
   assert.deepEqual(requests.map(r=>r.action),['repair','recover']);
 });
 
-test('an 888 × 1184 historical grapefruit poster uses the Spark 3:4 canvas and review can be declined',async t=>{
+test('an 888 × 1184 poster keeps Spark 3:4 and authorizes source planning only',async t=>{
   const {requests}=modelService(t);
   const view=await mount(SocialImageProject,{projectId,selectProject,read:read(workflow(['ready']))});
   await click(view,'用作参考');
   await typePrompt(view,'给柚子气泡水加一句广告语');
-  const composer=within(view.container.querySelector('.si-composer'));
   assert.match(view.container.querySelector('.si-model').textContent,/MiniMax H3.*已连接.*引用图发往 Spark/);
-  assert.equal(view.queryByRole('tooltip'),null);
-  await click(view,'AI 审图说明');
-  assert.match(view.getByRole('tooltip').textContent,/成图、引用图的压缩预览.*当前分析模型.*云端.*返工需另行确认/);
+  noReviewControls(view);
+  assert.match(view.container.querySelector('.si-analysis-note').textContent,/所选图片的预览发给当前模型分析.*可能使用云端服务/);
   assert.match(view.container.querySelector('.si-ratio-tool').textContent,/3:4.*960×1280/);
-  fireEvent.click(composer.getByRole('checkbox',{name:'AI 审图'}));
   await click(view,'生成图片');
   assert.equal(requests.length,1);
   const {provider,modelRevision,ratio,quality,allowVision,allowReview,refs}=requests[0];
@@ -1971,7 +1984,7 @@ test('explicit model overrides are visible before sending and never replace an u
   assert.equal(requests.length,0);
   await typePrompt(view,'用方舟画一张柚子海报');
   await click(view,'生成图片');
-  assert.deepEqual(requests.map(r=>[r.provider,r.modelRevision,r.allowReview,r.allowVision]),[['ark','r1',true,undefined]]);
+  assert.deepEqual(requests.map(r=>[r.provider,r.modelRevision,r.allowReview,r.allowVision]),[['ark','r1',false,undefined]]);
 });
 
 test('a changed default cancels the previous click and requires a fresh decision',async t=>{
@@ -1996,6 +2009,7 @@ for(const status of ['failed','uncertain','passed','not_checked','pending']){
     const {requests}=modelService(t,{history});
     const view=await mount(SocialImageProject,{projectId,selectProject,read:read(history)});
     const review=within(view.container.querySelector('.wb-image-review'));
+    noReviewControls(view);
     assert.equal(requests.length,0);
     if(!['failed','uncertain'].includes(status)){
       assert.equal(review.queryByRole('button',{name:'按建议再改一版'}),null);
@@ -2009,7 +2023,8 @@ for(const status of ['failed','uncertain','passed','not_checked','pending']){
     await click(review,'取消');
     assert.equal(requests.length,0);
     await click(review,'按建议再改一版');
-    fireEvent.click(review.getByRole('checkbox',{name:'成图审阅'}));
+    noReviewControls(view);
+    assert.match(review.getByRole('group',{name:'确认修改本图'}).textContent,/本图的压缩预览将发给当前分析模型规划修改/);
     await click(review,'确认修改并生成');
     assert.equal(requests.length,1);
     const {action,index,roundId,provider,modelRevision,allowVision,allowReview,confirmed}=requests[0];
@@ -2100,7 +2115,7 @@ test('H3 exposes all ten local canvases before the first read and offline, witho
   assert.equal(ratioText(view),'16:9 · 1K · 1536×864');
   assert.deepEqual(actions,[]);
   await click(view,'生成图片');
-  assert.deepEqual(actions.map(a=>[a.provider,a.ratio,a.quality,a.allowReview]),[['spark','16:9','1K',true]]);
+  assert.deepEqual(actions.map(a=>[a.provider,a.ratio,a.quality,a.allowReview]),[['spark','16:9','1K',false]]);
 });
 
 test('a previous smart default is display-only on failure and cannot authorize an upload or cross providers',async t=>{
@@ -2143,29 +2158,26 @@ test('a previous smart default is display-only on failure and cannot authorize a
   assert.deepEqual(uploads,[]);
 });
 
-test('AI review help supports hover, keyboard and click without changing consent',async t=>{
-  const {requests}=modelService(t);
-  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
-  const info=view.getByRole('button',{name:'AI 审图说明'});
-  const opt=view.getByRole('checkbox',{name:'AI 审图'});
-  fireEvent.mouseEnter(info);
-  assert.match(view.getByRole('tooltip').textContent,/成图的压缩预览.*云端服务/);
-  fireEvent.mouseLeave(info);
-  assert.equal(view.queryByRole('tooltip'),null);
-  await act(async()=>info.focus());
-  assert.equal(info.getAttribute('aria-describedby'),view.getByRole('tooltip').id);
-  fireEvent.keyDown(info,{key:'Escape'});
-  assert.equal(view.queryByRole('tooltip'),null);
-  await click(view,'AI 审图说明');
-  assert.ok(view.getByRole('tooltip'));
-  await click(view,'AI 审图说明');
-  assert.equal(view.queryByRole('tooltip'),null);
-  assert.ok(opt.checked);
-  fireEvent.click(opt);
-  await refreshModel();
-  await typePrompt(view,'画一张产品海报');
-  await click(view,'生成图片');
-  assert.deepEqual(requests.map(r=>[r.allowReview,r.provider]),[[false,'spark']]);
+test('repeat, re-edit and both shortcuts ignore old review consent and retain pre-generation planning',async t=>{
+  const history=workflow(['ready']);
+  const round=history.rounds[0];
+  Object.assign(round,{allowReview:true,provider:'spark',refs:[file(7)],count:1,prompt:'给图1换背景'});
+  round.candidates[0].visualReview={status:'passed',reason:'历史构图完整。'};
+  const {requests}=modelService(t,{history});
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(history)});
+  assert.equal(restoredDraft(round).allowReview,undefined);
+  noReviewControls(view);
+  await click(view,'再来一组');
+  for(const key of ['metaKey','ctrlKey']){
+    await click(view,'重新编辑');
+    await refreshModel();
+    noReviewControls(view);
+    assert.ok(view.getByText('历史构图完整。'));
+    await act(async()=>fireEvent.keyDown(view.getByRole('textbox'),{key:'Enter',[key]:true}));
+  }
+  assert.deepEqual(requests.map(r=>[r.action,r.provider,r.refs,r.allowVision,r.allowReview]),
+    Array(3).fill(['generate','spark',['photo-7'],true,false]));
+  assert.equal(round.allowReview,true);
 });
 
 for(const [portrait,square,tier] of [['1536x2048','1024x1024','1K'],['960x1280','2048x2048','2K']]){

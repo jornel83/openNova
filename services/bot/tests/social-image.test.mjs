@@ -2035,6 +2035,7 @@ test('the social composer and host agree on the displayed single native square f
   Object.assign(f.settings,{ark:'mock-ark',caps:allCaps});
   const api={async call(name,body){
     if(name==='projects')return {state:f.projects.state()};
+    if(name==='social-image-action')assert.equal(body.allowReview,false);
     return f.handle('/'+name,body,true);
   }};
   const submit=async(draft,provider,size)=>{
@@ -2046,17 +2047,20 @@ test('the social composer and host agree on the displayed single native square f
       selectProject:()=>f.projects.state(),progress(){},draft,route,requested:canvas.size});
     const saved=await f.wait();
     assert.equal(saved.candidates[0].status,'ready');
+    assert.equal(saved.allowReview,false);
+    assert.equal(saved.candidates[0].visualReview,undefined);
     assert.deepEqual(f.calls.slice(num).map(({args})=>[args.model,args.size]),[[staticModels[provider],size]]);
     return saved;
   };
-  const draft={...newDraft(),prompt:'画一张湖边的松树',allowReview:false};
+  const draft={...newDraft(),prompt:'画一张湖边的松树'};
   await submit(draft,'spark','1024x1024');
   for(const prompt of ['画两张椅子，一张桌子，正面视角','帮我画两张扑克牌放在同一个画面里','不要 生成两张，只要一张'])
     await submit({...draft,prompt},'spark','1024x1024');
-  await submit({...useExample(newDraft(),1),allowReview:false},'spark','1024x1024');
+  await submit(useExample(newDraft(),1),'spark','1024x1024');
+  await submit({...newDraft('cover'),allowReview:true},'spark','1536x2048');
   const previous=await submit({...draft,modelChoice:'ark'},'ark','2048x2048');
   await f.restart();
-  await submit(restoredDraft(previous),'ark','2048x2048');
+  await submit(restoredDraft({...previous,allowReview:true}),'ark','2048x2048');
   await configFor(f,{provider:'ark',revision:'initial'});
   await submit(draft,'ark','2048x2048');
   await submit({...draft,modelChoice:'spark'},'spark','1024x1024');
@@ -2164,7 +2168,11 @@ test('an interrupted manual draft only recovers its original receipt after a def
   await assert.rejects(f.submit('recover',{...recover,modelChoice:'ark'}),/social_image_invalid/);
   f.settings.before=null;
   await f.submit('recover',recover);
-  assert.equal((await f.wait()).candidates[0].status,'ready');
+  const recovered=(await f.wait()).candidates[0];
+  assert.equal(recovered.status,'ready');
+  assert.equal(recovered.visualReview.status,'not_checked');
+  assert.match(recovered.visualReview.reason,/已取回原图/);
+  assert.equal(recovered.canRepair,false);
   assert.deepEqual(f.calls.map(c=>[c.operationId,c.recoverOnly,c.args.model,c.args.size]),
     [false,true].map(recover=>[f.calls[0].operationId,recover,staticModels.spark,'1024x1024']));
 });
@@ -2310,7 +2318,45 @@ test('unified image review is persisted before repair, confirmed once, retains o
   assert.deepEqual(readFileSync(join(f.projects.project().workspace,file.name)),original);
 });
 
-test('unified review failure or missing consent cannot erase a receipt or mark it passed',local,async t=>{
+test('repair from a saved review sends only its approved source preview and never reviews the new result',local,async t=>{
+  const {imageSession,submitImageAction}=await import('../web/social-image-draft.mjs');
+  const f=await visualFixture(t,input=>reading(input.filename==='result.jpg'?reviewFailure:adPlan));
+  const image=png(1536,2048);
+  f.settings.image=()=>image;
+  await f.submit('generate',{...enabled,count:1});
+  const original=await f.wait();
+  assert.equal(original.allowReview,true);
+  assert.equal(original.candidates[0].visualReview.status,'failed');
+  await f.restart();
+  const review=t.mock.method(f.pipeline,'review');
+  const api={async call(name,body){
+    if(name==='projects')return {state:f.projects.state()};
+    if(name==='social-image-action'){
+      assert.equal(body.allowReview,false);
+      assert.equal(body.allowVision,true);
+    }
+    return f.handle('/'+name,body,true);
+  }};
+  const fields={action:'repair',roundId:original.id,index:0,allowVision:true,confirmed:true,allowReview:true};
+  await submitImageAction({api,session:imageSession(f.projectId),revision:f.state().revision,rounds:[original],
+    active:()=>true,selectProject:()=>f.projects.state(),progress(){},fields});
+  const result=await f.wait();
+  assert.equal(review.mock.callCount(),0);
+  assert.equal(f.calls.length,2);
+  assert.equal(f.seen.length,2);
+  assert.match(f.seen[1].question,/标题左侧缺字/);
+  assert.equal(result.allowReview,false);
+  assert.equal(result.candidates[0].status,'ready');
+  assert.equal(result.candidates[0].visualReview,undefined);
+  assert.equal(f.ops.get(f.calls[1].operationId).visualReview.status,'not_checked');
+  await f.restart();
+  assert.deepEqual(f.state().rounds[0].candidates[0].visualReview,original.candidates[0].visualReview);
+  assert.equal(f.state().rounds[1].candidates[0].visualReview,undefined);
+  assert.equal(f.seen.length,2);
+  assert.equal(f.calls.length,2);
+});
+
+test('an unreviewed result stays distinct from a failed review without losing either receipt',local,async t=>{
   const f=await visualFixture(t,()=>{throw Error('sensitive transport detail');});
   const image=png(1536,2048);
   f.settings.image=()=>image;
@@ -2318,9 +2364,10 @@ test('unified review failure or missing consent cannot erase a receipt or mark i
     await f.submit('generate',{...enabled,allowReview,count:1});
     const r=await f.wait();
     assert.equal(r.candidates[0].status,'ready');
-    assert.equal(r.candidates[0].visualReview.status,'uncertain');
+    assert.equal(r.candidates[0].visualReview?.status,allowReview?'uncertain':undefined);
     assert.doesNotMatch(JSON.stringify(r),/sensitive transport/);
-    assert.equal(r.candidates[0].canRepair,true);
+    assert.equal(r.candidates[0].canRepair,allowReview?true:undefined);
+    if(!allowReview)await assert.rejects(f.submit('repair',{...enabled,roundId:r.id,index:0,confirmed:true,allowVision:true}),/image_repair_unavailable/);
     assert.equal(f.seen.length,Number(allowReview));
   }
   await f.restart();

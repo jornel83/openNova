@@ -20,7 +20,7 @@ const categories={identity:'主体一致性',action:'动作',framing:'构图边�
 const verdicts={passed:'通过',failed:'未通过',uncertain:'待核对'};
 
 // A review is advisory. Only a separate explicit confirmation can pay for a new image.
-export function ImageReview({review,provider,model,allowReview,disabled,onRepair}){
+export function ImageReview({review,provider,model,allowReview,offerReview=true,disabled,onRepair}){
   const [confirm,setConfirm]=useState(false),[check,setCheck]=useState(allowReview===true);
   const status=review?.status;
   if(!Object.hasOwn(statuses,status))return null;
@@ -39,11 +39,11 @@ export function ImageReview({review,provider,model,allowReview,disabled,onRepair
         <div>保留原图，按本图审阅意见再生成 1 张，可能产生费用。</div>
         <div>本图的压缩预览将发给{model||'当前分析模型'}规划修改，可能使用云端服务。</div>
         <ImageRoute provider={provider} refs/>
-        <ReviewPermission checked={check} onChange={setCheck} disabled={disabled} model={model} refs/>
+        {offerReview&&<ReviewPermission checked={check} onChange={setCheck} disabled={disabled} model={model} refs/>}
         <div className="wb-image-buttons">
           <button type="button" className="wb-btn-secondary" disabled={disabled} onClick={()=>setConfirm(false)}>取消</button>
           <button type="button" className="wb-btn-primary" disabled={disabled} onClick={()=>{
-            setConfirm(false);onRepair(check);
+            setConfirm(false);onRepair(offerReview&&check);
           }}>确认修改并生成</button>
         </div>
       </div>)}
