@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -148,6 +149,22 @@ class SparkVideoRecoveryTest(unittest.TestCase):
             self.assertEqual(result['exit_code'], 137)
         self.assertEqual(sent, [self.job()])
         self.assertNotIn('not_accepted', json.loads(self.state.read_text()))
+
+    def test_p2_remote_curl_ignores_proxy_settings_and_does_not_follow_redirects(self):
+        self.ssh.side_effect = [{}, {'id': 'job'}, {'status': 'completed'}, None]
+        frame, fields = spark_h3.prepare({'first_frame_path': 'frame.png', 'prompt': 'blink'}, self.root)
+        spark_h3.submit('offline', frame, fields)
+        spark_h3.status('offline', 'job')
+        spark_h3.download('offline', 'job', io.BytesIO())
+        # The first SSH call is the pre-submit probe. The remaining commands
+        # execute on Spark, where neither the environment nor .curlrc is ours.
+        commands = [shlex.split(c.args[1]) for c in self.ssh.call_args_list[1:]]
+        base = 'http://127.0.0.1:8000/v1/videos'
+        self.assertEqual([args[-1] for args in commands], [base, base + '/job', base + '/job/content'])
+        for args in commands:
+            self.assertEqual(args[:2], ['curl', '--disable'])
+            self.assertEqual(args[args.index('--noproxy') + 1], '*')
+            self.assertFalse({'--location', '--location-trusted', '-L'}.intersection(args))
 
     def test_p2_ambiguous_post_never_replayed(self):
         frame, fields = spark_h3.prepare({'first_frame_path': 'frame.png', 'prompt': 'blink'}, self.root)
