@@ -1,16 +1,54 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>OpenNova · 浏览器连接</title>
-<style>body{font:16px system-ui;max-width:680px;margin:48px auto;padding:20px;background:#101725;color:#e7eef8}input,button{font:inherit;padding:10px;margin:6px 0}input{display:block;width:95%}button{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#182238;padding:16px}small{color:#b9c7de}label{display:block;margin-top:20px}</style>
-<h1>OpenNova 浏览器连接</h1><p>短视频调研会在当前 Chrome 中新建标签页，使用已有登录状态。观察结束后自动关闭本次创建的视频页。</p>
-<label>本机服务地址<input id="base" value="http://127.0.0.1:19760" spellcheck="false"></label>
-<label>一次性配对码（60 秒有效）<input id="code" type="password" autocomplete="off"></label>
-<button id="pair">配对</button> <button id="reconnect">重新连接</button> <button id="unpair">断开配对</button>
-<p><small>在工作台「短视频创作」的参考链接下点击「获取配对码」。配对后，连接凭证仅保存在扩展私有存储中。</small></p>
-<h2>参考视频</h2>
-<button id="xhs">授权小红书视频</button>
-<p><small>只申请 www.xiaohongshu.com 站点权限，不读取密码、Cookie 或原声。仅上传所选视频的画面拼图给工作台配置的视觉模型。其他站点可在视频页点击扩展图标临时授权。</small></p>
-<h2>普通工作页</h2>
-<button id="grant">授权 HTTP(S) 页面读取</button> <button id="windows">打开 / 复用双窗口</button>
-<p><small>站点权限用于后台语音协作；普通工作页只读取绑定页，密码输入框不读取。也可在 Chrome 扩展详情中按站点管理权限。点击目标网页上的扩展图标可主动绑定该页。</small></p>
-<button id="read">读取工作页</button> <button id="status">刷新状态</button>
-<p><a href="short-video.html" id="watch" target="_blank" rel="noopener noreferrer" style="color:#a9d4ff">短视频创作 · 观察工作页中的视频 ↗</a><br><small>先打开观察窗口，再在目标标签页点扩展图标绑定。只导出你选定的播放器画面拼图。</small></p>
-<pre id="result" aria-live="polite">尚未连接</pre><script type="module" src="short-video-window.mjs"></script><script type="module" src="options.mjs"></script></html>
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenNova · 浏览器连接</title>
+<style>
+:root{color-scheme:light dark;--line:#d4dce8;--text:#172538;--muted:#52647b;--bg:#f7f9fc;--panel:#fff;--accent:#235abe}
+@media(prefers-color-scheme:dark){:root{--line:#384459;--text:#ecf2fb;--muted:#b2c0d4;--bg:#121a28;--panel:#1b2738;--accent:#90b9ff}}
+*{box-sizing:border-box}body{font:15px/1.65 system-ui;margin:4vh auto;padding:0 18px 48px;max-width:670px;background:var(--bg);color:var(--text);overflow-wrap:anywhere}
+h1{font-size:24px;margin:10px 0}h2,summary{font-size:17px;font-weight:600;margin:0}p{margin:6px 0 12px;color:var(--muted)}
+section,details{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;margin-top:14px}
+#approval{border-color:var(--accent)}#site,a{color:var(--accent)}#site{display:block;font-size:20px;margin:6px 0}
+input,button{background:var(--panel);color:inherit;border:1px solid var(--line);border-radius:8px;font:inherit;padding:7px 12px;margin:5px 4px 5px 0}
+input{display:block;width:100%}button,summary{cursor:pointer}button:disabled{opacity:.55;cursor:default}button:hover{border-color:var(--accent)}
+#allow{background:#235abe;color:white;border-color:#235abe}label{display:block;margin-top:14px}#result{white-space:pre-wrap;max-height:14em;overflow:auto}
+#grants div{display:flex;align-items:center;justify-content:space-between;gap:10px}#grants button{flex-shrink:0}
+</style>
+<h1>OpenNova 浏览器连接</h1>
+<div id="state" role="status">正在检查连接…</div>
+<section id="approval" hidden>
+  <h2>允许当前空间观察这个站点的视频吗？</h2>
+  <strong id="site"></strong>
+  <p id="redirect" hidden>短链接会跳转到上面的站点。只申请视频所在站点的权限。</p>
+  <p>开始调研后，OpenNova 会在新标签页使用当前 Chrome 登录状态，将视频画面拼图交给工作台配置的视觉模型。观察结束后关闭这个标签页。</p>
+  <button id="allow">允许此站点</button><button id="deny">暂不允许</button>
+</section>
+<div id="result" role="status"></div>
+<section>
+  <h2>站点授权</h2>
+  <div id="grants"></div>
+  <p>在工作台的参考链接旁点击「连接」发起授权。撤销后当前空间会停止观察。要管理 Chrome 对所有空间的权限，请打开扩展详情。</p>
+  <button id="reconnect">重新连接</button><button id="status">刷新状态</button><button id="unpair">断开配对</button>
+</section>
+<details>
+  <summary>手动配对</summary>
+  <p>如果换了 Chrome 个人资料，或自动连接未恢复，请从当前 OpenNova 工作台获取本机地址和一次性配对码。重新配对会断开原有连接。</p>
+  <label>本机服务地址<input id="base" autocomplete="off" spellcheck="false"></label>
+  <label>一次性配对码（60 秒有效）<input id="code" type="password" autocomplete="off"></label>
+  <button id="pair">配对</button>
+  <div id="fallback" hidden>
+    <label>手动确认视频站点<input id="host" placeholder="www.xiaohongshu.com" autocomplete="off" spellcheck="false"></label>
+    <p>自动连接不可用时，只填写受支持的站点域名。请勿粘贴链接或配对码。</p>
+    <button id="confirm">查看授权请求</button>
+  </div>
+</details>
+<details>
+  <summary>普通工作页</summary>
+  <p>在目标网页点击扩展图标，绑定该页并临时授予访问权。切换空间后需重新绑定。</p>
+  <button id="windows">打开或复用双窗口</button><button id="read">读取工作页</button>
+  <p><a href="short-video.html" id="watch" target="_blank" rel="noopener noreferrer">短视频创作 · 观察工作页中的视频 ↗</a></p>
+</details>
+<script type="module" src="short-video-window.mjs"></script>
+<script type="module" src="options.mjs"></script>
+</html>

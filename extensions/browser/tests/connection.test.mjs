@@ -101,7 +101,9 @@ test('worker accepts video only on its negotiated socket, ignores observation ta
  // listener code and its regular page, window and command runners.
  const {registerHooks}=await import('node:module');
  const worker=new URL('../service-worker.mjs',import.meta.url);
- const session={},sockets=[],events={},videoOps=[],local={connection:{base:'http://127.0.0.1:19000',token:'test'}};
+ const base='http://127.0.0.1:19000',profile='test',site='www.xiaohongshu.com';
+ const session={},sockets=[],events={},videoOps=[],local={connection:{base,token:'a'.repeat(64)},
+   'siteAccess:test':{granted:[site]}};
  let closed=0;
  const event=name=>({addListener:fn=>{events[name]=fn;}});
  const video={ownsTab:id=>id===71,async execute(args,cancel){
@@ -112,7 +114,9 @@ test('worker accepts video only on its negotiated socket, ignores observation ta
    local:{setAccessLevel:async()=>{},get:async()=>structuredClone(local),set:async data=>Object.assign(local,data)},
    session:{get:async()=>structuredClone(session),set:async value=>Object.assign(session,structuredClone(value))},
   },
-  runtime:{id:'mock',getURL:name=>'mock://'+name,onMessage:event('message'),onStartup:event('startup'),onInstalled:event('installed')},
+  runtime:{id:'mock',getURL:name=>'mock://'+name,onMessage:event('message'),onStartup:event('startup'),onInstalled:event('installed'),
+    sendNativeMessage:async()=>({version:1,profile,base})},
+  permissions:{contains:async()=>true,onAdded:event('add'),onRemoved:event('remove')},
   alarms:{create:async()=>{},onAlarm:event('alarm')},action:{onClicked:event('action')},
   tabs:{onActivated:event('activate'),onRemoved:event('removed'),onUpdated:event('updated')},
   windows:{onFocusChanged:event('focus'),onRemoved:event('winremoved')},
@@ -130,6 +134,9 @@ test('worker accepts video only on its negotiated socket, ignores observation ta
  globalThis.WebSocket=MockSocket;globalThis.chrome=chrome;globalThis.mockVideoProvider=video;
  t.after(()=>{globalThis.WebSocket=before;delete globalThis.chrome;delete globalThis.mockVideoProvider;});
  const hook=registerHooks({resolve(specifier,context,next){
+  if(context.parentURL===worker.href&&specifier==='./native-id.mjs'){
+   return {shortCircuit:true,url:'data:text/javascript,'+encodeURIComponent('export const EXTENSION_ID="mock", NATIVE_HOST="mock";')};
+  }
   if(context.parentURL===worker.href&&specifier==='./video-session.mjs'){
    const source='export function createVideoSession(){return globalThis.mockVideoProvider;}';
    return {shortCircuit:true,url:'data:text/javascript,'+encodeURIComponent(source)};
@@ -140,8 +147,8 @@ test('worker accepts video only on its negotiated socket, ignores observation ta
  await new Promise(resolve=>setImmediate(resolve));
  const [socket]=sockets;
  socket.onopen();assert.equal(socket.frames[0].videoObserve,1);
- await socket.receive({type:'ready',videoObserve:1});
- const args={op:'open',url:'https://example.test/clip?share=private'};
+ await socket.receive({type:'ready',videoObserve:1,access:1,profile});
+ const args={op:'open',url:'https://www.xiaohongshu.com/explore/clip?share=private'};
  const command={id:'open',method:'video.observe',args,deadlineAt:Date.now()+12000};
  await socket.receive({type:'command',command});
  assert.equal(socket.frames.at(-1).result.video.data,'private-frame');
@@ -164,10 +171,10 @@ test('worker accepts video only on its negotiated socket, ignores observation ta
  assert.equal(closed,2);
  const count=sockets.length;
  assert.equal(events.message({type:'unpair'},{id:'mock',url:'https://example.test/'},()=>assert.fail('unexpected reply')),undefined);
- assert.ok(local.connection);
+ assert.ok(local['connection:test']);
  const unpaired=await call({type:'unpair'});
- assert.equal(unpaired.paired,false);assert.equal(unpaired.base,'http://127.0.0.1:19760');
- assert.equal(local.connection,null);assert.equal(closed,3);
+ assert.equal(unpaired.paired,false);assert.equal(unpaired.base,'');
+ assert.equal(local.connection,null);assert.equal(local['connection:test'],null);assert.equal(closed,3);
  await events.startup();events.alarm({name:'reconnect'});await call({type:'reconnect'});
  assert.equal(sockets.length,count);
 });

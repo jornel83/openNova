@@ -7,6 +7,23 @@ const sites=[
   ['kuaishou.com','v.kuaishou.com',/^\/(?:short-video|photo)\/([\w-]+)\/?$/u],
   ['youtube.com','youtu.be',/^\/shorts\/([\w-]+)\/?$/u],
 ];
+// Short links are only navigated. The isolated player script runs on the
+// destination, so request that exact HTTPS origin, never a wildcard.
+const targets=new Map();
+for(const [site,short] of sites){
+  for(const host of [site,'www.'+site,'m.'+site])targets.set(host,host);
+  for(const host of [short,'www.'+short])targets.set(host,'www.'+site);
+}
+export const observationSite=host=>targets.get(host);
+export function secureVideoUrl(input){
+  if(typeof input!=='string'||!/^https?:\/\//iu.test(input)||!canObserveVideo(input))return;
+  const url=new URL(input);
+  if(observationSite(url.hostname))return input.replace(/^http:/iu,'https:');
+}
+export function videoHost(input){
+  const url=secureVideoUrl(input);
+  if(url)return new URL(url).hostname;
+}
 function route(input){
   if(typeof input!=='string'||!URL.canParse(input))return;
   const url=new URL(input);

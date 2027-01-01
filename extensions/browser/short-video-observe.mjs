@@ -46,12 +46,16 @@ function site(tab){
   return host;
 }
 export async function inspectWorkPage(api){
-  const {binding:b}=await api.storage.session.get('binding');
+  const {activeScope}=await api.storage.session.get('activeScope');
+  if(!activeScope)changed();
+  const key=activeScope+'binding';
+  const b=(await api.storage.session.get(key))[key];
   if(!b?.bindingId||!Number.isInteger(b.workTabId)||!Number.isInteger(b.workWindowId)||b.workWindowId===b.chatWindowId)changed();
   const tab=await api.tabs.get(b.workTabId);
   if(tab.id!==b.workTabId||tab.pendingUrl||tab.status!=='complete'||!tab.active||tab.discarded||
      tab.windowId!==b.workWindowId||(await api.windows.get(tab.windowId)).state==='minimized')changed();
   const host=site(tab);
+  if((await api.storage.session.get('activeScope')).activeScope!==activeScope)changed();
   const [result]=await api.scripting.executeScript({target:{tabId:tab.id,frameIds:[0]},func:visiblePlayers});
   if(!result?.documentId||result.frameId!==0||!Array.isArray(result.result))changed();
   return {host,tabId:tab.id,windowId:tab.windowId,binding:b.bindingId,documentId:result.documentId,
@@ -107,7 +111,10 @@ export function watchTarget(api,work,abort){
     [api.tabs.onDetached,tab=>{if(tab===work.tabId)abort();}],
     [api.tabs.onUpdated,(tab,change)=>{if(tab===work.tabId&&(change.url||change.status==='loading'))abort();}],
     [api.webNavigation.onBeforeNavigate,event=>{if(event.tabId===work.tabId&&event.frameId===0)abort();}],
-    [api.storage.onChanged,(changes,area)=>{if(area==='session'&&changes.binding&&changes.binding.newValue?.bindingId!==work.binding)abort();}],
+    [api.storage.onChanged,(changes,area)=>{
+      if(area==='session'&&(changes.activeScope||Object.entries(changes).some(([key,value])=>
+        /(^|:)binding$/.test(key)&&value.newValue?.bindingId!==work.binding)))abort();
+    }],
   ];
   for(const [event,handler] of events)event.addListener(handler);
   return ()=>{for(const [event,handler] of events)event.removeListener(handler);};
