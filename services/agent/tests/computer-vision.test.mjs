@@ -99,10 +99,11 @@ test('real Harness Responses adapter sends authorized current screen once, after
   assert.doesNotMatch(JSON.stringify(requests.at(-1)), /input_image|base64/);
 });
 
-for (const id of ['openai', 'compatible', 'google']) test(id + ' keeps the selected endpoint, model and tool identity with a transient screen', async t => {
-  const image = await marker('jpeg'), calls = [], reads = [], model = 'fixture/' + id;
+for (const id of ['openai', 'compatible', 'google', 'deepseek']) test(id + ' keeps the selected endpoint, model and tool identity with a transient screen', async t => {
+  const image = await marker('jpeg'), calls = [], reads = [], model = id === 'deepseek' ? 'deepseek-flash' : 'fixture/' + id;
   const baseUrl = 'https://fixture.invalid/v1';
-  const provider = {id, model, ...(id === 'google' ? {} : {baseUrl, apiKey:'private-fixture'})};
+  const provider = {id, model, ...(id === 'google' ? {} : {baseUrl, apiKey:'private-fixture'}),
+    ...(id === 'deepseek' ? {thinking:true} : {})};
   t.after(registerComputerVision(details => {reads.push(details); return image;}, grants));
   const fetchImpl = async (endpoint, init) => {calls.push({endpoint, body:JSON.parse(init.body)}); return stream();};
   const request = options();
@@ -119,6 +120,7 @@ for (const id of ['openai', 'compatible', 'google']) test(id + ' keeps the selec
   assert.equal(calls.length, 1);
   assert.equal(calls[0].endpoint, baseUrl + '/chat/completions');
   assert.equal(calls[0].body.model, model);
+  if (id === 'deepseek') assert.deepEqual(calls[0].body.thinking, {type:'enabled'});
   assert.equal(reads.length, 1);
   assert.deepEqual(reads[0].selected, {id, model, ...(id === 'google' ? {} : {baseUrl})});
   const messages = calls[0].body.messages;

@@ -24,11 +24,47 @@ async function harness(t,entries,{onPreview=()=>{},modelProviderHome}={}){
  await ctx.plugin(require('@deepseek-ai/dsh-llm-retry'));
  await ctx.plugin(require('@deepseek-ai/dsh-agent-loop').default,{});
  const client={async streamItems(request){calls.push(request);const entry=entries.shift();if(entry instanceof Error)throw entry;if(!entry)throw Error('fixture exhausted');return typeof entry==='function'?entry(request):entry;}};
- ctx.llm.registerAdapter(['opennova-chatgpt'],createSubscriptionAdapter(llm,client,{enableTools:true,allowedTools:['lookup'],modelProviderHome},undefined,frame=>{previews.push(frame);onPreview(frame);}));
+ const adapter=createSubscriptionAdapter(llm,client,{enableTools:true,allowedTools:['lookup'],modelProviderHome},undefined,frame=>{previews.push(frame);onPreview(frame);});
+ ctx.llm.registerAdapter(['opennova-chatgpt'],adapter);
  const agent=await ctx.agentLoop.create('retry-'+crypto.randomUUID(),{provider:'opennova-chatgpt',model:'gpt-6.2-sol'});
  const run=async()=>{agent.followup(llm.createUserMessage({content:[{type:'text',text:'查天气'}],source:{kind:'user'}}));await agent.whenIdle();return agent.session.snapshotEvents();};
- return {ctx,agent,calls,previews,run};
+ return {ctx,agent,calls,previews,run,adapter};
 }
+test('DeepSeek thinking survives a Harness tool retry and the next user turn without replaying a tool or logging its reasoning',async t=>{
+  const selected={id:'deepseek',model:'deepseek-flash',baseUrl:'https://api.deepseek.com',apiKey:'fixture-secret',thinking:true};
+  const bodies=[],executions=[];
+  const h=await harness(t,[]);
+  // Inject only the selection. Use the actual adapter, agent loop and replay projection.
+  const dispatch=h.adapter.stream.bind(h.adapter);
+  t.mock.method(h.adapter,'stream',options=>dispatch(options,selected));
+  h.ctx.tools.register(defineContentToolFixture({name:'lookup',description:'查询',parameters:{},
+    async execute(){executions.push('lookup');return [{type:'text',text:'evidence'}];}}));
+  const call=id=>({id,index:0,type:'function',function:{name:'lookup',arguments:'{}'}});
+  const sequence=[
+    {delta:{reasoning_content:'hidden-one',tool_calls:[call('a')]},finish_reason:'tool_calls'},
+    {delta:{reasoning_content:'hidden-dropped',tool_calls:[call('dropped')]}},
+    {delta:{reasoning_content:'hidden-two',tool_calls:[call('b')]},finish_reason:'tool_calls'},
+    {delta:{reasoning_content:'hidden-answer',content:'确认'},finish_reason:'stop'},
+    {delta:{reasoning_content:'hidden-next',content:'继续'},finish_reason:'stop'},
+  ];
+  t.mock.method(globalThis,'fetch',async(_url,init)=>{
+    bodies.push(JSON.parse(init.body));
+    const choice=sequence.shift();
+    if(!choice)throw Error('fixture exhausted');
+    return new Response('data: '+JSON.stringify({choices:[{index:0,...choice}]})+'\n\n',{headers:{'content-type':'text/event-stream'}});
+  });
+  await h.run();
+  const events=await h.run();
+  assert.equal(bodies.length,5);
+  assert.ok(bodies.every(b=>b.thinking.type==='enabled'&&b.tools.length===1));
+  assert.deepEqual(bodies[1],bodies[2]);
+  assert.deepEqual(bodies[4].messages.filter(m=>m.role==='assistant').map(m=>m.reasoning_content),
+    ['hidden-one','hidden-two','hidden-answer']);
+  assert.deepEqual(bodies[4].messages.filter(m=>m.role==='tool').map(m=>m.tool_call_id),['a','b']);
+  assert.equal(executions.length,2);
+  assert.equal(events.filter(e=>e.type==='llm/retry').length,1);
+  assert.doesNotMatch(JSON.stringify([events,h.previews]),/hidden-|fixture-secret|reasoning_content/);
+});
 const streamEntry=(value,{fail=false}={})=>({onEvent})=>{
  const message={type:'message',id:'answer-'+value,role:'assistant',phase:'final_answer',status:'completed',content:[{type:'output_text',text:value}]};
  onEvent?.({type:'response.output_item.added',output_index:0,item:{...message,status:'in_progress',content:[]}});

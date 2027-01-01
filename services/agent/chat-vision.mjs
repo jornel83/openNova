@@ -1,4 +1,5 @@
 import {withComputerVision} from './computer-vision.mjs';
+import {modelCapabilities} from './model-capabilities.mjs';
 
 // Keep native attachment references in durable Harness history. Inline the pixels
 // only in the transient request built for the selected upstream model.
@@ -11,7 +12,7 @@ export const chatImageTarget = ({width,height}) => ({
 });
 
 export function supportsChatImages(provider) {
-  return ['chatgpt', 'google', 'openai', 'compatible'].includes(provider?.id);
+  return modelCapabilities(provider).vision;
 }
 
 const hasImage = message => message.content.some(block => block.type === 'image');
