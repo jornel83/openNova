@@ -10,6 +10,8 @@ import {ROOT} from '../settings.mjs';
 test('failed request view uses model diagnostic instead of generic failed status',()=>{
  const text=errorText({code:'failed',message:'api_error',diagnostic:{code:'api_error',stage:'conversation',status:403,requestId:'req_access_123'}});
  assert.match(text,/HTTP 403/);assert.match(text,/权限/);assert.match(text,/req_access_123/);
+ assert.match(text,/设置.*模型.*可用的模型/);
+ assert.match(errorText({diagnostic:{code:'model_not_found'}}),/设置.*模型 ID.*可用的模型/);
  assert.match(errorText({diagnostic:{code:'api_error',status:429}}),/限流|受限/);
  assert.match(errorText({diagnostic:{code:'api_error',status:503}}),/服务/);
 });

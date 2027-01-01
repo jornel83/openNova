@@ -26,7 +26,7 @@ export function modelBindingRef(ref) {
 }
 
 const templates = new Map([
-  ['chatgpt', {name:'ChatGPT', authType:'oauth', model:NOVA_MODEL}],
+  ['chatgpt', {name:'ChatGPT', authType:'oauth', model:'gpt-6.3-astra'}],
   ['antigravity', {name:'Google AI Pro（Antigravity）', authType:'cli', model:ANTIGRAVITY_MODEL}],
   ['google', {name:'Google Gemini（Vertex AI）', authType:'oauth', model:'google/gemini-3.5-flash'}],
   ['deepseek', {name:'DeepSeek', authType:'apiKey', model:'deepseek-flash', baseUrl:'https://api.deepseek.com'}],
@@ -57,11 +57,13 @@ export function createModelProviderStore(home) {
   const file = () => modelCredentialFile(home, 'model-providers.json');
   // Older main installations may have SIWC but no provider file. A first
   // login later in this session is not evidence of an earlier selection.
-  const legacyDefault = !allowEmpty || accounts.profile === 'main' &&
+  const legacyLogin = accounts.unified && accounts.profile === 'main' &&
     existsSync(join(accounts.dataRoot,'auth/chatgpt-auth.json'));
+  const legacyDefault = !allowEmpty || legacyLogin;
+  const initialModel = legacyLogin ? NOVA_MODEL : templateFor('chatgpt').model;
   function read() {
     try {
-      const state = readJson(file(), {activeProvider:legacyDefault?'chatgpt':null, entries:{chatgpt:{model:NOVA_MODEL}}});
+      const state = readJson(file(), {activeProvider:legacyDefault?'chatgpt':null, entries:{chatgpt:{model:initialModel}}});
       if (!state?.entries?.chatgpt || (!(allowEmpty && state.activeProvider === null) &&
           (!templates.has(state.activeProvider) || !Object.hasOwn(state.entries, state.activeProvider)))) throw Error();
       // The first guest build stored 'chatgpt' as a placeholder for no

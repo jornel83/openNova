@@ -96,7 +96,7 @@ test('Beta chat and vision require deliberate selection and stay separate from t
     assert.equal(picture.readerProvider,id);
     assert.equal(picture.content,'picture');
     assert.equal(calls[1].input[0].content[0].image_url,'data:image/png;base64,'+input.bytes.toString('base64'));
-    assert.ok(calls.every(request=>request.model===NOVA_MODEL));
+    assert.deepEqual(calls.map(request=>request.model),['gpt-6.3-astra','gpt-6.3-astra']);
     await handle('/model-provider-save',{id:'openai',apiKey:'fixture-only',active:true});
     assert.equal(createModelProviderStore(home).active().id,'openai');
     await assert.rejects(read(input),/model_provider_changed/);

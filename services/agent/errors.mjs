@@ -121,12 +121,13 @@ export function diagnosticHint(value){
     invalid_stream:'模型服务返回的回复格式异常。',
     incomplete_agent_turn:'本轮模型回复未完整完成，已执行的操作可在记录中查看。',
     incomplete_model_response:'模型没有返回完整的回答，请稍后重试。',
+    model_not_found:'找不到所选模型或当前账号无权使用。请在「设置 → 模型」中核对模型 ID，或选择账号可用的模型。',
     model_service_unavailable:'模型服务暂时不可用，请稍后重试。',
     subscription_sharing_usage_limit_exceeded:'ChatGPT 共享用量已达上限。',
     agent_timeout:'本轮处理超时，已执行的操作可在记录中查看。',
     cancelled:'请求已取消。',
     [NOVA_MODEL_UNAVAILABLE]:`当前 ChatGPT 账号未提供 ${NOVA_MODEL_NAME}。`,
-  }[d.code]??formatHint??providerHints[d.code]??({400:'ChatGPT 未接受请求格式，请检查模型配置。',401:'ChatGPT 拒绝了当前凭据，请检查授权。',403:'ChatGPT 拒绝了这次请求，请检查账号或应用的访问权限。',407:'代理要求身份验证，请检查代理设置后重试。',429:'ChatGPT 请求受限，请检查用量并稍后重试。'}[d.status]??(d.status>=500?'ChatGPT 服务暂时异常，请稍后重试。':'模型调用未完成，请查看 OpenNova 的运行日志。')));
+  }[d.code]??formatHint??providerHints[d.code]??({400:'ChatGPT 未接受请求格式，请检查模型配置。',401:'ChatGPT 拒绝了当前凭据，请检查授权。',403:'ChatGPT 拒绝了这次请求。请检查账号或应用的访问权限，或在「设置 → 模型」中选择账号可用的模型。',407:'代理要求身份验证，请检查代理设置后重试。',429:'ChatGPT 请求受限，请检查用量并稍后重试。'}[d.status]??(d.status>=500?'ChatGPT 服务暂时异常，请稍后重试。':'模型调用未完成，请查看 OpenNova 的运行日志。')));
   return d.stage==='routing'?'话题识别失败。'+hint+'当前项目保持不变。':hint;
 }
 
