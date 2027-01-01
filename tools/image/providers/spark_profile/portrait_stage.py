@@ -92,7 +92,7 @@ def series_output(out, index, canvas, *, seed=UNSET_SEED, on_sampling=None):
 
 def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None, geometry=None,
         canvas=(864, 1536), count=1, on_image=None, pipeline_path=None, seed=UNSET_SEED, on_sampling=None,
-        reference_mode=False):
+        reference_mode=False, resident=None):
     native = on_sampling is not None
     if reference_mode and not native:
         raise ValueError("independent references require native sampling")
@@ -149,6 +149,12 @@ def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None
         guarded = native or count > 1 or multiple or seed is not UNSET_SEED
         if native:
             args += ["-e", f"H3_NATIVE_SIZE={width}x{height}"]
+        if resident is not None:
+            if not native or multiple or reference_mode or count != 1:
+                raise ValueError("unsupported resident request")
+            inbox, results = resident.mounts(out, cache, deadline)
+            args += ["-e", "H3_RESIDENT=1", "-v", f"{inbox}:/resident/in:ro",
+                     "-v", f"{results}:/resident/out"]
         if reference_mode:
             args += ["-e", f"H3_REFERENCE_INPUTS={json.dumps(paths)}"]
         if guarded:
@@ -255,6 +261,8 @@ def run(mode, run_id, out, prompt, *, admission, deadline, cache, reference=None
                     print(f"PSI warning cleared at {now-start:.2f}s", flush=True)
                 if pressure["psi_state"] == "stop":
                     raise RuntimeError(f"memory PSI stopped request: {pressure['psi_stop_reason']}")
+                if resident is not None:
+                    resident.tick(cid, rec, pressure_guard.pending)
                 # Only expose complete, verified PNGs. Hold the last for the final cache and cleanup checks.
                 if published < count-1 and not pressure_guard.pending:
                     ready = series_output(out, published, canvas, seed=seed, on_sampling=on_sampling)

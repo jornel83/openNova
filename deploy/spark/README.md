@@ -260,6 +260,35 @@ python3.11 -I -B deploy/spark/provision.py --check
 
 参考创作的 `OPENNOVA_H3_IMAGE_REFERENCE` 由同一文件单独保存，升级旧版默认关闭。`--stage --h3-image-reference '{"version":1,"sizes":["960x1280"]}'` 仅示例该档已通过独立验收的情况。参数替换整份参考清单，省略则保留。使用 `--stage --h3-image-reference '{"version":1,"sizes":[]}'` 关闭新参考任务，`--check` 复核结果。关闭、配置无效或未授权时，能力响应省略此字段。手动降级到只识别单行配置的旧安装器前，先确保所有参考任务已结束，并显式传入记录好的 `--h3-image` 清单。
 
+### 短时保留 H3 图片模型
+
+默认关闭。只在 Spark API 的单个串行执行器内保留已加载的模型。配对、邀请码、配额、轮转顺序、请求和回执格式均沿用原协议。每张图仍有独立任务号、输入校验、采样证据和输出，断线只取原单。
+
+仅同一账号、完全相同的原生尺寸、单张文生图或单底图修改可连续使用。多底图、独立参考创作、带 `count` 的一单多图、无 `size` 的旧任务和 SSH 保留原流程。视频、音乐、其他账号或其他画幅排到队首时，先结束图片会话并核对清理记录，再重新核对授权和队列。没有等待整个空闲窗口，也不抢占正在生成的图片。队列切换仍需容器清理时间。
+
+**隔离验证**。在前述临时工作目录中，仅为测试执行器设置以下环境变量。使用同一测试账号、项目副本、原尺寸和固定输入，对比未设置与设置后的结果。检查一张文生图、连续两张修改以及中间有停顿的修改。真实任务和测试任务共用硬件，设备忙时不要启动测试。
+
+```sh
+OPENNOVA_H3_RESIDENT_SECONDS=210 OPENNOVA_H3_RESIDENT_SIZES=960x1280 python3 -EsB worker.py
+```
+
+- 空闲窗口从上一张校验通过时算起，接受 1 至 240 的十进制整数秒。未设置、0 或非法值时关闭。尺寸默认仅 `960x1280`，可用英文逗号分隔已验收的原生尺寸，不加空格。空项、非法值或重复值使整个列表回落到原流程。此开关不能新增可用模型或画幅。
+- 一次加载最多处理 4 单，共用原 900 秒运行窗口。剩余不超过 180 秒、主机可用内存低于 80 GiB、容器当前用量达到 90 GiB、采样信息缺失或出现 PSI 警告时停止后续复用。冷启动仍要求至少 106 GiB 可用，保留 104 GiB 容器限制、16 GiB 主机底线、GPU 排他锁、PSI 确认和独立截止定时器。已发给模型的任务永不自动补发。
+- 核对各单 `work/<internal>/resident.json` 的 `session`、从 0 起的 `index` 和互不重复的 `requestId`。首单的 `runs/<session>/image/` 保留容器采样、退出与清理证据，后续单的 `runs/<internal>/image/` 保留各自的采样网格、几何、PNG 和耗时。核对首单的 `passed`、`cleanup.json` 及 GPU 空闲，再进行下一组实验。日志、输入、内部任务号和输出仅在设备上核验。
+- 如果执行器异常退出，启动时即使已关闭复用也会检查 `work/.h3-resident`，请求上一次保留的容器退出。设备未释放时服务等待重试。不要删除标记或重发原单。先核对原容器、GPU 进程和调度器日志。清理未确认时，排队中的其他任务保持原状态。
+
+**上线和回退**。由获授权的维护者在无在途任务的维护窗口执行上文 `--stage` 和 `--check`，核对三类模型与旧回执。先完成隔离验证，再把以下内容作为独立的用户级 systemd 配置保存在 Spark 的 `~/.config/systemd/user/opennova-spark-worker.service.d/h3-resident.conf`。不要覆盖已有的其他配置。
+
+```ini
+[Service]
+Environment=OPENNOVA_H3_RESIDENT_SECONDS=210
+Environment=OPENNOVA_H3_RESIDENT_SIZES=960x1280
+KillMode=mixed
+TimeoutStopSec=1050s
+```
+
+确认停止接收新任务、队列空闲后执行 `systemctl --user daemon-reload` 和 `systemctl --user restart opennova-spark-worker.service`，核对执行器状态及 `--check`。回退时等待任务结束和会话释放，仅移除本次添加的配置，按同样步骤重新加载并检查。无需改动服务配对、数据目录或客户端。
+
 ## Veda 接口与回执
 
 私网连接走机主的 HTTPS 9443，携带个人 Bearer 令牌，由 Serve 传递登录身份。P6 连接走 HTTPS 8443，携带专属设备令牌。先查 `GET /v1/capabilities`，核对 `instanceId`、`userId`、`models` 中的 `minimax-h3-veda` 和 `vedaMemoryGiB`。工作台把身份摘要和原任务绑定，令牌通过一次性管道传给工具。

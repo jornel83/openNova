@@ -25,6 +25,7 @@ class HostPackage(unittest.TestCase):
         self.app = self.home / 'next'
         files = provision.bundle()
         self.assertIn('access.py', files)
+        self.assertIn('resident.py', files)
         self.assertEqual({k for k in files if k.startswith('video/')},
                          {'video/veda_worker.py', 'video/veda_workflow.json'})
         for key, content in files.items():

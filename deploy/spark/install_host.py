@@ -274,7 +274,7 @@ def deploy(payload):
             'if not store.H3_INPUTS == spark_worker.EDIT_INPUTS == pairs: raise RuntimeError("H3 geometry mismatch")',
             str(staging / 'image/spark_profile'), str(staging / 'image'), str(staging))
         run('python3','-I','-B','-c',
-            'import sys;sys.path.insert(0,sys.argv[1]);import access,api,gateway,worker', str(staging))
+            'import sys;sys.path.insert(0,sys.argv[1]);import access,api,gateway,worker,resident', str(staging))
         preflight_veda(staging, Path.home())
         preflight_music(staging, Path.home())
         replacing = app.is_dir()

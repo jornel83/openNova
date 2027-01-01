@@ -29,9 +29,15 @@ BASE_SHA256 = {
     'h3_image_psi_confirm.py': '6bf0188d46db41554ed650247fe5c77fd43fda61dcdb4c03d64c9f74c1b25014',
     'inspect_digest.py': '459870bc9cf0fd034bb6d052b98cb3a08450a29e1ca1bfb66c3b91fdd8a0c4c2',
 }
-for name, expected in BASE_SHA256.items():
-    if hashlib.sha256((INSTALLED / name).read_bytes()).hexdigest() != expected:
-        raise RuntimeError("deployed source revision changed: " + name)
+
+
+def check_installation():
+    for name, expected in BASE_SHA256.items():
+        if hashlib.sha256((INSTALLED / name).read_bytes()).hexdigest() != expected:
+            raise RuntimeError("deployed source revision changed: " + name)
+
+
+check_installation()
 sys.path.insert(1, str(INSTALLED))
 HERE = Path(__file__).resolve().parent
 
@@ -101,6 +107,13 @@ def auxiliary_grid(size, limit):
     return width // divisor * 32 * factor, height // divisor * 32 * factor
 
 
+def check_native_base(path, base):
+    with Image.open(path) as image:
+        if (image.format != "PNG" or image.n_frames != 1 or image.getexif().get(274, 1) != 1
+                or image.size != base):
+            raise ValueError("base does not match native canvas or orientation")
+
+
 def stage_native(out, canvas, reference, *, reference_mode=False):
     from edit_probe import native_layout, validate_independent_png
 
@@ -132,12 +145,15 @@ def stage_native(out, canvas, reference, *, reference_mode=False):
                 validate_independent_png(target, image)
             refs.append(target)
             continue
+        if not index:
+            check_native_base(source, base)
+            shutil.copyfile(source, target)
+            refs.append(target)
+            continue
         with Image.open(source) as image:
             if image.format != "PNG" or image.n_frames != 1 or image.getexif().get(274, 1) != 1:
                 raise ValueError("expected a normalized static PNG")
-            if not index and image.size != base:
-                raise ValueError("base does not match native canvas")
-            size = auxiliary_grid(image.size, limit) if index else base
+            size = auxiliary_grid(image.size, limit)
             if size == image.size:
                 shutil.copyfile(source, target)
             else:
@@ -225,7 +241,11 @@ def prepare_geometry(run_id, out, prompt, reference, deadline, *, canvas=(864, 1
 
 
 def run(run_id, prompt, reference_path, on_running, *, count=1, on_image=None, seed=edit_runner.UNSET_SEED,
-        size=None, on_sampling=None, reference_mode=False):
+        size=None, on_sampling=None, reference_mode=False, resident=None):
+    if resident is not None and (not size or count != 1 or reference_mode or isinstance(reference_path, list)):
+        raise ValueError("resident inference requires a native single image")
+    if resident is not None:
+        check_installation()
     if type(reference_mode) is not bool or (reference_mode and (size is None or reference_path is None)):
         raise ValueError("independent references require a native target and inputs")
     if size is not None:
@@ -340,6 +360,8 @@ def run(run_id, prompt, reference_path, on_running, *, count=1, on_image=None, s
         result = out / "image"
         result.mkdir()
         (result / "fa4-warm.json").write_bytes(proof)
+        if resident is not None:
+            extra["resident"] = resident
         published = final_stage("image", run_id + "-image", result, prompt,
                                 admission=admission, deadline=deadline, cache=cache, **extra)
         log = (result / "container.log").read_text()

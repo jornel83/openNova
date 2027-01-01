@@ -71,7 +71,7 @@ def pairing(endpoint, stage):
 
 def bundle():
     files = {name: (HERE / name).read_text() for name in (
-        'api.py', 'access.py', 'gateway.py', 'store.py', 'worker.py', 'music.py',
+        'api.py', 'access.py', 'gateway.py', 'store.py', 'worker.py', 'music.py', 'resident.py',
         'opennova-spark-api.service', 'opennova-spark-worker.service', 'opennova-spark-gateway.service')}
     for name in ('spark_worker.py', 'spark_profile/generate.py', 'spark_profile/portrait_stage.py',
                  'spark_profile/edit_probe.py', 'spark_profile/portrait_pipeline.json'):

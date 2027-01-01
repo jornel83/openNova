@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import sys
+import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -95,7 +97,7 @@ def edit_layout(width, height, count):
     raise ValueError("unexpected edit canvas or input count")
 
 
-def geometry(args):
+def geometry(args, *, sampling=None):
     from PIL import Image, ImageOps
     from transformers import AutoTokenizer
 
@@ -115,7 +117,8 @@ def geometry(args):
         minimax_h3_bound_image_reference,
     )
 
-    sampling = read_json(args.sampling)
+    if sampling is None:
+        sampling = read_json(args.sampling)
     prompt = sampling["prompt"]
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("expected one nonempty edit prompt")
@@ -358,6 +361,74 @@ def warm(args):
     print("FA4_WARM_PROOF " + json.dumps(proof, sort_keys=True), flush=True)
 
 
+RESIDENT_IN = Path("/resident/in")
+RESIDENT_OUT = Path("/resident/out")
+
+
+def resident_output(index):
+    if type(index) is not int or not 0 <= index <= 3:
+        raise ValueError("invalid H3 resident request index")
+    return RESIDENT_OUT / str(index) if index else Path("/run-output")
+
+
+def resident_spec(index):
+    if index:
+        spec = read_json(resident_output(index) / "fa4-geometry.json")
+    else:
+        spec = read_json("/fa4-warm.json")["geometry"]
+    validate_geometry(spec)
+    if (not spec.get("native") or spec.get("reference_mode") or len(spec["references_sha256"]) > 1
+            or os.environ["H3_NATIVE_SIZE"] != f'{spec["width"]}x{spec["height"]}'):
+        raise RuntimeError("unexpected resident geometry")
+    return spec
+
+
+def resident_reference(index):
+    return RESIDENT_IN / str(index) / "reference.png" if index else Path("/reference.png")
+
+
+def resident_draw(batch, seed):
+    """Bind the spawned worker to this specific request, even for repeated seeds."""
+    active = read_json(RESIDENT_OUT / "active.json")
+    index = active["index"]
+    spec = resident_spec(index)
+    paths = [str(resident_reference(index))] if spec["references_sha256"] else []
+    inputs = batch.image_path
+    if isinstance(inputs, str):
+        inputs = [inputs]
+    if (batch.request_id != active["requestId"] or seed != active["seed"]
+            or hashlib.sha256(batch.prompt.encode("utf-8")).hexdigest() != spec["prompt_sha256"]
+            or (inputs or []) != paths or [file_digest(Path(p)) for p in paths] != spec["references_sha256"]):
+        raise RuntimeError("resident sampler differs from this request")
+    return spec, resident_output(index), dict(residentIndex=index, requestId=batch.request_id,
+                                              references_sha256=spec["references_sha256"])
+
+
+def install_resident_cache_trace():
+    """Record successful checks downstream of the pinned image_audit guard."""
+    from sglang.kernels.jit.cute_aot_cache import JITPersistentCache
+
+    audited = JITPersistentCache.__contains__
+    root = cache_root()
+    recorded = set()
+
+    def checked(cache, key):
+        hit = audited(cache, key)
+        directory = cache.cache_path
+        if hit and directory.name == "fwd" and directory.is_relative_to(root):
+            relative = (directory / f"{cache._key_to_hash(key)}.o").relative_to(root).as_posix()
+            active = read_json(RESIDENT_OUT / "active.json")
+            pair = (active["requestId"], relative)
+            if pair not in recorded:
+                path = resident_output(active["index"]) / "cache-hits.jsonl"
+                with path.open("a") as log:
+                    log.write(json.dumps(pair) + "\n")
+                recorded.add(pair)
+        return hit
+
+    JITPersistentCache.__contains__ = checked
+
+
 def install_sampling_audit():
     """Observe the pinned runtime's actual noise draw in its spawned worker."""
     if "H3_NATIVE_SIZE" not in os.environ:
@@ -381,6 +452,10 @@ def install_sampling_audit():
         identity["references_sha256"] = digests
     original = image_noise.minimax_h3_image_noise
     patchify = image_noise.minimax_h3_patchify_video_latent
+    resident = os.environ.get("H3_RESIDENT") == "1"
+    if resident:
+        install_resident_cache_trace()
+    initial_spec, initial_identity = spec, identity
 
     # The flattened target has the same row count after a 90-degree swap.
     # Observe the actual [B,C,T,H,W] tensor before packing, without saving it.
@@ -393,6 +468,9 @@ def install_sampling_audit():
         return patchify(latent, patch_size=patch_size)
 
     def checked(batch, plan, server_args, *, reference_grids):
+        spec, out, identity = initial_spec, Path("/run-output"), initial_identity
+        if resident:
+            spec, out, identity = resident_draw(batch, int(plan.seed))
         shape = plan.shape
         width, height = shape["width"], shape["height"]
         grid = [shape["video_latent_h"], shape["video_latent_w"]]
@@ -408,7 +486,7 @@ def install_sampling_audit():
         if (rows, channels) != (spec["target_rows"], 96):
             raise RuntimeError("unexpected H3 target noise tensor")
         # Editing asks for the same cached draw twice. Never rewrite a proof.
-        path = Path("/run-output") / f"sampling-{int(plan.seed)}.json"
+        path = out / f"sampling-{int(plan.seed)}.json"
         if draws:
             if draws != [grid, *spec["vae_reference_grids"]]:
                 raise RuntimeError("actual H3 noise grid differs from warmed geometry")
@@ -439,15 +517,127 @@ def sampling_size(proof, seed, spec):
     return f"{width}x{height}"
 
 
+def next_resident(index):
+    """The host owns dispatch and a shorter idle deadline. Never wait indefinitely."""
+    folder = RESIDENT_IN / str(index)
+    ready = folder / "ready"
+    # Allow the host's 240 s maximum plus sampling and dispatch latency.
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        if (RESIDENT_IN / "stop").exists():
+            return None
+        if ready.is_file():
+            request = folder / "request.json"
+            if (folder.is_symlink() or ready.is_symlink() or request.is_symlink()
+                    or not request.is_file() or request.stat().st_size > 128 * 1024):
+                raise ValueError("invalid resident job directory")
+            data = read_json(request)
+            if (not isinstance(data, dict) or set(data) != {"prompt", "seed", "referenceSha256"}
+                    or type(data["seed"]) is not int or not 1 <= data["seed"] <= 2_147_483_644
+                    or not isinstance(data["prompt"], str) or not data["prompt"].strip()):
+                raise ValueError("invalid resident image request")
+            return data
+        time.sleep(0.2)
+    return None
+
+
+def wait_resident_stop():
+    """Keep the last receipt visible until the host's running-container poll sees it."""
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline and not (RESIDENT_IN / "stop").exists():
+        time.sleep(0.2)
+
+
+def resident_params(index, data, defaults):
+    out = resident_output(index)
+    if index:
+        out.mkdir(exist_ok=False)
+    prompt, seed, digest = data["prompt"], data["seed"], data["referenceSha256"]
+    ref = resident_reference(index)
+    if ref.is_symlink() or (digest is None and ref.exists()) or (
+            digest is not None and (not ref.is_file() or not 0 < ref.stat().st_size <= 20 * 1024**2
+                                    or file_digest(ref) != digest)):
+        raise ValueError("resident reference mismatch")
+    paths = [str(ref)] if digest is not None else []
+    if index:
+        width, height = map(int, os.environ["H3_NATIVE_SIZE"].split("x"))
+        # Recompute the packed layout for new text and images using the same
+        # pinned geometry resolver, without allocating a second model.
+        args = SimpleNamespace(model_root="/models/MiniMax-H3-Image",
+                               text_encoder_config="/models/MiniMax-H3/text_encoder/config.json",
+                               native=True, reference_mode=False, reference=paths,
+                               output=str(out / "fa4-geometry.json"))
+        geometry(args, sampling=dict(prompt=prompt, width=width, height=height, min_generation_area=width*height))
+    spec = resident_spec(index)
+    if (spec["prompt_sha256"] != hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+            or spec["references_sha256"] != ([digest] if paths else [])):
+        raise RuntimeError("resident geometry does not match inputs")
+    request_id = uuid.uuid4().hex
+    marker = RESIDENT_OUT / "active.next"
+    write_json(marker, dict(index=index, requestId=request_id, seed=seed))
+    marker.replace(RESIDENT_OUT / "active.json")
+    return dict(defaults, request_id=request_id, seed=seed, prompt=prompt, prompt_path=None,
+                image_path=paths or None, output_path=str(out), output_file_name="smoke.png"), spec
+
+
+def resident_loop(generator, generate, initial, seed, trace):
+    """One CLI call, one exclusive generator, at most four separately admitted jobs."""
+    warmed = read_json("/fa4-warm.json")
+    data = dict(prompt=read_json("/run-output/sampling.json")["prompt"], seed=seed,
+                referenceSha256=warmed["geometry"].get("reference_sha256"))
+    for index in range(4):
+        if index:
+            data = next_resident(index)
+            if data is None:
+                return result
+            del result
+        params, spec = resident_params(index, data, initial)
+        out = resident_output(index)
+        image = out / "smoke.png"
+        if image.exists() or (out / "smoke.json").exists() or (out / "cache-hits.jsonl").exists():
+            raise FileExistsError("prior resident output")
+        start = time.monotonic()
+        result = generate(generator, sampling_params_kwargs=params, external_trace_header=trace)
+        end = time.monotonic()
+        if result is None or image.is_symlink() or not image.is_file():
+            raise RuntimeError("missing resident image")
+        evidence = read_json(out / f"sampling-{data['seed']}.json")
+        if (sampling_size(evidence, data["seed"], spec) != os.environ["H3_NATIVE_SIZE"]
+                or evidence.get("residentIndex") != index or evidence.get("requestId") != params["request_id"]
+                or evidence.get("references_sha256") != spec["references_sha256"]):
+            raise RuntimeError("unexpected resident sampling evidence")
+        hits = set()
+        for line in (out / "cache-hits.jsonl").read_text().splitlines():
+            request_id, relative = json.loads(line)
+            if request_id != params["request_id"]:
+                raise RuntimeError("stale FA4 cache observation")
+            hits.add(relative)
+        if not hits or hits != warmed["objects"].keys():
+            raise RuntimeError("missing resident FA4 cache evidence")
+        receipt = dict(slot=1, seed=data["seed"], name=image.name, start=start, end=end,
+                       seconds=round(end-start, 3), pid=os.getpid(), sha256=file_digest(image),
+                       bytes=image.stat().st_size, sampling=evidence, residentIndex=index,
+                       promptSha256=spec["prompt_sha256"], referenceSha256=data["referenceSha256"],
+                       cacheHits=sorted(hits))
+        pending = out / "smoke.part"
+        write_json(pending, receipt)
+        pending.rename(out / "smoke.json")
+        print(f"RESIDENT_DONE index={index}", flush=True)
+    wait_resident_stop()
+    return result
+
+
 def generate_series(count, seed):
     """Reuse the CLI's generator in this isolated container only."""
-    import time
-    import uuid
     from sglang.multimodal_gen.runtime.entrypoints.diffusion_generator import DiffGenerator
 
     generate = DiffGenerator.generate
 
     def series(self, sampling_params_kwargs=None, external_trace_header=None):
+        if os.environ.get("H3_RESIDENT") == "1":
+            if count != 1 or "H3_NATIVE_SIZE" not in os.environ or "H3_REFERENCE_INPUTS" in os.environ:
+                raise ValueError("unsupported resident image request")
+            return resident_loop(self, generate, sampling_params_kwargs, seed, external_trace_header)
         print(f"BATCH_BEGIN pid={os.getpid()} count={count}", flush=True)
         for index in range(count):
             # The same input and prompt keep the validated attention geometry.

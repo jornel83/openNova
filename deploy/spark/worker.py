@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -17,6 +18,7 @@ import uuid
 
 import access
 import music
+import resident
 from store import (Error, JOB, MAX_IMAGE, MAX_VIDEO, PART, SHA, VEDA_MEMORY_GIB, VEDA_SIZES, cancel,
                    check_h3_reference, cleanup, data_root, database, digest, encode, frame_name, image_job,
                    initialize, music_job, png_size, read_input, require, space, veda_job)
@@ -35,26 +37,56 @@ def dispatcher(root):
     with (root / 'worker.lock').open('a') as lock:
         # This lease is independent from the GPU locks taken by the deployed profile.
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # A daemonized Docker process can outlive the previous dispatcher,
+        # even if this startup disables resident inference.
+        if os.path.lexists(root / 'work' / resident.MARKER):
+            resident.reconcile(root / 'work')
         yield
 
 
+def next_job(root, db):
+    row = db.execute("SELECT * FROM jobs WHERE status='running' ORDER BY seq LIMIT 1").fetchone()
+    if row:
+        return row
+    while True:
+        row = db.execute("""SELECT jobs.* FROM jobs, scheduler WHERE status='queued'
+                            ORDER BY owner<=previous,owner,seq LIMIT 1""").fetchone()
+        if not row or access.can_dispatch(root, db, row):
+            return row
+        cancel(db, row['owner'], row['id'])
+
+
+def _claim(root, pool, stopping):
+    """Release incompatible sessions before committing a one-way dispatch decision."""
+    released = pool is None
+    while True:
+        with database(root, write=True) as db:
+            row = next_job(root, db)
+            if not row or (stopping and stopping()):
+                return None, False, False
+            fresh = row['status'] == 'queued'
+            reuse = (pool is not None and fresh and row['internal'].startswith('h3-image-')
+                     and resident.eligible(row) and resident.enabled_size(row))
+            if released or (reuse and pool.compatible(row)):
+                if fresh:
+                    # Synchronous pool calls can occupy the dispatcher for the
+                    # whole inference. GET returns receipt.status, not jobs.status.
+                    receipt = row['receipt']
+                    if reuse:
+                        receipt = encode(dict(json.loads(receipt), status='running'))
+                    db.execute("UPDATE jobs SET status='running',started=?,receipt=? WHERE seq=?",
+                               (int(time.time()), receipt, row['seq']))
+                    db.execute("UPDATE scheduler SET previous=?", (row['owner'],))
+                return row, fresh, reuse
+        # A failed release must leave the next job queued. Keep the API usable
+        # during shutdown, then recheck cancellation, authorization and order.
+        pool.close()
+        released = True
+
+
 def claim(root):
-    """Commit a one-way dispatch decision before doing anything with side effects."""
-    with database(root, write=True) as db:
-        row = db.execute("SELECT * FROM jobs WHERE status='running' ORDER BY seq LIMIT 1").fetchone()
-        if row:
-            return row, False
-        while True:
-            row = db.execute("""SELECT jobs.* FROM jobs, scheduler WHERE status='queued'
-                                ORDER BY owner<=previous,owner,seq LIMIT 1""").fetchone()
-            if not row:
-                return None, False
-            if access.can_dispatch(root, db, row):
-                break
-            cancel(db, row['owner'], row['id'])
-        db.execute("UPDATE jobs SET status='running',started=? WHERE seq=?", (int(time.time()), row['seq']))
-        db.execute("UPDATE scheduler SET previous=?", (row['owner'],))
-        return row, True
+    row, fresh, _ = _claim(root, None, None)
+    return row, fresh
 
 
 def work_dir(root, internal):
@@ -314,9 +346,11 @@ def process_music(root, row, fresh):
             update(db, 'failed', failure.phase, error_code=failure.code)
 
 
-def step(root, image=IMAGE):
-    row, fresh = claim(root)
+def step(root, image=IMAGE, pool=None, *, stopping=None):
+    row, fresh, reuse = _claim(root, pool, stopping)
     if not row:
+        if pool is not None and not (stopping and stopping()):
+            pool.poll()
         return False
     veda = row['internal'].startswith('veda_')
     song = row['internal'].startswith('music_')
@@ -339,7 +373,16 @@ def step(root, image=IMAGE):
             return True
         folder = work_dir(root, row['internal'])
         # Never replay start. If it may have run, only inspect the original supervisor.
-        state = invoke(image, folder, 'start' if fresh else 'status')
+        if reuse:
+            try:
+                state = pool.run(row, folder)
+            except Exception as exc:
+                # The supervisor may already have received this job. Keep the
+                # original dispatch fence and reconcile through status only.
+                raise OSError('spark_resident_result_unknown') from exc
+            require(isinstance(state, dict) and state.get('status') in TERMINAL)
+        else:
+            state = invoke(image, folder, 'start' if fresh else 'status')
         if veda:
             # Veda's start acknowledgement only contains the ID, unlike the image runner.
             if not (fresh and state == {'id': row['internal']}):
@@ -377,23 +420,48 @@ def collect(root, now):
             break
 
 
+def resident_pool(image):
+    seconds = os.getenv('OPENNOVA_H3_RESIDENT_SECONDS', '')
+    if not re.fullmatch(r'[1-9][0-9]{0,2}', seconds) or int(seconds) > resident.MAX_IDLE_SECONDS:
+        return None
+    return resident.Pool(image, int(seconds))
+
+
 def main():
     os.umask(0o077)
     root = data_root()
     with dispatcher(root):
         collected = 0
-        while True:
-            try:
-                now = int(time.time())
-                if now >= collected + 3600:
-                    collect(root, now)
-                    collected = now
-                busy = step(root)
-            except (sqlite3.Error, OSError, Error):
-                print('spark_worker_storage_unavailable', flush=True)
-                time.sleep(5)
-                continue
-            time.sleep(2 if busy else 1)
+        pool = resident_pool(IMAGE)
+        stopped = False
+
+        def stop(signum, frame):
+            nonlocal stopped
+            stopped = True
+
+        if pool is not None:
+            previous = signal.signal(signal.SIGTERM, stop)
+        try:
+            while not stopped:
+                try:
+                    now = int(time.time())
+                    if now >= collected + 3600:
+                        collect(root, now)
+                        collected = now
+                    busy = step(root, IMAGE, pool=pool, stopping=lambda: stopped)
+                except (sqlite3.Error, OSError, Error):
+                    print('spark_worker_storage_unavailable', flush=True)
+                    if not stopped:
+                        time.sleep(5)
+                    continue
+                if not stopped:
+                    time.sleep(2 if busy else 1)
+        finally:
+            if pool is not None:
+                try:
+                    pool.close()
+                finally:
+                    signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == '__main__':
