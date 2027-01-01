@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小智语音控制 · OpenNova</title>
+<style>
+  :root {color-scheme:light dark; --bg:#f2f5f6; --card:white; --ink:#16262b; --sub:#53646a;
+    --line:#dce4e7; --accent:#006957; --tint:#e4f5ef; --quiet:#6652a2; --soft:#f0ecfc; --warn:#9a470c}
+  @media (prefers-color-scheme:dark) {
+    :root {--bg:#111617; --card:#1b2225; --ink:#eff5f6; --sub:#a6b8bc; --line:#344349;
+      --accent:#78e3c6; --tint:#153e36; --quiet:#c8b4ff; --soft:#362e51; --warn:#ffbb7f}
+  }
+  * {box-sizing:border-box}
+  body {margin:0; background:var(--bg); color:var(--ink); font:14px/1.6 system-ui,sans-serif; padding:16px}
+  main {max-width:480px; margin:clamp(0px,calc(24vh - 150px),80px) auto 0; overflow-wrap:anywhere}
+  header, .row, dl div {display:flex; align-items:center; gap:8px; justify-content:space-between; flex-wrap:wrap}
+  header {margin:0 4px 14px}
+  h1 {font-size:18px; margin:0}
+  h2 {font-size:25px; margin:8px 0 4px}
+  p, dl, dd {margin:0}
+  p, dt, small {color:var(--sub)}
+  article {background:var(--card); border:1px solid var(--line); border-radius:22px;
+    padding:clamp(16px,4vw,24px); box-shadow:0 8px 28px #0f282e08}
+  section {text-align:center}
+  svg {display:block; margin:auto; width:68px; padding:16px; border-radius:50%; color:var(--sub); background:var(--bg)}
+  #slash {display:none}
+  .muted svg {color:var(--quiet); background:var(--soft)}
+  .muted #slash {display:block}
+  .active svg {color:var(--accent); background:var(--tint)}
+  #hint {min-height:3.2em; text-wrap:balance}
+  .row {margin-top:16px}
+  button, input {font:inherit; border-radius:11px; color:inherit; padding:9px 13px; border:1px solid var(--line);
+    min-height:44px; background:transparent; min-width:0}
+  button, summary {cursor:pointer; font-weight:600}
+  button {flex:auto}
+  .primary {background:var(--ink); color:var(--card); border-color:transparent}
+  button:disabled {opacity:.5; cursor:default}
+  button:enabled:hover {border-color:var(--sub); filter:brightness(1.2)}
+  :focus-visible {outline:3px solid var(--accent); outline-offset:2px}
+  dl, details {border-top:1px solid var(--line); margin-top:16px; padding-top:12px}
+  dl div {padding:3px 0; font-size:13px; font-variant-numeric:tabular-nums}
+  dd {margin-left:auto; text-align:right}
+  #network.ready {color:var(--accent)}
+  .warning {color:var(--warn)}
+  p.warning:not(:empty), details p {margin-top:10px}
+  summary {padding:4px 0; color:var(--accent)}
+  ol {margin:8px 0 0; padding-left:1.6em}
+  li+li {margin-top:5px}
+  #reveal, input {width:100%; margin-top:10px}
+  input {font:14px/1.5 ui-monospace,monospace; background:var(--bg)}
+  footer {margin:12px 4px; font-size:13px}
+  @media (max-width:360px) {
+    body {padding:10px}
+    .row button {width:100%}
+    dl div {gap:2px 6px}
+  }
+</style>
+<main>
+  <header><h1>小智语音控制</h1><small>OpenNova · 仅限本机</small></header>
+  <article>
+    <section id="voice">
+      <svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <rect x="12" y="3" width="8" height="16" rx="4"/>
+        <path d="M7 14a9 9 0 0 0 18 0M16 23v5M11 28h10"/>
+        <path id="slash" d="M4 4l24 24"/>
+      </svg>
+      <div role="status"><h2 id="title">正在读取状态</h2><p id="hint">正在连接本机服务…</p></div>
+      <div class="row">
+        <button id="toggle" class="primary" disabled>闭麦</button>
+        <button id="end" disabled>结束对话</button>
+      </div>
+      <p id="error" role="alert" class="warning"></p>
+    </section>
+    <dl>
+      <div><dt>Mac 服务</dt><dd id="network">检查中</dd></div>
+      <div><dt>服务地址</dt><dd id="host">—</dd></div>
+      <div><dt>设备配对</dt><dd id="paired">—</dd></div>
+      <div><dt>语音连接</dt><dd id="connection">—</dd></div>
+      <div><dt>上次获取配置</dt><dd id="boot">—</dd></div>
+      <div><dt>上次认证通过</dt><dd id="auth">—</dd></div>
+    </dl>
+    <p class="warning" id="issue" role="status"></p>
+    <details id="guide">
+      <summary>首次配网与断线恢复</summary>
+      <ol>
+        <li>手机先连小智使用的家庭 Wi-Fi，打开 <code id="testAddress"></code>。看到 <code>{"reachable":true}</code> 后，再连小智热点并打开屏幕提示的配网页。</li>
+        <li>记下原值，在高级选项的「自定义 OTA 地址」填入下方完整地址，保留 <code>http://</code> 并保存。无需清除 Wi-Fi 或解绑。</li>
+        <li>等小智待机，按一次对话键，核对上次认证时间。解除闭麦后再次唤醒，即可说话。</li>
+      </ol>
+      <button id="reveal" disabled aria-expanded="false" aria-controls="private">显示私密配网地址</button>
+      <div id="private" hidden>
+        <input id="url" readonly autocomplete="off" spellcheck="false" aria-label="私密配网地址">
+        <div class="row">
+          <button class="primary" id="copy">复制地址</button>
+          <button id="hide">收起</button>
+        </div>
+        <p id="notice" role="status"></p>
+        <p>地址含凭据，请勿分享或截图。60 秒后自动收起，已复制的内容会保留在剪贴板中。</p>
+      </div>
+      <p class="warning" id="setupError" role="alert"></p>
+      <p>断线后先检查 Mac 是否唤醒、两端网络能否互访。等服务就绪再唤醒小智。仍未恢复时，确认设备空闲且未升级，再单独短按 RST 重新获取配置。</p>
+    </details>
+  </article>
+  <footer><p>闭麦会断开对话，阻止语音进入识别。旧固件可能显示“连接失败”，板上仍可能检测唤醒词。</p></footer>
+</main>
+<script>
+const phases = {
+  waiting:['等待小智接入','尚未收到配置请求。首次使用请展开下方配网说明。'],
+  configured:['等待设备验证','已下发配置。等小智待机后，按一次对话键验证。'],
+  standby:['等待唤醒','当前没有语音连接。呼唤“你好，小智”或按对话键。'],
+  connecting:['正在连接','等小智显示聆听再说话。'],
+  listening:['正在聆听','现在可以说话。点“结束对话”可断开本次连接。'],
+  thinking:['正在处理','正在准备回复。点“结束对话”可取消本轮问答。'],
+  playing:['正在播报','呼唤“你好，小智”可以打断播报。'],
+  resuming:['等待追问','等小智显示聆听后继续说话。'],
+  closing:['正在结束','正在断开本次语音连接。'],
+  muted:['已闭麦','本机不接收语音。解除闭麦后需再次唤醒小智。'],
+  unavailable:['无法确认状态','请检查 Mac 上的小智服务是否运行，然后重试。']
+};
+const networks = {
+  ready:['已就绪',''],
+  offline:['网络不可用','请将 Mac 接入与小智相同的可信局域网。'],
+  binding:['正在启动','请稍候，页面将自动刷新。'],
+  'port-busy':['端口被占用','请检查是否有其他服务正在使用下方端口。'],
+  'address-mismatch':['地址不匹配','请检查主机名解析或固定 IP 是否指向 Mac 的指定网卡。'],
+  error:['启动失败','请检查 Mac 上的小智服务和网络设置。']
+};
+const rejections = {
+  device:'设备与已配对的小智不符，请确认使用的是原设备。',
+  'wifi-mismatch':'设备连接地址不匹配，请让小智重新获取配置。',
+  worker:'已连上设备，语音进程异常退出。请检查语音配置和运行环境。',
+  busy:'已有对话占用连接，请稍后再试。',
+  protocol:'协议不匹配，请核对小智固件版本。',
+  configuration:'配置请求未通过，请核对板型、固件及配网地址。'
+};
+const $ = id => document.getElementById(id);
+const set = (id, value) => {
+  if ($(id).textContent !== value) $(id).textContent = value;
+};
+const when = value => value == null ? '暂无记录' : new Date(value).toLocaleString('zh-CN', {hour12:false});
+let statusData, poll, serial = 0, changing = false, expiry, setupId = 0, revealing = false;
+function controls() {
+  const ready = statusData?.network === 'ready';
+  set('toggle', !statusData ? '重试' : statusData.muted ? '解除闭麦' : '闭麦');
+  $('toggle').disabled = changing || (statusData?.muted === true && !ready);
+  $('end').disabled = changing || !statusData?.connected || statusData.muted || statusData.phase === 'closing';
+  $('reveal').disabled = revealing || !ready;
+}
+function voiceMessage(data, phase, mismatch) {
+  if (!data) return phases.unavailable;
+  if (data.muted) {
+    if (data.lastRejection === 'muted') {
+      return ['已闭麦','刚才的连接已被闭麦拦截，语音未进入识别。解除闭麦后请重新唤醒小智。'];
+    }
+    if (data.network === 'ready' && data.paired && data.wifi === 'waiting') return phases.muted;
+    if (data.network === 'ready' && data.wifi === 'waiting') return ['已闭麦',phases.waiting[1]];
+    if (data.network === 'ready' && data.wifi === 'configured') return ['已闭麦',phases.configured[1]];
+    return phases.muted;
+  }
+  if (data.network !== 'ready') return networks[data.network];
+  if (!data.connected && mismatch) return ['需要重新连接',rejections['wifi-mismatch']];
+  if (data.paired && phase === 'waiting') return phases.standby;
+  return phases[phase] ?? phases.unavailable;
+}
+function show(data) {
+  if (!data || data.network !== 'ready' || data.host !== statusData?.host || data.port !== statusData?.port) conceal();
+  statusData = data;
+  const ready = data?.network === 'ready';
+  const active = data?.connected && !data.muted;
+  const mismatch = data?.wifi === 'wifi-mismatch';
+  const network = networks[data?.network] ?? networks.error;
+  const phase = active ? data.phase : data?.wifi;
+  const [title, hint] = voiceMessage(data, phase, mismatch);
+  $('voice').className = data?.muted ? 'muted' : active ? 'active' : '';
+  set('title', title);
+  set('hint', hint);
+  $('network').className = ready ? 'ready' : 'warning';
+  set('network', data ? network[0] : '未知');
+  set('host', data ? data.host + ':' + data.port : '—');
+  set('testAddress', ready ? 'http://' + data.host + ':' + data.port + '/' : '（等待服务就绪）');
+  set('paired', !data ? '—' : data.paired ? '已配对' : '未配对');
+  set('connection', !data ? '—' : !active ? '未连接' :
+    phase === 'connecting' ? '正在连接' : phase === 'closing' ? '正在断开' : '已连接');
+  set('boot', data ? when(data.lastBootAt) : '—');
+  set('auth', data ? when(data.lastAuthAt) : '—');
+  const reason = mismatch ? 'wifi-mismatch' : data?.lastRejection;
+  const issue = ready && !active ? rejections[reason] : data?.muted ? network[1] : '';
+  set('issue', issue && issue !== hint ? issue : '');
+  controls();
+}
+async function request(action) {
+  const response = await fetch('/' + action, {
+    method:action === 'status' ? 'GET' : 'POST', cache:'no-store', mode:'same-origin', redirect:'error',
+    headers:{'X-Voice-Control':'1'}, signal:AbortSignal.timeout(4000)
+  });
+  if (!response.ok) throw Error();
+  return response.json();
+}
+async function refresh(action = 'status') {
+  if (changing) return;
+  const id = ++serial;
+  clearTimeout(poll);
+  changing = action !== 'status';
+  if (changing || !statusData) {
+    set('error','');
+    $('toggle').disabled = $('end').disabled = true;
+    set('toggle', changing ? '正在处理…' : '正在连接…');
+  }
+  try {
+    const data = await request(action);
+    if (id !== serial) return;
+    if (typeof data?.muted !== 'boolean' || !Object.hasOwn(networks, data.network)) throw Error();
+    changing = false;
+    show(data);
+  } catch {
+    if (id !== serial) return;
+    if (changing) set('error','操作结果未确认，请核对最新状态后再试。');
+    changing = false;
+    show(null);
+  }
+  poll = setTimeout(refresh, statusData ? 1000 : 5000);
+}
+function conceal() {
+  ++setupId;
+  clearTimeout(expiry);
+  revealing = false;
+  $('url').value = '';
+  $('private').hidden = true;
+  $('reveal').hidden = false;
+  $('reveal').setAttribute('aria-expanded','false');
+  set('notice','');
+  set('setupError','');
+}
+$('reveal').onclick = async () => {
+  const id = ++setupId;
+  revealing = true;
+  controls();
+  set('setupError','');
+  try {
+    const {url} = await request('setup');
+    if (id !== setupId || document.hidden) return;
+    const parsed = new URL(url);
+    if (parsed.origin !== 'http://' + statusData.host + ':' + statusData.port ||
+        parsed.username || parsed.password || parsed.search || parsed.hash ||
+        !/^\/m0\/[A-Za-z0-9_-]+$/.test(parsed.pathname)) throw Error();
+    $('url').value = url;
+    $('private').hidden = false;
+    $('reveal').hidden = true;
+    $('reveal').setAttribute('aria-expanded','true');
+    $('copy').focus();
+    expiry = setTimeout(conceal, 60000);
+  } catch {
+    if (id === setupId) set('setupError','暂时无法获取配网地址，请重试。');
+  } finally {
+    if (id === setupId) {
+      revealing = false;
+      controls();
+    }
+  }
+};
+$('copy').onclick = async () => {
+  const id = setupId;
+  try {
+    await navigator.clipboard.writeText($('url').value);
+    if (id === setupId) set('notice','已复制完整地址。');
+  } catch {
+    if (id !== setupId) return;
+    $('url').select();
+    set('notice','浏览器未允许复制，请按 ⌘C 手动复制。');
+  }
+};
+$('hide').onclick = () => { conceal(); controls(); $('reveal').focus(); };
+$('guide').ontoggle = () => { if (!$('guide').open) { conceal(); controls(); } };
+document.addEventListener('visibilitychange', () => { if (document.hidden) { conceal(); controls(); } });
+window.addEventListener('pagehide', conceal);
+$('toggle').onclick = () => refresh(!statusData ? 'status' : statusData.muted ? 'unmute' : 'mute');
+$('end').onclick = () => refresh('end');
+refresh();
+</script>
+</html>

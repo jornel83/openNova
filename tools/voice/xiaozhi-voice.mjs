@@ -18,13 +18,18 @@ function workerEnv() {
   return env;
 }
 
+export function checkVoice(mode) {
+  const check = spawnSync(python, [...args, 'check', mode], {env:workerEnv(), timeout:15000});
+  if (check.status !== 0) throw Error('启动检查失败，请核对正式版运行环境、libopus、语音配置及 Codex CLI');
+}
+
 function worker(frameMs, mode) {
   return spawn(python, [...args, String(frameMs), mode], {
     env:workerEnv(), stdio:['pipe', 'pipe', 'ignore'], detached:true
   });
 }
 
-export async function startVoice({host, resumeUrl, mode, usb, wifi, muted = false, report = () => {}, launch = worker}) {
+export async function startVoice({host, resumeUrl, mode, usb, wifi, station, muted = false, report = () => {}, launch = worker}) {
   if (!['echo', 'echo-first', 'codex'].includes(mode)) throw Error('请明确选择联调模式');
   let current, idlePhase = 'waiting';
   function onConnect(ws) {
@@ -60,7 +65,7 @@ export async function startVoice({host, resumeUrl, mode, usb, wifi, muted = fals
   function status() {
     const phase = muted ? 'muted' : current?.phase ?? idlePhase;
     // Keep the test result visible even while mute blocks voice sessions.
-    return {phase, expiresAt:endpoint.expiresAt, ...(usb ? {usb:true} : {}), ...(wifi ? {wifi:idlePhase} : {})};
+    return {phase, expiresAt:endpoint.expiresAt, ...(station ? {connected:!!current, muted} : {}), ...(usb ? {usb:true} : {}), ...(wifi ? {wifi:idlePhase} : {})};
   }
   function onListen(ws, {session, frameMs, realtime}) {
     const connection = current;
@@ -191,7 +196,7 @@ export async function startVoice({host, resumeUrl, mode, usb, wifi, muted = fals
     });
     input('start');
   }
-  const endpoint = await startEndpoint({host, resumeUrl, onListen, onConnect, usb, wifi, isMuted:() => muted,
+  const endpoint = await startEndpoint({host, resumeUrl, onListen, onConnect, usb, wifi, station, isMuted:() => muted,
     report:(event, ...args) => {
       // An OTA POST alone is not proof that the board returned its credential.
       if (event === 'ota' && (!current || wifi)) idlePhase = 'configured';
@@ -216,8 +221,7 @@ if (import.meta.main) {
   }
   const {wifi, port} = parseTransport(extra);
   const mode = option.slice(2);
-  const check = spawnSync(python, [...args, 'check', mode], {env:workerEnv(), timeout:15000});
-  if (check.status !== 0) throw Error('启动检查失败，请核对正式版运行环境、libopus、语音配置及 Codex CLI');
+  checkVoice(mode);
   const report = (event, value) => console.log(new Date().toLocaleTimeString('zh-CN'), event, value ?? '');
   const usb = port ? await openUsb(python, port, report) : undefined;
   const service = await startVoice({host, mode, usb, wifi, muted:true, resumeUrl:process.env.OPENNOVA_M0_RESUME, report})

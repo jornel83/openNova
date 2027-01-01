@@ -1,4 +1,4 @@
-// Manual, short-lived M0 test. Never started by the workbench or connected to Bot.
+// Shared transport for the manual M0 probe and opt-in Wi-Fi service.
 import {randomBytes, randomUUID, timingSafeEqual} from 'node:crypto';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
@@ -96,11 +96,11 @@ export function startProbe({host, resumeUrl, report, usb, wifi} = {}) {
 }
 
 export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () => {}, onListen,
-  isMuted = () => false, onConnect, usb, wifi = false}) {
+  isMuted = () => false, onConnect, usb, wifi = false, station}) {
   if (!privateHost(host)) throw Error('请指定本机局域网 IPv4 地址或 127.0.0.1');
   if (typeof wifi !== 'boolean' || (usb && wifi)) throw Error('请单独选择 Wi-Fi 或 USB 认证');
-  // Reuse only the address already entered on the phone. A restart always
-  // requires a fresh OTA request and generates new session credentials.
+  if (station && (!wifi || !onListen || resumeUrl || usb)) throw Error('常驻服务仅支持独立 Wi-Fi 模式');
+  // Only temporary modes accept a resume URL. They require fresh OTA after restart.
   let resume;
   try { if (resumeUrl) resume = new URL(resumeUrl); }
   catch { throw Error('无效的 M0 临时地址'); }
@@ -109,15 +109,20 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
       Number(resume.port) < 1024 || !format.test(resume.pathname))) {
     throw Error('只能复用当前本机地址和认证模式对应的 M0 临时地址');
   }
-  const otaPath = resume?.pathname ?? '/m0/' + (wifi
+  const otaPath = station?.otaPath ?? resume?.pathname ?? '/m0/' + (wifi
     ? randomBytes(16).toString('base64url') : randomBytes(8).toString('hex'));
   // v1.9.4 reads url and token independently. For a board that loses token,
-  // make the URL itself a short-lived credential. Never log it or issue it
-  // from a public route. Keep it stable across OTA retries in this process.
-  const wsPath = wifi ? '/' + randomBytes(16).toString('base64url') : '/m0/ws';
+  // authenticate the private URL. Only station mode retains it across restarts.
+  const wsPath = station?.wsPath ?? (wifi ? '/' + randomBytes(16).toString('base64url') : '/m0/ws');
   const token = usb || wifi ? undefined : randomBytes(24).toString('hex');
   const wss = new WebSocketServer({noServer:true, maxPayload:4096, perMessageDeflate:false});
-  let target, configured = false, generation = 0;
+  // A paired station can authenticate a fresh wake after the Mac restarts,
+  // even if the board is still powered and has not fetched OTA again.
+  const shutdown = new AbortController();
+  let target, configured = station?.paired ?? false, generation = 0;
+  const permitted = peer => !!peer && (station
+    ? (!station.paired || station.accepts(peer))
+    : (!target || target === peer));
   const server = createServer({headersTimeout:5000, requestTimeout:10000}, async (req, res) => {
     const reply = (code, result = {}) => {
       const data = JSON.stringify(result);
@@ -125,13 +130,21 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
         'Cache-Control':'no-store', Connection:'close'});
       res.end(data);
     };
+    // A phone on the same Wi-Fi can check DNS and routing before the
+    // one-time migration. This route reveals no pairing or microphone state.
+    if (station && req.url === '/' && req.method === 'GET' && privateHost(req.socket.remoteAddress)) {
+      return reply(200, {reachable:true});
+    }
     if (!matches(req.url, otaPath) || req.headers.origin !== undefined) return reply(404);
     if (req.method === 'GET') return reply(200, {probe:'OpenNova M0'});
     if (req.method !== 'POST') return reply(405);
     if (Number(req.headers['content-length']) > limit) return reply(413);
     const peer = identity(req);
     const boot = generation;
-    if (!peer || (target && peer !== target)) return reply(403);
+    if (!permitted(peer)) {
+      if (station) report('boot-rejected');
+      return reply(403);
+    }
     const chunks = [];
     let length = 0, info;
     try {
@@ -146,7 +159,15 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
       report('unexpected-board-or-version');
       return reply(422);
     }
-    if (boot !== generation || usb?.closed || (target && peer !== target)) return reply(403);
+    if (boot !== generation || !permitted(peer) || usb?.closed || shutdown.signal.aborted) return reply(403);
+    if (station && !station.paired) {
+      try {
+        if (!station.pair(peer)) return reply(403);
+      } catch {
+        report('pair-failed');
+        return reply(503);
+      }
+    }
     target = peer;
     configured = true;
     // A power cut need not close the old TCP connection. Only a valid boot
@@ -156,21 +177,28 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
     // Omit firmware, activation and MQTT. v1.9.4 prefers MQTT if both are present.
     reply(200, {
       server_time:{timestamp:Date.now(), timezone_offset:-new Date().getTimezoneOffset()},
-      websocket:{url:'ws://' + host + ':' + server.address().port + wsPath,
+      websocket:{url:'ws://' + (station?.host ?? host) + ':' + server.address().port + wsPath,
         ...(usb || wifi ? {} : {token}), version:1}
     });
   });
   function identity(req) {
     const id = req.headers['device-id'], client = req.headers['client-id'];
     if (!id || !client || id.length > 64 || client.length > 64) return null;
+    // A trusted-LAN board can acquire a different DHCP lease. Require its
+    // two pinned identifiers AND the appropriate private path on every use.
+    if (station) {
+      if (!privateHost(req.socket.remoteAddress) ||
+          req.headersDistinct['device-id']?.length !== 1 || req.headersDistinct['client-id']?.length !== 1) return null;
+      return JSON.stringify([id, client]);
+    }
     return JSON.stringify([req.socket.remoteAddress, id, client]);
   }
   server.setTimeout(10000, socket => socket.destroy());
   server.on('upgrade', (req, socket, head) => {
     const auth = req.headers.authorization;
-    const reason = !configured || usb?.closed ? 'configuration' :
+    const reason = !configured || usb?.closed || shutdown.signal.aborted ? 'configuration' :
       req.headers.origin !== undefined ? 'endpoint' :
-      identity(req) !== target ? 'device' :
+      !permitted(identity(req)) ? 'device' :
       !matches(req.url, wsPath) ? (wifi ? 'wifi-mismatch' : 'endpoint') :
       !wifi && !usb && !auth ? 'missing-token' :
       !wifi && !usb && !matches(auth, 'Bearer ' + token) ? 'token-mismatch' :
@@ -190,13 +218,25 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
       onConnect?.(ws);
     });
   });
-  server.listen(resume ? Number(resume.port) : 0, host);
+  server.listen(station?.port ?? (resume ? Number(resume.port) : 0), host);
   await once(server, 'listening');
-  const otaUrl = 'http://' + host + ':' + server.address().port + otaPath;
+  const otaUrl = 'http://' + (station?.host ?? host) + ':' + server.address().port + otaPath;
   const lifetime = (onListen ? 60 : 15) * 60 * 1000;
-  const expiresAt = Date.now() + lifetime;
-  const expiry = setTimeout(close, lifetime);
-  const shutdown = new AbortController();
+  const expiresAt = station ? null : Date.now() + lifetime;
+  const expiry = station ? null : setTimeout(close, lifetime);
+  // A lost TCP path may never send FIN. Reclaim a stranded session without
+  // recording audio, replaying a request, or relying on another device boot.
+  const pending = new WeakSet();
+  const heartbeat = station && setInterval(() => {
+    for (const ws of wss.clients) {
+      if (ws.readyState !== ws.OPEN) continue;
+      if (pending.has(ws)) { ws.terminate(); continue; }
+      pending.add(ws);
+      ws.once('pong', () => pending.delete(ws));
+      ws.ping();
+    }
+  }, 15000);
+  if (station) server.on('error', close);
   function restart() {
     configured = false;
     generation++;
@@ -222,6 +262,7 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
     usb?.off('disconnect', disconnect);
     usb?.close();
     clearTimeout(expiry);
+    if (heartbeat) clearInterval(heartbeat);
     for (const ws of wss.clients) ws.terminate();
     wss.close();
     server.close();
