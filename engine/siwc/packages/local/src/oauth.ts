@@ -1,3 +1,5 @@
+// Modified by OpenNova: preserve HTTP status when sign-in discovery fails.
+// Modifications use the SIWC Noncommercial License v1.0; see ../../../LICENSE.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type RequestListener } from "node:http";
 import { spawn } from "node:child_process";
@@ -27,14 +29,15 @@ async function discovery(): Promise<Discovery> {
   discoveryPromise ??= (async () => {
     const response = await fetchRemote(`${ISSUER}/.well-known/openid-configuration`);
     const data = await jsonResponse(response);
+    const invalidDiscovery = () => new ChatGPTError("discovery_failed", "ChatGPT sign-in configuration could not be verified.", true, response.status);
     if (!response.ok || !isObject(data) || data.issuer !== ISSUER) {
-      throw new ChatGPTError("discovery_failed", "ChatGPT sign-in configuration could not be verified.", true);
+      throw invalidDiscovery();
     }
     for (const key of ["authorization_endpoint", "token_endpoint", "jwks_uri", "revocation_endpoint"]) {
       const value = data[key];
       if (key === "revocation_endpoint" && value === undefined) continue;
-      if (typeof value !== "string" || new URL(value).origin !== ISSUER) {
-        throw new ChatGPTError("discovery_failed", "ChatGPT sign-in configuration could not be verified.", true);
+      if (typeof value !== "string" || !URL.canParse(value) || new URL(value).origin !== ISSUER) {
+        throw invalidDiscovery();
       }
     }
     return data as unknown as Discovery;
