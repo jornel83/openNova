@@ -6,7 +6,7 @@ function mock(){
   const player={key:'v',x:20,y:30,w:400,h:500,width:800,height:600,time:2,duration:80,playing:true,rate:1};
   const tab={id:3,windowId:2,url:'https://example.org/post?private=secret',status:'complete',active:true};
   const binding={bindingId:'abc',workTabId:3,workWindowId:2,chatWindowId:4};
-  const api={storage:{session:{get:async()=>({binding})}},tabs:{get:async()=>tab},windows:{get:async()=>({state:'normal'})},
+  const api={storage:{session:{get:async()=>({activeScope:'test:','test:binding':binding})}},tabs:{get:async()=>tab},windows:{get:async()=>({state:'normal'})},
     scripting:{executeScript:async({target,func})=>{
       assert.deepEqual(target,{tabId:3,frameIds:[0]});assert.equal(func,visiblePlayers);
       return [{documentId:'top',frameId:0,result:[{...player}]}];

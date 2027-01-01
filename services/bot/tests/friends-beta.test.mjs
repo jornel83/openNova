@@ -148,7 +148,7 @@ test('authenticated browser rejects owner operations before dispatch and preserv
   const login=await post('/web/session');
   assert.equal(login.status,200);
   headers['x-opennova-csrf']=login.body.csrf;
-  for(const [name,body] of [['spark-access'],['desktop-open'],['computer-use'],['computer-retry'],['computer-summary'],
+  for(const [name,body] of [['spark-access'],['browser-access',{action:'enableRead'}],['browser-access',{action:'disableRead'}],['desktop-open'],['computer-use'],['computer-retry'],['computer-summary'],
     ['voice-devices'],['voice-devices-select'],['voice-control'],
     ['background-task-feature-upgrade'],['project-development-open',{kind:'opennova'}],
     ['background-task-start',{selfDevelopment:true}],['short-video-state',{pairVideo:true}]]){

@@ -1,0 +1,16 @@
+OpenNova 浏览器扩展安装说明
+
+这是随 OpenNova 提供的本地扩展，尚未在 Chrome 网上应用店上架。需要你在 Google Chrome 中确认安装。读取普通文章无需安装此扩展。
+
+1. 打开 Google Chrome，切换到你要使用的个人资料。在地址栏输入 chrome://extensions 并回车。
+2. 打开右上方的“开发者模式”，点击“加载已解压的扩展程序”。这个开关属于 Chrome，与 OpenNova 的开发者模式无关。
+3. 选择 Finder 中已定位的 browser 文件夹。也可以在选择窗口按 ⇧⌘G，粘贴下方完整目录并确认。
+
+/Applications/OpenNova.app/Contents/Resources/app/extensions/browser
+
+4. 确认列表中出现 OpenNova Browser Bridge。扩展 ID 应为 cmdbmkpmhcgehnhjgdmhlogjlciapmnd。请勿从其他目录加载同名扩展。
+5. 返回 OpenNova 的原窗口。如果仍然未连接，再点一次连接。按 Chrome 的提示确认需要的站点权限。无需授权所有网站，也不需要输入本地服务令牌。
+
+用过旧扩展时，请先核对扩展 ID。若 ID 相同，在扩展页面点击“重新加载”后重试。若 ID 不同，可以停用旧版并保留其配置，再按以上步骤加载随包版本。更新 OpenNova 后可在扩展页面重新加载。
+
+仅在你点击连接或安装后，统一版才会尝试登记本机通信助手。登记不代表已配对。请保持一个 OpenNova 数据空间在运行。若 Chrome 受组织策略管理而不允许安装本地扩展，请联系管理员。

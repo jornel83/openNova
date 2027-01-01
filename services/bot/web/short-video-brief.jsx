@@ -2,22 +2,12 @@ import React,{useState,useEffect,useRef} from 'react';
 import {api,useWorkbenchRead} from './workbench-data.mjs';
 import {ProjectDirectoryField} from './ai-edit-studio.jsx';
 import {SocialBack} from './social-back.jsx';
-import {ideaTitle,linkedIdea} from './short-video-reference.mjs';
-import {Btn,FileButton,Media,Segment,Steps,VideoBrowserHint,explain,images,pixels,upload} from './short-video-shared.jsx';
+import {LinkAccess,useLinkAccess} from './short-video-access.jsx';
+import {extraLink,ideaTitle,linkedIdea} from './short-video-reference.mjs';
+import {Btn,FileButton,Media,Segment,Steps,explain,images,pixels,upload} from './short-video-shared.jsx';
 
 const presets=[15,30,60,90,180,300];
 const formats=images+',.mp4,.mov,.m4v,.webm,.doc,.docx,.pdf,.txt,.md,.markdown';
-// Only a hint. The host independently validates the destination and every redirect.
-function videoSite(input){
-  let url;
-  try{url=new URL(input);}catch{return false;}
-  if(!['http:','https:'].includes(url.protocol)||url.port||url.username||url.password)return false;
-  const host=url.hostname.replace(/^(www|m)\./,'');
-  if(['xhslink.com','v.douyin.com','v.kuaishou.com','b23.tv','youtu.be'].includes(host))return url.pathname.length>1;
-  if(!['xiaohongshu.com','douyin.com','bilibili.com','kuaishou.com','youtube.com'].includes(host))return false;
-  return /^\/(explore|discovery\/item|search_result|(?:share\/)?video|short-video|photo|shorts)\/[\w-]+\/?$/.test(url.pathname)||
-    host==='youtube.com'&&url.pathname==='/watch'&&url.searchParams.has('v');
-}
 function Thumb({w,entry,alt='图'+entry.number}){
   const [url,setUrl]=useState('');
   useEffect(()=>{
@@ -27,24 +17,29 @@ function Thumb({w,entry,alt='图'+entry.number}){
   },[entry.file]);
   return entry.file?url&&<img src={url} alt={alt}/>:<Media w={w} id={entry.id} alt={alt}/>;
 }
-export function ShortVideoStudio({onCreated,selectProject,w,back}){
+export function ShortVideoStudio(props){
+  return <VideoBrief key={props.w?.projectId??'new'} {...props}/>;
+}
+function VideoBrief({onCreated,selectProject,w,back}){
   const b=w?.brief||{};
   const [topic,setTopic]=useState(b.topic||''),[url,setUrl]=useState(b.url||'');
 
   const link=!url.trim()&&linkedIdea(topic);
   const source=link||{url,topic};
   const hasLink=!!source.url.trim();
-  const candidate=hasLink&&videoSite(source.url);
-  const access=useWorkbenchRead('short-video-state',{researchOnly:true},candidate?15000:60000);
-  const web=access.value?.webAccess;
-  function clearLink(){if(link)setTopic(link.topic);setUrl('');}
-  const network=web?.search?'已启用主题搜索，选题文字将用于检索。':web?.read?'可读取公开链接，未启用主题搜索。':
-    '联网调研已关闭，仅根据想法和本地素材策划。';
   const [main,setMain]=useState(b.files?.find(f=>f.number===null));
   const [observations,setObservations]=useState(()=>b.files?.filter(f=>f.observation)||[]);
+  const local=!!observations.length||!!(main?.type||main?.file?.type)?.startsWith('video/');
+  const extra=extraLink(source.topic);
+  const access=useLinkAccess(w?.projectId,extra?'':source.url,{local});
+  const general=useWorkbenchRead(hasLink||extra?null:'short-video-state',{researchOnly:true},60000);
+  const web=hasLink?access:general.value?.webAccess;
+  function clearLink(){if(link)setTopic(link.topic);setUrl('');}
+  const network=web?.search?'已启用主题搜索，选题文字将用于检索。':web?.read?'可读取公开链接，未启用主题搜索。':
+    '仅根据想法和本地素材策划。';
   function promote(source){setUrl(source.url);setTopic(source.topic);}
   function pasted(event){
-    if(url.trim())return;
+    if(url.trim()&&event.currentTarget.type!=='url')return;
     const text=event.clipboardData?.getData('text/plain');
     const candidate=text&&linkedIdea(text);
     if(!candidate)return;
@@ -67,12 +62,16 @@ export function ShortVideoStudio({onCreated,selectProject,w,back}){
   useEffect(()=>{active.current=true;return()=>{active.current=false;};},[]);
   const seconds=duration==='auto'?null:Number(duration==='custom'?custom:duration);
   const valid=(seconds===null||Number.isInteger(seconds)&&seconds>=1&&seconds<=300)&&
-    (topic.trim()||hasLink||main||refs.length||observations.length)&&(!hasLink||web?.read&&/^https?:\/\/\S+$/i.test(source.url.trim()));
+    (topic.trim()||hasLink||main||refs.length||observations.length)&&!extra&&(!hasLink||access.ready);
   async function start(){
     const op=attempt.current;
     if(op.busy||!valid)return;
     op.busy=true;update({status:'正在准备项目…',error:''});
     try{
+      if(hasLink){
+        update({status:'正在核对链接…'});
+        if(!await access.request('status')||!active.current)return;
+      }
       if(!op.id){
         op.creation??={action:'create',sceneId:'social',actionId:crypto.randomUUID(),
           name:'短视频 · '+Array.from(ideaTitle(source.topic).split('\n')[0]||main?.name||'网页选题').slice(0,25).join(''),
@@ -81,7 +80,8 @@ export function ShortVideoStudio({onCreated,selectProject,w,back}){
       }
       const id=op.id;
       const saved=(await api.call('short-video-state',{projectId:id})).workflow;
-      if(saved&&(!w||saved.revision!==w.revision)){if(active.current)onCreated(id);return;}
+      if(!active.current)return;
+      if(saved&&(!w||saved.revision!==w.revision)){onCreated(id);return;}
       async function material(entry){
         if(!entry?.file)return entry?.id;
         const previous=op.uploads.get(entry.file)||{actionId:crypto.randomUUID()};
@@ -94,7 +94,9 @@ export function ShortVideoStudio({onCreated,selectProject,w,back}){
       for(const ref of refs)brief.refs.push({number:ref.number,id:await material(ref)});
       if(observations.length)brief.observations=observations.map(sheet=>sheet.id);
       if(!active.current)return;
-      const expectedProject=await selectProject(id,(await api.call('projects',{})).state);
+      const {state}=await api.call('projects',{});
+      if(!active.current)return;
+      const expectedProject=await selectProject(id,state);
       if(!active.current)return;
       update({status:'正在启动调研…'});
       await api.call('short-video-action',{expectedProject,action:'research',revision:w?.revision||0,actionId:crypto.randomUUID(),brief});
@@ -122,18 +124,11 @@ export function ShortVideoStudio({onCreated,selectProject,w,back}){
       <div className="sv-row sv-tabs"><Segment value={mode} onChange={select} label="选题来源" choices={[[0,'输入想法'],[1,'网页链接'],[2,'本地素材']]}/>
         <span className="sv-grow"/><FileButton accept={images} multiple choose={add}>添加参考图</FileButton></div>
       {(mode===1||url)&&<input type="url" aria-label="网页链接" placeholder="粘贴文章或视频链接" onPaste={pasted} value={url} onChange={e=>setUrl(e.target.value)} maxLength={2048}/>}
-      {hasLink&&web&&!web.read&&<div className="sv-warning sv-row" role="alert">
-        <span className="sv-grow">当前无法读取网页。启用工作台联网调研并重启服务，或移除链接后继续。</span>
-        <Btn onClick={clearLink}>移除链接</Btn></div>}
-      {hasLink&&web?.read&&<div className="sv-row">
-        <div className="sv-grow">{candidate&&!observations.length&&!(main?.type||main?.file?.type)?.startsWith('video/')?
-          <VideoBrowserHint access={access}/>:<small>调研时将读取网页正文。</small>}</div>
-        <Btn onClick={clearLink}>移除链接</Btn></div>}
+      {hasLink&&!extra&&<LinkAccess access={access} clear={clearLink} edit={link&&(()=>promote(link))}/>}
       {(mode===2||main)&&<div className="sv-row"><FileButton accept={formats} choose={([file])=>setMain({file,name:file.name})}>{main?'更换素材':'选择文件'}</FileButton>
         {main?<><span className="sv-grow">{main.name}</span><Btn onClick={()=>setMain(null)}>移除素材</Btn></>:<small>支持 Word、PDF、TXT、Markdown、图片和视频</small>}</div>}
       <textarea ref={cursor} className="sv-idea" aria-label="输入想法" placeholder="说说你的想法，或直接粘贴文章、视频链接…" rows="4" value={topic} maxLength={6000} onPaste={pasted} onChange={e=>setTopic(e.target.value)}/>
-      {link&&<div className="sv-row sv-tip"><span className="sv-grow">调研将自动使用 {link.host} 的链接</span>
-        <Btn onClick={()=>promote(link)}>单独编辑链接</Btn></div>}
+      {extra&&<div role="alert" className="sv-warning">请只保留一个有效的网页链接，并从想法中移除多余的链接或访问参数。</div>}
       {observations.length>0&&<details className="sv-tip" open>
         <summary>项目已保存的参考画面 · {observations.length} 页</summary>
         <div className="sv-stack">
@@ -162,8 +157,9 @@ export function ShortVideoStudio({onCreated,selectProject,w,back}){
         <Btn primary icon="spark" disabled={!valid} onClick={start}>{draft.status||'开始调研'}</Btn></div>
     </fieldset>
     {draft.error&&<div role="alert" className="sv-warning">{draft.error}</div>}
-    <div className="sv-hint" role="status">{web?network:access.loading?'正在检查联网调研状态…':
-      <>暂时无法确认联网调研状态。<Btn onClick={access.reload}>重新检查</Btn></>}
+    <div className="sv-hint" role="status">
+      {web?.search!==undefined?network:!hasLink&&!extra&&(general.loading?'正在检查联网调研状态…':
+        <>暂时无法确认联网调研状态。<Btn onClick={general.reload}>重新检查</Btn></>)}
       请仅上传有权使用的素材。</div>
     {!w&&!attempt.current.id&&<details className="sv-location"><summary>项目保存位置</summary><ProjectDirectoryField draft={draft} update={update}/></details>}
     </main>

@@ -7,6 +7,7 @@ export function createDesktop(options){
  return {...bridge,context,async handle(path,body){
   if(path==='/desktop/chat')return bridge.execute({id:randomUUID(),method:'chat.show',args:{},deadlineAt:Date.now()+15000});
   if(path==='/desktop/context')return context.snapshot();
+  if(path==='/desktop/native')return bridge.discover(body);
   if(path==='/desktop/pair')return bridge.pairing();
   if(path==='/desktop/status')return {...bridge.status(),context:context.snapshot()};
   if(path==='/desktop/windows'||path==='/desktop/open'&&!Object.hasOwn(body,'url'))return bridge.ensureWindows({...body,chatUrl:options.chatUrl,activate:body.activate===true});

@@ -6,6 +6,7 @@ include uncommitted source changes. Runtime tools are staged independently of
 the developer's Homebrew installation; target machines do not run installers.
 """
 import argparse
+import base64
 from contextlib import contextmanager
 from datetime import date, datetime
 import fcntl
@@ -36,6 +37,16 @@ CANDIDATE = 'workbench-candidate'
 TRIAL = 'workbench-trial'
 WORKBENCH_BUILD = '85'
 STAGE = Path('stage.noindex/OpenNova.payload')
+BROWSER_HOST = 'bin/opennova-browser-native'
+BROWSER_ENTRY = 'services/runtime/browser-native.mjs'
+# Distinct entry points include scripts injected by Chrome, not only worker imports.
+BROWSER_FILES = (
+    'manifest.json', 'native-id.mjs', 'service-worker.mjs', 'bridge-worker.mjs', 'bridge-session.mjs',
+    'access.mjs', 'connection.mjs',
+    'content.js', 'dom.mjs', 'pages.mjs', 'windows.mjs', 'options.html', 'options.mjs',
+    'short-video.html', 'short-video-ui.mjs', 'short-video-observe.mjs', 'short-video-window.mjs',
+    'video-session.mjs', 'video-player.mjs', 'video-site.mjs',
+)
 PROFILE_HELPERS = {
     'main': ('output/bin/siwc-keychain', None),
     'beta': ('output/bin/siwc-keychain-beta', 'FRIENDS_BETA'),
@@ -476,6 +487,81 @@ def compile_keychains(channel):
              *(['-D', flag] if flag else []), ROOT / 'services/agent/keychain.swift', '-o', helper])
 
 
+def compile_browser_native():
+    run(['/usr/bin/xcrun', 'clang', '-O2', '-Wall', '-Wextra', '-Werror', '-target', 'arm64-apple-macos15.0',
+         '-framework', 'Security', '-framework', 'CoreFoundation', CODE / 'packaging/macos/BrowserNative.c',
+         '-o', RUNTIME / BROWSER_HOST])
+
+
+def verify_browser_worker(extension):
+    """Check the signed package statically. Never start a worker or import its code."""
+    imports = re.compile(r"""^\s*(?:import|export)\s+(?:[^;'"]*?\bfrom\s*)?['"]([^'"]+)['"]""", re.M)
+    scripts = {}
+    for name in BROWSER_FILES:
+        file = extension / name
+        if file.resolve() != file or not file.is_file():
+            raise RuntimeError('浏览器扩展文件缺失或路径异常 ' + name)
+        if not name.endswith('.mjs'):
+            continue
+        scripts[name] = '\n'.join(line for line in file.read_text().splitlines()
+                                  if not line.lstrip().startswith(('//', '/*', '*')))
+        if any(not dep.startswith('./') or dep[2:] not in BROWSER_FILES for dep in imports.findall(scripts[name])):
+            raise RuntimeError('浏览器扩展脚本依赖未纳入清单 ' + name)
+    # The earlier 0.3 worker is a valid module but supports only manual pairing.
+    # A new manifest/key or an unreferenced access.mjs does not upgrade that worker.
+    entry, worker = scripts['service-worker.mjs'], scripts['bridge-worker.mjs']
+    session, access = scripts['bridge-session.mjs'], scripts['access.mjs']
+    if (not {'./native-id.mjs', './bridge-worker.mjs'}.issubset(imports.findall(entry))
+            or not re.search(r'\bstartBridgeWorker\s*\(\s*chrome\s*,', entry)
+            or not {'./access.mjs', './bridge-session.mjs'}.issubset(imports.findall(worker))
+            or not re.search(r'\bexport\s+function\s+startBridgeWorker\s*\(', worker)
+            or not re.search(r'\bdiscover\s*\(\s*api\s*,\s*identity\s*\)', worker)
+            or not re.search(r'\bbridgeSession\s*\(', worker)
+            or not re.search(r'\bexport\s+function\s+bridgeSession\s*\(', session)
+            or './access.mjs' not in imports.findall(session)
+            or './video-site.mjs' not in imports.findall(access)
+            or not re.search(r'\bexport\s+async\s+function\s+discover\s*\(', access)
+            or not re.search(r"""\.runtime\.sendNativeMessage\s*\(\s*NATIVE_HOST\s*,\s*\{\s*version:\s*1\s*,\s*action:\s*['"]discover['"]\s*\}\s*\)""", access)
+            or not re.search(r'\bexport\s+(?:const|function)\s+observationSite\b', scripts['video-site.mjs'])):
+        raise RuntimeError('浏览器扩展缺少本机发现或站点权限接线')
+
+
+def browser_native_record(resources):
+    """Validate the signed host and the packaged extension without launching either."""
+    code = resources / 'app'
+    helper = resources / 'runtime' / BROWSER_HOST
+    required = [BROWSER_ENTRY, 'services/runtime/browser-native-wire.mjs', 'packaging/macos/浏览器扩展安装说明.txt',
+                *('extensions/browser/' + name for name in BROWSER_FILES)]
+    for path in [helper, *(code / name for name in required)]:
+        if (path.resolve() != path or not path.is_file() or not path.stat().st_size
+                or path.stat().st_nlink != 1 or path.stat().st_mode & 0o022):
+            raise RuntimeError('浏览器桥接组件缺失或路径、权限异常 ' + str(path.relative_to(resources)))
+    if not macho(helper) or not os.access(helper, os.X_OK):
+        raise RuntimeError('浏览器本机助手不可执行')
+    run(['/usr/bin/codesign', '--verify', '--strict', helper], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    extension = code / 'extensions/browser'
+    manifest = json.loads((extension / 'manifest.json').read_text())
+    key = base64.b64decode(manifest['key'], validate=True)
+    identity = hashlib.sha256(key).hexdigest()[:32].translate(
+        str.maketrans('0123456789abcdef', 'abcdefghijklmnop'))
+    constants = (extension / 'native-id.mjs').read_text()
+    host = 'local.opennova.browser'
+    version = manifest.get('version')
+    if (not isinstance(version, str) or not re.fullmatch(r'(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){0,3}', version)
+            or tuple(map(int, version.split('.'))) < (0, 4) or any(int(n) > 65535 for n in version.split('.'))
+            or manifest.get('manifest_version') != 3 or 'nativeMessaging' not in manifest.get('permissions', [])
+            or manifest.get('background', {}).get('type') != 'module'
+            or manifest.get('background', {}).get('service_worker') != 'service-worker.mjs'
+            or manifest.get('options_page') != 'options.html'
+            or not re.search(rf"""^export const EXTENSION_ID\s*=\s*['"]{identity}['"];""", constants, re.M)
+            or not re.search(rf"""^export const NATIVE_HOST\s*=\s*['"]{re.escape(host)}['"];""", constants, re.M)
+            or f'chrome-extension://{identity}/\0'.encode() not in helper.read_bytes()):
+        raise RuntimeError('浏览器扩展身份或本机通信配置不符')
+    verify_browser_worker(extension)
+    return {'version': 1, 'host': host, 'extensionId': identity,
+            'files': {name: sha(code / name) for name in required}}
+
+
 def verify_keychains(code, artifacts):
     hashes = set()
     for profile, (relative, _) in PROFILE_HELPERS.items():
@@ -531,6 +617,8 @@ def assemble(channel=INTERNAL):
     candidate = channel in (CANDIDATE, TRIAL)
     # Fail before changing staging when the ignored native build output is absent.
     system_binary = verify_system_artifact(ROOT)
+    if channel == CANDIDATE:
+        verify_browser_worker(ROOT / 'extensions/browser')
     if candidate:
         build_computer_use()
     if CODE.is_symlink():
@@ -607,6 +695,7 @@ def assemble(channel=INTERNAL):
         run(['/usr/bin/xcrun', 'swiftc', '-O', '-target', 'arm64-apple-macos15.0',
              *[ROOT / source for source in sources], '-o', BIN / name])
     if channel == CANDIDATE:
+        compile_browser_native()
         for source, name in [('UpgradeProgress.swift', 'opennova-upgrade-progress'),
                              ('ProjectTrash.swift', 'opennova-project-trash')]:
             run(['/usr/bin/xcrun', 'swiftc', '-O', '-parse-as-library', '-target', 'arm64-apple-macos15.0',
@@ -666,7 +755,8 @@ def finalize(channel=INTERNAL):
         # Audit dependencies and minimum OS above, but preserve nested signatures.
         if any(path.is_relative_to(bundle) for bundle in sealed):
             continue
-        run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none', path],
+        hardened = ['--options', 'runtime'] if path == RUNTIME / BROWSER_HOST else []
+        run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none', *hardened, path],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     probe_env = {**os.environ, 'DYLD_BIND_AT_LAUNCH': '1', 'PATH': str(BIN) + ':/usr/bin:/bin'}
     for name in ('ffmpeg', 'ffprobe'):
@@ -690,7 +780,8 @@ def finalize(channel=INTERNAL):
         manifest['computerUse'] = {'helperBundle': sealed[0].parent.name, 'practiceBundleId': PRACTICE_ID,
                                    'signing': 'ad-hoc', 'swiftLanguageMode': '5'}
     if channel == CANDIDATE:
-        manifest.update(dataProfiles=list(PROFILE_HELPERS), version=info['CFBundleShortVersionString'],
+        manifest.update(dataProfiles=list(PROFILE_HELPERS), browserNative=browser_native_record(RESOURCES),
+                        version=info['CFBundleShortVersionString'],
                         releaseDate=info['OpenNovaReleaseDate'],
                         packageVersion=version, builtAt=datetime.now().astimezone().isoformat(timespec='seconds'))
     (RESOURCES / 'release.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')

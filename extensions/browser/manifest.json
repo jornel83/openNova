@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "OpenNova Browser Bridge",
-  "version": "0.3.0",
+  "version": "0.4.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAy6g0h8IPDYglEm3FGUwAC5AL0e4F/jJE276n9oARhReaG/9RBAcfLJN9SltHnS/d9t8oYK+wD9C+bggLj5BbFqFPWrh4LHTdesOJBz+TCmSW09oUaVTXBkf/3653YnaGeFvlstFsioSUdHQORTf6yVqMqaR9m3BZ9G+/KYBePzn5v0o4gly8HpD17sBm2rWhWuY6UyHfzOTs8dysZxVXUTvi6XlXNHnMlQzcqmgEpbIK9ttVxDpMtD8SBD9EpMygTg00Q3RGgklYvxYm1L92bPdsaJK8ObIVgdKeZGz2o5tY1SSljiwxOXH+iB2pKH64jbOs+AIKJjLafuHQ/trKgQIDAQAB",
   "minimum_chrome_version": "120",
   "description": "将指定工作窗口的页面和选区连接到本机 OpenNova。",
-  "permissions": ["storage", "alarms", "scripting", "webNavigation", "system.display", "activeTab", "tabs"],
+  "permissions": ["storage", "alarms", "scripting", "webNavigation", "system.display", "activeTab", "tabs", "nativeMessaging"],
   "host_permissions": ["http://127.0.0.1/*"],
   "optional_host_permissions": ["http://*/*", "https://*/*"],
   "background": {"service_worker": "service-worker.mjs", "type": "module"},

@@ -4,7 +4,7 @@ import {playerStep} from './video-player.mjs';
 import {browserPolicy,canObserveVideo} from './video-site.mjs';
 
 const changed={state:'changed'};
-export function createVideoSession(api){
+export function createVideoSession(api,allowed=async()=>true){
   let session=null;
   const ownsTab=id=>Number.isInteger(id)&&session?.tab===id;
   async function close(){
@@ -63,6 +63,9 @@ export function createVideoSession(api){
     if(type==='login')return {state:'login'};
     if(type==='short')return {state:'loading'};
     if(type!=='target'||s.url&&tab.url!==s.url||cancelled())return changed;
+    // Check the document that actually loaded, not a redirector or activeTab.
+    if(!await allowed(new URL(tab.url).hostname))return {state:'permission'};
+    if(session!==s||cancelled())return changed;
     const target=s.document?{tabId:s.tab,documentIds:[s.document]}:{tabId:s.tab,frameIds:[0]};
     const input={op:args.op,key:args.key,time:args.time,pixelsOnly:true};
     let item;

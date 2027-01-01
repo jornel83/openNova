@@ -83,6 +83,42 @@ test('script-only planning and explicit offline restrictions never disclose a ma
   assert.match(a.calls.at(-1).materials[0].text,/本地剧本/);
   assert.deepEqual(r.researchPlan.tasks.map(t=>t.kind),['material','synthesis']);
 });
+test('submitted-link permission does not unlock following search results or additional links from the model',async()=>{
+  const direct='https://example.org/recipe?token=private';
+  const article={kind:'article',target:'link'};
+  const a=run(plan([article,query('勾芡')]),[finish],{
+    brief:{topic,url:direct},webConfig:{enabled:true,httpAvailable:false,available:true},readUserLinks:()=>true,
+  });
+  const result=await a.execute();
+  assert.deepEqual(a.queries,[topic+' 勾芡']);
+  assert.deepEqual(a.pages,[direct]);
+  assert.equal(result.sources.length,2);
+  assert.match(result.sources[1].excerpt,/^搜索摘要/);
+});
+
+test('disabling submitted-link reads blocks the URL even if independent topic research is enabled',async()=>{
+  const readUserLinks=()=>false;
+  const blocked=run(plan([query('标准做法')]),[finish],{readUserLinks,brief:{topic,url:'https://example.org/article'}});
+  await assert.rejects(blocked.execute(),/short_video_plan_web_disabled/);
+  assert.equal(blocked.calls.length+blocked.queries.length+blocked.pages.length,0);
+  const allowed=run(plan([query('标准做法')]),[finish],{readUserLinks});
+  await allowed.execute();
+  assert.deepEqual(allowed.queries,[topic+' 标准做法']);
+  assert.equal(allowed.pages.length,1);
+});
+
+test('revocation while a model plans blocks both article and video reads',async()=>{
+  for(const url of [video,'https://example.org/recipe']){
+    let enabled=true,views=0;
+    const a=run(plan([]),[],{
+      brief:{topic,url},readUserLinks:()=>enabled,observeVideo:async()=>{views++;return {status:'blocked'};},
+      complete:async()=>{enabled=false;return JSON.stringify(plan([]));},
+    });
+    await assert.rejects(a.execute(),/short_video_plan_web_disabled/);
+    assert.equal(a.pages.length+a.queries.length+views,0);
+  }
+});
+
 test('a public article may anchor a later search, and only that original link is opened for article tasks',async()=>{
   const url='https://example.org/article?token=private';
   const a=run(plan([{kind:'article',target:'link',url:'https://ignore.test/'}],''),

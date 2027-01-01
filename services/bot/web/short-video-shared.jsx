@@ -30,7 +30,7 @@ const messages={
   short_video_plan_vision:'当前模型无法读取画面，请切换支持视觉的模型。',
   short_video_plan_url:'未能读取网页正文。请检查公开链接，补充选题文字，或改用本地素材。',
   short_video_plan_web:'联网调研不可用，请检查网络和搜索设置。',
-  short_video_plan_web_disabled:'工作台尚未启用联网调研。启用后请重启服务，或返回修改并移除链接。',
+  short_video_plan_web_disabled:'网页读取已关闭。请返回选题启用网页读取，或移除链接后使用正文或本地素材。',
   short_video_plan_web_search:'主题搜索请求失败，没有可用的网络资料。请检查搜索服务和网络后重试。',
   short_video_plan_web_empty:'没有找到可用的网络资料。请补充具体的选题关键词或换用公开链接。',
   short_video_plan_timeout:'分析超时，已保留输入。',
@@ -55,7 +55,7 @@ export function Btn({icon,primary,soft,children,...props}){
   return <button type="button" className={'sv-btn '+(primary?'sv-primary':soft?'sv-soft':'')} {...props}>
     {icon&&<Icon name={icon} width="15" height="15"/>}{children}</button>;
 }
-function PairVideoBrowser(){
+export function PairVideoBrowser(){
   const [pair,show]=useState(null),[busy,wait]=useState(false),[error,warn]=useState('');
   useEffect(()=>{
     if(!pair)return;
@@ -81,30 +81,6 @@ function PairVideoBrowser(){
     </div>:<Btn onClick={request} disabled={busy}>{busy?'正在获取…':'获取配对码'}</Btn>}
     {error&&<small role="alert">{error}</small>}
   </>;
-}
-export function VideoBrowserHint({access,retry=false}){
-  const web=access.value?.webAccess,browser=web?.browser;
-  const unpaired=browser&&!browser.paired&&!access.error&&web.read;
-  const canPair=browser&&web.read&&!access.error&&(!browser.paired||!browser.connected||browser.videoObserve!==1);
-  const issue=access.error?'暂时无法检查 Chrome 连接。':
-    web?.read===false?'请先启用工作台联网调研并重启服务。':
-    unpaired?'请先在已登录的 Chrome 中配对 OpenNova Browser Bridge。':
-    browser&&!browser.connected?'Chrome 扩展已断开。请打开已配对的 Chrome，在扩展选项中点击「重新连接」。如果已解除配对，请重新获取配对码。':
-    browser&&browser.videoObserve!==1?'当前扩展不支持自动取帧。请更新 OpenNova Browser Bridge，在 Chrome 扩展管理页重新加载。':'';
-  return <div className="sv-browser">
-    {issue&&<div className="sv-row">
-      <span className="sv-grow" role="status">{issue}</span>
-      {canPair&&<PairVideoBrowser key={issue}/>}
-      <Btn onClick={access.reload}>检查连接</Btn>
-    </div>}
-    {canPair&&<details>
-      <summary>如何连接 Chrome</summary>
-      <p>在已登录的 Chrome 中打开「管理扩展程序」，找到 OpenNova Browser Bridge。尚未安装时，请开启开发者模式，选择「加载已解压的扩展程序」，选择以下目录。</p>
-      <code>/Applications/OpenNova.app/Contents/Resources/app/extensions/browser</code>
-      <p>进入扩展选项，确认服务地址为 http://127.0.0.1:19760，粘贴上方配对码并点击「配对」。查看小红书时请点击「授权小红书视频」。</p>
-    </details>}
-    <small>{retry?'保留当前调研文字。':''}Nova 将在当前 Chrome 的新标签页打开视频，沿用已有登录状态。取帧时请保持视频标签页可见，部分视频需要按原时长播放。仅将视频画面拼图发送给视觉模型，不复制登录信息，不录音。</small>
-  </div>;
 }
 export function Segment({value,choices,onChange,label}){
   return <div className="sv-segment" role="group" aria-label={label}>{choices.map(([k,name])=>

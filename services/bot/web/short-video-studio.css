@@ -199,12 +199,20 @@ html[data-theme="dark"] .sv{--ink-muted:var(--ink-secondary)}
 
 /* Shot planning and inspection share the existing workbench palette. */
 .sv-browser{line-height:1.6;overflow-wrap:anywhere}
-.sv-browser>.sv-row,.sv-browser details{font-size:13px;margin-bottom:4px}
-.sv-browser summary{color:var(--accent-ink)}
+.sv-browser .sv-row{gap:7px}
+.sv-browser>.sv-row{margin-bottom:4px}
+.sv-browser[data-state=ready] strong{color:var(--emerald-ink)}
+.sv-browser summary{display:list-item;width:fit-content;font-size:12px;color:var(--accent-ink);padding:4px 0}
+.sv-browser details>.sv-row{border-top:1px solid var(--line-strong);padding:7px 0}
+.sv-observation>.sv-browser{padding:0}
 .sv-browser code{display:block;user-select:all;cursor:text;color:var(--ink-strong);font-size:12px;overflow-wrap:anywhere}
 .sv-pair{flex:1 1 100%;border-radius:9px;padding:10px;background:var(--surface-soft)}
 .sv-pair code{margin:5px 0 9px}
-.sv-browser>.sv-row>.sv-grow{flex:1 1 240px}
+.sv-browser .sv-row>.sv-grow{flex:1 1 240px}
+@container shortvideo (max-width:560px){
+  .sv-browser .sv-row>.sv-grow{flex-basis:100%}
+  .sv-browser .sv-btn{padding-inline:8px}
+}
 .sv-tip.sv-observation{gap:8px}
 .sv-observation .sv-grow{flex:1 1 280px}
 .sv-observation details img{margin-top:10px;border-radius:8px}

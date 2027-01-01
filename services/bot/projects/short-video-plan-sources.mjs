@@ -44,13 +44,18 @@ export function stripShortVideoLinkSecrets(text){
   return text.replace(/https?:\/\/[^\s<>"'，。；！？）】]+/giu,displayShortVideoUrl);
 }
 
-// This is the same research policy used by the workbench. Never return its config or childEnv to the UI.
-export function shortVideoWebAccess({webConfig,search}){
-  const allowed=webConfig?.enabled!==false;
+// Submitted links never grant permission to follow search results or run searches.
+const researchFetchAllowed=web=>web?.enabled!==false&&(web?.httpAvailable??web?.available)===true;
+export function shortVideoWebAccess({webConfig,search,readUserLinks}){
   return {
-    read:allowed&&(webConfig?.httpAvailable??webConfig?.available)===true,
-    search:allowed&&webConfig?.available===true&&typeof search==='function',
+    read:readUserLinks===undefined?researchFetchAllowed(webConfig):readUserLinks()===true,
+    search:webConfig?.enabled!==false&&webConfig?.available===true&&typeof search==='function',
   };
+}
+
+function requireUserLink(options,{read}=shortVideoWebAccess(options)){
+  if(!read)
+    fail(options.readUserLinks||options.webConfig?.reason==='disabled'||options.webConfig?.enabled===false?'web_disabled':'web');
 }
 
 // Model tasks are capability names, never arbitrary URLs or local paths.
@@ -91,7 +96,7 @@ async function searchGroup(options,readPage,{query,subject,seen,allowance,claim}
     seen.add(source.url);
     pending.push({url,source,snippet});
   }
-  const take=Math.min(allowance,pending.length);
+  const take=researchFetchAllowed(options.webConfig)?Math.min(allowance,pending.length):0;
   const rows=await Promise.all(pending.map(async({url,source,snippet},i)=>{
     if(i<take){
       try{
@@ -105,16 +110,16 @@ async function searchGroup(options,readPage,{query,subject,seen,allowance,claim}
   return {rows:rows.filter(Boolean),reads:take};
 }
 
-async function webSources(options,auto){
+async function webSources(options,auto,access){
   const {brief,search,webConfig,signal}=options;
   const direct=brief.url?.trim();
   const hasEvidence=options.files?.some(f=>f.observation===true||f.type?.startsWith('video/'));
-  const {read:fetchEnabled,search:searchEnabled}=shortVideoWebAccess(options);
+  const {search:searchEnabled}=access;
   const sources=new Map(),webNotes=[],readPage=pageReader(options);
   if(direct){
     const url=publicLink(direct);
     if(!url)fail('url');
-    if(!fetchEnabled)fail(webConfig?.reason==='disabled'||webConfig?.enabled===false?'web_disabled':'web');
+    requireUserLink(options,access);
     if(options.retryResearch&&auto){
       const {sources,webNotes:notes=[]}=options.retryResearch;
       return {sources,webNotes:notes.filter(s=>!/^(?:指定链接|网页提取|视频观察|已提取网页文字)/u.test(s))};
@@ -150,7 +155,7 @@ async function webSources(options,auto){
         const title=clip(entry.title,180)||url.hostname;
         const snippet={title,url:url.href,excerpt:'搜索摘要 · '+excerpt};
         if(!relevantSource(query,snippet))return;
-        if(fetchEnabled&&index<2){
+        if(researchFetchAllowed(webConfig)&&index<2){
           try{
             const page=await readPage(url,entry.url);
             if(relevantSource(query,{...page,title}))return {...page,title,excerpt:page.excerpt.slice(0,4000).toWellFormed()};
@@ -304,8 +309,8 @@ async function agentEvidence(options){
   const linked=!!direct&&canObserveVideo(direct);
   const noWeb=!previous&&/(?:不要|不必|无需|禁止|不用|不允许|不)(?:再)?(?:联网|上网|搜索网络|网络搜索|网上搜索)|仅(?:用|使用|根据)本地素材/iu.test(brief.topic);
   const article=!!direct&&!linked&&!noWeb;
-  if(((article||linked&&!previous&&!noWeb)&&!access.read)||(previous&&!access.search))
-    fail(options.webConfig?.enabled===false?'web_disabled':'web');
+  if(article||linked&&!previous&&!noWeb)requireUserLink(options,access);
+  if(previous&&!access.search)fail(options.webConfig?.enabled===false?'web_disabled':'web');
   const topic=researchQuery(previous?.publicSubject)||researchQuery(brief.topic)||
     researchQuery(previous?.needsVideo?previous.userRequirement:previous?.searchPlan?.subject);
   if(previous&&!topic&&!article)fail('web_empty');
@@ -330,8 +335,11 @@ async function agentEvidence(options){
     detail:references.length?references.length+' 张参考图 · 沿用图号与已有描述':'沿用已读取的素材内容'});
   const material={primary,references,local:[...sheets,...localVideo]};
   return runResearch(options,{
-    topic,tools,reused,search:access.search&&!noWeb,read:access.read&&!noWeb,
+    topic,tools,reused,search:access.search&&!noWeb,
+    // The fetch budget covers both tools. Each checks its own authorization.
+    read:article||researchFetchAllowed(options.webConfig)&&!noWeb,
     searchGroup:args=>searchGroup(options,readPage,args),
+    requireUserLink:()=>requireUserLink(options),
     async article(abort){return safeRow(await readPage(url,direct,abort));},
     async video(){return browserEvidence(options);},
     material:(target,completed,save)=>readMaterials(options,material[target],completed,save),
@@ -345,10 +353,11 @@ export async function shortVideoEvidence(options){
   // Resolve network prerequisites first so a disabled service never triggers paid image analysis.
   const materials=[],sheets=files.filter(f=>f.observation===true);
   const direct=brief.url?.trim();
-  const auto=!!(options.observeVideo&&shortVideoWebAccess(options).read&&publicLink(direct)&&canObserveVideo(direct)&&
+  const access=shortVideoWebAccess(options);
+  const auto=!!(options.observeVideo&&access.read&&publicLink(direct)&&canObserveVideo(direct)&&
     !sheets.length&&!files.some(f=>f.type?.startsWith('video/')));
   // Browser observation does not wait on a slow text fetch or on topic search.
-  const [web,video]=await Promise.all([webSources(options,auto),auto&&browserEvidence(options)]);
+  const [web,video]=await Promise.all([webSources(options,auto,access),auto&&browserEvidence(options)]);
   if(auto){
     const {observation,material}=video;
     web.observation=observation;
