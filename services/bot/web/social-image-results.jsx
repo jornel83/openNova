@@ -187,7 +187,7 @@ export function ImageRound({round,group,context,latest}){
   const {scene,refs,ratio,quality,prompt,count,id}=round;
   const [allowReview,setReview]=useState(round.allowReview===true);
   const provider=round.provider||'spark';
-  const route=context.routeFor('',provider),repeat=context.routeFor(prompt);
+  const route=context.routeFor('',provider);
   context={...context,canGenerate:!!route.caps,allowReview,provider};
   const items=[...round.candidates].sort((a,b)=>a.index-b.index);
   const chosen=items.find(item=>item.index===round.selected && ready(item));
@@ -235,10 +235,10 @@ export function ImageRound({round,group,context,latest}){
     {route.error&&latest&&provider!==context.composerProvider&&<div className="si-analysis-note">{message(route.error)}</div>}
     <div className="si-round-actions">
       <button className="si-small" disabled={busy} onClick={()=>edit(round)}><Icon name="compose"/>重新编辑</button>
-      {!!items.length&&<button className="si-small" disabled={busy||!!live||uncertain||!repeat.caps} title={refs.length?imageAnalysisNote:undefined} onClick={()=>run(null,{...round,allowReview})}>
+      {!!items.length&&<button className="si-small" disabled={busy||!!live||uncertain||!route.caps} title={refs.length?imageAnalysisNote:undefined} onClick={()=>run(null,{...round,allowReview})}>
         <Icon name="refresh"/>再来一组
       </button>}
-      {!!items.length&&repeat.provider!==provider&&<span className="si-analysis-note">再生成将使用{imageModelName(repeat.provider)}</span>}
+      {!!items.length&&provider!==context.composerProvider&&<span className="si-analysis-note">再生成将使用{imageModelName(provider)}</span>}
       {!!items.length&&!items.some(item=>['cancelled','failed'].includes(item.status))&&
         <ReviewPermission checked={allowReview} onChange={setReview} disabled={busy||!!live} refs={!!refs.length}/>}
       {auditing&&<span className="si-meta">停止审阅会取消本轮未提交的图片，保留已出图。</span>}

@@ -39,14 +39,21 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
   const mounted=useRef(false),idea=useRef(null),flow=useRef(null);
   const config=useWorkbenchRead('social-image-config',{},30000);
   const previous=useRef(null);
-  const routeFor=(prompt,frozen)=>{
-    const current=imageRoute(config.value,prompt,frozen);
+  const routeFor=(prompt,frozen,choice)=>{
+    const current=imageRoute(config.value,prompt,frozen,choice);
     // On transport failure the read hook retains settings for display.
     // Never let the retained capabilities enable a new request.
     return config.error||config.loading?{...current,caps:null,error:'image_model_unavailable',
       connection:config.loading?'loading':'unknown'}:current;
   };
-  const route=routeFor(draft.prompt);
+  const route=routeFor(draft.prompt,null,draft.modelChoice);
+  const settings=config.value;
+  const choicesForModel=['spark','ark'].map(provider=>{
+    const item=routeFor('',provider);
+    const configured=settings?.providersConfigured?.[provider]??(settings?.available?.[provider]===true||
+      provider==='spark'&&!!settings?.sparkError&&settings.sparkError!=='spark_api_disconnected');
+    return {...item,configured};
+  });
   useEffect(()=>{
     if(route.caps)previous.current=route;
     else if(previous.current?.modelRevision!==route.modelRevision)previous.current=null;
@@ -125,8 +132,10 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
 
   function useReference(round,file){
     setPreview(null);
-    const chosen=route.caps?.reference?.length?draft.chosen:{quality:draft.chosen?.quality};
-    const source=suggestion?draft:{...newDraft(),chosen,
+    const chosen=route.caps?.reference?.length?draft.chosen:{quality:draft.chosen?.quality,count:draft.chosen?.count,
+      sparkQuality:draft.chosen?.sparkQuality,arkQuality:draft.chosen?.arkQuality};
+    const source=suggestion?draft:{...newDraft(),chosen,modelChoice:draft.modelChoice,
+      ...chosen?.count&&{count:draft.count},
       ...chosen?.ratio&&{ratio:chosen.ratio},...chosen?.quality&&{quality:chosen.quality},
       ...chosen?.referenceMode&&{referenceMode:chosen.referenceMode}};
     const next=withHistoryImage(source,file);
@@ -141,7 +150,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     const generation=fields?null:repeat?restoredDraft(repeat):resolved;
     if(generation&&(invalidDraft(generation,rounds)||live||uncertain))return;
     const source=fields&&rounds.find(r=>r.id===fields.roundId);
-    const selectedRoute=source?routeFor('',source.provider||'spark'):repeat?routeFor(generation.prompt):route;
+    const selectedRoute=source?routeFor('',source.provider||'spark'):repeat?routeFor(generation.prompt,null,generation.modelChoice):route;
     if(!selectedRoute.caps&&!['select','stop','recover'].includes(fields?.action)){
       update({error:message(selectedRoute.error)});return;
     }
@@ -241,6 +250,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
         {!status&&notice&&<button aria-label="关闭提示" onClick={()=>update({notice:''})}><Icon name="close"/></button>}
       </div>}
     <Composer {...{projectId,draft,resolved,suggestion,rounds,change,choose,addFiles,samples,idea,busy,canvas,route}}
+      models={choicesForModel} defaultModel={settings?.provider}
       reload={config.loading?null:config.reload} submit={()=>run()}
       pick={({group,file})=>useReference(rounds[group-1],file)}
       reconnect={()=>{update({form:{...draft,detached:false},choices:null});focus();}}
