@@ -5,6 +5,7 @@ import {open,readFile,realpath} from 'node:fs/promises';
 import {pipeline} from 'node:stream/promises';
 import {resolve,extname,sep} from 'node:path';
 import {modelSettingsRoutes} from './model-settings-controls.mjs';
+import {authorizationFailure} from '../agent/authorization-failure.mjs';
 import {friendsBeta,betaRestricted} from './friends-beta.mjs';
 import {mediaCredentialRoutes} from './images/ark-credentials.mjs';
 
@@ -229,7 +230,7 @@ export function browserHandler({assets,events,computerUse,computerSummary,comput
       if(['delivery-preview','background-video-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview','project-chat-image-preview','background-film-production-preview'].includes(name))sendArtifactBytes(res,result);
       else json(res,200,result);
     }catch(error){
-      const reply={error:String(error.message||'bot_error').slice(0,300)};
+      const reply=name==='model-oauth-start'?authorizationFailure(error):{error:String(error.message||'bot_error').slice(0,300)};
       if(name==='computer-use'&&reply.error==='computer_expired'&&['allow','deny'].includes(error.acceptedDecision)){
         reply.acceptedDecision=error.acceptedDecision;
       }

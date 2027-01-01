@@ -401,6 +401,34 @@ test('editing a saved provider omits its existing key and requires a replacement
   assert.equal(view.getByLabelText('API 地址').value, custom.baseUrl);
 });
 
+test('ChatGPT sign-in shows safe network guidance and keeps retries user-initiated',async t=>{
+  let error,attempts=0;
+  t.mock.method(api,'call',async name=>{
+    if(name==='model-settings')return snapshot;
+    if(name==='model-oauth-start'){
+      attempts++;
+      if(error.late)return {flowId:'late',authorizationUrl:'https://auth.openai.com/authorize'};
+      throw Object.assign(Error('https://private.invalid/?token=secret'),error);
+    }
+    if(name==='model-oauth-status')return {status:'failed',error:'api_error',httpStatus:503};
+    assert.fail(name);
+  });
+  const view=open();
+  fireEvent.click(await view.findByRole('button',{name:'编辑 ChatGPT'}));
+  for(error of [{code:'api_error',httpStatus:403},{code:'discovery_failed',httpStatus:502},
+    {code:'network_error'},{code:'proxy_configuration_unavailable'},{late:true,code:'api_error',httpStatus:503}]){
+    const before=attempts;
+    await act(async()=>fireEvent.click(view.getByRole('button',{name:'使用 ChatGPT 账号授权'})));
+    const text=(await view.findByRole('alert',{},{timeout:5000})).textContent;
+    assert.match(text,/设置与诊断 → 测试连接/);
+    assert.ok(text.includes(error.code));
+    if(error.httpStatus)assert.ok(text.includes('HTTP '+error.httpStatus));
+    assert.doesNotMatch(text,/private|secret|https:|token/);
+    assert.equal(attempts,before+1);
+    assert.equal(view.queryByRole('link'),null);
+  }
+});
+
 test('unified UI waits for explicit ChatGPT consent, handles a busy callback and cancels before retrying', async t => {
   const calls = [];
   let attempt = 0;

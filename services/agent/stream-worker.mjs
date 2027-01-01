@@ -7,7 +7,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {createClient} from './chatgpt.mjs';
 import {completedReply} from './result.mjs';
-import {loadSettings} from './settings.mjs';
+import {loadSettings,prepareHarnessProxy,refreshHarnessProxy} from './settings.mjs';
 import {errorEvent} from './errors.mjs';
 import {voiceSocket,bounded} from './voice-socket.mjs';
 import {loadWebConfig,childEnvironment} from './web-config.mjs';
@@ -44,6 +44,7 @@ try {
   const session=await client.getSession();
   if (session.status !== 'connected' || !session.sharing) throw new Error('chatgpt_authorization_required');
   stage='model_catalog';
+  await refreshHarnessProxy('chatgpt');
   const models=await client.listModels({signal:AbortSignal.timeout(30000)});
   if (!models.some(m => m.slug === NOVA_MODEL)) throw new Error(NOVA_MODEL_UNAVAILABLE);
   stage='harness_start';
@@ -55,6 +56,7 @@ try {
   });
   const {DeepSeekHarness}=await import(pathToFileURL(join(settings.harnessRoot,'packages/sdk/client/lib/index.js')).href);
   const env=childEnvironment(process.env,web);
+  prepareHarnessProxy(env);
   harness=new DeepSeekHarness({profile:'sdk-minimal',patches:[join(here,'voice.patch.yml'),join(here,'stream.patch.yml'),...(web.enabled?[join(here,'web.patch.yml')]:[])],
     provider:NOVA_PROVIDER,model:NOVA_MODEL,cwd:root,processCwd:root,
     dshHome:join(homedir(),'.local/share/opennova/harness-home'),initializeTimeoutMs:30000,requestTimeoutMs:180000,

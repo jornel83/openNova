@@ -1,5 +1,5 @@
 import {getAntigravityExecutable} from '../agent/antigravity.mjs';
-import {accounts as accountSpace,friendsBeta} from '../agent/settings.mjs';
+import {accounts as accountSpace,friendsBeta,refreshHarnessProxy} from '../agent/settings.mjs';
 
 /** The browser receives provider metadata. Credentials stay with the model runtime. */
 export const modelSettingsRoutes = [
@@ -43,6 +43,7 @@ export function createModelSettingsControls({store, oauth, googleSettings, exclu
       case '/model-oauth-start': {
         const {id, ...options} = body;
         if (!oauthProvider(id)) throw Error('invalid_model_settings');
+        await refreshHarnessProxy(id);
         if (id==='chatgpt') store.prepareChatGPTLogin?.();
         return oauth.start(id, options);
       }

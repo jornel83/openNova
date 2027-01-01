@@ -34,6 +34,28 @@ function accountSpace(env) {
 export const accounts=Object.freeze(accountSpace(process.env));
 export const friendsBeta=!accounts.unified && legacyBeta;
 
+const proxyKeys=['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','NODE_USE_ENV_PROXY','OPENNOVA_PROXY'];
+export function clearProxyEnvironment(env) {
+  for (const key of Object.keys(env)) if (proxyKeys.includes(key.toUpperCase())) delete env[key];
+}
+
+// The CLI installs a policy from its frozen launch snapshot before loading
+// plugins. Give both it and Node a direct baseline. Blank names also outrank
+// Harness-home .env entries until the first live policy replaces them.
+export function prepareHarnessProxy(env) {
+  if (env.OPENNOVA_PACKAGED !== '1' || !folders.has(env.OPENNOVA_DATA_PROFILE) || !isAbsolute(env.OPENNOVA_CONFIG || '')) return false;
+  clearProxyEnvironment(env);
+  for (const name of proxyKeys) env[name] = env[name.toLowerCase()] = '';
+  return true;
+}
+
+export async function refreshHarnessProxy(provider) {
+  if (!accounts.unified || process.env.OPENNOVA_PACKAGED !== '1' || !isAbsolute(process.env.OPENNOVA_CONFIG || '')) return;
+  const {refreshProxy} = await import('./harness-proxy.mjs');
+  const available=await refreshProxy();
+  if (!available && provider==='chatgpt') throw Error('proxy_configuration_unavailable');
+}
+
 function checkAccountPath(path, directory) {
   const stat=lstatSync(path,{throwIfNoEntry:false});
   if (stat && (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink!==1))

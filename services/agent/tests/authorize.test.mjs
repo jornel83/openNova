@@ -1,6 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {authorizeAccount,parseAuthorizationArgs} from '../authorize.mjs';
+import {authorizeAccount,parseAuthorizationArgs,authorizationFailureText} from '../authorize.mjs';
+test('native login diagnostics expose only allowed codes and valid upstream statuses',()=>{
+ for(const [code,status,reason] of [
+   ['api_error',403,/拒绝/],['api_error',429,/频繁/],['api_error',503,/暂时不可用/],
+   ['discovery_failed',200,/验证/],['network_error',undefined,/无法连接/],
+   ['proxy_configuration_unavailable',undefined,/代理配置不可用/],
+ ]){
+   const text=authorizationFailureText({code,status,message:'https://secret.invalid/?token=private',requestId:'private'});
+   assert.ok(text.includes(code));assert.match(text,reason);
+   assert.match(text,/设置与诊断 → 测试连接/);
+   if(status)assert.ok(text.includes('HTTP '+status));
+   else assert.doesNotMatch(text,/HTTP/);
+   assert.doesNotMatch(text,/secret|https:|token|private/);
+ }
+ for(const status of ['403',99,600,429.1])assert.doesNotMatch(authorizationFailureText({status,code:'secret_code',message:'secret_text'}),/HTTP|secret/);
+ assert.match(authorizationFailureText({code:'secret_code',status:502}),/api_error，HTTP 502/);
+});
 const old={status:'connected',sharing:true,profileId:'old',profileLabel:'Original'};
 test('default login leaves a connected account untouched; malformed switch arguments fail before touching credentials',async()=>{
  let calls=0;const clientFactory=async()=>({getSession:async()=>old,signIn:async()=>{calls++;}});

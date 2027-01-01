@@ -1,6 +1,7 @@
 /** Read one immutable file through the existing ChatGPT authorization, outside conversation history. */
 import {NOVA_MODEL,NOVA_REASONING} from './model.mjs';
 import {createClient} from './chatgpt.mjs';
+import {refreshHarnessProxy} from './settings.mjs';
 import {safeError} from './errors.mjs';
 import {observeModelRequest} from './model-response-error.mjs';
 import {checkFileReadTimeout,fileImageTypes,fileReadInstructions,maxFileReadingJSON,parseFileReading,snapshotReferences,timedFileRead,validateFileInput} from './file-reading.mjs';
@@ -51,6 +52,7 @@ export function createNativeFileReader({clientFactory=createClient,timeoutMs=900
     return timedFileRead({signal,onTiming,timeoutMs},async context=>{
       const input=requestContent({bytes,filename,mime,question,referenceImages,requireVision});
       context.nextStage('client');
+      await refreshHarnessProxy('chatgpt');
       const native=await client();
       context.nextStage('model');
       const onTransport=observeModelRequest(onModelRequest,context.signal);

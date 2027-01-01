@@ -76,6 +76,11 @@
           "path": "patches/siwc/0004-stream-recovery.patch",
           "sha256": "fc18f2937904585d3b8c0c3b0819238b2ebbdb24f553da64e5f955eaea63e281",
           "description": "Track stream progress deadlines and local network failures; already applied to tracked source"
+        },
+        {
+          "path": "patches/siwc/0005-discovery-status.patch",
+          "sha256": "2eb05af48c980d19a928f2d40b063dbf000e5bfb6b9a740604c4b434a50fdf5d",
+          "description": "Preserve HTTP status when validating ChatGPT sign-in discovery metadata"
         }
       ]
     }

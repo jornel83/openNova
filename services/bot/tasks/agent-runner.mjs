@@ -4,7 +4,7 @@ import {NOVA_MODEL,NOVA_PROVIDER} from '../../agent/model.mjs';
 import {readFileSync} from 'node:fs';
 import {join,dirname} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {loadSettings} from '../../agent/settings.mjs';
+import {loadSettings,prepareHarnessProxy} from '../../agent/settings.mjs';
 import {ROOT} from '../../runtime/sources.mjs';
 import {completedReply} from '../../agent/result.mjs';
 import {prepareDocuments} from './documents.mjs';
@@ -86,6 +86,7 @@ try{
   const {DeepSeekHarness}=await import(pathToFileURL(join(settings.harnessRoot,'packages/sdk/client/lib/index.js')));
   const env=withoutMediaCredentials({...process.env,...research.childEnv,NODE_OPTIONS:'',OPENNOVA_HARNESS_ROOT:settings.harnessRoot,OPENNOVA_SIWC_ROOT:settings.siwcRoot,
     OPENNOVA_SIWC_STORAGE:settings.storageDir,OPENNOVA_KEYCHAIN_HELPER:settings.keychainPath,PATH:dirname(process.execPath)+':'+process.env.PATH});
+  prepareHarnessProxy(env);
   harness=new DeepSeekHarness({profile:'sdk-minimal',patches:[patchPath],dshHome:join(spec.agentHome,'harness'),processCwd:workspace.path,cwd:workspace.path,
     // SDK requests wait indefinitely only when timeout is omitted; 0 would abort immediately.
     provider:NOVA_PROVIDER,model:NOVA_MODEL,initializeTimeoutMs:30000,requestTimeoutMs:spec.timeoutMs>0?spec.timeoutMs:undefined,shutdownTimeoutMs:1000,disposeEofGraceMs:200,disposeGraceMs:500,env});

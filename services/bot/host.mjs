@@ -103,6 +103,7 @@ import {createControls} from './controls.mjs';
 import {createModelProviderStore} from './model-providers.mjs';
 import {chatTranscript,recentChatTurns,runAntigravityChat} from './antigravity-chat.mjs';
 import {createModelSettingsControls} from './model-settings-controls.mjs';
+import {refreshHarnessProxy} from '../agent/settings.mjs';
 import {createModelOAuth,googleOAuthSettings} from '../agent/model-oauth.mjs';
 import {checkToolRegistration,foregroundToolNames,INSTRUCTIONS,DEVELOPMENT_INSTRUCTIONS} from './policy.mjs';
 import {UI_CARD_INSTRUCTIONS,FILM_SCENE_INSTRUCTIONS,FIXED_RECAST_INSTRUCTIONS} from './ui-protocol.mjs';
@@ -127,6 +128,7 @@ export function createHostFileReaders({getProvider,modelProviderHome,nativeFileR
 }
 
 export async function apply(ctx,config) {
+  await refreshHarnessProxy();
   if(friendsBeta)config={...config,desktop:false,trackOpenDocuments:false};
   const resources=ownResources(ctx);
   try {
@@ -522,6 +524,7 @@ export async function apply(ctx,config) {
       void requests.cancel(record.id).catch(()=>{});
     });
     try {
+      if(antigravity)await refreshHarnessProxy();
       if(active.networkResume){
         const selected=projectStore.state(),binding=record.binding;
         const detached=selected.focus!=='work'||selected.projectId!==record.projectId;
