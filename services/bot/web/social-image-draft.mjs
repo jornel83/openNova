@@ -28,24 +28,26 @@ export const reviewing=item=>item.visualReview?.status==='pending';
 export const running=item=>item.status==='pending'||item.status==='running'||reviewing(item);
 
 export function newDraft(mode){
-  const draft={scene:-1,prompt:'',refs:[],ratio:'auto',quality:'2K',count:2,camera:0,tone:0,style:0};
-  return mode==='cover'?useExample(draft,2):draft;
+  const draft={scene:-1,prompt:'',refs:[],ratio:'1:1',quality:'1K',count:1,camera:0,tone:0,style:0};
+  // The dedicated legacy cover shortcut keeps its original preset.
+  return mode==='cover'?useExample({...draft,ratio:scenes[2].ratio,quality:'2K'},2):draft;
 }
 
 export function useExample(draft,scene){
   const item=scenes[scene];
   const custom=draft.prompt.trim() && ![referencePrompt,creationPrompt].includes(draft.prompt) && !scenes.some(s=>s.prompt===draft.prompt);
   if(!item || (draft.scene===scene && draft.prompt===item.prompt)){
-    return {...draft,scene:-1,ratio:'auto',prompt:custom?draft.prompt:''};
+    return {...draft,scene:-1,prompt:custom?draft.prompt:''};
   }
-  return {...draft,scene,ratio:item.ratio,prompt:custom?draft.prompt:item.prompt};
+  return {...draft,scene,prompt:custom?draft.prompt:item.prompt};
 }
 
 export function restoredDraft(round){
   const {scene,prompt,refs,ratio,quality,count,camera,tone,style}=round;
   return {scene,prompt,refs:[...refs],ratio:round.frame||ratio,quality,count:count===1?1:2,camera,tone,style,
     ...refs.length&&{referenceMode:round.referenceMode??round.imageMode??'edit'},
-    chosen:{ratio:round.frame||ratio,quality},detached:!refs.length,allowReview:round.allowReview===true};
+    modelChoice:round.provider??'spark',chosen:{ratio:round.frame||ratio,quality},
+    detached:!refs.length,allowReview:round.allowReview===true};
 }
 
 // Keep inferred references out of the user's draft while typing. A different
@@ -131,34 +133,39 @@ export function nativeSelection(draft,h3Image,rounds){
       '当前服务没有已验证的文生图尺寸。';
     return {options,issue};
   }
-  // Untouched smart framing can follow an explicit aspect or pixel request.
+  // A square default does not lock the aspect of an edit or a written request.
   // Controls and historical selections always take precedence over the text.
-  const dims=draft.ratio==='auto'&&!draft.chosen?.ratio?requestedDimensions(draft.prompt):[];
-  const ratio=dims.length?options.find(o=>dims.every(([w,h])=>sameRatio(w,h,o.size)))?.frame:draft.ratio;
+  const first=refs[0];
+  const implicit=!draft.chosen?.ratio&&(draft.ratio==='auto'||draft.ratio==='1:1');
+  const dims=requestedDimensions(draft.prompt);
+  let ratio=draft.ratio;
+  if(implicit&&dims.length)ratio=options.find(o=>dims.every(([w,h])=>sameRatio(w,h,o.size)))?.frame;
+  else if(first&&implicit){
+    const original=Object.keys(socialConfig.sizes).find(frame=>sameRatio(first.width,first.height,socialConfig.sizes[frame][0].join('x')));
+    ratio=original??'auto';
+  }
   if(!ratio)return {options,issue:'描述中的画幅与当前可用比例不符，请核对尺寸或手动选择。'};
-  const tier=draft.chosen?.quality||requestedQuality(draft.prompt,dims);
+  const ark=h3Image===arkCanvases;
+  const chosen=ark?draft.chosen?.arkQuality||draft.chosen?.quality:draft.chosen?.quality||draft.chosen?.sparkQuality;
+  const tier=chosen||requestedQuality(draft.prompt,dims);
   if(tier===null)return {options,issue:'请在「比例与清晰度」中明确选择一个可用档位。'};
   const resolve=quality=>{
     const match=socialFrame({...draft,ratio,quality,referenceMode},refs[0],h3Image,refs.length,refs);
     return options.find(item=>item.size===match?.size&&item.quality===quality);
   };
-  // A follow-up to an actual native 1K result inherits its tier. Legacy
-  // 888×1184 images also said “1K”, but never represented a native canvas.
-  const first=refs[0];
-  const inherited=first?.id&&!tier&&h3Image!==arkCanvases&&
-    h3Quality(first.width+'x'+first.height)==='1K'&&
-    rounds?.some(r=>r.quality==='1K'&&r.candidates?.some(c=>c.file?.id===first.id));
-  const preferred=tier||(inherited?'1K':draft.quality);
+  const native=first?.id&&h3Quality(first.width+'x'+first.height);
+  const inherited=native&&rounds?.some(r=>r.quality===native&&r.candidates?.some(c=>c.file?.id===first.id));
+  const preferred=tier||(ark?'2K':inherited?native:draft.quality);
   let size=resolve(preferred);
   // Only an untouched default can adapt to a 1K-only service. Keep an
   // explicit selection (including a restored draft) through config changes.
-  if(!inherited&&!tier&&draft.quality==='2K'){
+  if(!inherited&&!tier&&draft.quality==='2K'&&!ark){
     const fallback=resolve('1K');
     if(!size||ratio==='auto'&&first&&fallback&&sameRatio(first.width,first.height,fallback.size)&&
       !sameRatio(first.width,first.height,size.size))size=fallback;
   }
   const issue=size?'':'当前比例的 '+preferred+' 尺寸不可用，请重新选择原生画幅。';
-  return {options,size,issue,preferred};
+  return {options,size,issue,preferred,ratio};
 }
 
 export function suggestedPrompt(draft,caps,rounds){
@@ -189,7 +196,7 @@ export function composerCanvas(draft,route,rounds,previous){
   // has no selectable size until the service advertises one.
   const available=live?new Set(live.options.map(o=>o.size)):null;
   const issue=local.issue||(live&&!available.size?(useReference?live.issue:'当前服务暂无匹配的画幅，请稍后刷新连接。'):
-    live&&!live.size?'当前服务不支持所选尺寸，请重新选择画幅。':'');
+    live&&!live.size?'当前服务不支持所选尺寸'+(size?'（'+size.frame+' · '+size.quality+'）':'')+'，请重新选择画幅。':'');
   let modes;
   if(useReference){
     try{
@@ -201,12 +208,14 @@ export function composerCanvas(draft,route,rounds,previous){
   return {...local,size,issue,available,supported:!!live?.size,modes};
 }
 
-export function imageRoute(config,prompt,frozen){
-  const provider=frozen||requestedProvider(prompt)||config?.provider||'spark';
+export function imageRoute(config,prompt,frozen,modelChoice){
+  const explicit=frozen?null:requestedProvider(prompt);
+  const provider=frozen||modelChoice||explicit||config?.provider||'spark';
   const modelRevision=config?.revision;
-  const route={provider,modelRevision};
+  const route={provider,modelRevision,explicit};
   if(config?.provider&&(!modelRevision||typeof modelRevision!=='string'))return {...route,error:'image_model_invalid'};
-  if(provider==='ambiguous')return {...route,error:'image_model_ambiguous'};
+  if(!frozen&&(explicit==='ambiguous'||modelChoice&&explicit&&explicit!==modelChoice))
+    return {...route,error:'image_model_ambiguous'};
   if(!['ark','spark'].includes(provider))return {...route,error:'image_model_invalid'};
   if(provider==='spark'&&config?.sparkError)return {...route,error:config.sparkError};
   if(config?.available?config.available[provider]!==true:provider==='ark')
@@ -256,10 +265,11 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
     catch{throw Error('spark_image_capabilities_unavailable');}
     if(!active())return;
     const round=resumes&&rounds?.find(item=>item.id===fields.roundId);
-    const {provider,modelRevision,caps,error}=imageRoute(config,draft?.prompt,resumes&&(round?.provider||'spark'));
+    const {provider,modelRevision,caps,error}=imageRoute(config,draft?.prompt,resumes&&(round?.provider||'spark'),draft?.modelChoice);
     if(route&&(route.provider!==provider||route.modelRevision!==modelRevision))throw Error('image_model_changed');
     if(error)throw Error(error);
-    authorization={provider,modelRevision,allowReview:draft?draft.allowReview!==false:(fields.allowReview??round?.allowReview)===true};
+    authorization={provider,modelRevision,...draft?.modelChoice&&{modelChoice:draft.modelChoice},
+      allowReview:draft?draft.allowReview!==false:(fields.allowReview??round?.allowReview)===true};
     if(draft){
       referenceMode=modeFor(draft,caps);
       if(route&&modeFor(draft,route.caps)!==referenceMode)throw Error('unsupported_spark_image_size');

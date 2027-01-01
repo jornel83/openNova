@@ -64,10 +64,11 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
   }
   async function config(){
     const pref=preference();
-    let h3Image=null,sparkError;
+    let h3Image=null,sparkError,sparkConfigured=false;
     try{
       const key=sparkIdentity();
       if(!key)throw Error('spark_api_disconnected');
+      sparkConfigured=true;
       const caps=await readH3Image();
       if(sparkIdentity()!==key)throw Error('spark_api_settings_changed');
       h3Image=h3Capabilities(caps);
@@ -79,14 +80,24 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
     }
     if(pref.revision!==preference().revision)changed();
     const usable={spark:!!h3Image,ark:available('ark')};
-    return {...pref,h3Image,available:usable,configured:usable[pref.provider],...sparkError&&{sparkError}};
+    // A saved Spark identity can temporarily lack connectivity or a model grant.
+    // Ark only advertises local credential availability, not network health.
+    const providersConfigured={spark:sparkConfigured,ark:usable.ark};
+    return {...pref,h3Image,available:usable,providersConfigured,configured:usable[pref.provider],...sparkError&&{sparkError}};
   }
-  function bind({text,provider,modelRevision,frozen=false}){
+  function bind({text,provider,modelRevision,frozen=false,modelChoice}){
     const pref=preference();
     if(modelRevision!==undefined&&modelRevision!==pref.revision)changed();
     const explicit=frozen?provider:requestedProvider(text);
     if(explicit==='ambiguous')throw Error('image_model_ambiguous');
-    const target=explicit??pref.provider;
+    // Only the social composer supplies an explicit per-draft choice. A
+    // provider argument alone remains an assertion, never a routing override.
+    if(modelChoice!==undefined){
+      if(frozen||provider===undefined||modelRevision===undefined)throw Error('image_model_consent');
+      if(modelChoice!==provider)changed();
+      if(explicit&&explicit!==modelChoice)throw Error('image_model_ambiguous');
+    }
+    const target=explicit??modelChoice??pref.provider;
     if(provider!==undefined&&target!==provider)changed();
     const analysis=active();
     return {provider:target,model:staticModels[target],modelRevision:pref.revision,identity:identity(target),

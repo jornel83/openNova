@@ -951,7 +951,7 @@ test('an explicit history selection survives @ upload through the composer, host
       return uploaded;
     },
   };
-  await submitImageAction({api,session:imageSession(projectId),revision:f.state().revision,active:()=>true,
+  await submitImageAction({api,session:imageSession(projectId),revision:f.state().revision,rounds:f.state().rounds,active:()=>true,
     selectProject:()=>f.projects.state(),progress(){},
     draft:{...draft,prompt,refs:[...draft.refs,{width:320,height:240,file:new File([sky],'天空.png',{type:'image/png'})}]}});
   const edited=await f.wait();
@@ -2025,6 +2025,183 @@ const reviewFailure={status:'failed',reason:'左上方标题有字被截掉。',
 const reviewSuccess={status:'passed',reason:'标题完整且瓶身和柚子切片都保留。',issues:[],suggestion:''};
 const configFor=(f,changes={},trusted=true)=>f.handle('/media-image-model',changes,trusted);
 const grantFor=({provider,revision})=>({provider,modelRevision:revision,allowReview:true});
+
+const chosenSquare=(provider,modelRevision='initial')=>({provider,modelChoice:provider,modelRevision,
+  count:1,scene:-1,ratio:'1:1',quality:provider==='spark'?'1K':'2K',prompt:'画一张湖边的松树',allowReview:false});
+
+test('the social composer and host agree on the displayed single native square for defaults, examples and restored choices',async t=>{
+  const {imageSession,newDraft,submitImageAction,imageRoute,composerCanvas,useExample,restoredDraft}=await import('../web/social-image-draft.mjs');
+  const f=await fixture(t,async()=>({intent:'create',textMode:'none',prompts:['湖边的松树。']}),{models:analysisModels});
+  Object.assign(f.settings,{ark:'mock-ark',caps:allCaps});
+  const api={async call(name,body){
+    if(name==='projects')return {state:f.projects.state()};
+    return f.handle('/'+name,body,true);
+  }};
+  const submit=async(draft,provider,size)=>{
+    const rounds=f.state()?.rounds??[],num=f.calls.length;
+    const route=imageRoute(await f.service.config(),draft.prompt,undefined,draft.modelChoice);
+    const canvas=composerCanvas(draft,route,rounds);
+    assert.deepEqual([route.provider,canvas.size.size,canvas.supported,draft.count],[provider,size,true,1]);
+    await submitImageAction({api,session:imageSession(f.projectId),revision:f.state()?.revision??0,rounds,active:()=>true,
+      selectProject:()=>f.projects.state(),progress(){},draft,route,requested:canvas.size});
+    const saved=await f.wait();
+    assert.equal(saved.candidates[0].status,'ready');
+    assert.deepEqual(f.calls.slice(num).map(({args})=>[args.model,args.size]),[[staticModels[provider],size]]);
+    return saved;
+  };
+  const draft={...newDraft(),prompt:'画一张湖边的松树',allowReview:false};
+  await submit(draft,'spark','1024x1024');
+  for(const prompt of ['画两张椅子，一张桌子，正面视角','帮我画两张扑克牌放在同一个画面里','不要 生成两张，只要一张'])
+    await submit({...draft,prompt},'spark','1024x1024');
+  await submit({...useExample(newDraft(),1),allowReview:false},'spark','1024x1024');
+  const previous=await submit({...draft,modelChoice:'ark'},'ark','2048x2048');
+  await f.restart();
+  await submit(restoredDraft(previous),'ark','2048x2048');
+  await configFor(f,{provider:'ark',revision:'initial'});
+  await submit(draft,'ark','2048x2048');
+  await submit({...draft,modelChoice:'spark'},'spark','1024x1024');
+  assert.equal((await configFor(f)).provider,'ark');
+});
+
+test('draft model choices bind real native canvases without changing the account default or chat routing',async t=>{
+  const f=await fixture(t,async()=>({intent:'create',textMode:'none',prompts:['湖边的松树，湖面的波光柔和。']}),{models:analysisModels});
+  Object.assign(f.settings,{ark:'mock-ark',caps:allCaps});
+  const config=await f.service.config();
+  assert.deepEqual(config.providersConfigured,{spark:true,ark:true});
+  const first={...chosenSquare('ark'),revision:0,actionId:id()};
+  await f.submit('generate',first);
+  const ark=await f.wait();
+  assert.equal(ark.candidates[0].status,'ready');
+  await f.restart();
+  await f.submit('generate',first);
+  await assert.rejects(f.submit('generate',{...first,modelChoice:undefined}),/social_image_changed/);
+  assert.deepEqual(f.state().rounds,[ark]);
+  assert.equal((await f.pipeline.resolve({text:first.prompt})).provider,'spark');
+  const pref=await configFor(f,{provider:'ark',revision:config.revision});
+  await f.submit('generate',chosenSquare('spark',pref.revision));
+  const spark=await f.wait();
+  assert.equal(spark.candidates[0].status,'ready');
+  assert.deepEqual(f.calls.map(({args})=>[args.provider,args.model,args.width,args.height,args.size,args.references]),[
+    ['ark',staticModels.ark,2048,2048,'2048x2048',[]],['spark',staticModels.spark,1024,1024,'1024x1024',[]]]);
+  assert.deepEqual(f.state().rounds.map(r=>[r.provider,r.report.executionModel,r.frame,r.count,r.quality]),[
+    ['ark',staticModels.ark,'1:1',1,'2K'],['spark',staticModels.spark,'1:1',1,'1K']]);
+  await f.restart();
+  assert.deepEqual(await configFor(f),pref);
+  assert.equal((await f.pipeline.resolve({text:first.prompt})).provider,'ark');
+  assert.equal(f.calls.length,2);
+});
+
+test('draft model choices fail closed on contradictory text, incomplete consent, missing grants and stale settings',async t=>{
+  let planned=0;
+  const f=await fixture(t,async()=>{planned++;return portraitPlan;},{models:analysisModels});
+  const ark=chosenSquare('ark'),spark=chosenSquare('spark');
+  assert.deepEqual((await f.service.config()).providersConfigured,{spark:true,ark:false});
+  await assert.rejects(f.submit('generate',ark),/image_model_unavailable/);
+  f.settings.ark='mock-ark';
+  await assert.rejects(f.submit('generate',{...ark,provider:undefined}),/image_model_consent/);
+  await assert.rejects(f.submit('generate',{...spark,modelRevision:undefined}),/image_model_consent/);
+  await assert.rejects(f.submit('generate',{...spark,modelChoice:'ark'}),/image_model_changed/);
+  await assert.rejects(f.submit('generate',{...ark,modelChoice:'model'}),/social_image_invalid/);
+  await assert.rejects(f.submit('generate',{...spark,prompt:'请用方舟画一张风景'}),/image_model_ambiguous/);
+  await assert.rejects(f.submit('generate',{...ark,prompt:'指定 Spark 画一张风景'}),/image_model_ambiguous/);
+  await assert.rejects(f.submit('generate',{...ark,quality:'1K'}),/unsupported_seedream_size/);
+  await assert.rejects(f.submit('generate',spark),/unsupported_spark_image_size/);
+  f.settings.probe=()=>{throw Error('spark_api_image_not_granted');};
+  const denied=await f.service.config();
+  assert.deepEqual(denied.providersConfigured,{spark:true,ark:true});
+  assert.deepEqual(denied.available,{spark:false,ark:true});
+  assert.equal(denied.sparkError,'spark_api_image_not_granted');
+  await assert.rejects(f.submit('generate',spark),/spark_api_image_not_granted/);
+  f.settings.identity=null;
+  assert.deepEqual((await f.service.config()).providersConfigured,{spark:false,ark:true});
+  await configFor(f,{provider:'ark',revision:'initial'});
+  await assert.rejects(f.submit('generate',ark),/image_model_changed/);
+  assert.equal(planned,0);
+  assert.equal(f.calls.length,0);
+});
+
+test('the original model owns a failed draft after reopening, including pre-picker Spark records',async t=>{
+  const f=await legacyFixture(t);
+  f.settings.ark='mock-ark';
+  f.settings.fail=n=>n===1?'rejected':n===3;
+  await f.submit('generate',chosenSquare('ark'));
+  const first=await f.wait();
+  assert.equal(first.candidates[0].status,'failed');
+  await f.restart();
+  const retry={roundId:first.id,index:0,provider:'ark',modelRevision:'initial'};
+  await assert.rejects(f.submit('retry',{...retry,modelChoice:'spark'}),/social_image_invalid/);
+  await assert.rejects(f.submit('retry',{...retry,provider:'spark'}),/image_model_changed/);
+  f.settings.ark=null;
+  await assert.rejects(f.submit('retry',retry),/image_model_unavailable/);
+  f.settings.ark='mock-ark';
+  await f.submit('retry',retry);
+  assert.equal((await f.wait()).candidates[0].status,'ready');
+  await f.submit('generate',{count:1});
+  const old=await f.wait();
+  assert.equal(old.candidates[0].status,'failed');
+  const record=f.ops.list('social_image')[0];
+  delete record.rounds.at(-1).provider;
+  f.ops.put(record);
+  const pref=await configFor(f,{provider:'ark',revision:'initial'});
+  await f.restart();
+  const original={roundId:old.id,index:0,modelRevision:pref.revision};
+  await assert.rejects(f.submit('retry',{...original,provider:'ark'}),/image_model_changed/);
+  await f.submit('retry',{...original,provider:'spark'});
+  assert.equal((await f.wait()).candidates[0].status,'ready');
+  assert.deepEqual(f.calls.map(c=>c.args.provider),['ark','ark','spark','spark']);
+});
+
+test('an interrupted manual draft only recovers its original receipt after a default switch',async t=>{
+  const f=await legacyFixture(t);
+  Object.assign(f.settings,{ark:'mock-ark',caps:allCaps});
+  f.settings.before=()=>{throw Error('spark_api_unavailable');};
+  await f.submit('generate',chosenSquare('spark'));
+  const pending=await f.wait();
+  assert.equal(pending.candidates[0].status,'unknown');
+  await configFor(f,{provider:'ark',revision:'initial'});
+  await f.restart();
+  const recover={roundId:pending.id,index:0};
+  await assert.rejects(f.submit('recover',{...recover,modelChoice:'ark'}),/social_image_invalid/);
+  f.settings.before=null;
+  await f.submit('recover',recover);
+  assert.equal((await f.wait()).candidates[0].status,'ready');
+  assert.deepEqual(f.calls.map(c=>[c.operationId,c.recoverOnly,c.args.model,c.args.size]),
+    [false,true].map(recover=>[f.calls[0].operationId,recover,staticModels.spark,'1024x1024']));
+});
+
+test('reanalysis after a default change retains the chosen provider and needs separate approval',async t=>{
+  const plans=[];
+  const f=await fixture(t,async request=>{
+    plans.push(request);
+    return plans.length===1?null:{intent:'create',textMode:'none',prompts:['晨光里的松林。']};
+  },{models:analysisModels});
+  Object.assign(f.settings,{ark:'mock-ark',caps:allCaps});
+  const defaultArk=await configFor(f,{provider:'ark',revision:'initial'});
+  await f.submit('generate',chosenSquare('spark',defaultArk.revision));
+  const failed=await f.wait();
+  assert.equal(failed.report.state,'failed');
+  const changed=await configFor(f,{provider:'spark',revision:defaultArk.revision});
+  const pref=await configFor(f,{provider:'ark',revision:changed.revision});
+  await f.restart();
+  const retry={provider:'spark',roundId:failed.id,modelRevision:pref.revision};
+  await assert.rejects(f.submit('reanalyze',{...retry,provider:'ark'}),/image_model_changed/);
+  await assert.rejects(f.submit('reanalyze',{...retry,modelRevision:defaultArk.revision}),/image_model_changed/);
+  f.settings.caps=caps;
+  await assert.rejects(f.submit('reanalyze',retry),/unsupported_spark_image_size/);
+  assert.equal(plans.length,1);
+  f.settings.caps=allCaps;
+  await f.submit('reanalyze',retry);
+  const reviewed=await f.wait();
+  assert.equal(reviewed.report.state,'planned');
+  assert.equal(reviewed.report.executionModel,staticModels.spark);
+  assert.equal(f.calls.length,0);
+  await f.restart();
+  await assert.rejects(f.submit('confirmPlan',{...retry,provider:'ark'}),/image_model_changed/);
+  await f.submit('confirmPlan',retry);
+  assert.equal((await f.wait()).candidates[0].status,'ready');
+  assert.deepEqual(f.calls.map(c=>[c.args.model,c.args.size]),[[staticModels.spark,'1024x1024']]);
+  assert.equal(plans.length,2);
+});
 
 test('a music-only grant blocks social images before planning and leaves an explicitly selected Ark usable',local,async t=>{
   const f=await visualFixture(t,data=>reading(data.filename==='result.jpg'?reviewSuccess:adPlan));

@@ -164,10 +164,13 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       throw Error(provider==='spark'?'spark_api_identity_changed':'image_model_changed');
   }
   function routeFor(r,body){
-    const frozen=!!r.provider;
+    // Records from before provider selection are Spark-only, even when the
+    // current default changed or the historical brief names another model.
+    const frozen=body.action!=='generate';
+    const provider=frozen?(r.provider??'spark'):body.provider;
     if(frozen)assertAccount(r);
-    if(frozen&&body.provider&&body.provider!==r.provider)throw Error('image_model_changed');
-    const route=pipeline.bind({text:r.prompt,provider:r.provider??body.provider,modelRevision:body.modelRevision,frozen});
+    if(frozen&&body.provider&&body.provider!==provider)throw Error('image_model_changed');
+    const route=pipeline.bind({text:r.prompt,provider,modelRevision:body.modelRevision,modelChoice:body.modelChoice,frozen});
     // A pre-upgrade client only ever offered Spark. Never infer permission
     // to dispatch to a different provider, including after a settings change.
     if((body.provider===undefined||body.modelRevision===undefined)&&
@@ -646,7 +649,10 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     }
     const scoped=['generate','repair','reanalyze','retry','confirmPlan','direct'].includes(action);
     const authorization=['provider','modelRevision','allowReview'];
+    // Keep this optional field out of older fingerprints and all frozen actions.
+    if(action==='generate')authorization.push('modelChoice');
     if((body?.provider!==undefined&&!['spark','ark'].includes(body.provider))||
+       (body?.modelChoice!==undefined&&!['spark','ark'].includes(body.modelChoice))||
        (body?.modelRevision!==undefined&&!identifier(body.modelRevision))||
        (body?.allowReview!==undefined&&typeof body.allowReview!=='boolean'))invalid();
     if(!Object.hasOwn(actions,action)||!identifier(actionId)||!identifier(expectedProject?.projectId)||

@@ -1,4 +1,4 @@
-import React,{useEffect,useId,useRef,useState} from 'react';
+import React,{useEffect,useId,useLayoutEffect,useRef,useState} from 'react';
 import {Icon} from './icons.jsx';
 import {imageAnalysisNote,insertImageMention,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
   creationPrompt,referenceLabels,referenceNote,referencePrompt,suggestedPrompt,
@@ -55,12 +55,12 @@ function LookPicker({draft,tab,setTab,setLook,samples,close}){
 }
 
 const pixels=option=>option.width+' × '+option.height;
-function RatioMenu({draft,change,canvas:{options,size,preferred,available}}){
+function RatioMenu({draft,change,canvas:{options,size,preferred,available,ratio:effectiveRatio}}){
   const frames=[...new Set(options.map(item=>item.frame))];
   const ratios=frames.length===1?frames:['auto',...frames];
   const frame=size?.frame||(frames.includes(draft.ratio)?draft.ratio:frames[0]);
   const same=options.filter(item=>item.frame===frame);
-  const selected=frames.length===1?size?.frame:draft.ratio;
+  const selected=frames.length===1?size?.frame:effectiveRatio??draft.ratio;
   const quality=size?.quality||preferred||draft.quality;
   return <>
     <h3>{draft.refs.length&&frames.length===1?'匹配原图比例':'画面比例'}</h3>
@@ -80,7 +80,7 @@ function RatioMenu({draft,change,canvas:{options,size,preferred,available}}){
     </div>:<strong>{size.frame}</strong>}
     {same.length>1||!size&&same.length===1?<><h3>原生尺寸</h3>
       <div className="si-options si-sizes">
-        {same.map(item=><button key={item.size} aria-pressed={size?.size===item.size} disabled={available&&!available.has(item.size)}
+        {same.map(item=><button key={item.size} aria-pressed={size?.size===item.size&&(!available||available.has(item.size))} disabled={available&&!available.has(item.size)}
           title={available&&!available.has(item.size)?'当前服务暂不支持此尺寸':undefined}
           onClick={()=>change({ratio:item.frame,quality:item.quality})}>{item.quality} <span>{pixels(item)} px</span></button>)}
       </div></>:size&&<p>原生尺寸 {pixels(size)} px · {size.quality}</p>}
@@ -89,26 +89,58 @@ function RatioMenu({draft,change,canvas:{options,size,preferred,available}}){
   </>;
 }
 
-function ModelStatus({route,reload,refs,supported}){
-  const {provider,caps,error,connection}=route;
-  if(provider==='ambiguous')return <span role="alert">请只指定一个图片模型。</span>;
-  const ark=provider==='ark';
-  const status=connection==='loading'?'检查中':connection==='unknown'?'连接待确认':
-    caps?(ark?'已配置':'已连接'):error==='spark_api_disconnected'?'未连接':
+function connectionLabel({provider,caps,error,connection}){
+  return connection==='loading'?'检查中':connection==='unknown'?'连接待确认':
+    caps?(provider==='ark'?'已配置':'已连接'):error==='spark_api_disconnected'?'未连接':
     error==='spark_api_image_not_granted'?'未授权图片':
     error==='spark_image_capabilities_unavailable'?'连接待确认':
     error==='image_model_invalid'?'请检查模型设置':'暂不可用';
+}
+
+function ModelStatus({route,reload,refs,supported,models,defaultModel,choice,open,toggle,select}){
+  const trigger=useRef(null),list=useRef(null);
+  useLayoutEffect(()=>{
+    if(open)list.current?.scrollIntoView?.({block:'nearest',inline:'nearest'});
+  },[open]);
+  const {provider,caps,error}=route;
+  if(provider==='ambiguous')return <span role="alert">请只指定一个图片模型。</span>;
+  const ark=provider==='ark';
+  const conflict=error==='image_model_ambiguous';
+  const selectable=choice||models.some(m=>m.provider!==provider&&m.configured);
   const destination=(refs?'提示词和引用图':'提示词')+'发往'+(ark?'火山方舟云端':' Spark');
   return <div className="si-provider">
-    <strong title={destination}>{imageModelName(provider)}</strong>
+    {selectable?<div className="si-picker"
+      onBlur={e=>{if(open&&e.relatedTarget&&!e.currentTarget.contains(e.relatedTarget))toggle(false);}}
+      onKeyDown={e=>{if(open&&e.key==='Escape'){e.stopPropagation();toggle(false);trigger.current.focus();}}}>
+      <button type="button" className="si-current-model" ref={trigger} aria-expanded={open}
+        aria-label={'切换图片模型，当前为'+imageModelName(provider)}
+        title={choice?'仅本轮使用':route.explicit?'按描述指定':'跟随媒体生成默认模型'}
+        onClick={()=>toggle(!open)}>
+        <strong>{imageModelName(provider)}</strong><Icon name="caretDown" width="13"/>
+      </button>
+      {open&&<div ref={list} className="si-model-list" role="group" aria-label="本轮图片模型">
+        <button type="button" aria-pressed={!choice} onClick={()=>{select(undefined);trigger.current.focus();}}>
+          <span>跟随媒体生成默认</span><small>{defaultModel==='ark'?'方舟':defaultModel==='spark'?'Spark':'待确认'}</small>
+        </button>
+        {models.map(model=><button type="button" key={model.provider} aria-pressed={choice===model.provider}
+          disabled={!model.configured} onClick={()=>{select(model.provider);trigger.current.focus();}}>
+          <span>{imageModelName(model.provider)}</span>
+          <small>{model.provider==='ark'&&'云端 2K · '}{model.configured?connectionLabel(model):'未配置'}</small>
+        </button>)}
+        <p>仅影响当前草稿，不更改全局设置。</p>
+      </div>}
+    </div>:<strong title={destination}>{imageModelName(provider)}</strong>}
+    {!choice&&route.explicit&&<span>按描述指定</span>}
+    {conflict?<span role="alert">描述中的模型与选择不一致，请修改描述或切换模型。</span>:<>
     <span className="si-connection" data-ready={!!caps} aria-live="polite">
-      {status}
+      {connectionLabel(route)}
       {reload&&!supported&&<button type="button" aria-label="刷新连接" title="刷新连接" onClick={reload}>
         <Icon name="refresh" width="14" height="14"/>
       </button>}
     </span>
     {!ark&&Object.hasOwn(sparkErrors,error)&&error!=='spark_image_capabilities_unavailable'
       ?<span role="status">{sparkErrors[error]}</span>:(ark||refs)&&<span>{destination}</span>}
+    </>}
   </div>;
 }
 
@@ -178,18 +210,40 @@ function HistoryLink({projectId,suggestion,pick,draft,rounds,reconnect,children}
   </div>;
 }
 
-export function Composer({projectId,draft,resolved,canvas,reload,suggestion,rounds,pick,reconnect,change,choose,addFiles,samples,idea,busy,submit,stop,stopLabel,blocked,route}){
+export function Composer({projectId,draft,resolved,canvas,reload,suggestion,rounds,pick,reconnect,change,choose,addFiles,samples,idea,busy,submit,stop,stopLabel,blocked,route,models,defaultModel}){
   const [menu,setMenu]=useState(''),[tab,setTab]=useState('style'),[offset,setOffset]=useState(0);
   const wrap=useRef(null),files=useRef(null),at=useRef(0),addAt=useRef(null);
   const dragging=useRef(null);
   const selected=selectedLooks(draft),issue=invalidDraft(resolved,rounds);
   const {size,options}=canvas;
-  const ratioText=size?(resolved.ratio==='auto'&&(!resolved.refs.length||canvas.modes&&resolved.referenceMode!=='edit')&&options.length>1?'智能 · '+size.frame:size.frame):
+  const ratioText=size?(canvas.ratio==='auto'&&(!resolved.refs.length||canvas.modes&&resolved.referenceMode!=='edit')&&options.length>1?'智能 · '+size.frame:size.frame):
     options.length?'选择画幅':'画幅不可用';
   const close=()=>setMenu('');
   const finish=patch=>{change({...draft,...patch});close();};
+  function chooseModel(modelChoice){
+    const chosen={...draft.chosen};
+    // Both choosing Ark and deliberately returning to an Ark default
+    // accept its native canvas. A settings refresh never enters this path.
+    const provider=modelChoice??route.explicit??defaultModel;
+    if(provider==='ark'&&chosen.quality){
+      chosen.sparkQuality=chosen.quality;
+      delete chosen.quality;
+    }else if(provider==='spark'){
+      if(chosen.sparkQuality)chosen.quality=chosen.sparkQuality;
+      delete chosen.sparkQuality;
+      delete chosen.arkQuality;
+    }
+    finish({modelChoice,chosen});
+  }
   const setting=patch=>{
+    // Seedream only offers 2K. Selecting a shape there must not upgrade
+    // this draft's Spark tier when the user returns to it.
+    if(route.provider==='ark'&&patch.quality)patch={ratio:patch.ratio,arkQuality:patch.quality};
     const chosen={...draft.chosen,...patch};
+    if(patch.quality){
+      delete chosen.sparkQuality;
+      delete chosen.arkQuality;
+    }
     const autoPrompt=canvas.modes&&[creationPrompt,referencePrompt].includes(resolved.prompt);
     const prompt=autoPrompt?suggestedPrompt({...resolved,...patch,chosen},route.caps,rounds):draft.prompt;
     finish({...patch,prompt,chosen});
@@ -318,7 +372,9 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
         </>}
       </div>}
       <div className="si-model si-model-bar">
-        <ModelStatus route={route} refs={!!resolved.refs.length} reload={reload} supported={canvas.supported}/>
+        <ModelStatus {...{route,models,defaultModel,reload}} refs={!!resolved.refs.length} supported={canvas.supported}
+          choice={draft.modelChoice} open={menu==='model'} toggle={show=>setMenu(show?'model':'')}
+          select={chooseModel}/>
         <ReviewControl checked={draft.allowReview!==false} refs={!!resolved.refs.length} onChange={allowReview=>change({...draft,allowReview})}/>
       </div>
       <div className="si-controls">
@@ -331,7 +387,7 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
           aria-label={stop?stopLabel:'生成图片'} onClick={stop||submit}><Icon name={stop?'stop':'send'} width="20" height="20"/></button>
       </div>
       {canvas.issue&&(!issue||!resolved.prompt.trim())&&<div className="si-canvas-status" role="alert">{canvas.issue}</div>}
-      {menu==='style'?<LookPicker {...{draft,tab,setTab,setLook,samples,close}}/>:menu&&(menu!=='ratio'||!!options.length)&&
+      {menu==='style'?<LookPicker {...{draft,tab,setTab,setLook,samples,close}}/>:menu&&menu!=='model'&&(menu!=='ratio'||!!options.length)&&
         <div className={'si-menu si-menu-'+menu} style={{'--offset':offset+'px'}}>
           {menu==='scene'&&<>
             <h3>创作场景</h3>
@@ -362,8 +418,8 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
     </fieldset>
     <div className="si-request-note">
       {suggestion&&!suggestion.target&&!suggestion.targets?.length?<span>选好原图后再提交修改</span>:issue&&draft.prompt.trim()?<span role="alert">{issue}</span>:<>
-        {size&&<span>原生 {pixels(size)} px</span>}
-        {size&&<span>{resolved.count===2&&route.provider==='spark'?'Spark 分两次生成，结果逐张返回':'生成 '+resolved.count+' 张图片'}</span>}
+        {size&&canvas.supported&&<span>原生 {pixels(size)} px</span>}
+        {size&&canvas.supported&&<span>{resolved.count===2&&route.provider==='spark'?'Spark 分两次生成，结果逐张返回':'生成 '+resolved.count+' 张图片'}</span>}
       </>}
     </div>
   </div>;

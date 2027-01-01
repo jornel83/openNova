@@ -112,6 +112,20 @@ html[data-theme="dark"] .si-studio {
 .si-provider,.si-connection,.si-review-control,.si-review-control label { display:flex; align-items:center; }
 .si-provider { flex:1 1 160px; flex-wrap:wrap; gap:0 10px; min-width:0; line-height:25px; }
 .si-provider strong { color:var(--ink-strong); font-weight:550; }
+.si-current-model { display:flex; align-items:center; gap:5px; border-radius:7px; padding:0 5px; margin-left:-5px; }
+.si-current-model:is(:hover,[aria-expanded=true]),.si-model-list button:hover:not(:disabled) { background:var(--surface-hover); }
+.si-model-list {
+  position:absolute; left:0; bottom:calc(100% + 5px); z-index:4; width:min(295px,100%);
+  display:grid; gap:3px; padding:7px; max-height:54cqh; overflow:auto; scroll-margin-block:5px;
+  border:1px solid var(--line-soft); border-radius:13px; background:var(--surface-elevated); box-shadow:var(--si-shadow);
+}
+.si-model-list button {
+  display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:2px 8px;
+  color:var(--ink-strong); padding:8px; text-align:left; line-height:1.45; border-radius:8px;
+}
+.si-model-list button[aria-pressed=true] { background:var(--surface-picked); color:var(--accent-ink); font-weight:600; }
+.si-model-list small,.si-model-list p { font-size:11px; font-weight:400; color:var(--si-sub); }
+.si-model-list p { padding:4px 8px 2px; line-height:1.55; }
 .si-connection { gap:5px; white-space:nowrap; }
 .si-connection::before { content:""; height:6px; width:6px; border-radius:50%; background:#d99633; }
 .si-connection[data-ready=true]::before { background:#22af80; }
