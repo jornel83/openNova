@@ -221,9 +221,14 @@ def build_computer_use():
     # Use upstream's signer, receipt writer and digest format, including the
     # nested capture companion. Local signing requires no Keychain identity.
     publish = runpy.run_path(str(native / 'build_app.py'))['publish']
-    publish(scratch / 'release/dsh-cua-native', output, '-', native / 'Info.plist',
-            scratch / 'app-cast/dsh-app-cast-helper', variant='release')
     with tempfile.TemporaryDirectory(dir=CUA_OUTPUT) as stage:
+        # SwiftPM release binaries retain absolute source and object paths
+        # in the debug map. Strip only the temporary input to upstream's
+        # signer, before it computes the immutable generation receipt.
+        executable = Path(stage) / 'dsh-cua-native'
+        run(['/usr/bin/strip', '-S', '-o', executable, scratch / 'release/dsh-cua-native'])
+        publish(executable, output, '-', native / 'Info.plist',
+                scratch / 'app-cast/dsh-app-cast-helper', variant='release')
         practice = Path(stage) / PRACTICE
         executable = practice / 'Contents/MacOS/OpenNovaPractice'
         executable.parent.mkdir(parents=True)

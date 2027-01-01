@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -115,6 +116,37 @@ class BuilderTests(unittest.TestCase):
         self.assertNotIn(b'example', path.read_bytes())
         self.assertEqual(local.read_bytes(), data)
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires the macOS linker and strip')
+    def test_strip_swiftpm_debug_map_before_the_nested_signer_without_changing_its_input(self):
+        source = fixture(self.root / 'synthetic/main.swift', b'print("fixture")\n')
+        binary = builder.CUA_OUTPUT / 'scratch/release/dsh-cua-native'
+        binary.parent.mkdir(parents=True)
+        subprocess.run(['/usr/bin/xcrun', 'swiftc', '-g', '-O', source, '-o', binary],
+                       cwd=self.root, check=True, timeout=90)
+        prefix = bytes(self.root)
+        self.assertIn(prefix, binary.read_bytes())
+        before = builder.sha(binary)
+        called = []
+
+        def command(args):
+            if args[0] == '/usr/bin/strip':
+                subprocess.run(args, check=True, timeout=30)
+
+        def publish(path, *_args, **_kwargs):
+            self.assertNotEqual(path, binary)
+            self.assertTrue(builder.macho(path))
+            self.assertNotIn(prefix, path.read_bytes())
+            called.append(path)
+
+        with patch.object(builder, 'run', side_effect=command), \
+                patch.object(builder.runpy, 'run_path', return_value={'publish': publish}), \
+                patch.object(builder, 'verify_computer_use', return_value=('mock', 'mock')), \
+                contextlib.redirect_stdout(io.StringIO()):
+            builder.build_computer_use()
+        self.assertEqual(builder.sha(binary), before)
+        self.assertEqual(len(called), 1)
+        self.assertFalse(called[0].exists())
+
 
 class ImageTests(unittest.TestCase):
     def setUp(self):
@@ -128,6 +160,103 @@ class ImageTests(unittest.TestCase):
         self.guide = fixture(self.root / dmg.GUIDE)
         fixture(self.code / dmg.GUIDE)
         self.tracked = {dmg.GUIDE.as_posix()}
+
+    def test_auditor_itself_ships_without_suppressing_a_secret_in_the_same_file(self):
+        name = 'scripts/macos/unified_dmg.py'
+        self.tracked.add(name)
+        source = Path(dmg.__file__).read_bytes()
+        path = fixture(self.code / name, source)
+        dmg.audit_payload(self.app, self.tracked)
+        for sample in (b'-----BEGIN PRIVATE KEY-----', b'sk-' + b'x' * 40,
+                       b'ON6.fixture.ts.net.' + b'a' * 32 + b'.' + b'b' * 64):
+            path.write_bytes(source + b'\n# ' + sample)
+            with self.assertRaisesRegex(RuntimeError, '疑似包含凭据') as error:
+                dmg.audit_payload(self.app, self.tracked)
+            self.assertNotIn(sample.decode(), str(error.exception))
+
+    def reviewed_fixture(self, data, offsets):
+        # A synthetic dependency has a different packaged signature outside
+        # the reviewed windows. No real package, signature or key is needed.
+        source = Path('engine/siwc/node_modules/fixture/parser')
+        relative = Path('app') / source
+        original = fixture(self.root / source, data + b'\0' * 4500 + b'original')
+        staged = fixture(self.code / source, data + b'\0' * 4500 + b'signed')
+        lock = Path('engine/siwc/package-lock.json')
+        lockfile = fixture(self.root / lock)
+        packaged_lock = fixture(self.code / lock)
+        self.tracked.add(lock.as_posix())
+        proof = dmg.PemEvidence(offsets, builder.sha(original), builder.sha(staged))
+        self.enterContext(patch.dict(dmg.LOCKS, {'siwc': (lock.name, builder.sha(lockfile))}))
+        self.enterContext(patch.dict(dmg.REVIEWED_PEM, {relative: proof}))
+        return original, staged, lockfile, packaged_lock
+
+    def test_dependency_marker_requires_original_lock_signed_file_and_exact_location(self):
+        marker = b'-----BEGIN PRIVATE KEY-----'
+        prefix = b'\0' * (1024 * 1024 - 130)
+        data = prefix + marker + b'\0' * 100 + marker + b'\0'
+        offsets = (len(prefix), len(prefix) + len(marker) + 100)
+        files = self.reviewed_fixture(data, offsets)
+        original, staged, _, _ = files
+        dmg.audit_payload(self.app, self.tracked)  # repeated tail and split marker
+        for path in files:
+            with self.subTest(path=path.name):
+                previous = path.read_bytes()
+                path.write_bytes(previous[:-1] + b'!')
+                with self.assertRaisesRegex(RuntimeError, 'PEM 来源'):
+                    dmg.audit_payload(self.app, self.tracked)
+                path.write_bytes(previous)
+        other = fixture(staged.parent / 'other/parser', staged.read_bytes())
+        with self.assertRaisesRegex(RuntimeError, '疑似包含凭据'):
+            dmg.audit_payload(self.app, self.tracked)
+        other.unlink()
+        relative = staged.relative_to(self.code.parent)
+        previous = staged.read_bytes()
+        for changed in (previous[1:], data.replace(marker, marker + b'\nsynthetic\n-----END PRIVATE KEY-----'),
+                        previous + marker, previous + b' sk-' + b'a' * 40):
+            staged.write_bytes(changed)
+            with self.assertRaises(RuntimeError):
+                dmg.audit_payload(self.app, self.tracked)
+        # Even an updated signed-file pin cannot explain a different body.
+        staged.write_bytes(previous.replace(marker + b'\0', marker + b'!'))
+        dmg.REVIEWED_PEM[relative] = dmg.PemEvidence(offsets, builder.sha(original), builder.sha(staged))
+        with self.assertRaisesRegex(RuntimeError, 'PEM 来源'):
+            dmg.audit_payload(self.app, self.tracked)
+        staged.unlink()
+        staged.symlink_to(original)
+        with self.assertRaisesRegex(RuntimeError, '来源路径'):
+            dmg.audit_payload(self.app, self.tracked)
+
+    def test_reviewed_marker_never_exempts_a_second_match_even_with_matching_file_hashes(self):
+        marker = b'-----BEGIN PRIVATE KEY-----'
+        invite = b'ON6.demo.ts.net.' + b'a' * 32 + b'.' + b'b' * 64
+        for second in (marker, b'sk-' + b'a' * 48, invite):
+            for size in (1, 1024 * 1024 - len(marker) - 2):
+                with self.subTest(size=size):
+                    self.reviewed_fixture(marker + b'\0' * size + second, (0,))
+                    with self.assertRaisesRegex(RuntimeError, '疑似包含凭据'):
+                        dmg.audit_payload(self.app, self.tracked)
+
+    def test_native_fixture_needs_the_exact_build_record_and_whole_original(self):
+        relative = Path('runtime/lib/libfixture.dylib')
+        data = b'-----BEGIN EC PRIVATE KEY-----\nsynthetic\n-----END EC PRIVATE KEY-----\n'
+        cellar = self.root / 'Cellar'
+        original = fixture(cellar / 'sample/1.0/lib' / relative.name, data)
+        staged = fixture(self.code.parent / relative, data)
+        proof = dmg.PemEvidence((0,), builder.sha(original), builder.sha(staged), 'sample/1.0')
+        record = dict(file=relative.as_posix(), actualBuildSource=str(original), sourceSha256=proof.original)
+        manifest = self.out / 'native-build-inputs.json'
+        with patch.object(dmg, 'CELLAR', cellar), patch.dict(dmg.REVIEWED_PEM, {relative: proof}):
+            for records in (None, [], [record, record], [dict(record, sourceSha256='stale')],
+                            [dict(record, actualBuildSource=str(staged))]):
+                if records is not None:
+                    fixture(manifest, json.dumps(records).encode())
+                with self.assertRaisesRegex(RuntimeError, 'PEM 来源'):
+                    dmg.audit_payload(self.app, self.tracked)
+            fixture(manifest, json.dumps([record]).encode())
+            dmg.audit_payload(self.app, self.tracked)
+            original.write_bytes(data.replace(b'synthetic', b'different'))
+            with self.assertRaisesRegex(RuntimeError, 'PEM 来源'):
+                dmg.audit_payload(self.app, self.tracked)
 
     def test_handoff_rejects_untracked_inputs_credentials_links_and_account_paths(self):
         file = fixture(self.code / 'services/extra.txt')
