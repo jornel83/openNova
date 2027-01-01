@@ -8,7 +8,7 @@ import {join} from 'node:path';
 import {sparkVeda} from './aesthetic-video-models.mjs';
 import {h3Advertised} from './images/h3-native.mjs';
 import {sparkImageModel} from './images/providers.mjs';
-import {exchangeSpark,sparkConnection,sparkMusicModel} from './images/spark-api.mjs';
+import {assertSparkGrant,exchangeSpark,sparkConnection,sparkMusicModel} from './images/spark-api.mjs';
 import {sparkErrors} from './spark-messages.mjs';
 import {sparkFunnelHost} from './spark-invite.mjs';
 import {verifySparkWaveHeader} from './projects/music-spark.mjs';
@@ -145,7 +145,8 @@ export async function sparkQuickControl(body,home,{request,crypt,downloads=join(
       check(!busy.has(path),'spark_quick_busy');
       busy.add(path);lock=path;
     }
-    let job=load(path,identity);
+    const previous=load(path,identity);
+    let job=previous;
     const binding=()=>hash(JSON.stringify([identity,job?.id,job?.status]));
     const view=()=>({binding:binding(),job:job?{id:job.id,kind:job.kind,status:job.status,
       ...(job.status==='saved'?{path:job.path}:{})}:null});
@@ -161,7 +162,6 @@ export async function sparkQuickControl(body,home,{request,crypt,downloads=join(
         validPrompt(body.prompt),'spark_quick_invalid');
       check(body.binding===binding(),'spark_quick_changed');
       check(!job||terminal.includes(job.status),'spark_quick_busy');
-      if(job)save(join(dir,job.id+'.json'),job);
       job={identity,id:kinds[body.kind].prefix+uuid(),kind:body.kind,prompt:body.prompt.trim(),
         ...(body.kind==='image'?{size:imageSize}:{})};
     }else{
@@ -178,17 +178,25 @@ export async function sparkQuickControl(body,home,{request,crypt,downloads=join(
       const info=await exchangeSpark(connection,'/v1/capabilities',{request,signal:AbortSignal.timeout(15000)});
       current();
       const {model}=kinds[job.kind];
-      check(info?.role==='guest'&&info.instanceId===instanceId&&info.userId===userId,'spark_api_identity_changed');
-      check(Array.isArray(info.models)&&info.models.length,'spark_api_invalid_response');
-      if(put&&job.kind==='image'&&info.models.includes(model)){
+      // A malformed or empty profile cannot release an existing reservation.
+      // Keep the quick gateway's historical forbidden response for a lost grant.
+      check(info?.models?.length);
+      try{assertSparkGrant(info,connection,model);}
+      catch(error){
+        if(error.message==='spark_api_'+job.kind+'_not_granted')return false;
+        throw error;
+      }
+      if(put&&job.kind==='image'){
         const profile=h3Advertised(info);
         check(profile,'spark_image_capabilities_unavailable');
         check(profile.create.includes(imageSize),'unsupported_spark_image_size');
       }
-      return info.models.includes(model);
+      return true;
     }
     if(put){
       check(await allowed(),'spark_api_forbidden');
+      current();
+      if(action==='start'&&previous)save(join(dir,previous.id+'.json'),previous);
       // Reserve locally before the only mutating request. A missing reply must
       // be reconciled by GET and an explicit same-id retry, never a fresh PUT.
       job.status='uncertain';

@@ -13,11 +13,12 @@ import {homedir} from 'node:os';
 export {installedImagePython} from './runtime-path.mjs';
 const probe='import json, platform, PIL; from PIL import Image; print(json.dumps({"python": platform.python_version(), "pillow": PIL.__version__}))';
 
-export function imageRuntimeEnv({credentials=true,spark=false,source=process.env}={}){
+export function imageRuntimeEnv({credentials=true,spark=false,legacySSH=false,source=process.env}={}){
   const env={PATH:'/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'};
   if(source.OPENNOVA_PACKAGED==='1'||source.OPENNOVA_BIN_DIR)env.PATH=runtimePaths(source).binDir+':'+env.PATH;
   const keys=['HOME','TMPDIR','LANG','SSL_CERT_FILE','SSL_CERT_DIR'];
-  if(spark)keys.push('OPENNOVA_SPARK_SSH_HOST','SSH_AUTH_SOCK');
+  if(spark&&legacySSH)keys.push('OPENNOVA_SPARK_SSH_HOST','SSH_AUTH_SOCK');
+  else env.OPENNOVA_SPARK_API_ONLY='1';
   if(credentials&&!spark)keys.push('OPENNOVA_IMAGE_ARK_KEY_FILE','OPENNOVA_ARK_KEY_FILE','ARK_API_KEY','HTTPS_PROXY','https_proxy','NO_PROXY','no_proxy');
   for(const key of keys)if(source[key])env[key]=source[key];
   for(const key of ['OPENNOVA_IMAGE_ARK_KEY_FILE','OPENNOVA_ARK_KEY_FILE']){
@@ -71,7 +72,7 @@ function inventory(snapshot){
   return {supportsSpark,api,native,reference};
 }
 
-export function pinImageRuntime(snapshot,{credentials=true,spark=false}={}){
+export function pinImageRuntime(snapshot,{credentials=true,spark=false,legacySSH=false}={}){
   if(snapshot?.name!=='image-production')throw Error('invalid_image_executor_snapshot');
   verifySkillSnapshot(snapshot);
   const {supportsSpark,api,native,reference}=inventory(snapshot);
@@ -91,5 +92,5 @@ export function pinImageRuntime(snapshot,{credentials=true,spark=false}={}){
   let actual;
   if(result.status===0)try{actual=JSON.parse(result.stdout);}catch{}
   if(!/^3\.11\.\d+$/.test(actual?.python??'')||actual.pillow!==expected)throw Error('image_runtime_incompatible');
-  return {python,archiveRoot,api,native,reference,env:imageRuntimeEnv({credentials,spark}),runtime:{python:actual.python,pillow:actual.pillow,skillVersion:snapshot.version,requirementsSha256:digest(lock)}};
+  return {python,archiveRoot,api,native,reference,env:imageRuntimeEnv({credentials,spark,legacySSH}),runtime:{python:actual.python,pillow:actual.pillow,skillVersion:snapshot.version,requirementsSha256:digest(lock)}};
 }

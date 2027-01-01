@@ -1,6 +1,7 @@
 import React, {useEffect, useId, useRef, useState, useSyncExternalStore} from 'react';
 import {api} from './workbench-data.mjs';
 import {errorText} from './api.mjs';
+import {sparkErrors} from '../spark-messages.mjs';
 import {Icon} from './icons.jsx';
 import {ImagePreviewButton} from './image-preview-button.jsx';
 import {useWorkspaceMediaUrl} from './workbench-conversation.jsx';
@@ -197,7 +198,10 @@ export function useProvider(cloud,enabled=true) {
     if (!enabled) return;
     api.call('ai-edit-config',cloud?{}:{action:'h3'}).then(result => {
       if (active) setConfig(result);
-    }).catch(() => { if (active) setConfig({error:true}); });
+    }).catch(error => {
+      const code=error?.code||error?.message;
+      if (active) setConfig({error:true,...!cloud&&Object.hasOwn(sparkErrors,code)&&{sparkNotice:sparkErrors[code]}});
+    });
     return () => { active = false; };
   }, [enabled,cloud,attempt]);
   return {config, setConfig, reload:() => setAttempt(x => x+1)};
@@ -306,7 +310,7 @@ export function AiEditForm({draft:initial, projectId, directory, revision = 0, s
     (!base||sparkSpec({...draft,quality:value,ratio:'auto'},config?.h3Image)));
   const size = cloud ? sizes[quality][ratio] : output && output.width+' × '+output.height;
   const issue = inputIssue(draft,cloud)||(!cloud&&config&&(
-    !config.h3Image?'暂时无法核对 Spark 画幅，请刷新服务能力。':
+    !config.h3Image?config.sparkNotice||'暂时无法核对 Spark 画幅，请刷新服务能力。':
     base&&!output?'本地 Spark 仅支持与底图精确同幅的生成尺寸。请核对底图、参考图和清晰度。':''
   ));
   const canGenerate = base && brief.trim() && !missing.length && !needed.length && !pending && !issue &&

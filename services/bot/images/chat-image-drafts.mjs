@@ -37,7 +37,7 @@ export function forgetConsent(slot){
 }
 
 export function offlineDraft(slot,pipeline){
-  const provider=slot.route?.provider??requestedProvider(slot.text)??pipeline.settings().provider;
+  const provider=slot.route?.provider??requestedProvider(slot.text)??pipeline.preference().provider;
   slot.route={provider,model:staticModels[provider]};
   slot.method??=slot.refs.length?'edit':'create';
   forgetConsent(slot);
@@ -77,9 +77,10 @@ export async function evaluateDraft(slot,pipeline,{signal,guard,input,method,siz
   check(target!=='ambiguous','image_model_ambiguous');
   const route=pipeline.bind({text,provider:target,frozen:!!target});
   const ark=route.provider==='ark';
-  const caps=ark?arkCanvases:(await pipeline.config()).h3Image;
+  const config=ark?null:await pipeline.config();
+  const caps=ark?arkCanvases:config.h3Image;
   guard();signal.throwIfAborted();pipeline.assert(route);
-  check(caps,'spark_image_capabilities_unavailable');
+  check(caps,config?.sparkError??'spark_image_capabilities_unavailable');
   const usable=refs.length&&refs.every(validSparkSource);
   const edit=usable?socialOptions(caps,refs):[];
   const reference=usable&&!ark?socialOptions(caps,refs,'reference'):[];

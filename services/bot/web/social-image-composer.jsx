@@ -5,6 +5,7 @@ import {imageAnalysisNote,insertImageMention,invalidDraft,lookKeys,looks,lookTit
   moveReference,removeReference,scenes,selectedLooks,referenceOrder} from './social-image-draft.mjs';
 import {Photo} from './social-image-results.jsx';
 import {imageModelName} from '../images/static-image-spec.mjs';
+import {sparkErrors} from '../spark-messages.mjs';
 
 export function Inspiration({draft,samples,choose,history,count,busy,onBack}){
   const [page,setPage]=useState(draft.scene>2?1:0);
@@ -94,6 +95,7 @@ function ModelStatus({route,reload,refs,supported}){
   const ark=provider==='ark';
   const status=connection==='loading'?'检查中':connection==='unknown'?'连接待确认':
     caps?(ark?'已配置':'已连接'):error==='spark_api_disconnected'?'未连接':
+    error==='spark_api_image_not_granted'?'未授权图片':
     error==='spark_image_capabilities_unavailable'?'连接待确认':
     error==='image_model_invalid'?'请检查模型设置':'暂不可用';
   const destination=(refs?'提示词和引用图':'提示词')+'发往'+(ark?'火山方舟云端':' Spark');
@@ -105,7 +107,8 @@ function ModelStatus({route,reload,refs,supported}){
         <Icon name="refresh" width="14" height="14"/>
       </button>}
     </span>
-    {(ark||refs)&&<span>{destination}</span>}
+    {!ark&&Object.hasOwn(sparkErrors,error)&&error!=='spark_image_capabilities_unavailable'
+      ?<span role="status">{sparkErrors[error]}</span>:(ark||refs)&&<span>{destination}</span>}
   </div>;
 }
 

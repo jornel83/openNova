@@ -25,18 +25,21 @@ print(json.dumps(dict(availableKiB=int(available),someAvg10=avg10('some'),fullAv
 print(json.dumps(run_ssh(host(),'python3 -I -B -',body=reader)))
 `;
 
-export async function readSparkImageMemory({home,snapshot,signal,timeoutMs=30000,request}){
+export async function readSparkImageMemory({home,snapshot,signal,timeoutMs=30000,request,legacySSH=false}){
   try{
     signal?.throwIfAborted();
     if(!Number.isSafeInteger(timeoutMs)||timeoutMs<=0||timeoutMs>2147483647)throw Error();
     const deadline=Date.now()+timeoutMs;
-    const {python,archiveRoot,env}=pinImageRuntime(snapshot,{credentials:false,spark:true});
+    // The standalone, read-only diagnostic must opt in to legacy SSH. A
+    // workbench home always uses its own API profile, even after disconnect.
+    const standalone=!home&&legacySSH===true;
+    if(!home&&!standalone)throw Error();
+    const {python,archiveRoot,env}=pinImageRuntime(snapshot,{credentials:false,spark:true,legacySSH:standalone});
     const remaining=deadline-Date.now();
     if(remaining<=0)throw Error();
     const timer=AbortSignal.timeout(remaining);
     const abort=signal?AbortSignal.any([signal,timer]):timer;
-    const connection=home&&sparkImageConnection(home);
-    if(connection)return await sparkReadiness(connection,abort,request);
+    if(!standalone)return await sparkReadiness(sparkImageConnection(home),abort,request);
     const detached=process.platform!=='win32';
     const child=spawn(python,['-I','-B','-c',probe,archiveRoot],{
       cwd:archiveRoot,env,detached,stdio:['ignore','pipe','ignore'],

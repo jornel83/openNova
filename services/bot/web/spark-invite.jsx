@@ -14,7 +14,7 @@ export function betaInviteError(error) {
   if (Object.hasOwn(betaErrors, error?.code)) return betaErrors[error.code];
 }
 
-export function SparkInvite({pending, error, activate, clearPending, clearError, beta = false}) {
+export function SparkInvite({pending, error, activate, clearPending, clearError}) {
   const input = useRef(null);
   const [target, setTarget] = useState('');
   const [confirmed, setConfirmed] = useState(false);
@@ -49,11 +49,9 @@ export function SparkInvite({pending, error, activate, clearPending, clearError,
       {invalid && <p className="ws-error" role="alert">邀请码格式不完整，请重新复制。</p>}
       {target && <>
         <p className="ws-hint">将连接 <strong>{target}</strong></p>
-        {beta ? <>
-          <p className="ws-hint">请向发码的机主核对上方域名。一个码只激活一台 Mac，设备凭据由本机钥匙串保护。生成时机主可查看提示词、歌词、参考图片、视频首帧和生成结果。</p>
-          <p className="ws-hint">任务结束满 7 天后，服务会清理请求和结果。任务编号、去重记录及模型缓存可能保留。断开只清除本机凭据，删除数据、撤销访问或投诉请联系发码的机主。</p>
-          <p className="ws-hint">请只提交已获授权且可与机主共享的内容。账号到期后停止访问，排队与上传受限，激活后可查看本人的额度。</p>
-        </> : <p className="ws-hint">激活后，本机会保存设备凭据。机主可查看上传的提示词、歌词、图片和生成结果。</p>}
+        <p className="ws-hint">请向发码的机主核对上方域名。一个码只激活一台 Mac，设备凭据由本机钥匙串保护。生成时机主可查看提示词、歌词、参考图片、视频首帧和生成结果。</p>
+        <p className="ws-hint">任务结束满 7 天后，服务会清理请求和结果。任务编号、去重记录及模型缓存可能保留。断开只清除本机凭据，删除数据、撤销访问或投诉请联系发码的机主。</p>
+        <p className="ws-hint">请只提交已获授权且可与机主共享的内容。图片、视频、音乐分别授权，激活后可查看可用模型和额度。账号到期后停止访问，排队与上传受限。</p>
         <label className="ws-check">
           <input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
           我已核对机主和域名，同意将创作所需的素材发送到这台 Spark

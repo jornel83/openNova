@@ -8,6 +8,7 @@ import {socialMentions} from './social-image-spec.mjs';
 import {missingSocialSlot} from './social-image-target.mjs';
 import {chooseReference,freshRoles,pictureIntent,proposeContinuity,updateRoles,verifyCardDirectory} from './chat-image-lineage.mjs';
 import {chatImageReferenceErrors} from './chat-image-messages.mjs';
+import {sparkErrors} from '../spark-messages.mjs';
 
 const check=(ok,code='image_plan_changed')=>{if(!ok)throw Error(code);};
 const allowed=t=>ordinaryImageTurn(t)&&t.status==='completed';
@@ -15,6 +16,7 @@ const fresh=(turn,slot)=>turn.projectId===slot.projectId&&turn.binding?.cwd===sl
 const pick=slot=>({operationId:slot.operationId,text:slot.text,size:slot.route?.size,planRevision:slot.planRevision});
 const sameDraft=(a,b)=>!!a&&a.operationId===b.operationId&&a.planRevision===b.planRevision;
 const reason=code=>({
+  ...sparkErrors,
   image_model_changed:'模型或账号已更新，请重新检查方案。',
   image_model_unavailable:'图片模型暂不可用，请检查媒体生成设置。',
   image_model_ambiguous:'请在需求中明确使用一个图片模型。',

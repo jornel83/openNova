@@ -13,7 +13,7 @@ import {createTaskRuntimeBridge} from '../tasks/bridge.mjs';
 import {TaskManager} from '../tasks/manager.mjs';
 import {noteRecastFailure} from '../tasks/recast-recovery.mjs';
 import {recastStoryboard} from '../tasks/recast-storyboard.mjs';
-import {offlineSparkVideo} from './fixtures/spark-video-api.mjs';
+import {mockVideoOwner,offlineSparkVideo} from './fixtures/spark-video-api.mjs';
 
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 test('a first upload conflict stays blocked even before a retry has run',()=>{
@@ -68,6 +68,7 @@ async function fixture(t,api){
   const projects=tasks.projects={taskBinding:()=>({...expectedProject,cwd:workspace,projectRevision:1}),
     store:{get:()=>project},validateExpected:()=>({...expectedProject,focus:'work'})};
   let version='original';
+  if(!api)mockVideoOwner(home);
   const archive=api?.setup({home,workspace});
   tasks.skills={snapshot:()=>[{name:'aesthetic-video-workflow',version},archive??{name:'video-production',version}],recordUsage(){},candidates:()=>[]};
   const video=tasks.video=new VideoService({db:ops.db,home,tasks,spawn:api?.spawn,credential:()=>assert.fail('unexpected remote credential'),

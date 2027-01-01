@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {constants,lstatSync,mkdirSync,realpathSync,unlinkSync} from 'node:fs';
 import {open} from 'node:fs/promises';
 import {join} from 'node:path';
-import {exchangeSpark,sparkConnection,sparkMusicModel} from '../images/spark-api.mjs';
+import {assertSparkGrant,exchangeSpark,sparkConnection,sparkMusicModel} from '../images/spark-api.mjs';
 
 export const digest=value=>createHash('sha256').update(value).digest('hex');
 const identity=({endpoint,instanceId,userId})=>digest(JSON.stringify([endpoint,instanceId,userId]));
@@ -105,10 +105,7 @@ export function musicTransport({home,request,signal}){
   return {
     async check(job){
       const info=await call(job,'capabilities');
-      if(info?.version!==1||!Array.isArray(info.models))invalid();
-      const current=profile(job);
-      if(info.instanceId!==current.instanceId||info.userId!==current.userId)throw Error('spark_api_identity_changed');
-      if(!info.models.includes(sparkMusicModel))throw Error(info.role==='guest'?'spark_api_forbidden':'spark_api_model_unsupported');
+      assertSparkGrant(info,profile(job),sparkMusicModel);
     },
     async query(job,submit){
       const {prompt,lyrics,seconds,seed}=job;

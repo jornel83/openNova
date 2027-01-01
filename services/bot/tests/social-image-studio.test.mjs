@@ -1710,6 +1710,21 @@ test('an 888 × 1184 historical grapefruit poster uses the Spark 3:4 canvas and 
     {provider:'spark',modelRevision:'r1',ratio:'3:4',quality:'2K',allowVision:true,allowReview:false,refs:['photo-0']});
 });
 
+test('partial Spark access reports the missing image grant without selecting an available cloud model',async t=>{
+  const {requests,settings}=modelService(t,{available:{spark:false,ark:true}});
+  settings.configured=false;
+  settings.sparkError='spark_api_image_not_granted';
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
+  await typePrompt(view,'画一张柚子海报');
+  assert.match(view.container.textContent,/未获 H3 Image 图片权限/);
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  assert.equal(requests.length,0);
+  await typePrompt(view,'请用方舟画一张柚子海报');
+  assert.doesNotMatch(view.container.textContent,/未获 H3 Image/);
+  await click(view,'生成图片');
+  assert.deepEqual(requests.map(r=>r.provider),['ark']);
+});
+
 test('explicit model overrides are visible before sending and never replace an unavailable default on their own',async t=>{
   const {requests,settings}=modelService(t,{available:{spark:false,ark:true}});
   settings.configured=false;

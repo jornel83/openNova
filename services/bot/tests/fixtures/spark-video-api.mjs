@@ -53,9 +53,17 @@ spark_api.Client._json=request
 runpy.run_path(sys.argv[0],run_name='__main__')
 `;
 
+// Tests that replace the entire transport still cross the host's
+// pre-dispatch connection check. Do not give an empty home SSH authority.
+const owner={endpoint:'https://video.example.ts.net:9443',token:'a'.repeat(64),instanceId:'b'.repeat(32),userId:'owner'};
+export function mockVideoOwner(home){
+  mkdirSync(join(home,'credentials'),{recursive:true,mode:0o700});
+  writeFileSync(join(home,'credentials','spark-api.json'),JSON.stringify(owner),{flag:'wx',mode:0o600});
+}
+
 export function offlineSparkVideo(){
   let mode='running',home,workspace;
-  const connection={endpoint:'https://video.example.ts.net:9443',token:'a'.repeat(64),instanceId:'b'.repeat(32),userId:'owner'};
+  const connection={...owner};
   const profile=overrides=>writeFileSync(join(home,'credentials','spark-api.json'),JSON.stringify(overrides?.disabled?overrides:{...connection,...overrides}),{mode:0o600});
   function setup(f){
     ({home,workspace}=f);

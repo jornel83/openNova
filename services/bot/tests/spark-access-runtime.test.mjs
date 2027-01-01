@@ -10,7 +10,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {ROOT} from '../../runtime/sources.mjs';
 import {sparkAccessControl,sparkApiControl,sparkConnection,sparkGuestOnly,exchangeSpark} from '../images/spark-api.mjs';
-import {parseSparkInvite} from '../spark-invite.mjs';
+import {parseSparkInvite,sparkBetaConsentVersion} from '../spark-invite.mjs';
 
 const hash=text=>createHash('sha256').update(text).digest('hex');
 const endpoint='https://isolated.test.ts.net:9443';
@@ -93,7 +93,7 @@ async function fixture(t){
     const client={
       profile,connection,calls,guestOnly:()=>sparkGuestOnly(home,crypt),
       read:()=>readFileSync(join(home,'credentials/spark-api.json'),'utf8'),
-      activate:inviteCode=>profile('-save',{inviteCode}),
+      activate:inviteCode=>profile('-save',{inviteCode,consentVersion:sparkBetaConsentVersion}),
       api:(path,payload)=>exchangeSpark(connection(),'/v1/'+path,{request:submit,payload,signal:AbortSignal.timeout(5000)}),
     };
     return client;

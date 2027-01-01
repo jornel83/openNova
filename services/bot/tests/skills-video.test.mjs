@@ -699,8 +699,8 @@ test('only a matching legacy Spark task can reach the SSH launcher after API act
   writeFileSync(file,JSON.stringify({id,provider,host:'agent-gpu'}));
   await assert.rejects(follow(),/video_process_unavailable/);
   api.profile({disabled:true});
-  await assert.rejects(follow(),/video_process_unavailable/);
-  assert.equal(envs.length,2);
+  await assert.rejects(follow(),/spark_api_legacy_denied/);
+  assert.equal(envs.length,1);
   for(const {env,stdio} of envs){
     assert.equal(env.OPENNOVA_SPARK_API_FD,undefined);
     assert.equal(env.OPENNOVA_SPARK_API_ONLY,undefined);
@@ -792,11 +792,13 @@ test('a frozen H3 catalog retains its portrait and duration limits after a gatew
 });
 
 test('a confirmed pre-submission validation failure leaves a usable output directory',async t=>{
-  const f=fixture(t,{transport:createVideoTransport({root:ROOT,python:'python3.11'})});
+  const api=offlineSparkVideo(),f=fixture(t,{transport:createVideoTransport({root:ROOT,spawn:api.spawn})});
+  api.setup(f);
   writeFileSync(join(f.workspace,'bad.png'),'not an image');
   const args={config:{model:'minimax-h3-veda',prompt:'Turn.',first_frame_path:'bad.png'},output_dir:'one-shot'};
   const result=await f.execute('video_generate',args);
   assert.equal(result.status,'failed');assert.match(result.error,/PNG or JPEG/);
+  assert.equal(api.calls().length,0);
   assert.equal(f.service.view(f.task.id).records.length,0);
   assert.equal(existsSync(join(f.workspace,'one-shot','task.json')),false);
 });
@@ -1176,10 +1178,15 @@ test('the bundled child receives exactly the selected credential for a resumed t
     envs.push(options.env);
     return spawn(process.execPath,['-e','process.stdin.resume();process.stdin.on("end",()=>console.log(JSON.stringify({ok:true,result:{status:"running"}})))'],options);
   }});
+  const {setup,connection}=offlineSparkVideo();
+  setup({home:workspace,workspace});
+  const {token,...origin}=connection;
+  writeFileSync(join(workspace,'task.json'),JSON.stringify({id:'existing',provider:'minimax-h3-veda',
+    transport:'api',sparkApi:{version:1,...origin}}));
   const prior={ARK_API_KEY:process.env.ARK_API_KEY,DASHSCOPE_API_KEY:process.env.DASHSCOPE_API_KEY};
   try{
     process.env.ARK_API_KEY='parent-ark';process.env.DASHSCOPE_API_KEY='parent-bailian';
-    for(const provider of ['bailian','ark','minimax-h3-veda'])await transport({workspace,name:'video_status',provider,
+    for(const provider of ['bailian','ark','minimax-h3-veda'])await transport({workspace,home:workspace,name:'video_status',provider,
       args:{task_id:'existing',output_dir:workspace},credential:provider+'-child'});
   }finally{
     for(const [key,value] of Object.entries(prior))if(value===undefined)delete process.env[key];else process.env[key]=value;

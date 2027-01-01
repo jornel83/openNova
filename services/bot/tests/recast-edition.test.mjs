@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {mockVideoOwner} from './fixtures/spark-video-api.mjs';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
@@ -30,6 +31,7 @@ const canonical='analysis/recast-storyboard.json';
 async function fixture(t){
   const home=realpathSync(mkdtempSync(join(tmpdir(),'nova-edition-'))),workspace=join(home,'project');
   mkdirSync(workspace);
+  mockVideoOwner(home);
   const ops=new Operations({home,workspace}),tasks=new TaskManager({ops,home,workspace});
   t.after(async()=>{await tasks.close();ops.close();rmSync(home,{recursive:true,force:true});});
   const store=new ProjectStore({ops,home,workspace}),projects=tasks.projects=new ProjectService({store,ops});

@@ -168,7 +168,24 @@ class Api:
                                       'seconds', 'seed', 'ratio', 'promptSha256', 'first_frame_sha256') if k in state}
 
     def check(self, origin, *, submitting=False):
-        info = self.client.check(origin['sparkApi'], MODEL)
+        try:
+            info = self.client.check(origin['sparkApi'], MODEL)
+        except self.error as error:
+            if error.code == 'spark_api_forbidden':
+                raise self.error('spark_api_video_not_granted') from None
+            raise
+        # Older private services omit the role. A guest linkage always
+        # requires an authenticated guest, including on the private port.
+        user = origin['sparkApi']['userId']
+        if user.startswith('guest_'):
+            if info.get('role') != 'guest' or not re.fullmatch('guest_[a-f0-9]{32}', user):
+                raise self.error('spark_api_identity_changed')
+        elif 'role' in info and (info['role'] != 'owner' or user != 'owner'):
+            raise self.error('spark_api_identity_changed')
+        models = info['models']
+        if (not all(isinstance(model, str) and model and model.strip() == model for model in models)
+                or len(set(models)) != len(models)):
+            raise self.error('spark_api_invalid_response')
         if type(info.get('vedaMemoryGiB')) is not int or info['vedaMemoryGiB'] != 64:
             raise self.error('spark_upload_memory_changed')
         # An older service may still have a completed landscape job after rollback.

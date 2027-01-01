@@ -2026,6 +2026,24 @@ const reviewSuccess={status:'passed',reason:'标题完整且瓶身和柚子切�
 const configFor=(f,changes={},trusted=true)=>f.handle('/media-image-model',changes,trusted);
 const grantFor=({provider,revision})=>({provider,modelRevision:revision,allowReview:true});
 
+test('a music-only grant blocks social images before planning and leaves an explicitly selected Ark usable',local,async t=>{
+  const f=await visualFixture(t,data=>reading(data.filename==='result.jpg'?reviewSuccess:adPlan));
+  f.settings.probe=()=>{throw Error('spark_api_image_not_granted');};
+  f.settings.ark='private';
+  const config=await configFor(f);
+  assert.deepEqual(config.available,{spark:false,ark:true});
+  assert.equal(config.provider,'spark');
+  assert.equal(config.sparkError,'spark_api_image_not_granted');
+  await assert.rejects(f.submit('generate',{...enabled,count:1}),/spark_api_image_not_granted/);
+  assert.equal(f.plans.length,0);
+  assert.equal(f.calls.length,0);
+  const ark=await configFor(f,{provider:'ark',revision:config.revision});
+  f.settings.image=()=>png(1536,2048);
+  await f.submit('generate',{...grantFor(ark),count:1});
+  await f.wait();
+  assert.deepEqual(f.calls.map(c=>c.args.provider),['ark']);
+});
+
 test('unified static routes use saved defaults and a fresh explicit grant, with no tool/CLI settings override',local,async t=>{
   const f=await visualFixture(t,data=>reading(data.filename==='result.jpg'?reviewSuccess:adPlan));
   f.settings.image=()=>png(1536,2048);

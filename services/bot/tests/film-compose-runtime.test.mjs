@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {mockVideoOwner} from './fixtures/spark-video-api.mjs';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdtempSync,mkdirSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
@@ -31,6 +32,7 @@ for(const model of [null,'minimax-h3-veda','happywan','happywan-prime'])test((mo
   const cloud=isHappyWanModel(model);
   const home=realpathSync(mkdtempSync(join(tmpdir(),'nova-one-click-film-'))),workspace=join(home,'work');
   mkdirSync(workspace);
+  if(model==='minimax-h3-veda')mockVideoOwner(home);
   const ops=new Operations({home,workspace});
   const tasks=new TaskManager({ops,home,workspace,agentProviderModule:'/unavailable/project-model.mjs'});
   tasks.foregroundBusy=()=>true;

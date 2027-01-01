@@ -797,7 +797,8 @@ test('saving first-submission models is atomic, scoped to this edition and grant
   await assert.rejects(update({shotIds:['S01','S03']}),/film_shot_not_found/);
   await assert.rejects(update({model:'unavailable'}),/model_unsupported/);
   const options=()=>f.tasks.filmStatus(id,{shotId:'S01'}).modelSwitchOptions.map(item=>item.model);
-  assert.ok(options().includes('minimax-h3-spark'));
+  // An unconfigured workspace has no implicit SSH transport.
+  assert.ok(!options().includes('minimax-h3-spark'));
   mkdirSync(join(f.home,'credentials'),{recursive:true,mode:0o700});
   writeFileSync(join(f.home,'credentials','spark-api.json'),'{"disabled":true}',{mode:0o600});
   assert.ok(!options().includes('minimax-h3-spark'));

@@ -13,7 +13,7 @@ const identifier=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(v
 const active=job=>job.status==='queued'||job.status==='running';
 const errorCode=error=>/^(?:music_|spark_)[a-z_]{1,80}$/.test(error.message)?error.message:'music_unavailable';
 const actions={
-  generate:['prompt','lyrics','seconds','seed'],
+  generate:['prompt','lyrics','seconds','seed','mediaBinding'],
   resume:['id'],
   save:['id','sha256'],
 };
@@ -174,6 +174,12 @@ export function createMusicService({home,ops,projects,events,request,pollMs=5000
     if(focus!=='work')throw Error('project_state_changed');
     const target=binding(projects,projectId);
     const input=action==='generate'?config(body):{id,sha256};
+    // Bind an interactive selection to the identity shown to its user.
+    // Older requests, including a saved soundtrack, have the old fingerprint.
+    if(body.mediaBinding!==undefined){
+      if(typeof body.mediaBinding!=='string'||!/^[a-f0-9]{64}$/.test(body.mediaBinding))invalid();
+      input.mediaBinding=body.mediaBinding;
+    }
     const receipt={id:'music-action-'+digest(actionId),kind:'music_action',projectId,
       fingerprint:digest(JSON.stringify([projectId,action,input]))};
     const previous=read(receipt.id);
@@ -213,6 +219,8 @@ export function createMusicService({home,ops,projects,events,request,pollMs=5000
     const identity=musicProfile(home);
     let job;
     if(fresh){
+      if(input.mediaBinding&&input.mediaBinding!==identity)throw Error('spark_api_settings_changed');
+      delete input.mediaBinding;
       const now=Date.now();
       job={...target,...input,id:'music_'+randomUUID().replaceAll('-',''),operation:'music_generate',kind:'music_job',
         model:sparkMusicModel,identity,status:'queued',phase:'preparing',version:current.versions.length+1,revision:1,createdAt:now,updatedAt:now};

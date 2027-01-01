@@ -169,6 +169,43 @@ class VedaApiTests(unittest.TestCase):
         self.assertEqual(self.call()['error_code'], 'spark_api_quota_video_daily')
         self.assertTrue(self.saved()['not_accepted'])
 
+    def test_guest_without_video_permission_stops_before_frame_upload(self):
+        self.use_gateway()
+        self.capabilities['models'] = ['minimax-h3-image', 'ace-music-v1-flash']
+        self.config['first_frame_path'] = 'input.jpg'
+        self.assertEqual(self.call()['error_code'], 'spark_api_video_not_granted')
+        self.assertTrue(self.saved()['not_accepted'])
+        self.assertEqual(self.requests, [('GET', '/v1/capabilities')])
+
+    def test_private_guest_requires_authenticated_guest_role(self):
+        self.auth['userId'] = 'guest_' + '2' * 32
+        self.capabilities['userId'] = self.auth['userId']
+        self.assertEqual(self.call()['error_code'], 'spark_api_identity_changed')
+        self.assertEqual(self.requests, [('GET', '/v1/capabilities')])
+
+    def test_revoked_video_grant_after_upload_stops_submission(self):
+        self.config['first_frame_path'] = 'input.jpg'
+        upload = spark_api.Client.upload
+
+        def revoke(*args, **kwargs):
+            upload(*args, **kwargs)
+            self.capabilities['models'] = ['minimax-h3-image']
+
+        with patch.object(spark_api.Client, 'upload', revoke):
+            self.assertEqual(self.call()['error_code'], 'spark_api_video_not_granted')
+        self.assertFalse(self.jobs)
+
+    def test_restore_original_video_grant_only_queries_matching_job(self):
+        self.use_gateway()
+        self.assertEqual(self.call()['status'], 'queued')
+        original = self.saved()['id']
+        self.capabilities['models'] = []
+        self.assertEqual(self.call(follow=True)['error_code'], 'spark_api_video_not_granted')
+        self.capabilities['models'] = [spark_veda.MODEL]
+        self.assertEqual(self.call(follow=True)['status'], 'queued')
+        self.assertEqual(self.saved()['id'], original)
+        self.assertEqual(len(self.jobs), 1)
+
     def test_landscape_without_capability_stops_before_first_upload(self):
         self.config.update(ratio='16:9', first_frame_path='input.jpg')
         failed = self.call()

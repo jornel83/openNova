@@ -208,6 +208,7 @@ export function imageRoute(config,prompt,frozen){
   if(config?.provider&&(!modelRevision||typeof modelRevision!=='string'))return {...route,error:'image_model_invalid'};
   if(provider==='ambiguous')return {...route,error:'image_model_ambiguous'};
   if(!['ark','spark'].includes(provider))return {...route,error:'image_model_invalid'};
+  if(provider==='spark'&&config?.sparkError)return {...route,error:config.sparkError};
   if(config?.available?config.available[provider]!==true:provider==='ark')
     return {...route,error:'image_model_unavailable'};
   if(provider==='ark')return {...route,caps:arkCanvases};

@@ -5,7 +5,6 @@ import {Icon} from './icons.jsx';
 import {OpenSettingsContext} from './ark-credential-notice.jsx';
 import {formStore, ProjectDirectoryField} from './ai-edit-studio.jsx';
 import './music-studio.css';
-import {friendsBeta} from './friends-beta.mjs';
 
 const empty = {
   mode:'instrumental', prompt:'', lyrics:'', seconds:'30', seed:'', directory:'',
@@ -37,6 +36,29 @@ function message(code) {
   return Object.hasOwn(labels,code) ? labels[code] : '操作未完成，请先刷新音乐记录。';
 }
 
+// Only opening the generation controls needs a capability probe. Listening,
+// saving, or recovering an existing job must keep working independently.
+function useMusicGrant(enabled,projectId,endpoint) {
+  const [attempt,refresh] = useState(0), [result,setResult] = useState(null);
+  const key = enabled ? JSON.stringify([projectId,endpoint,attempt]) : null;
+  useEffect(()=>{
+    if (!key) { setResult(null); return; }
+    let active = true;
+    api.call('media-credential-check',{provider:'spark'}).then(profile=>{
+      if (!active) return;
+      if (profile?.check !== 'ok' || !Array.isArray(profile.models)) throw Error('spark_api_invalid_response');
+      if (!profile.models.includes('ace-music-v1-flash')) throw Error('spark_api_music_not_granted');
+      if (profile.mediaBinding !== undefined && !/^[a-f0-9]{64}$/.test(profile.mediaBinding)) throw Error('spark_api_invalid_response');
+      const limited = profile.channel==='funnel' && profile.role==='guest' && profile.beta!==true;
+      setResult({key,allowed:true,mediaBinding:profile.mediaBinding,maxSeconds:limited?60:600});
+    }).catch(error=>{
+      if (active) setResult({key,error:message(error.code || error.message)});
+    });
+    return ()=>{active=false;};
+  },[key]);
+  return {grant:key && result?.key===key ? result : null,refresh:()=>refresh(i=>i+1)};
+}
+
 function statusText(item) {
   if (item.status === 'succeeded') return '已完成';
   if (item.status === 'failed') return '生成失败';
@@ -45,20 +67,21 @@ function statusText(item) {
   return phases[item.phase] || '正在生成音乐';
 }
 
-function fields(draft) {
+function fields(draft,maxSeconds=600) {
   const prompt = draft.prompt.trim(), lyrics = draft.mode === 'song' ? draft.lyrics.trim() : '';
   const count = Array.from(prompt + lyrics).length;
   const seconds = Number(draft.seconds);
   const issue = count > 4096 ? '请将描述和歌词合计控制在 4096 个字符以内。'
     : (prompt+lyrics).includes('\0') ? '描述或歌词含有无效字符。'
-    : !Number.isInteger(seconds) || seconds < 10 || seconds > 600 ? '时长需为 10～600 之间的整数秒。'
+    : !Number.isInteger(seconds) || seconds < 10 || seconds > maxSeconds ? '时长需为 10～'+maxSeconds+' 之间的整数秒。'
     : draft.seed && (!/^\d+$/.test(draft.seed) || Number(draft.seed) > 2147483647) ? '种子需为 0～2147483647 之间的整数。'
     : '';
   return {prompt,lyrics,count,seconds,issue,valid:!issue && !!prompt && (draft.mode !== 'song' || !!lyrics)};
 }
 
-function MusicInputs({draft, update, disabled, submit, creating, configured}) {
-  const {valid,count,issue} = fields(draft);
+function MusicInputs({draft, update, disabled, submit, creating, grant}) {
+  const configured = !!grant?.allowed, maxSeconds = grant?.maxSeconds ?? 600;
+  const {valid,count,issue} = fields(draft,maxSeconds);
   const song = draft.mode === 'song';
   const change = patch => update({...patch,error:''});
   return <form className="music-form" aria-label="音乐设置" onSubmit={e => {
@@ -85,7 +108,7 @@ function MusicInputs({draft, update, disabled, submit, creating, configured}) {
       </label>}
       <div className="music-numbers">
         <label>目标时长（秒）
-          <input className="wb-field-control" type="number" min="10" max="600" step="1" required value={draft.seconds}
+          <input className="wb-field-control" type="number" min="10" max={maxSeconds} step="1" required value={draft.seconds}
             onChange={e=>change({seconds:e.target.value})}/>
         </label>
         <label>种子（可选）
@@ -96,7 +119,7 @@ function MusicInputs({draft, update, disabled, submit, creating, configured}) {
     </fieldset>
     {issue && <p role="alert" className="wb-error">{issue}</p>}
     <div className="music-row">
-      <small>每次生成一首，描述和歌词将发送到已连接的 Spark。</small>
+      <small>{maxSeconds===60 && '当前受邀账号每首最长 60 秒。'}每次生成一首，描述和歌词将发送到已连接的 Spark。</small>
       <button type="submit" className="wb-btn-primary" disabled={!configured || disabled || !valid}>
         <Icon name="music" width="16" height="16"/>{creating ? '创建项目并生成' : '生成音乐'}
       </button>
@@ -170,11 +193,13 @@ export function MusicCard({projectId, drafts, read, selectProject, onChange, onC
   const show = !projectId || (opened ?? (!compact && (!!latest || uncertain || !!draft.prompt)));
   const controls = editing || !current || !projectId;
   const configured = !!state?.configured && !read.error;
+  const checkGrant = configured && show && controls && !active && !uncertain;
+  const {grant,refresh} = useMusicGrant(checkGrant,projectId,state?.endpoint);
 
   async function act(action,item) {
     if (get().status) return;
-    const form = fields(draft);
-    if (action==='generate' && !draft.submission && (!configured || active || !form.valid)) return;
+    const form = fields(draft,grant?.maxSeconds);
+    if (action==='generate' && !draft.submission && (!grant?.allowed || active || !form.valid)) return;
     const saving = action === 'save';
     update({status:saving?'正在另存 WAV…':action==='resume'?'正在核对原任务…':'正在提交…',error:''});
     setNotice('');
@@ -204,6 +229,7 @@ export function MusicCard({projectId, drafts, read, selectProject, onChange, onC
         if (!projectId && initial.versions?.length) { update(empty); onCreated(id); return; }
         submission = {action,actionId:crypto.randomUUID(),expectedProject,revision:initial.revision,
           ...(action==='generate' ? {prompt:form.prompt,lyrics:form.lyrics,seconds:form.seconds,
+            ...(grant?.mediaBinding && {mediaBinding:grant.mediaBinding}),
             seed:draft.seed ? Number(draft.seed) : Math.floor(Math.random()*2147483648)}
           : {id:item.id,...(saving ? {sha256:item.sha256} : {})})};
       }
@@ -227,7 +253,10 @@ export function MusicCard({projectId, drafts, read, selectProject, onChange, onC
       } else {
         update({error:message(e.code || e.message),submission:null,...(!missing && {creation:null})});
       }
-      if (mounted.current) read.reload();
+      if (mounted.current) {
+        if (['spark_api_settings_changed','spark_api_identity_changed'].includes(e.code)) refresh();
+        read.reload();
+      }
     } finally { update({status:''}); }
   }
 
@@ -244,16 +273,24 @@ export function MusicCard({projectId, drafts, read, selectProject, onChange, onC
         {!show && latest && <small>第 {latest.version} 版 · {statusText(latest)}</small>}
         <button type="button" className="wb-btn-secondary" aria-expanded={show}
           onClick={()=>setOpened(!show)}>{show?'收起':latest?'查看音乐':'创作音乐'}</button>
-      </div> : <small>本地 Spark · 双声道 WAV</small>}
+      </div> : <small>Spark · 双声道 WAV</small>}
     </div>
     {show && <div className="wb-gen-body">
-      {friendsBeta && <small>音乐由 <a href="https://acemusic.ai" target="_blank" rel="noopener noreferrer">ACE Music</a> 生成</small>}
+      <small>音乐由 <a href="https://acemusic.ai" target="_blank" rel="noopener noreferrer">ACE Music</a> 生成</small>
       {read.loading && <small role="status">正在读取音乐设置…</small>}
       {(read.error || state?.configured === false) && <div className="music-row">
-        <span>{read.error ? '无法读取音乐设置。' : '请在媒体生成设置中启用 Spark 直连。'}</span>
+        <span>{read.error ? '无法读取音乐设置。' : '请在媒体生成设置中连接已授权 ACE Music 的 Spark。'}</span>
         <div className="music-actions">
           {openSettings && <button type="button" className="wb-btn-secondary" onClick={()=>openSettings('media')}>媒体生成设置</button>}
           <button type="button" className="wb-btn-secondary" onClick={read.reload}>刷新</button>
+        </div>
+      </div>}
+      {checkGrant && !grant && <small role="status">正在核对 ACE Music 授权…</small>}
+      {grant?.error && <div className="music-row">
+        <span role="alert" className="wb-error">{grant.error}</span>
+        <div className="music-actions">
+          {openSettings && <button type="button" className="wb-btn-secondary" onClick={()=>openSettings('media')}>媒体生成设置</button>}
+          <button type="button" className="wb-btn-secondary" onClick={refresh}>重新核对授权</button>
         </div>
       </div>}
       {current && <div className="music-row">
@@ -277,7 +314,7 @@ export function MusicCard({projectId, drafts, read, selectProject, onChange, onC
         onSave={()=>void act('save',current)} onReuse={reuse}/>}
       {controls && !active && <>
         {!projectId && !draft.createdId && <ProjectDirectoryField draft={{...draft,status:busy || !!draft.creation}} update={update}/>}
-        <MusicInputs draft={draft} update={update} disabled={busy || uncertain} configured={configured}
+        <MusicInputs draft={draft} update={update} disabled={busy || uncertain} grant={grant}
           creating={!projectId && !draft.createdId} submit={()=>act('generate')}/>
       </>}
       {draft.status && <small role="status">{draft.status}</small>}

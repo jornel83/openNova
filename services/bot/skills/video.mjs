@@ -21,7 +21,7 @@ import {arkSubmissionRejection} from './video-submission.mjs';
 import {verifyFilmExport} from '../tasks/film-production-evidence.mjs';
 import {seedanceFast,sparkVeda,recastMedia,isHappyWanModel,recastTaskModel} from '../aesthetic-video-models.mjs';
 import {vedaMemoryGiB} from './veda.mjs';
-import {checkVedaMemory,sparkVideoPause,videoSparkConnection} from './video-spark.mjs';
+import {sparkVideoPause,videoSparkConnection} from './video-spark.mjs';
 import {validateRecastSources,reviewRecastClip} from '../tasks/recast-quality.mjs';
 import {overlayError,renderRecastOverlay} from '../tasks/recast-overlay-render.mjs';
 import {normalizeOverlay} from '../tasks/recast-route.mjs';
@@ -247,13 +247,20 @@ export function createVideoTransport({root=ROOT,home:profileHome,spawn=nodeSpawn
       finish(Object.assign(Error(code),{beforeSubmit:!!args.config,resumeCode:code}));return;
     }
     try{
+      // Only a checked historical SSH receipt may use the original launcher.
+      // Local validation needs neither a connected account nor SSH credentials.
+      const legacySSH=spark&&remoteTools.has(name)&&args.task_id&&!api&&!record?.sparkApiDigest&&!localReplay;
       const isolated=api||localReplay&&record?.sparkApiDigest;
       const env=isolated?Object.fromEntries(['PATH','HOME','TMPDIR','LANG','SSL_CERT_FILE','SSL_CERT_DIR','FFMPEG_BIN','FFPROBE_BIN']
         .filter(key=>process.env[key]).map(key=>[key,process.env[key]])):withoutMediaCredentials(process.env);
       env.PYTHONDONTWRITEBYTECODE='1';
       delete env.OPENNOVA_SPARK_API_FD;
       delete env.OPENNOVA_SPARK_API_ONLY;
-      if(isolated||!spark)env.OPENNOVA_SPARK_API_ONLY='1';
+      if(!legacySSH){
+        delete env.SSH_AUTH_SOCK;
+        delete env.OPENNOVA_SPARK_SSH_HOST;
+        env.OPENNOVA_SPARK_API_ONLY='1';
+      }
       if(api)env.OPENNOVA_SPARK_API_FD='3';
       if(credential&&!spark)env[provider==='bailian'?'DASHSCOPE_API_KEY':'ARK_API_KEY']=credential;
       // A shell variable, polling request, or model-authored tool argument must
@@ -273,7 +280,7 @@ export function createVideoTransport({root=ROOT,home:profileHome,spawn=nodeSpawn
       }
       if(spark)env.OPENNOVA_SPARK_BRIDGE='1';
       if(uploadResume||args.config?.model===sparkVeda.id&&['video_submit','video_generate','video_validate'].includes(name)){
-        try{env.OPENNOVA_VEDA_MEMORY_GIB=String(api?64:name==='video_validate'?checkVedaMemory(home):vedaMemoryGiB(env));}
+        try{env.OPENNOVA_VEDA_MEMORY_GIB=String(api||name==='video_validate'&&home?64:vedaMemoryGiB(env));}
         catch(error){error.beforeSubmit=true;finish(error);return;}
       }
       const argv=[...(isolated?['-I','-B']:[]),join(toolRoot,'tools/video/tool.py'),'--request','-'];

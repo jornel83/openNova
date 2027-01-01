@@ -46,14 +46,22 @@ exec(sys.stdin.buffer.read(),{'open':lambda path:io.StringIO(files[path])})
   Object.assign(process.env,env);
   const sample=values=>writeFileSync(join(home,'sample.json'),JSON.stringify({memory,pressure,...values}));
   sample();
-  return {snapshot,sample,called:()=>existsSync(join(home,'called'))};
+  return {home,snapshot,sample,called:()=>existsSync(join(home,'called'))};
 }
+
+test('ambient SSH settings cannot turn a missing workbench connection into an owner probe',async t=>{
+  const {snapshot,home,called}=fixture(t);
+  await assert.rejects(readSparkImageMemory({snapshot}),unavailable);
+  await assert.rejects(readSparkImageMemory({home,snapshot}),unavailable);
+  await assert.rejects(readSparkImageMemory({home,snapshot,legacySSH:true}),unavailable);
+  assert.equal(called(),false);
+});
 
 test('read-only probe uses the pinned SSH host, scoped environment and actual Linux metric formats',async t=>{
   const {snapshot,sample}=fixture(t);
-  assert.deepEqual(await readSparkImageMemory({snapshot}),{availableKiB:111149056,someAvg10:11.23,fullAvg10:0.09});
+  assert.deepEqual(await readSparkImageMemory({legacySSH:true,snapshot}),{availableKiB:111149056,someAvg10:11.23,fullAvg10:0.09});
   sample({pressure:'some avg10=0.00\nfull avg10=0.00\n'});
-  assert.deepEqual(await readSparkImageMemory({snapshot}),{availableKiB:111149056,someAvg10:0,fullAvg10:0});
+  assert.deepEqual(await readSparkImageMemory({legacySSH:true,snapshot}),{availableKiB:111149056,someAvg10:0,fullAvg10:0});
 });
 
 test('ambiguous, malformed or impossible readings fail without revealing diagnostics',async t=>{
@@ -62,17 +70,17 @@ test('ambiguous, malformed or impossible readings fail without revealing diagnos
     {pressure:'some avg10=0.00\n'},{pressure:pressure.replace('11.23','NaN')},
     {pressure:pressure.replace('11.23','101.00')},{pressure:pressure.replace('0.09','90.00')}]){
     sample(data);
-    await assert.rejects(readSparkImageMemory({snapshot}),unavailable);
+    await assert.rejects(readSparkImageMemory({legacySSH:true,snapshot}),unavailable);
   }
 });
 
 test('invalid snapshot, expired budget, cancellation or invalid host cannot reach SSH',async t=>{
   const {snapshot,called}=fixture(t);
-  await assert.rejects(readSparkImageMemory({snapshot:{...snapshot,version:'bad'}}),unavailable);
-  await assert.rejects(readSparkImageMemory({snapshot,timeoutMs:0}),unavailable);
-  await assert.rejects(readSparkImageMemory({snapshot,signal:AbortSignal.abort()}),unavailable);
+  await assert.rejects(readSparkImageMemory({legacySSH:true,snapshot:{...snapshot,version:'bad'}}),unavailable);
+  await assert.rejects(readSparkImageMemory({legacySSH:true,snapshot,timeoutMs:0}),unavailable);
+  await assert.rejects(readSparkImageMemory({legacySSH:true,snapshot,signal:AbortSignal.abort()}),unavailable);
   process.env.OPENNOVA_SPARK_SSH_HOST='-o forbidden';
-  await assert.rejects(readSparkImageMemory({snapshot}),unavailable);
+  await assert.rejects(readSparkImageMemory({legacySSH:true,snapshot}),unavailable);
   assert.equal(called(),false);
 });
 
@@ -80,10 +88,10 @@ test('an in-flight probe can be cancelled and has its own time limit',{timeout:8
   const {snapshot,sample,called}=fixture(t);
   sample({stall:true});
   const controller=new AbortController();
-  const result=assert.rejects(readSparkImageMemory({snapshot,signal:controller.signal}),unavailable);
+  const result=assert.rejects(readSparkImageMemory({legacySSH:true,snapshot,signal:controller.signal}),unavailable);
   for(let i=0;i<150&&!called();i++)await delay(20);
   controller.abort();
   await result;
   assert.ok(called());
-  await assert.rejects(readSparkImageMemory({snapshot,timeoutMs:500}),unavailable);
+  await assert.rejects(readSparkImageMemory({legacySSH:true,snapshot,timeoutMs:500}),unavailable);
 });

@@ -19,7 +19,7 @@ const inviteCode='ON6.fixture.example.ts.net.'+instanceId+'.'+code;
 const privateProfile={endpoint:endpoint.replace('8443','9443'),userId:'owner',instanceId,token:'b'.repeat(64)};
 const hash=value=>createHash('sha256').update(value).digest('hex');
 
-async function fixture(t){
+async function fixture(t,{archived=true}={}){
   const temp=mkdtempSync(join(tmpdir(),'nova beta guest '));
   t.after(()=>rmSync(temp,{recursive:true,force:true}));
   const root=join(temp,'app'),home=join(temp,'profile');
@@ -30,7 +30,7 @@ async function fixture(t){
     copyFileSync(join(ROOT,path),join(root,path));
   }
   mkdirSync(join(root,'packaging/macos'),{recursive:true});
-  writeFileSync(join(root,'packaging/macos/friends-beta.json'),'{}');
+  if(archived)writeFileSync(join(root,'packaging/macos/friends-beta.json'),'{}');
   mkdirSync(join(home,'credentials'),{recursive:true,mode:0o700});
   const file=join(home,'credentials/spark-api.json');
   const host=await import(pathToFileURL(join(root,'services/bot/images/spark-api.mjs')));
@@ -114,18 +114,42 @@ test('Beta seals the accepted notice and activates one 8443 guest identity for a
   assert.equal(calls.length,3);
 });
 
-test('a missing model never silently downgrades the invitation or resubmits the activation',async t=>{
+test('unified activation requires explicit notice before any traffic and never reuses a private endpoint',async t=>{
+  const {data,control,calls,connect}=await fixture(t,{archived:false});
+  assert.deepEqual(await control(),{configured:false,status:'missing'});
+  for(const invalid of [undefined,0,'1',true,2])
+    await assert.rejects(control('save',{inviteCode,consentVersion:invalid}),/consent_required/);
+  await assert.rejects(control('save',{inviteCode,consentVersion,endpoint:privateProfile.endpoint}),/invalid_media_credential/);
+  assert.equal(calls.length,0);
+  data.models=[models[2]];
+  delete data.beta;
+  data.quota.daily=5;
+  const activated=await control('save',{inviteCode,consentVersion});
+  assert.deepEqual(activated.models,[models[2]]);
+  assert.equal(activated.binding,undefined);
+  for(const action of ['save','check'])
+    await assert.rejects(control(action,{endpoint:privateProfile.endpoint,token:privateProfile.token}),/invite_disconnect/);
+  assert.equal(connect().endpoint,endpoint);
+  await control('clear');
+  await assert.rejects(control('check'),/disconnected/);
+  assert.equal(calls.length,2);
+});
+
+for(let mask=1;mask<8;mask++)test('verified invitations admit exactly their model subset '+mask,async t=>{
   const {calls,data,control,connect}=await fixture(t);
-  for(const [index,kind] of ['image','video','music'].entries()){
-    data.models=models.filter((_,i)=>i!==index);
-    await assert.rejects(control('save',{inviteCode,consentVersion}),{message:'spark_api_beta_'+kind+'_missing'});
-    assert.equal((await control()).status,'pending');
-    assert.throws(connect,/spark_api_invite_uncertain/);
-  }
-  data.models=models;
-  assert.deepEqual((await control('save',{inviteCode,consentVersion})).models,models);
-  data.models=models.slice(0,2);
-  await assert.rejects(control('check'),/spark_api_beta_music_missing/);
+  const allowed=models.filter((_,i)=>mask&(1<<i));
+  data.models=allowed;
+  if(!allowed.includes(models[1]))delete data.vedaMemoryGiB;
+  const enrolled=await control('save',{inviteCode,consentVersion});
+  assert.deepEqual(enrolled.models,allowed);
+  assert.equal(enrolled.binding,undefined);
+  const saved=connect();
+  data.models=[models[2]];
+  const checked=await control('check');
+  assert.deepEqual(checked.models,data.models);
+  assert.equal(checked.vedaMemoryGiB,undefined);
+  assert.equal(checked.binding,undefined);
+  assert.deepEqual(connect(),saved);
   assert.equal(calls.filter(({options})=>options.method==='POST').length,1);
 });
 
