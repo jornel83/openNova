@@ -38,7 +38,7 @@ const {ShortVideoStudio,api}=require(join(directory,'entry.cjs'));
 const projectId='social-story',state={projectId:'previous-project',revision:7};
 const expectedProject={projectId,revision:8};
 const submit='开始调研';
-function studio(t,{w,rejectOnce=false,received=false,pairVideo,research,browser,webAccess={read:true,search:true}}={}){
+function studio(t,{w,rejectOnce=false,received=false,pairVideo,research,browser,analysis,webAccess={read:true,search:true}}={}){
   const creates=[],uploads=[],selections=[],requests=[],opened=[],reads=[],pairing=[],checks=[];
   t.mock.method(api,'uploadProjectAsset',async upload=>{
     uploads.push(upload);
@@ -54,7 +54,7 @@ function studio(t,{w,rejectOnce=false,received=false,pairVideo,research,browser,
     if(name==='short-video-media')return {url:'/preview/'+body.id};
     if(name==='project-action'){creates.push(body);return {result:{id:projectId}};}
     if(name==='short-video-state'){
-      if(body.researchOnly)return {webAccess:{...webAccess}};
+      if(body.researchOnly)return {webAccess:{...webAccess},...analysis};
       if(body.pairVideo){pairing.push(body);return pairVideo();}
       reads.push(body);
       return {workflow:received&&requests.length?{revision:1}:w??null};
@@ -655,4 +655,27 @@ test('pending submit is cancelled on unmount, including an already authorized li
   view.unmount();
   await act(async()=>wait.resolve(response('ready')));
   assert.equal(creates.length+requests.length+uploads.length,0);
+});
+
+test('research discloses the active image destination, binds it to submit, never to a browser probe',async t=>{
+  const analysis={visualModel:'deepseek-flash',visualModelKey:'bound-token'};
+  const {view,click,type,requests,checks}=studio(t,{analysis});
+  type('输入想法','分析转场 '+videoUrl);
+  await flush();
+  assert.ok(view.getByText(/拼图发送给 deepseek-flash.*计费/));
+  assert.equal(requests.length,0);
+  await click(submit);
+  assert.equal(requests[0].expectedVisualModel,analysis.visualModelKey);
+  assert.equal(requests[0].allowAnalysis,true);
+  assert.equal(requests[0].allowGeneration,undefined);
+  assert.deepEqual(checks,[{action:'status',site},{action:'status',site}]);
+});
+
+test('text-only planning does not grant image analysis to the selected vision model',async t=>{
+  const {view,click,type,requests}=studio(t,{analysis:{visualModel:'deepseek-flash',visualModelKey:'key'}});
+  type('输入想法','夏日的厨房');await flush();
+  assert.doesNotMatch(view.container.textContent,/deepseek-flash/);
+  await click(submit);
+  assert.equal(requests[0].allowAnalysis,undefined);
+  assert.equal(requests[0].expectedVisualModel,undefined);
 });

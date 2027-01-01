@@ -2437,6 +2437,181 @@ test('a changed default cancels the previous click and requires a fresh decision
   assert.deepEqual(requests.map(r=>[r.provider,r.modelRevision]),[['ark','r2']]);
 });
 
+const flashTarget={provider:'deepseek',model:'deepseek-flash',key:'a'.repeat(64),vision:true,thinking:false};
+const reviewConfig=(target=flashTarget)=>({...config(),provider:'spark',available:{spark:true,ark:false},
+  revision:'r1',analysisTarget:target});
+const reviewButton=(view,n)=>view.queryByRole('button',{name:'审阅第 '+n+' 张'});
+
+test('manual review is opt-in for a single saved candidate, without a renderer, a new generation or a timer',async t=>{
+  const history=workflow(),round=history.rounds[0];
+  round.candidates[1].visualReview={status:'not_checked',reason:'仅取回原图'};
+  const settings={...reviewConfig(),h3Image:null,configured:false,available:{spark:false,ark:false}};
+  const {requests}=mockProject(t,body=>{
+    const next=structuredClone(history);
+    next.revision=body.revision+1;
+    Object.assign(next.rounds[0].candidates[1],{manualReview:true,
+      visualReview:{status:'passed',model:flashTarget.model,reason:'文字完整，边界清楚。',issues:[]}});
+    return next;
+  },settings);
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(history)});
+  await typePrompt(view,'保留未提交的要求');
+  assert.ok(reviewButton(view,1));
+  await click(view,'审阅第 2 张');
+  const tile=within(view.container.querySelectorAll('.si-tile')[1]);
+  const text=tile.getByRole('group',{name:'确认审阅第 2 张'}).textContent;
+  assert.match(text,/deepseek-flash/);
+  assert.match(text,/压缩预览.*DeepSeek 云端.*分析费用.*不会重新生成/);
+  assert.doesNotMatch(text,/引用图/);
+  assert.doesNotMatch(text,/a{64}/);
+  await click(tile,'取消');
+  assert.equal(requests.length,0);
+  await click(view,'审阅第 2 张');
+  const confirm=tile.getByRole('button',{name:'确认审图'});
+  await act(async()=>{fireEvent.click(confirm);fireEvent.click(confirm);});
+  assert.equal(requests.length,1);
+  const [{actionId,...payload}]=requests;
+  assert.ok(actionId);
+  assert.deepEqual(payload,{action:'review',analysisKey:flashTarget.key,roundId:round.id,index:1,fileId:file(1).id,
+    confirmed:true,allowReview:true,revision:history.revision,expectedProject:binding});
+  assert.equal(reviewButton(view,2),null);
+  assert.ok(tile.getByText('文字完整，边界清楚。'));
+  assert.ok(reviewButton(view,1));
+  assert.equal(view.getByRole('textbox').value,'保留未提交的要求');
+  assert.equal(view.queryByRole('timer'),null);
+  assert.equal(view.container.querySelector('.si-progress,.wb-image-opt'),null);
+});
+
+test('review of a referenced result discloses the comparison, and only explicit repair can generate',async t=>{
+  const history=nativeHistory(),round=history.rounds[0];
+  Object.assign(round,{order:[1],refs:[file(3),file(4)],allowReview:true});
+  const {requests}=mockProject(t,body=>{
+    const next=structuredClone(history);
+    next.revision=body.revision+1;
+    Object.assign(next.rounds[0].candidates[0],{manualReview:true,canRepair:true,
+      visualReview:{status:'failed',model:flashTarget.model,reason:'商品标签不清楚',issues:['标签模糊'],suggestion:'恢复清晰的商品标签'}});
+    return next;
+  },reviewConfig());
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(history)});
+  await click(view,'审阅第 1 张');
+  assert.match(view.getByRole('group',{name:'确认审阅第 1 张'}).textContent,/1 张引用图/);
+  assert.equal(requests.length,0);
+  await click(view,'确认审图');
+  const [{actionId,...payload}]=requests;
+  assert.ok(actionId);
+  assert.deepEqual(payload,{action:'review',analysisKey:flashTarget.key,roundId:round.id,index:0,fileId:file(0).id,
+    confirmed:true,allowReview:true,allowVision:true,revision:history.revision,expectedProject:binding});
+  assert.equal(reviewButton(view,1),null);
+  assert.ok(view.getByText('标签模糊'));
+  await click(view,'按建议再改一版');
+  assert.equal(requests.length,1);
+  assert.equal(view.container.querySelector('.wb-image-opt'),null);
+  await click(view,'确认修改并生成');
+  assert.deepEqual(requests.map(r=>[r.action,r.allowVision,r.allowReview,r.analysisKey]),
+    [['review',true,true,flashTarget.key],['repair',true,false,flashTarget.key]]);
+});
+
+test('a changed analysis binding revokes an open manual confirmation and a nonvisual model cannot send',async t=>{
+  const history=nativeHistory(),{settings,requests}=modelService(t,{history});
+  settings.analysisTarget=flashTarget;
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(history)});
+  await click(view,'审阅第 1 张');
+  settings.analysisTarget={...flashTarget,key:'b'.repeat(64),thinking:true};
+  await refreshModel();
+  assert.equal(view.queryByRole('button',{name:'确认审图'}),null);
+  await click(view,'审阅第 1 张');
+  assert.ok(view.getByText(/deepseek-flash.*深度思考/));
+  settings.analysisTarget={...flashTarget,model:'deepseek-v4-pro',vision:false,key:'c'.repeat(64)};
+  await refreshModel();
+  assert.equal(view.queryByRole('button',{name:'确认审图'}),null);
+  assert.equal(reviewButton(view,1),null);
+  assert.ok(view.getByText(/当前分析模型不支持审图/));
+  assert.equal(requests.length,0);
+});
+
+test('a pending review confirmation cannot follow the user to another project or auto-send on return',async t=>{
+  const pending=Promise.withResolvers(),drafts=new Map(),requests=[],select=t.mock.fn(selectProject);
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='social-image-config')return reviewConfig();
+    if(name==='social-image-media')return media(body.id);
+    if(name==='projects')return pending.promise;
+    requests.push(body);
+    throw Error('unexpected request');
+  });
+  const props={projectId,selectProject:select,drafts,read:read(nativeHistory())};
+  const view=await mount(SocialImageProject,props);
+  await click(view,'审阅第 1 张');
+  await click(view,'确认审图');
+  assert.equal(view.queryByRole('timer'),null);
+  await updateProject(view,{projectId:'project-b',read:read(null),drafts,selectProject:select});
+  await act(async()=>pending.resolve({state:binding}));
+  await updateProject(view,props);
+  assert.equal(select.mock.callCount(),0);
+  assert.equal(requests.length,0);
+  assert.equal(view.queryByRole('button',{name:'确认审图'}),null);
+  assert.equal(reviewButton(view,1).disabled,false);
+});
+
+test('lost manual review replies keep their action id and never turn polling or another confirmation into generation',async t=>{
+  const history=nativeHistory();
+  let drop=true;
+  const {requests}=mockProject(t,body=>{
+    if(drop)throw Error('timeout');
+    const next=structuredClone(history);
+    next.revision=body.revision+1;
+    Object.assign(next.rounds[0].candidates[0],{manualReview:true,visualReview:{status:'pending'}});
+    return next;
+  },reviewConfig());
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(history)});
+  await click(view,'审阅第 1 张');await click(view,'确认审图');
+  assert.equal(requests.length,1);
+  await updateProject(view,{read:read(structuredClone(history))});
+  await click(view,'审阅第 1 张');
+  assert.equal(requests.length,1);
+  drop=false;
+  await click(view,'确认审图');
+  assert.equal(requests.length,2);
+  assert.equal(requests[0].action,'review');
+  assert.deepEqual(requests[1],requests[0]);
+  assert.equal(reviewButton(view,1),null);
+  assert.ok(view.getByRole('button',{name:'停止审阅'}));
+});
+
+test('stopping a manual review retains the image and has no implicit generation or repair',async t=>{
+  const history=nativeHistory(),item=history.rounds[0].candidates[0];
+  Object.assign(item,{manualReview:true,visualReview:{status:'pending',model:flashTarget.model}});
+  const {requests}=mockProject(t,body=>{
+    const next=structuredClone(history);
+    next.revision=body.revision+1;
+    next.rounds[0].candidates[0].visualReview={status:'not_checked',reason:'审阅已停止，已保留成图。'};
+    return next;
+  },reviewConfig());
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(history)});
+  assert.doesNotMatch(view.container.textContent,/停止审阅会取消本轮未提交的图片/);
+  await click(view,'停止审阅');
+  const [{actionId,...payload}]=requests;
+  assert.ok(actionId);
+  assert.deepEqual(payload,{action:'stop',roundId:history.rounds[0].id,expectedProject:binding,revision:history.revision});
+  assert.ok(view.getByRole('button',{name:'放大第 1 张'}));
+  assert.equal(view.queryByRole('button',{name:'按建议再改一版'}),null);
+  assert.equal(reviewButton(view,1).disabled,false);
+  assert.equal(requests.length,1);
+});
+
+test('reference planning binds the shown analysis settings without authorizing a review of the next result',async t=>{
+  const history=nativeHistory(),{settings,requests}=modelService(t,{history});
+  settings.analysisTarget=flashTarget;
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(history)});
+  await click(view,'用作参考');
+  await typePrompt(view,'把图1的衣服换成蓝色');
+  settings.analysisTarget={...flashTarget,key:'b'.repeat(64),thinking:true};
+  await click(view,'生成图片');
+  assert.equal(requests.length,0);
+  assert.match(view.getByRole('alert').textContent,/已更改/);
+  await click(view,'生成图片');
+  assert.deepEqual(requests.map(r=>[r.action,r.refs,r.allowVision,r.allowReview,r.analysisKey]),
+    [['generate',[file(0).id],true,false,settings.analysisTarget.key]]);
+});
+
 for(const status of ['failed','uncertain','passed','not_checked','pending']){
   test('visual review '+status+' leaves the source intact and only offers an explicit eligible repair',async t=>{
     const history=workflow(['ready']);

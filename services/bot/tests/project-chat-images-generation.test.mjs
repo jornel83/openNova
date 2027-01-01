@@ -7,6 +7,8 @@ import {mkdirSync,mkdtempSync,writeFileSync,readFileSync,readdirSync,renameSync,
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {Operations} from '../operations.mjs';
+import {createHostFileReaders} from '../host.mjs';
+import {createModelProviderStore} from '../model-providers.mjs';
 import {ProjectStore} from '../projects/store.mjs';
 import {ProjectService} from '../projects/service.mjs';
 import {createWorkContext} from '../desktop/context.mjs';
@@ -46,7 +48,8 @@ function fixture(t,overrides={}){
   const reads=[],renders=[],plans=[];
   const plan=(count=1)=>({intent:count?'edit':'create',textMode:'add',prompts:[prompt],
     roles:Array.from({length:count},(_,i)=>i?'借鉴配色':'修改目标'),copy:'夏日柚子',keep:'饮料罐'});
-  const pipeline=createStaticImagePipeline({ops,home,models:{activeRef:()=>({id:'chatgpt',model:'fixture-vision'})},
+  const models=overrides.models?.(home)??{activeRef:()=>({id:'chatgpt',model:'fixture-vision'})};
+  const pipeline=createStaticImagePipeline({ops,home,models,
     sparkIdentity:overrides.sparkIdentity??(()=> 'private-spark-identity'),arkIdentity:()=> 'private-ark-identity',
     readH3Image:overrides.readH3Image??(async()=>overrides.caps??caps),completeDelta:overrides.completeDelta,
     plan:async input=>{plans.push(input);return JSON.stringify(plan(0));},
@@ -110,6 +113,161 @@ function fixture(t,overrides={}){
   return {home,cwd,ops,store,projectId,context,reads,renders,plans,pipeline,bind,newTurn,submit,body,confirm,attach,social,
     change:patch=>state={...state,...patch},get generator(){return g;},reopen:async()=>{await g.close();open();await g.recover();await g.idle();}};
 }
+
+// Keep the actual provider store, attachment reader and streaming request
+// builder in the loop. Only the final network and generation calls are fakes.
+function deepSeekChat(t,{model='deepseek-flash',thinking=false,runner,onRequest,visualRevision}={}){
+  let models;
+  const requests=[];
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    const body=JSON.parse(options.body);
+    requests.push({url,body});
+    await onRequest?.(options.signal);
+    const result=requests.length===1?
+      {intent:'edit',textMode:'add',prompts:[prompt],roles:['修改目标'],copy:'夏日柚子'}:
+      {status:'passed',reason:'标题完整，边缘留白',suggestion:'',issues:[]};
+    const content=JSON.stringify({status:'read',limitation:null,content:JSON.stringify(result)});
+    const chunk={choices:[{index:0,delta:{content,reasoning_content:'private-analysis'},finish_reason:'stop'}]};
+    return new Response('data: '+JSON.stringify(chunk)+'\n\ndata: [DONE]\n\n',{headers:{'Content-Type':'text/event-stream'}});
+  });
+  const {readSocialImage}=createHostFileReaders({getProvider:ref=>models.resolveRef(ref),
+    nativeFileReader:()=>async()=>assert.fail('must not fall back to ChatGPT')});
+  const f=fixture(t,{runner,readNative:readSocialImage,models:home=>{
+    models=createModelProviderStore(home);
+    if(visualRevision)models.visualRevision=visualRevision;
+    return models;
+  }});
+  const select=patch=>models.save({id:'deepseek',active:true,...patch});
+  select({model,apiKey:'mock-api-key',...(thinking&&{thinking})});
+  f.context.selectFile(f.bind());
+  f.newTurn();
+  return {f,requests,select,models};
+}
+
+for(const [provider,thinking] of [['spark',false],['ark',true]]){
+  test('DeepSeek project chat confirms once, plans from the selected image and reviews the '+provider+' output',async t=>{
+    const {f,requests}=deepSeekChat(t,{thinking});
+    if(provider==='ark')await f.pipeline.settings({provider,revision:'initial'});
+    const {id}=await f.submit();
+    assert.equal(f.ops.get(id).imagePlan.analysisModel,'deepseek-flash');
+    await assert.rejects(f.confirm(id,{allowVision:false}),/image_authorization_required/);
+    assert.equal(requests.length+f.renders.length,0);
+    const row=await f.confirm(id);
+    assert.equal(row.status,'completed',row.error||row.imagePlan.reason);
+    assert.equal(row.visualReview.model,'deepseek-flash');
+    assert.equal(row.visualReview.status,'passed');
+    await f.confirm(id);
+    await f.reopen();
+    assert.equal(f.renders.length,1);
+    assert.equal(f.renders[0].env.arguments.provider,provider);
+    assert.equal(f.renders[0].env.arguments.prompt,prompt);
+    assert.equal(requests.length,2);
+    assert.deepEqual(f.reads.map(r=>r.filename),['source.jpg','result.jpg']);
+    for(const [i,{url,body}] of requests.entries()){
+      assert.equal(url,'https://api.deepseek.com/chat/completions');
+      assert.equal(body.model,'deepseek-flash');
+      assert.equal(body.thinking.type,thinking?'enabled':'disabled');
+      assert.equal(body.tools,undefined);
+      const {bytes,referenceImages,question}=f.reads[i];
+      const parts=body.messages.find(m=>m.role==='user').content;
+      const expected=[bytes,...referenceImages.map(r=>r.bytes)];
+      assert.equal(expected.length,i+1);
+      assert.deepEqual(parts.slice(0,-1).map(part=>part.image_url.url),
+        expected.map(image=>'data:image/jpeg;base64,'+image.toString('base64')));
+      assert.ok(parts.at(-1).text.includes(question));
+      assert.ok(!JSON.stringify(body).includes(f.cwd));
+    }
+    assert.deepEqual(f.reads[1].referenceImages[0].bytes,f.reads[0].bytes);
+    assert.doesNotMatch(JSON.stringify(row),/mock-api-key|private-analysis|data:image/);
+  });
+}
+
+test('DeepSeek project chat blocks a stale grant after switching model or thinking, and keeps review optional',async t=>{
+  const {f,requests,select}=deepSeekChat(t);
+  const {id}=await f.submit();
+  select({model:'deepseek-v4-flash'});
+  await assert.rejects(f.confirm(id),/image_model_changed/);
+  select({model:'deepseek-flash',thinking:true});
+  await f.reopen();
+  await assert.rejects(f.confirm(id),/image_model_changed/);
+  assert.equal(requests.length+f.renders.length,0);
+  select({thinking:false});
+  await assert.rejects(f.confirm(id),/image_model_changed/);
+  assert.equal(f.reads.length+requests.length+f.renders.length,0);
+  f.newTurn();
+  const fresh=await f.submit({...edit,references:['旧封面.png']});
+  assert.notEqual(fresh.id,id);
+  const row=await f.confirm(fresh.id,{allowReview:false});
+  assert.equal(row.status,'completed',row.error);
+  assert.equal(row.visualReview.status,'uncertain');
+  assert.equal(requests.length,1);
+  assert.deepEqual(f.reads.map(r=>r.filename),['source.jpg']);
+});
+
+test('DeepSeek project chat rejects stale grants even if a changed account has the same public model reference',async t=>{
+  let revision=null;
+  const {f,models,requests}=deepSeekChat(t,{visualRevision:()=>revision});
+  const original=models.activeRef();
+  for(const next of ['1'.repeat(32),'2'.repeat(32)]){
+    const {id}=await f.submit({...edit,references:['旧封面.png']});
+    assert.equal(f.ops.get(id).imagePlan.refs.length,1);
+    const consent=f.body(id);
+    revision=next;
+    assert.deepEqual(models.activeRef(),original);
+    await f.reopen();
+    assert.throws(()=>f.generator.action(consent),/image_model_changed/);
+    assert.equal(f.reads.length+requests.length+f.renders.length,0);
+    f.newTurn();
+  }
+});
+
+test('DeepSeek Pro cannot analyze project references and never submits the generation',async t=>{
+  const {f,requests}=deepSeekChat(t,{model:'deepseek-v4-pro'});
+  const row=await f.confirm((await f.submit()).id);
+  assert.equal(row.error,'image_analysis_failed');
+  assert.match(row.imagePlan.reason,/不支持/);
+  assert.equal(f.reads.length+requests.length+f.renders.length,0);
+});
+
+test('DeepSeek project chat ignores a late analysis response after cancellation', {timeout:10000},async t=>{
+  const sent=Promise.withResolvers(),release=Promise.withResolvers();
+  const {f,requests}=deepSeekChat(t,{onRequest:signal=>{sent.resolve(signal);return release.promise;}});
+  const {id}=await f.submit();
+  const job=f.confirm(id);
+  const signal=await sent.promise;
+  const closed=f.generator.close();
+  release.resolve();
+  await closed;
+  assert.ok(signal.aborted);
+  assert.equal((await job).status,'failed');
+  assert.equal(requests.length,1);
+  assert.equal(f.renders.length,0);
+});
+
+for(const change of ['thinking','same-model revision'])
+test('DeepSeek project chat retrieves only the original Spark result after changing '+change,async t=>{
+  let revision='1'.repeat(32);
+  const {f,requests,select,models}=deepSeekChat(t,{visualRevision:()=>revision,runner:(env,{recoverOnly},done)=>recoverOnly?done(env):{
+    tool:env.tool,operationId:env.context.operationId,binding:env.context.binding,status:'pending',
+    generation:{provider:'spark',model:'minimax-h3-image',status:'submitted',remoteCalls:1,taskId},
+    error:{code:'spark_image_status_unavailable'}}});
+  const {id}=await f.submit();
+  assert.equal((await f.confirm(id)).status,'pending');
+  if(change==='thinking')select({thinking:true});
+  else{
+    const original=models.activeRef();
+    revision='2'.repeat(32);
+    assert.deepEqual(models.activeRef(),original);
+  }
+  const row=await f.confirm(id,{action:'recover',actionId:'retrieve'});
+  assert.equal(row.status,'completed',row.error);
+  assert.equal(row.visualReview.status,'uncertain');
+  assert.equal(row.generation.taskId,taskId);
+  assert.deepEqual(f.renders.map(r=>r.opt.recoverOnly),[false,true]);
+  assert.deepEqual(f.renders[0].env,f.renders[1].env);
+  assert.deepEqual(f.reads.map(r=>r.filename),['source.jpg']);
+  assert.equal(requests.length,1);
+});
 
 test('partial Spark access blocks new drafts and revoked confirmations while an explicit Ark choice still works',async t=>{
   let permission=false;

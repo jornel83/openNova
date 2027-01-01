@@ -1,6 +1,6 @@
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {Icon} from './icons.jsx';
-import {imageAnalysisNote,insertImageMention,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
+import {previewNotice,insertImageMention,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
   creationPrompt,referenceLabels,referenceNote,referencePrompt,suggestedPrompt,
   moveReference,removeReference,scenes,selectedLooks,referenceOrder} from './social-image-draft.mjs';
 import {Photo} from './social-image-results.jsx';
@@ -379,7 +379,7 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
         </div>
       </div>
       {!!resolved.refs.length&&!issue&&<div className="si-analysis-note">
-        {resolved.refs.length>1&&'本轮按顺序引用'+referenceOrder(resolved)+'。'}{imageAnalysisNote}
+        {resolved.refs.length>1&&'本轮按顺序引用'+referenceOrder(resolved)+'。'}{previewNotice(route.analysisTarget)}
         {canvas.modes?.auto&&resolved.referenceMode==='edit'&&'修改时按原图比例生成，透明区域按白底处理。'}
         {canvas.modes?.auto&&resolved.referenceMode!=='edit'&&<>
           {size&&canvas.modes.reference.some(item=>item.size===size.size)&&!canvas.modes.edit.some(item=>item.size===size.size)&&'此画幅仅支持参考创作。'}

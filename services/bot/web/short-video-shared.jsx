@@ -51,6 +51,11 @@ const messages={
 export const explain=e=>messages[e?.code||e?.message||e]||errorText(typeof e==='string'?Error(e):e);
 export const total=shots=>shots.reduce((n,s)=>n+Number(s.seconds),0);
 export const pixels=(r,q)=>r==='9:16'?q+' × '+q*16/9:q*16/9+' × '+q;
+export function ResearchImageNotice({model}){
+  if(model===undefined)return null;
+  return <small>{model?'继续调研即同意将本次所需图片或抽帧拼图发送给 '+model+' 分析，可能使用云端服务并计费。':
+    '当前模型不支持看图，不会发送图片。需要分析画面时，请先切换到支持看图的模型。'}</small>;
+}
 export function Btn({icon,primary,soft,children,...props}){
   return <button type="button" className={'sv-btn '+(primary?'sv-primary':soft?'sv-soft':'')} {...props}>
     {icon&&<Icon name={icon} width="15" height="15"/>}{children}</button>;

@@ -6,7 +6,7 @@ import {imageDelivery,recordDelivery,subscribeDeliveries} from './social-image-d
 import {ImageReview,ImageRoute} from './image-review.jsx';
 import {imageModelName} from '../images/static-image-spec.mjs';
 import {Icon} from './icons.jsx';
-import {imageAnalysisNote,looks,ratioLabel,referenceLabels,referenceNote,scenes,selectedLooks,reviewing,running} from './social-image-draft.mjs';
+import {previewNotice,looks,ratioLabel,referenceLabels,referenceNote,scenes,selectedLooks,reviewing,running} from './social-image-draft.mjs';
 
 const statusText={pending:'等待生成',running:'正在生成',failed:'生成失败',unknown:'等待核对原任务',cancelled:'已取消'};
 const ready=item=>item.status==='ready' && !!item.file?.id;
@@ -195,6 +195,31 @@ function CandidateStatus({round,item,context}){
 const intentNames={create:'全新创作',reference:'参考创作',edit:'修改原图'};
 const textModes={none:'无文字',preserve:'保留文字',add:'添加文字',remove:'去除文字'};
 
+function ReviewOnce({context,round,item}){
+  const [open,show]=useState(false);
+  const {analysisTarget:target,run,busy,live}=context;
+  const review=item.visualReview;
+  if(!target||review&&review.status!=='not_checked'&&!(review.status==='uncertain'&&!review.suggestion))return null;
+  const number=item.index+1;
+  const refs=round.order?.length??round.refs.length;
+  if(!target.vision)return <div className="si-pixels">当前分析模型不支持审图</div>;
+  if(!open)return <button type="button" className="si-small si-check-image" aria-label={'审阅第 '+number+' 张'}
+    disabled={busy||!!live} onClick={()=>show(true)}>审图</button>;
+  return <div className="wb-image-review wb-image-confirm" role="group" aria-label={'确认审阅第 '+number+' 张'}>
+    <strong>审阅图 {number} · {target.model}{target.thinking?' · 深度思考':''}</strong>
+    <div>仅本次将创作要求、此图{refs?'和本轮 '+refs+' 张引用图':''}的压缩预览发送至
+      {target.provider==='deepseek'?' DeepSeek 云端':'当前分析服务（可能在云端）'}。可能产生分析费用，不会重新生成。</div>
+    <div className="wb-image-buttons">
+      <button type="button" className="wb-btn-secondary" onClick={()=>show(false)}>取消</button>
+      <button type="button" className="wb-btn-primary" disabled={busy||!!live} onClick={()=>{
+        show(false);
+        run({action:'review',analysisKey:target.key,roundId:round.id,index:item.index,fileId:item.file.id,
+          confirmed:true,allowReview:true,...refs>0&&{allowVision:true}});
+      }}>确认审图</button>
+    </div>
+  </div>;
+}
+
 export function ImageRound({round,group,context,latest}){
   const {projectId,open,busy,run,edit,live,uncertain}=context;
   const {scene,refs,ratio,quality,prompt,count,id}=round;
@@ -237,7 +262,9 @@ export function ImageRound({round,group,context,latest}){
             </div>
           </div>
           <span className="si-pixels">图 {item.index+1} · {pixels(item.file)}</span>
-          <ImageReview key={JSON.stringify([item.file.id,item.visualReview])} review={item.visualReview} provider={provider}
+          <ReviewOnce key={JSON.stringify([item.file.id,context.analysisTarget?.key,context.revision])} {...{context,round,item}}/>
+          <ImageReview key={JSON.stringify([item.file.id,item.visualReview,context.analysisTarget?.key])}
+            model={context.analysisTarget?.model} review={item.visualReview} provider={provider}
             offerReview={false} disabled={busy||!!live||uncertain||!context.canGenerate}
             onRepair={item.repairId||item.canRepair===false?null:()=>run({action:'repair',roundId:id,index:item.index,
               confirmed:true,allowVision:true})}/>
@@ -251,11 +278,12 @@ export function ImageRound({round,group,context,latest}){
     {route.error&&latest&&provider!==context.composerProvider&&<div className="si-analysis-note">{message(route.error)}</div>}
     <div className="si-round-actions">
       <button className="si-small" disabled={busy} onClick={()=>edit(round)}><Icon name="compose"/>重新编辑</button>
-      {!!items.length&&<button className="si-small" disabled={busy||!!live||uncertain||!route.caps} title={refs.length?imageAnalysisNote:undefined} onClick={()=>run(null,round)}>
+      {!!items.length&&<button className="si-small" disabled={busy||!!live||uncertain||!route.caps} title={refs.length?previewNotice(context.analysisTarget):undefined} onClick={()=>run(null,round)}>
         <Icon name="refresh"/>再来一组
       </button>}
       {!!items.length&&provider!==context.composerProvider&&<span className="si-analysis-note">再生成将使用{imageModelName(provider)}</span>}
-      {auditing&&<span className="si-meta">停止审阅会取消本轮未提交的图片，保留已出图。</span>}
+      {auditing&&!items.some(c=>c.manualReview&&reviewing(c))&&
+        <span className="si-meta">停止审阅会取消本轮未提交的图片，保留已出图。</span>}
       {items.some(running)&&<button className="si-small" disabled={busy}
         aria-label={auditing?'停止审阅':items.some(i=>i.status==='running')?'停止等待本轮生成':'取消本轮排队'}
         onClick={()=>run({action:'stop',roundId:id})}>

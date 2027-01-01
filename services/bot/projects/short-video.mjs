@@ -34,6 +34,8 @@ const canReuseScore=(w,shots=w.board?.shots)=>!!(w.score&&shots&&w.score.branch=
 const mediaWork=new Set(['looks','candidate','shots','compose','frames','pickups']);
 
 const linkedVideo=brief=>canObserveVideo(brief?.url)&&!brief.files.some(f=>f.observation||f.type?.startsWith('video/'));
+const researchImages=w=>w.job?.kind==='research'&&!w.job.refreshResearch&&
+  (linkedVideo(w.brief)||w.brief.files.some(f=>/^(image|video)\//.test(f.type)));
 const researchKinds=new Set(['search','article','video','material','synthesis']);
 const researchStatuses=new Set(['pending','running','done','reused','skipped','failed']);
 function researchLabel(value,limit){
@@ -84,6 +86,8 @@ function publicState(w,visual){
       ({number,video,clean,subtitles,width,height,seconds,request,saved,createdAt,fps:fps??30,cover,coverAt,
         shotSeconds:shotSeconds({board,seconds}),verification,attachments})),
     job:job&&{kind:job.kind,refreshResearch:!!job.refreshResearch,canSkipVideo:job.canSkipVideo===true,reason:job.reason,label:job.label,startedAt:job.startedAt,position:job.position,total:job.queue?.length,
+      ...(researchImages(w)?{researchImages:true}:{}),
+      ...(job.kind==='inspect'?{visual:job.visual===true,asr:job.asr===true}:{}),
       ...(job.kind==='research'&&job.researchPlan?{researchPlan:displayResearchPlan(job.researchPlan)}:{}),
       cloud:pendingModel(w,'happywan'),seedance:pendingModel(w,'seedance'),
       current:job.queue?.[job.position],phase:job.receipt?.phase,stop:job.stop,
@@ -113,7 +117,7 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
         const status=modelContext.videoBridge()?.status();
         webAccess.browser={paired:!!status?.paired,connected:!!status?.connected,videoObserve:status?.videoObserve===1?1:0};
       }
-      return {webAccess};
+      return {webAccess,...(modelContext.models?{visualModel:visual.name(),visualModelKey:visual.modelKey()}:{})};
     }
     ensure(projects.store.get(identifier(projectId)).sceneId==='social','invalid_project_scene');
     return {projectId,workflow:publicState(read(projectId),visual)};
@@ -561,7 +565,22 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
       // A refresh reuses previous video evidence and file metadata only.
       delete tools.observeVideo;delete tools.videoBridge;delete tools.readNative;
       tools.refreshResearch=structuredClone(j.refreshResearch);
-    }else Object.assign(tools,videoTools(w,lib,active));
+    }else{
+      Object.assign(tools,videoTools(w,lib,active));
+      // A page load, a local decode or a prior reference can outlive the
+      // selected model. Check each image just before and after the reader.
+      if(tools.readNative&&tools.models)tools.readNative=async input=>{
+        const verify=()=>{
+          input.signal.throwIfAborted();
+          ensure(active()&&j.authorizedImages&&input.providerRef,'short_video_analysis_permission');
+          visual.validate(w,lib,input.providerRef);
+        };
+        verify();
+        const result=await modelContext.readNative(input);
+        verify();
+        return result;
+      };
+    }
     return {...tools,researchCheckpoint:structuredClone(j.researchCheckpoint),
       saveResearchCheckpoint(value){
         if(!active())return;
@@ -1099,7 +1118,18 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
     }
     ensure(!worker,'short_video_busy');
     const lib=materialLibrary(projects,data);
+    const explicitReview=b.action==='visualReview'||b.action==='visualAuto'&&b.enabled||
+      b.action==='inspect'&&b.visual||b.action==='resume'&&data.job?.kind==='inspect'&&data.job.visual;
+    if(explicitReview&&modelContext.models&&(modelContext.readVisual||modelContext.readNative))
+      ensure(b.allowAnalysis===true&&visual.name()&&b.expectedVisualModel===visual.modelKey(),'short_video_analysis_permission');
     prepare(data,b,lib);
+    if(data.status==='running'&&researchImages(data)&&modelContext.models&&modelContext.readNative){
+      // Starting or explicitly retrying research authorizes this request
+      // only. Text-only models can still use numbered references as labels.
+      data.job.authorizedImages=!!visual.name();
+      if(data.job.authorizedImages)ensure(b.allowAnalysis===true&&b.expectedVisualModel===visual.modelKey(),
+        'short_video_analysis_permission');
+    }
     if(visual.enabled(data)&&!data.job&&data.board){
       const targets=[];
       if(['replace','restoreImage'].includes(b.action)){

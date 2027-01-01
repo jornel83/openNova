@@ -1,7 +1,7 @@
 /** A review never reserves a generation. Targets are resolved on the host. */
 import {supportsChatImages} from '../../agent/chat-vision.mjs';
 import {reviewVisualMedia} from '../images/visual-review.mjs';
-import {mediaModelBinding} from '../images/media-model-binding.mjs';
+import {mediaModelBinding,visualGrantBinding} from '../images/media-model-binding.mjs';
 import {digest,ensure,requireLook,shotLooks} from './short-video-model.mjs';
 import {selectedShot} from './short-video-assembly.mjs';
 import {mergeShotVisual,reviewedText} from './short-video-audit-vision.mjs';
@@ -131,7 +131,7 @@ export function createVisualWorkflow({modelContext,projects,signal,persist,queue
     const ref=provider();
     return ref&&supportsChatImages(ref)&&/^[\w][\w.:/-]{0,199}$/u.test(ref.model??'')?ref.model:null;
   }
-  const modelKey=()=>digest(mediaModelBinding(provider()??null));
+  const modelKey=(ref=provider())=>digest(visualGrantBinding(mediaModelBinding(ref??null),modelContext.models));
   const enabled=w=>!!w.visualAuto&&w.visualAuto===modelKey()&&!!name();
   function prepare(w,b,lib){
     if(b.expectedVisualModel!==undefined&&b.allowAnalysis===true)ensure(b.expectedVisualModel===modelKey(),consent);
@@ -162,10 +162,11 @@ export function createVisualWorkflow({modelContext,projects,signal,persist,queue
   function armed(w){
     return enabled(w)||w.job?.kind==='visualReview'&&w.job.explicit||w.job?.visual===true;
   }
-  function validate(w,lib){
+  function validate(w,lib,ref){
     signal.throwIfAborted();
     lib.check();
     ensure(w.job&&!stopped(w)&&w.job.visualModel===modelKey(),changed);
+    if(ref)ensure(w.job.visualModel===modelKey(ref),consent);
     const state=projects.validateExpected(w.job.expectedProject);
     ensure(state.projectId===w.projectId&&state.focus==='work','project_state_changed');
   }
@@ -263,5 +264,5 @@ export function createVisualWorkflow({modelContext,projects,signal,persist,queue
       return {status,regions:status==='present'?result.regions??[]:[],visualReview:result};
     };
   }
-  return {enabled,name,prepare,modelKey,one,request,run,repairReview,inspect,stop:id=>pending.get(id)?.abort()};
+  return {enabled,name,prepare,modelKey,validate,one,request,run,repairReview,inspect,stop:id=>pending.get(id)?.abort()};
 }

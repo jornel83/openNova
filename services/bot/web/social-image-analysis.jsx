@@ -1,6 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {api} from './workbench-data.mjs';
-import {imageAnalysisNote,referenceLabels,referenceNote,referenceOrder} from './social-image-draft.mjs';
+import {previewNotice,referenceLabels,referenceNote,referenceOrder} from './social-image-draft.mjs';
 import {imageModelName} from '../images/static-image-spec.mjs';
 
 const dispatchNames={submitted:'已发送',unconfirmed:'发送待核对',pending:'排队中，尚未发送',not_sent:'未发送'};
@@ -179,7 +179,7 @@ export function ImageAnalysis({round,items,context,latest,delivery}){
         <PlanDetails {...{report,items,order}}/>
       </details>
       {waiting&&latest&&<>
-        {failed&&<div className="si-plan-note">重试只分析本轮要求，不会自动生成图片。{order&&'本轮按顺序引用'+order+'。'}{refs.length?imageAnalysisNote:''}</div>}
+        {failed&&<div className="si-plan-note">重试只分析本轮要求，不会自动生成图片。{order&&'本轮按顺序引用'+order+'。'}{refs.length?previewNotice(context.analysisTarget):''}</div>}
         <div className="si-plan-actions">
           {failed&&<button className="wb-btn-primary" disabled={busy||!!live||!context.canGenerate}
             onClick={()=>run({action:'reanalyze',roundId,...refs.length&&{allowVision:true}})}>重试分析</button>}

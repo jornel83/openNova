@@ -26,9 +26,18 @@ const unavailable=()=>{throw Error('social_image_project_unavailable');};
 const actions={
   generate:['prompt','scene','refs','ratio','quality','count','camera','tone','style'],
   repair:['roundId','index','confirmed'],reanalyze:['roundId'],confirmPlan:['roundId'],direct:['roundId','confirmed'],
+  review:['roundId','index','fileId','confirmed','analysisKey','allowReview'],
   stop:['roundId'],select:['roundId','index'],retry:['roundId','index'],recover:['roundId','index'],
 };
-const busy=c=>c.status==='pending'||c.status==='running'||c.visualReview?.status==='pending';
+const reviewOf=c=>c.manualReview??c.visualReview;
+const busy=c=>c.status==='pending'||c.status==='running'||reviewOf(c)?.status==='pending';
+function reviewable(c){
+  const check=reviewOf(c);
+  return c.status==='ready'&&(!check||check.status==='not_checked'||check.status==='uncertain'&&!check.suggestion);
+}
+function repairable(c){
+  return c.status==='ready'&&['failed','uncertain'].includes(reviewOf(c)?.status)&&(!c.manualReview||!!c.manualReview.suggestion);
+}
 const errorCode=e=>/^(?:unsupported_spark_|unsupported_seedream_|seedream_|ark_|social_image_|image_|spark_|project_|ai_edit_)[a-z0-9_]{1,80}$/.test(e?.message)?
   e.message:'social_image_unconfirmed';
 
@@ -66,8 +75,9 @@ function view(w){
   const repaired=new Set(w.rounds.map(r=>r.repairOf).filter(Boolean));
   const rounds=w.rounds.map(r=>{
     const {id,scene,prompt,ratio,quality,count,camera,tone,style,width,height,frame,selected,createdAt}=r;
-    const candidates=r.candidates.map(c=>({...candidateView(c),
-      ...c.visualReview&&{canRepair:c.status==='ready'&&['failed','uncertain'].includes(c.visualReview.status)&&!repaired.has(c.operationId)}}));
+    const candidates=r.candidates.map(c=>({...candidateView(c.manualReview?{...c,visualReview:c.manualReview}:c),
+      ...c.manualReview&&{manualReview:true},
+      ...reviewOf(c)&&{canRepair:repairable(c)&&!repaired.has(c.operationId)}}));
     return {id,scene,prompt,ratio,quality,count,camera,tone,style,width,height,frame,selected,createdAt,order:r.order,
       ...r.generationId&&{generationId:r.generationId},
       ...Number.isInteger(r.retryIndex)&&{retryIndex:r.retryIndex},
@@ -166,7 +176,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     return current;
   }
   async function config(){
-    return {...socialConfig,...await pipeline.config()};
+    return {...socialConfig,...await pipeline.config(),analysisTarget:pipeline.analysisTarget()};
   }
   function assertAccount(r){
     const provider=r.provider??'spark';
@@ -328,13 +338,12 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
   function prepareRepair(w,body){
     const from=w.rounds.find(item=>item.id===body.roundId);
     const item=Number.isInteger(body.index)&&from?.candidates[body.index];
-    if(body.confirmed!==true||body.allowVision!==true||item?.status!=='ready'||
-       !['failed','uncertain'].includes(item.visualReview?.status)||!item.operationId||
+    if(body.confirmed!==true||body.allowVision!==true||!item||!repairable(item)||!item.operationId||
        w.rounds.some(r=>r.repairOf===item.operationId))throw Error('image_repair_unavailable');
     assertAccount(from);
     const originalPrompt=from.originalPrompt??from.boundText??from.prompt;
     const originalCopy=from.originalCopy??from.report?.copy;
-    const prompt=repairText(originalPrompt+(originalCopy?'\n指定文案：'+originalCopy:''),item.visualReview);
+    const prompt=repairText(originalPrompt+(originalCopy?'\n指定文案：'+originalCopy:''),reviewOf(item));
     const r={prompt,originalPrompt,originalCopy,scene:-1,ratio:from.frame,quality:from.quality,
       count:1,camera:0,tone:0,style:0,refs:[fileFor(w,item.file.id)],order:[0],hint:'edit',
       repairOf:item.operationId,provider:from.provider??'spark',identity:from.identity};
@@ -468,19 +477,48 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       save(w);
     });
   }
+  function checkReviewSource(w,r,c){
+    const receipt=read(c.operationId,'tool');
+    if(receipt?.projectId!==w.projectId||receipt.requestId!==c.requestId||
+       receipt.file?.id!==c.file.id||receipt.file.sha256!==c.file.sha256||
+       receipt.file.path!==projectPath(w.directory,c.file.path)||receipt.file.ino!==c.file.ino||
+       !Array.isArray(r.order)||new Set(r.order).size!==r.order.length||
+       r.order.some(i=>!Number.isInteger(i)||!r.refs[i]))changed();
+    // Only include the ordered sources that produced this particular image.
+    // A different valid project file is not covered by this authorization.
+    const sources=inputs(w,r),submitted=receipt.inputs??[];
+    if(!Array.isArray(submitted)||submitted.length!==sources.length||
+       sources.some(({path,sha256},i)=>submitted[i]?.path!==projectPath(w.directory,path)||
+         submitted[i].sha256!==sha256))changed();
+    fileFor(w,c.file.id);
+  }
   async function review(job,c){
-    const {workflow:w,round:r,expectedProject,controller:{signal}}=job;
+    const {workflow:w,round:r,expectedProject,controller:{signal},manual}=job;
     const verify=()=>{
       signal.throwIfAborted();
       projects.validateExpected(expectedProject);
       directoryOf(projects,w.projectId,w);
-      inputs(w,r);
-      fileFor(w,c.file.id);
+      if(manual)checkReviewSource(w,r,c);
+      else{
+        inputs(w,r);
+        fileFor(w,c.file.id);
+      }
     };
     const absolute=f=>({...f,path:projectPath(w.directory,f.path)});
-    return pipeline.review({route:r,signal,verify,text:r.originalPrompt??r.boundText??r.prompt,
-      copy:r.originalCopy??r.report?.copy,keep:r.report?.keep,allowReview:r.allowReview,allowVision:r.allowVision,
-      refs:r.order.map(i=>absolute(r.refs[i])),result:absolute(c.file)});
+    const options={route:r,signal,verify,text:r.originalPrompt??r.boundText??r.prompt,
+      copy:r.originalCopy??r.report?.copy,keep:r.report?.keep,allowReview:manual?true:r.allowReview,
+      allowVision:manual?manual.allowVision:r.allowVision,refs:r.order.map(i=>absolute(r.refs[i])),result:absolute(c.file)};
+    return manual?pipeline.reviewOnce(options,manual.key):pipeline.review(options);
+  }
+  async function runReview(job){
+    const {workflow:w,items:[c],controller:{signal}}=job;
+    const result=await review(job,c).catch(()=>null);
+    if(closed)return;
+    // Preserve the original image receipt, including its historical review.
+    c.manualReview=signal.aborted||!result?{status:'not_checked',reason:signal.aborted?
+      '审阅已停止，已保留成图。':'项目、素材或分析模型已变化，请核对后重新审阅。'}:result;
+    save(w);
+    events?.publish('delivery.updated',{projectId:w.projectId});
   }
   async function run(job){
     const {workflow:w,round:r,items,controller:{signal}}=job;
@@ -551,10 +589,10 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       events?.publish('delivery.updated',{projectId:w.projectId});
     }
   }
-  function launch(w,r,items,expectedProject){
-    const job={workflow:w,round:r,items,expectedProject:structuredClone(expectedProject),controller:new AbortController()};
+  function launch(w,r,items,expectedProject,manual){
+    const job={workflow:w,round:r,items,manual,expectedProject:structuredClone(expectedProject),controller:new AbortController()};
     active.set(w.projectId,job);
-    job.done=Promise.resolve().then(()=>run(job)).finally(()=>active.delete(w.projectId));
+    job.done=Promise.resolve().then(()=>manual?runReview(job):run(job)).finally(()=>active.delete(w.projectId));
     // On a database write failure the last committed operation is still the recovery key.
     job.done.catch(()=>{});
   }
@@ -600,7 +638,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       directoryOf(projects,projectId,w);
       inputs(w,r);
       assertAccount(r);
-      pipeline.assert(route);
+      pipeline.assert(route,r.order.length>0||request.allowReview===true);
       if(hash(activeModel())!==guard.provider)changed();
     };
     const previews=async signal=>{
@@ -667,17 +705,19 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     }
     const scoped=['generate','repair','reanalyze','retry','confirmPlan','direct'].includes(action);
     const authorization=['provider','modelRevision','allowReview'];
+    if(scoped)authorization.push('analysisKey');
     // Keep this optional field out of older fingerprints and all frozen actions.
     if(action==='generate')authorization.push('modelChoice');
     if((body?.provider!==undefined&&!['spark','ark'].includes(body.provider))||
        (body?.modelChoice!==undefined&&!['spark','ark'].includes(body.modelChoice))||
        (body?.modelRevision!==undefined&&!identifier(body.modelRevision))||
+       (body?.analysisKey!==undefined&&(typeof body.analysisKey!=='string'||!/^[a-f0-9]{64}$/.test(body.analysisKey)))||
        (body?.allowReview!==undefined&&typeof body.allowReview!=='boolean'))invalid();
     if(!Object.hasOwn(actions,action)||!identifier(actionId)||!identifier(expectedProject?.projectId)||
        !Number.isSafeInteger(revision)||revision<0||
        Object.keys(body).some(k=>!(action==='generate'&&k==='detached'&&body.detached===true)&&
          !(scoped&&authorization.includes(k))&&!(action==='generate'&&k==='referenceMode')&&
-         !(k==='allowVision'&&body.allowVision===true&&(action==='repair'||action==='reanalyze'||action==='generate'&&body.refs?.length))&&
+         !(k==='allowVision'&&body.allowVision===true&&(action==='review'||action==='repair'||action==='reanalyze'||action==='generate'&&body.refs?.length))&&
          !['action','actionId','expectedProject','revision',...actions[action]].includes(k)))invalid();
     const {projectId,focus}=projects.validateExpected(expectedProject);
     if(focus!=='work')throw Error('project_state_changed');
@@ -702,7 +742,14 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       if(receipt.fingerprint!==waiting.receipt.fingerprint)changed();
       return waiting.done;
     }
-    let items,r;
+    if(scoped&&(body.analysisKey!==undefined||body.allowVision||body.allowReview)){
+      const target=pipeline.analysisTarget();
+      // The older composer could not grant Flash access to images. Do not
+      // upgrade an unbound permission when resuming an old client or draft.
+      if((body.analysisKey!==undefined||target.vision&&target.provider==='deepseek')&&
+         body.analysisKey!==target.key)throw Error('image_model_changed');
+    }
+    let items,r,manual;
     if(action==='generate'||action==='reanalyze'||action==='repair'){
       const retry=action==='reanalyze';
       const prepared=retry?pendingRound(w,body):action==='repair'?prepareRepair(w,body):prepareRound(w,body);
@@ -736,7 +783,17 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       r=w.rounds.find(item=>item.id===roundId);
       if(!r)invalid();
       const c=Number.isInteger(index)&&index>=0?r.candidates[index]:undefined;
-      if(action==='stop'){
+      if(action==='review'){
+        if(!c||!reviewable(c)||c.index!==index||!c.file||c.file.id!==body.fileId||
+           body.confirmed!==true||body.allowReview!==true||!body.analysisKey||
+           (r.order?.length>0)!==(body.allowVision===true))invalid();
+        const target=pipeline.analysisTarget();
+        if(!target.vision||target.key!==body.analysisKey)throw Error('image_model_changed');
+        checkReviewSource(w,r,c);
+        manual={key:target.key,allowVision:body.allowVision===true};
+        c.manualReview={status:'pending',model:target.model,reason:'正在核对这张成图。'};
+        items=[c];
+      }else if(action==='stop'){
         if(!job||job.round!==r)changed();
         for(const item of job.items){
           if(item.status==='pending')item.status='cancelled';
@@ -775,13 +832,13 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     }
     // Join the client's send and receive timestamps even when a poll beats
     // the action response. A lookup never starts another generation.
-    if(items&&action!=='recover'){
+    if(items&&!manual&&action!=='recover'){
       if(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(actionId))r.generationId=actionId;
       else delete r.generationId;
     }
     projects.store.transaction(()=>{save(w);ops.put(receipt);});
     if(action==='stop')job.controller.abort();
-    if(items)launch(w,r,items,expectedProject);
+    if(items)launch(w,r,items,expectedProject,manual);
     return view(w);
   }
   function recover(){
@@ -793,6 +850,8 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
         for(const c of r.candidates){
           if(c.status==='pending')c.status='cancelled';
           if(c.status==='running')c.generationTiming={lookupOnly:true};
+          if(c.manualReview?.status==='pending')
+            c.manualReview={status:'not_checked',reason:'上次审阅中断，已保留成图，未重新发送预览。'};
           if(c.status==='ready'&&c.visualReview?.status==='pending')
             storeReview(w,c,uncertainReview('上次审阅中断，已保留成图，请人工核对。'));
         }

@@ -501,3 +501,51 @@ for(const kind of ['pickups','shots'])test('held '+kind+' reference requires loa
   assert.equal(requests[1].allowGeneration,true);
   assert.equal(!!requests[1].allowCloud,kind==='shots');
 });
+
+test('resuming a visual research task authorizes the displayed model without any generation grant',async t=>{
+  const model={visualModel:'deepseek-flash',visualModelKey:'new-binding'};
+  const {click,requests,check,view}=await mount(t,busy('failed',{kind:'research',researchImages:true},model));
+  assert.ok(view.getByText(/拼图发送给 deepseek-flash.*计费/));
+  assert.deepEqual(requests,[]);
+  await click('重新尝试');
+  check(0,'resume');
+  assert.equal(requests[0].expectedVisualModel,model.visualModelKey);
+  assert.equal(requests[0].allowAnalysis,true);
+  assert.equal(requests[0].allowGeneration,undefined);
+});
+
+test('paused visual inspection shows the current model and cost, blocks a text-only switch and binds the updated confirmation',async t=>{
+  const inspection={kind:'inspect',visual:true,asr:true,canDismiss:true};
+  const {view,click,button,poll,requests,check}=await mount(t,busy('paused',inspection,
+    {visualModel:'deepseek-flash',visualModelKey:'before'}));
+  assert.ok(view.getByText(/抽帧拼图.*deepseek-flash.*计费/));
+  assert.ok(view.getByText(/音频.*豆包.*计费/));
+  await poll(busy('failed',inspection,{visualModel:null,visualModelKey:'pro',revision:11}));
+  assert.equal(view.queryByText(/deepseek-flash/),null);
+  assert.ok(view.getByText(/不支持视觉审阅.*切换/));
+  assert.ok(button('重新尝试').disabled);
+  assert.ok(!button('返回修改').disabled);
+  await click('重新尝试');
+  assert.equal(requests.length,0);
+  await poll(busy('paused',inspection,{visualModel:'deepseek-v4-flash',visualModelKey:'after',revision:12}));
+  assert.ok(view.getByText(/抽帧拼图.*deepseek-v4-flash.*计费/));
+  assert.equal(requests.length,0);
+  await click('重新尝试');
+  check(0,'resume',12);
+  assert.equal(requests[0].expectedVisualModel,'after');
+  assert.equal(requests[0].allowAnalysis,true);
+  assert.equal(requests[0].allowGeneration,undefined);
+});
+
+test('a failed ASR-only inspection can resume without a visual grant on a text-only model',async t=>{
+  const {view,click,requests,check}=await mount(t,busy('failed',{kind:'inspect',visual:false,asr:true},
+    {visualModel:null,visualModelKey:'pro'}));
+  assert.equal(view.queryByText(/视觉审阅|抽帧拼图/),null);
+  assert.ok(view.getByText(/音频.*豆包.*计费/));
+  await click('重新尝试');
+  check(0,'resume');
+  assert.equal(requests[0].visual,false);
+  assert.equal(requests[0].allowAnalysis,true);
+  assert.equal(requests[0].expectedVisualModel,undefined);
+  assert.equal(requests[0].allowGeneration,undefined);
+});

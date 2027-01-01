@@ -92,9 +92,9 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
     if(lookup)check(hash(directoryProof(slot.workspace))===hash(slot.directoryProof),changed);
     else verifyCardDirectory(ops,projects,slot);
   }
-  function verify(slot,expected){
+  function verify(slot,expected,review=slot.allowReview){
     verifyOwner(slot,expected);
-    pipeline.assert(slot.route);
+    pipeline.assert(slot.route,!!review||!!generationRefs(slot).length);
     verifyImageSources(ops,projects,slot);
   }
   function makeRow(slot){
@@ -535,7 +535,7 @@ export function createChatImages({home,ops,context,projects,getRequest,getRuntim
       delete row.error;delete row.finishedAt;
       if(slot.method!=='redraw')delete slot.report;
     }
-    verify(slot,expected);
+    verify(slot,expected,allowReview);
     validateTarget(slot.workspace,slot.targetPath);
     // An unsubmitted draft may predate the mount. Once its original chain
     // has passed verification, bind only this newly authorized operation

@@ -168,7 +168,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     if(generation&&(invalidDraft(generation,rounds)||live||uncertain))return;
     const source=fields&&rounds.find(r=>r.id===fields.roundId);
     const selectedRoute=source?routeFor('',source.provider||'spark'):repeat?routeFor(generation.prompt,null,generation.modelChoice):route;
-    if(!selectedRoute.caps&&!['select','stop','recover'].includes(fields?.action)){
+    if(!selectedRoute.caps&&!['select','stop','recover','review'].includes(fields?.action)){
       update({error:message(selectedRoute.error)});return;
     }
     const requested=generation&&(repeat?nativeSelection(generation,selectedRoute.caps,rounds):canvas).size;
@@ -180,6 +180,8 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
       if(fields.roundId!==rounds.at(-1)?.id||live||uncertain&&fields.action!=='reanalyze')return;
     }
     if(fields?.action==='retry'&&live)return;
+    if(fields?.action==='review'&&(live||config.error||!settings?.analysisTarget?.vision||
+      fields.analysisKey!==settings.analysisTarget.key))return;
     if(fields?.action==='repair'&&(live||uncertain))return;
     // Freeze the exact target before sending. If the reply is lost, a new
     // result arriving through polling must not change the retry payload.
@@ -210,7 +212,8 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
       setReceipt(next);
       if(fields?.action==='stop'){
         const round=next.rounds.find(r=>r.id===fields.roundId);
-        update({notice:live?.candidates.some(reviewing)?'已请求停止审阅，本轮未提交的图片将取消，已出图保留。':
+        update({notice:live?.candidates.some(c=>c.manualReview&&reviewing(c))?'已请求停止审阅，成图保留。':
+          live?.candidates.some(reviewing)?'已请求停止审阅，本轮未提交的图片将取消，已出图保留。':
           round?.candidates.some(c=>c.status==='unknown'||c.status==='running')
           ?'已停止等待，任务仍可能在运行。请按原任务取回结果。':'已取消排队，已完成的图片仍可查看。'});
       }
@@ -223,13 +226,15 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
           'spark_api_image_not_granted','spark_api_identity_changed','spark_api_unauthorized','spark_api_forbidden',
           'image_model_changed','image_model_unavailable','unsupported_seedream_size'].includes(code))config.reload();
       if(code==='social_image_recheck'||projectId&&get().sending)update({screen:'history'});
-      update({error:code==='social_image_recheck'?'上次操作后记录已更新，本次未重复提交。请先核对结果。':changed?'项目已更新，请刷新后核对当前结果，再决定是否继续。':
+      update({error:code==='image_model_changed'&&fields?.action==='review'?'分析模型或设置已更改，请重新核对审阅授权。':
+        code==='social_image_recheck'?'上次操作后记录已更新，本次未重复提交。请先核对结果。':changed?'项目已更新，请刷新后核对当前结果，再决定是否继续。':
         message(e,'操作未收到确认，请核对项目记录。再次提交相同请求会沿用原操作编号。')});
       if(active())read?.reload();
     }finally{update({status:'',planning:null,sending:null});}
   }
 
   const context={projectId,revision,busy:busy||!!read?.error,offline:!!read?.error,routeFor,composerProvider:route.provider,live,uncertain,open,run,useReference,
+    analysisTarget:config.error?null:settings?.analysisTarget,
     retryRoundId:planning?.retryRoundId??pending?.retryRoundId,
     edit:round=>{change(restoredDraft(round));focus();}};
   const hasFiles=e=>Array.from(e.dataTransfer.types).includes('Files');
