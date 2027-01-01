@@ -15,10 +15,10 @@ from PIL import Image
 # Only test the reviewed profile. The host runner separately checks the nine
 # installed scripts and uses the original image, GPU locks, cutoff and PSI guard.
 PROFILE = {
-    "edit_probe.py": "9e175d5e8364d05b70fefdc18da922e40b90275f4398e81dda95dc4adefc7bb9",
-    "generate.py": "558b768ce9a1740b24c84d9eb001ace70808bd51b6366c030fd98d55cb0e7426",
+    "edit_probe.py": "9e05b3e49e2b3b11926f677c29d40f84d52a486b195f8a1728b1142f3b4024b4",
+    "generate.py": "c7578b6a26efc341f75958bd35468c57cc0a5c919456c3a2990fd2cb57d45d0f",
     "portrait_pipeline.json": "f3418c3544c2a6900d0486d7d79d213d5e915e6db21aa6cd282fdaf7ae3ea5a2",
-    "portrait_stage.py": "0a188ab2b93b8317ea87028136cc454726df19ed499f88b861df8cfb26058715",
+    "portrait_stage.py": "b64850fba637b95c19b17cfb8450868dcda31c2f2469d23b858533c09a027fbe",
 }
 TARGET = "960x1280"
 PROMPT = ("Use the first image as a character reference. Depict the same green robot "

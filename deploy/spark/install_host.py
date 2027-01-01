@@ -274,7 +274,7 @@ def deploy(payload):
             'if not store.H3_INPUTS == spark_worker.EDIT_INPUTS == pairs: raise RuntimeError("H3 geometry mismatch")',
             str(staging / 'image/spark_profile'), str(staging / 'image'), str(staging))
         run('python3','-I','-B','-c',
-            'import sys;sys.path.insert(0,sys.argv[1]);import access,api,gateway,worker', str(staging))
+            'import sys;sys.path.insert(0,sys.argv[1]);import access,api,gateway,worker,resident', str(staging))
         preflight_veda(staging, Path.home())
         preflight_music(staging, Path.home())
         replacing = app.is_dir()
@@ -286,6 +286,8 @@ def deploy(payload):
                     require(not db.execute("SELECT 1 FROM jobs WHERE status IN ('queued','running')").fetchone(),
                             'Existing work in progress, wait before upgrading')
                 ctl('stop', SERVICES[1])
+                require(not os.path.lexists(data / 'work' / '.h3-resident'),
+                        'H3 resident session cleanup unconfirmed, wait before upgrading')
                 snapshot_before_access(data)
             except BaseException:
                 ctl('start', *prior_services)

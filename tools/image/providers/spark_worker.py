@@ -37,11 +37,11 @@ def is_digest(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def read_job():
-    job = json.loads(Path("job.json").read_text())
+def read_job(folder=Path(".")):
+    job = json.loads((folder / "job.json").read_text())
     fields = {"id", "mode", "promptSha256", "referenceSha256"}
     if (not isinstance(job, dict) or set(job) - {"count", "additionalReferenceSha256", "seed", "size"} != fields
-            or job["id"] != Path.cwd().name or not re.fullmatch(r"h3-image-[0-9a-f]{32}", job["id"])
+            or job["id"] != folder.absolute().name or not re.fullmatch(r"h3-image-[0-9a-f]{32}", job["id"])
             or job["mode"] not in ("edit", "create", "reference") or not is_digest(job["promptSha256"])
             or (job["mode"] != "create" and not is_digest(job["referenceSha256"]))
             or (job["mode"] == "reference" and "size" not in job)
@@ -94,14 +94,18 @@ def read_state(job):
 
 
 def write_state(job, status, **details):
+    return write_at(Path("."), job, status, **details)
+
+
+def write_at(folder, job, status, **details):
     state = {**job, "status": status, **details}
-    tmp = STATE.with_suffix(".next")
+    tmp = (folder / STATE).with_suffix(".next")
     with tmp.open("w") as output:
         json.dump(state, output)
         output.flush()
         os.fsync(output.fileno())
-    tmp.replace(STATE)
-    parent = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    tmp.replace(folder / STATE)
+    parent = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(parent)
     finally:
@@ -171,13 +175,13 @@ def publish_image(image, target, canvas=None):
     return {"bytes": size, "sha256": digest}
 
 
-def checked_references(job):
+def checked_references(job, folder=Path(".")):
     if job["mode"] == "create":
         return None
     independent = job["mode"] == "reference"
     refs = []
     for number, digest in enumerate([job["referenceSha256"], *job.get("additionalReferenceSha256", [])], 1):
-        path = Path("reference.png" if number == 1 else f"reference-{number:02d}.png")
+        path = folder / ("reference.png" if number == 1 else f"reference-{number:02d}.png")
         if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= MAX_OUTPUT_BYTES:
             raise ValueError("Invalid Spark input")
         with path.open("rb") as stream:
