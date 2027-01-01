@@ -4,6 +4,7 @@ import { Icon } from './icons.jsx';
 import { useDeveloperMode } from './developer-mode.jsx';
 import { api } from './workbench-data.mjs';
 import { errorText } from './api.mjs';
+import { modelCapabilities } from '../../agent/model-capabilities.mjs';
 import { authorizationFailureText } from '../../agent/authorization-failure.mjs';
 import { modelProviderReady, notifyModelSettingsChanged, watchModelSettings } from './model-settings-events.mjs';
 import './workbench-settings.css';
@@ -275,11 +276,22 @@ function normalizedAddress(value) {
   try { return new URL(value).href.replace(/\/+$/, ''); } catch { return value.trim(); }
 }
 
+function deepSeekDescription(provider) {
+  const { vision, thinking } = modelCapabilities(provider);
+  if (vision) return 'V4.1 Flash · 支持看图';
+  if (thinking) return 'V4 Pro · 仅支持文本';
+  return '当前型号未启用看图和深度思考';
+}
+
 function ProviderEditor({ provider, suggestDefault, onRefresh, onSave, onCancel, onWriting }) {
   const oauth = provider.authType === 'oauth';
   const cli = provider.authType === 'cli';
   const custom = provider.id === 'compatible';
   const [model, setModel] = useState(provider.model || '');
+  const [thinking, setThinking] = useState(provider.thinking === true);
+  const deepSeek = provider.id === 'deepseek';
+  const draft = { id: provider.id, model: model.trim() };
+  const canThink = deepSeek && modelCapabilities(draft).thinking;
   const [baseUrl, setBaseUrl] = useState(provider.baseUrl || '');
   const [apiKey, setApiKey] = useState('');
   const [activate, setActivate] = useState(!provider.configured && suggestDefault);
@@ -302,7 +314,8 @@ function ProviderEditor({ provider, suggestDefault, onRefresh, onSave, onCancel,
     onWriting(true);
     setError('');
     try {
-      const body = { id: provider.id, model: model.trim(), active: activate };
+      const body = { ...draft, active: activate };
+      if (canThink) body.thinking = thinking;
       if (custom) body.baseUrl = baseUrl.trim();
       if (provider.authType === 'apiKey' && apiKey.trim()) body.apiKey = apiKey.trim();
       const next = await api.call('model-provider-save', body);
@@ -349,6 +362,12 @@ function ProviderEditor({ provider, suggestDefault, onRefresh, onSave, onCancel,
           <input type="url" value={baseUrl} onChange={e => setBaseUrl(e.target.value)} placeholder="https://example.com/v1" autoComplete="off" spellCheck={false} />
         </label>}
       </details>}
+      {deepSeek && <p className="ws-hint" role="status">DeepSeek {deepSeekDescription(draft)}</p>}
+      {canThink && <>
+        <label className="ws-check"><input type="checkbox" checked={thinking} aria-describedby="ws-thinking-hint"
+          onChange={e => setThinking(e.target.checked)} />深度思考</label>
+        <p className="ws-hint" id="ws-thinking-hint">开启后可能增加用量和等待时间。</p>
+      </>}
       {!provider.active && <label className="ws-check"><input type="checkbox" checked={activate}
         disabled={provider.id === 'chatgpt' && (!credentialsReady || authPending)}
         onChange={e => setActivate(e.target.checked)} />保存后设为默认模型</label>}
@@ -437,6 +456,8 @@ function ModelSettings() {
                 <span className="ws-status-dot" role="img" data-ready={!!ready} aria-label={ready ? '已配置' : '待配置'} title={ready ? '已配置' : '待配置'} />
               </div>
               <small>{provider.authType === 'oauth' && !ready && '待授权 · '}{provider.authType === 'cli' ? descriptions[provider.id] : provider.model || descriptions[provider.id]}{provider.id === 'google' && ' · Cloud 按量计费'}</small>
+              {provider.id === 'deepseek' && !open && <small>{deepSeekDescription(provider)}
+                {provider.thinking === true && ' · 深度思考已开启'}</small>}
             </div>
             <div className="ws-row-actions">
               {provider.active ? <span className="ws-default"><Icon name="check" width="12" height="12" />默认</span> : !open && ready && <button type="button" className="ws-link" disabled={busy} onClick={() => void useProvider(provider)}>{activating === provider.id ? '切换中…' : '设为默认'}</button>}
@@ -456,7 +477,7 @@ function ModelSettings() {
       <button type="button" className="ws-add" disabled={busy} aria-expanded={choosing} onClick={() => { setChoosing(!choosing); setNotice(''); }}><Icon name="plus" width="15" height="15" />添加模型提供商</button>
       {choosing && <div className="ws-choices" aria-label="可添加的提供商">
         {choices.map(provider => <button className="ws-choice" type="button" disabled={busy} key={provider.id} onClick={() => edit(provider.id)}>
-          <span><strong>{provider.name}</strong><small>{descriptions[provider.id]}</small></span><Icon name="chevron" width="14" height="14" />
+          <span><strong>{provider.name}</strong><small>{provider.id === 'deepseek' ? deepSeekDescription(provider) : descriptions[provider.id]}</small></span><Icon name="chevron" width="14" height="14" />
         </button>)}
       </div>}
     </div>}

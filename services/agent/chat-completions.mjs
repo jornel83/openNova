@@ -1,5 +1,7 @@
 /** Workbench transport for OpenAI-compatible model APIs, including Vertex AI. */
 import {visionUserContent} from './chat-vision.mjs';
+import {modelCapabilities} from './model-capabilities.mjs';
+import {deepSeekReplay} from './deepseek-replay.mjs';
 import {createRequire} from 'node:module';
 import {hasExternalAddress,networkUnavailable} from './network-outage.mjs';
 import {join} from 'node:path';
@@ -66,7 +68,7 @@ async function rateLimitCode(response, retryAfter) {
 
 class ChoiceError extends Error {}
 
-function messagesFor(options, provider) {
+function messagesFor(options, provider, thinkingTools, history) {
   const messages = options.system ? [{role:'system', content:options.system}] : [];
   for (const msg of options.messages) {
     if (msg.role === 'assistant') {
@@ -86,23 +88,28 @@ function messagesFor(options, provider) {
         }
         calls.push(call);
       }
-      messages.push({role:'assistant', content:content || null, ...(calls.length ? {tool_calls:calls} : {})});
+      // DeepSeek requires the field on every assistant message when tools
+      // are offered, including plain answers and imported pre-thinking turns.
+      messages.push({role:'assistant', content:content || null, ...(calls.length ? {tool_calls:calls} : {}),
+        ...(thinkingTools ? {reasoning_content:history?.read(msg) ?? ''} : {})});
     } else if (msg.role === 'tool') {
       if (!msg.toolCallId) throw Error('invalid_tool_result');
       messages.push({role:'tool', tool_call_id:msg.toolCallId, content:textOf(msg.content)});
     } else if (['user','system','developer'].includes(msg.role)) {
-      messages.push({role:msg.role === 'developer' ? 'system' : msg.role, content:(msg.role==='user'&&visionUserContent(msg.content,'chat'))||textOf(msg.content,msg.role)});
+      const images = msg.role === 'user' && visionUserContent(msg.content,'chat');
+      if (images && !modelCapabilities(provider).vision) throw Error('chat_image_model_unsupported');
+      messages.push({role:msg.role === 'developer' ? 'system' : msg.role, content:images || textOf(msg.content,msg.role)});
     } else throw Error('unsupported_role');
   }
   return messages;
 }
 
-async function readChoice(response, controller, preview, onProgress, maxResponseChars=16000) {
+async function readChoice(response, controller, preview, onProgress, maxResponseChars=16000, capture=false) {
   if (!response.body) throw new ChoiceError('model_stream_interrupted');
   if (/^(?:application\/json|text\/html)\b/i.test(response.headers.get('content-type') || '')) throw new ChoiceError('invalid_stream');
   const {Stream} = sdk('openai/streaming');
   const calls = new Map();
-  let content = '', finish, total = 0, progressChars = 0;
+  let content = '', privateText = '', finish, total = 0, progressChars = 0;
   for await (const event of Stream.fromSSEResponse(response, controller)) {
     total += JSON.stringify(event).length;
     if (total > 2_000_000) throw new ChoiceError('response_too_large');
@@ -120,6 +127,10 @@ async function readChoice(response, controller, preview, onProgress, maxResponse
     if (value != null && typeof value !== 'string') throw new ChoiceError('unsupported_model_content');
     // Some providers stream reasoning or function arguments before any answer text.
     const reasoning = delta.reasoning_content ?? delta.reasoning;
+    if (capture && delta.reasoning_content != null) {
+      if (typeof delta.reasoning_content !== 'string') throw new ChoiceError('invalid_stream');
+      privateText += delta.reasoning_content;
+    }
     let nonTextChars = typeof reasoning === 'string' ? reasoning.length : 0;
     if (value) {
       content += value;
@@ -131,6 +142,10 @@ async function readChoice(response, controller, preview, onProgress, maxResponse
       if (!Number.isSafeInteger(index) || index < 0 || index >= 128 ||
           (update.type !== undefined && update.type !== 'function')) throw new ChoiceError('invalid_tool_call');
       const call = calls.get(index) ?? {name:'',arguments:''};
+      if (update.id && call.call_id && update.id !== call.call_id ||
+          update.function?.name != null && typeof update.function.name !== 'string' ||
+          update.function?.arguments != null && typeof update.function.arguments !== 'string')
+        throw new ChoiceError('invalid_tool_call');
       call.call_id = update.id || call.call_id;
       call.name += update.function?.name ?? '';
       call.arguments += update.function?.arguments ?? '';
@@ -151,7 +166,8 @@ async function readChoice(response, controller, preview, onProgress, maxResponse
   if (filteredReasons.has(finish)) throw new ChoiceError('model_content_filtered');
   if (finish === 'malformed_function_call' || (finish === 'tool_calls' && !calls.size)) throw new ChoiceError('invalid_tool_call');
   if (!['stop','tool_calls'].includes(finish)) throw new ChoiceError('unsupported_model_output');
-  return {kind:calls.size ? 'tool-calls' : 'stop',content,calls:Array.from(calls).sort(([a],[b]) => a-b).map(([,call]) => call)};
+  return {kind:calls.size ? 'tool-calls' : 'stop',content,privateText,
+    calls:Array.from(calls).sort(([a],[b]) => a-b).map(([,call]) => call)};
 }
 
 export async function* chatCompletionChunks(selected, options, config, onPreview, {fetchImpl=fetch,googleAccess=getGoogleModelAccess,hasAddress=hasExternalAddress}={}) {
@@ -179,7 +195,10 @@ export async function* chatCompletionChunks(selected, options, config, onPreview
       const {accessToken,baseUrl} = await googleAccess(config.modelProviderHome,{signal});
       provider = {...provider,apiKey:accessToken,baseUrl};
     }
-    const body = {model:provider.model, messages:messagesFor(options,provider), stream:true};
+    const thinking = provider.thinking === true && modelCapabilities(provider).thinking;
+    const thinkingTools = thinking && tools.length > 0;
+    const history = thinkingTools ? deepSeekReplay(provider,options,config) : undefined;
+    const body = {model:provider.model, messages:messagesFor(options,provider,thinkingTools,history), stream:true};
     if (provider.id === 'google' && options.reasoningEffort) body.reasoning_effort = options.reasoningEffort;
     if (options.outputRecovery === 'short' && options.purpose === undefined) {
       const instruction = '上一次模型输出达到长度上限。请用简短的回答完成当前要求，先给结论和关键依据。沿用本轮已取得的资料；仍缺证据时说明缺项，确需工具时只提交完整的必要调用。';
@@ -190,7 +209,7 @@ export async function* chatCompletionChunks(selected, options, config, onPreview
     }
     if (tools.length) body.tools = tools;
     if (options.maxTokens) body[provider.id === 'openai' ? 'max_completion_tokens' : 'max_tokens'] = options.maxTokens;
-    if (provider.id === 'deepseek') body.thinking = {type:'disabled'};
+    if (provider.id === 'deepseek') body.thinking = {type:thinking?'enabled':'disabled'};
     // In particular, a cancelled OAuth refresh must not start a late request.
     signal.throwIfAborted();
     try {
@@ -221,7 +240,7 @@ export async function* chatCompletionChunks(selected, options, config, onPreview
       throw Object.assign(Error(code), {status:response.status,...(mayRetry && retryAfter ? {providerRetryAfterMs:retryAfter} : {})});
     }
     let result;
-    try { result = await readChoice(response,controller,preview,recordProgress,config.maxResponseChars); }
+    try { result = await readChoice(response,controller,preview,recordProgress,config.maxResponseChars,!!history); }
     catch (error) {
       if (error instanceof ChoiceError) throw error;
       if ((error?.cause?.code ?? error?.code) === 'UND_ERR_BODY_TIMEOUT') throw Error(progressed?'model_stream_idle_timeout':'model_first_response_timeout');
@@ -252,11 +271,17 @@ export async function* chatCompletionChunks(selected, options, config, onPreview
       blocks.push(block);
       replay.push(provider.id === 'google' && call.signature ? {signature:call.signature} : {});
     }
+    const replayState = provider.id === 'google' && ids.size
+      ? {response:{format:FORMAT,model:provider.model,baseUrl:provider.baseUrl},blocks:replay}
+      : history?.save(blocks,result.privateText);
     // Chat Completions has no final-answer phase; a text prefix can still be followed by tool calls.
     preview?.({type:'model-completed'});
-    yield* blockChunks(blocks);
-    yield {type:'finish',reason:{kind:result.kind},
-      ...(provider.id === 'google' && ids.size ? {replayState:{response:{format:FORMAT,model:provider.model,baseUrl:provider.baseUrl},blocks:replay}} : {})};
+    for (const chunk of blockChunks(blocks)) {
+      options.signal?.throwIfAborted();
+      yield chunk;
+    }
+    options.signal?.throwIfAborted();
+    yield {type:'finish',reason:{kind:result.kind},...(replayState ? {replayState} : {})};
   } catch (error) {
     if (options.signal?.aborted) throw Error('cancelled');
     let failure = error;

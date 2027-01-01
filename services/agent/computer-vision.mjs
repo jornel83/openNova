@@ -1,5 +1,6 @@
 import {NOVA_PROVIDER} from './model.mjs';
 import {computerReasonText} from './computer-errors.mjs';
+import {modelCapabilities} from './model-capabilities.mjs';
 
 // The Host and adapter may be loaded from distinct module URLs in one process.
 // Keep the reader only. Image bytes and grants belong to the active Host turn.
@@ -16,7 +17,7 @@ export function registerComputerVision(reader, allowsReceipt, readFailure) {
 }
 
 export function supportsComputerVision(selected) {
-  return ['chatgpt', 'openai', 'google', 'compatible'].includes(selected?.id);
+  return modelCapabilities(selected).vision;
 }
 
 // Only the most recent assistant step in the current user turn can supply

@@ -28,7 +28,7 @@ async function accountFixture(t,profile,{oldMain=false}={}){
     OPENNOVA_SIWC_STORAGE:foreign,OPENNOVA_KEYCHAIN_HELPER:join(foreign,'helper'),OPENAI_API_KEY:'host-key',
     OPENNOVA_FRIENDS_BETA:'1',OPENNOVA_BOT_HOME:join(foreign,'bot')};
   for(const source of ['upstream.lock.json',...['runtime/sources','runtime/paths','agent/settings','agent/google-oauth',
-    'agent/model','agent/model-oauth','agent/authorization-failure','agent/chatgpt','agent/authorize','agent/siwc','agent/antigravity','bot/model-providers',
+    'agent/model','agent/model-capabilities','agent/model-oauth','agent/authorization-failure','agent/chatgpt','agent/authorize','agent/siwc','agent/antigravity','bot/model-providers',
     'bot/model-settings-controls','bot/tasks/agent-files','bot/spark-invite','bot/images/spark-funnel'].map(f=>'services/'+f+'.mjs')]){
     mkdirSync(dirname(join(root,source)),{recursive:true});
     copyFileSync(join(ROOT,source),join(root,source));
@@ -169,6 +169,39 @@ for(const [profile,[,,purpose]] of Object.entries(profiles)){
     rmSync(helper);
     assert.equal((await api('/model-settings',{})).providers.find(p=>p.id==='chatgpt').connected,false);
     await assert.rejects(api('/model-provider-activate',{id:'chatgpt'}),/model_authorization_required/);
+  });
+
+  test(profile+': DeepSeek thinking and saved run bindings stay in the selected data space',async t=>{
+    const {home,store,controls,createModelProviderStore,modelBindingRef,foreign}=await accountFixture(t,profile);
+    const api=controls(),id='deepseek',apiKey='fixture-'+profile;
+    assert.equal((await api('/model-provider-save',{id,apiKey,thinking:true})).activeProvider,null);
+    await api('/model-provider-activate',{id});
+    const restarted=createModelProviderStore(home);
+    const ref=restarted.activeRef();
+    const revision=store.visualRevision();
+    assert.ok(revision);
+    assert.equal(restarted.visualRevision(),revision);
+    assert.throws(()=>createModelProviderStore(foreign).visualRevision(),/invalid_model_settings/);
+    assert.equal(ref.dataProfile,profile);
+    assert.equal(modelBindingRef(ref).thinking,true);
+    assert.equal(restarted.resolveRef(ref).thinking,true);
+    assert.equal(restarted.active().apiKey,apiKey);
+    assert.throws(()=>createModelProviderStore(foreign).active(),/invalid_model_settings/);
+    const other={...ref,dataProfile:profile==='main'?'test':'main'};
+    assert.throws(()=>store.resolveRef(other),/model_provider_changed/);
+    assert.throws(()=>modelBindingRef(other),/model_provider_changed/);
+    await api('/model-provider-save',{id,thinking:false});
+    const off=restarted.activeRef();
+    assert.notEqual(restarted.visualRevision(),revision);
+    assert.equal(Object.hasOwn(off,'thinking'),false);
+    assert.equal(restarted.resolveRef(ref).thinking,true);
+    const {dataProfile,...legacy}=off;
+    await api('/model-provider-save',{id,thinking:true});
+    if(profile==='test')assert.throws(()=>store.resolveRef(legacy),/model_provider_changed/);
+    else {
+      assert.equal(store.resolveRef(legacy).thinking,false);
+      assert.equal(JSON.stringify(modelBindingRef(off)),JSON.stringify(legacy));
+    }
   });
 
   test(profile+': Spark guest grants and interrupted invitations use only the matching helper and consent',async t=>{
