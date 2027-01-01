@@ -73,7 +73,9 @@ for(const [profile,[,,purpose]] of Object.entries(profiles)){
     const api=controls();
     assert.equal(store.selected(),null);
     assert.throws(()=>store.activeRef(),/spark_beta_chat_model_required/);
-    assert.deepEqual((await api('/model-settings',{})).providers.find(p=>p.id==='chatgpt').accounts,[]);
+    const initial=(await api('/model-settings',{})).providers.find(p=>p.id==='chatgpt');
+    assert.deepEqual(initial.accounts,[]);
+    assert.equal(initial.model,'gpt-6.3-astra');
     await assert.rejects(api('/model-provider-activate',{id:'chatgpt'}),/model_authorization_required/);
     assert.throws(()=>store.save({id:'openai',active:true}),/model_api_key_required/);
     const signIn=controls({start:async()=>register()});
@@ -82,7 +84,9 @@ for(const [profile,[,,purpose]] of Object.entries(profiles)){
     assert.equal(createModelProviderStore(home).selected(),null);
     const chat=await api('/model-provider-activate',{id:'chatgpt'});
     assert.equal(chat.providers.find(p=>p.id==='chatgpt').accountLabel,'first');
-    assert.equal(createModelProviderStore(home).active().id,'chatgpt');
+    const restored=createModelProviderStore(home).active();
+    assert.equal(restored.id,'chatgpt');
+    assert.equal(restored.model,'gpt-6.3-astra');
     for(const accounts of [[],undefined]){
       const disconnected=controls({chatGPTConnection:async()=>({connected:false,accounts})});
       const state=await disconnected('/model-settings',{});
@@ -143,9 +147,31 @@ for(const [profile,[,,purpose]] of Object.entries(profiles)){
   });
 }
 
+test('main keeps saved ChatGPT models and the selected provider across sign-in and restart',async t=>{
+  const {home,store,createModelProviderStore,controls}=await accountFixture(t,'main',{oldMain:true});
+  const file=join(home,'model-providers.json');
+  for(const [model,activeProvider] of [
+    ['gpt-6.2-sol',null],['gpt-6.2-sol','chatgpt'],['custom-chat-model','chatgpt'],['custom-chat-model','openai'],
+  ]){
+    const entries={chatgpt:{model},openai:{model:'gpt-4.1',apiKey:'fixture-key'}};
+    const selection=activeProvider ? {activeProvider} : {activeProvider:'chatgpt',chatGPTSelected:false};
+    const original=JSON.stringify({...selection,entries});
+    writeFileSync(file,original,{mode:0o600});
+    store.prepareChatGPTLogin();
+    const state=await controls()('/model-settings',{});
+    assert.equal(state.providers.find(p=>p.id==='chatgpt').model,model);
+    assert.equal(state.activeProvider,activeProvider);
+    const restored=createModelProviderStore(home).selected();
+    assert.equal(restored?.id ?? null,activeProvider);
+    assert.equal(restored?.model,entries[activeProvider]?.model);
+    assert.equal(readFileSync(file,'utf8'),original);
+  }
+});
+
 test('main preserves a pre-existing implicit ChatGPT default without rewriting the model file',async t=>{
   const {home,store,controls}=await accountFixture(t,'main',{oldMain:true});
   assert.equal(store.active().id,'chatgpt');
+  assert.equal(store.active().model,'gpt-6.2-sol');
   assert.equal((await controls()('/model-settings',{})).activeProvider,'chatgpt');
   assert.equal(existsSync(join(home,'model-providers.json')),false);
 });
@@ -158,7 +184,9 @@ test('native first login also keeps main unselected across a relaunch',async t=>
     return {status:'connected',sharing:true};
   }});
   await authorizeAccount([],{port:0,clientFactory,log:()=>{}});
-  assert.equal(createModelProviderStore(home).selected(),null);
+  const restored=createModelProviderStore(home);
+  assert.equal(restored.selected(),null);
+  assert.equal(restored.snapshot().providers.find(p=>p.id==='chatgpt').model,'gpt-6.3-astra');
 });
 
 test('Beta reads old choices without rewriting, and rejects model and Google credential aliases',async t=>{
@@ -170,7 +198,9 @@ test('Beta reads old choices without rewriting, and rejects model and Google cre
   ]){
     const original=JSON.stringify({activeProvider,betaChatGPTSelected,entries});
     writeFileSync(file,original,{mode:0o600});
-    assert.equal(store.snapshot().activeProvider,expected);
+    const state=store.snapshot();
+    assert.equal(state.activeProvider,expected);
+    assert.equal(state.providers.find(p=>p.id==='chatgpt').model,entries.chatgpt.model);
     assert.equal(readFileSync(file,'utf8'),original);
   }
   const external=join(foreign,'other.json');
