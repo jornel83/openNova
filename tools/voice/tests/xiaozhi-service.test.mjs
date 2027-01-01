@@ -82,11 +82,23 @@ async function connect(t, url, overrides = {}, opts = {}) {
   return socket;
 }
 
+const boardHello = JSON.stringify({type:'hello', version:1, transport:'websocket', audio_params:{
+  format:'opus', channels:1, sample_rate:16000, frame_duration:60}});
+
+async function notice(t, url) {
+  const socket = await connect(t,url);
+  const alert = once(socket,'message');
+  socket.send(boardHello);
+  const [data,binary] = await alert;
+  assert.equal(binary,false);
+  assert.deepEqual(JSON.parse(data), {type:'alert', status:'已闭麦', message:'麦克风已关闭', emotion:'neutral'});
+  return socket;
+}
+
 async function listen(t, url) {
   const socket = await connect(t, url);
   const hello = once(socket, 'message');
-  socket.send(JSON.stringify({type:'hello', version:1, transport:'websocket', audio_params:{
-    format:'opus', channels:1, sample_rate:16000, frame_duration:60}}));
+  socket.send(boardHello);
   const {session_id} = JSON.parse((await hello)[0]);
   socket.send(JSON.stringify({session_id, type:'listen', state:'start'}));
   const pong = once(socket, 'pong');
@@ -191,7 +203,10 @@ test('setup is opt-in and same origin, pairing and muted auth cannot launch a vo
   await assert.rejects(connect(t,ws,{'Client-Id':'other'}), /403/);
   await assert.rejects(connect(t,ws+'wrong'), /403/);
   assert.equal(service.status().lastAuthAt, null);
-  await assert.rejects(connect(t,ws), /403/);
+  await assert.rejects(connect(t,ws,{'Protocol-Version':'2'}), /403/);
+  await assert.rejects(connect(t,ws,{Origin:'https://other.invalid'}), /403/);
+  assert.equal(service.status().lastAuthAt, null);
+  await notice(t,ws);
   const status = await (await fetch(panel+'status')).json();
   assert.equal(status.lastRejection, 'muted');
   assert.ok(status.lastAuthAt);
@@ -230,14 +245,14 @@ test('power cut replaces an orphaned connection, voice mute survives a boot and 
   await ended;
   assert.equal(service.status().muted,true);
   assert.equal(await boot(ota),ws);
-  await assert.rejects(connect(t,ws),/403/);
+  await notice(t,ws);
   service.control('unmute');
   service.close();
   const restored = await run();
   assert.ok(restored.status().muted && restored.status().paired);
   assert.equal(restored.setup(),ota);
   assert.equal(restored.status().lastBootAt,null);
-  await assert.rejects(connect(t,ws),/403/);
+  await notice(t,ws);
   restored.control('unmute');
   await listen(t,ws);
   assert.equal(restored.status().phase,'listening');
@@ -285,7 +300,7 @@ test('IP change replaces the listener without changing either address, panel or 
   state = {network:'ready', ip:a};
   await service.refresh();
   assert.equal(await boot(ota),ws);
-  await assert.rejects(connect(t,ws),/403/);
+  await notice(t,ws);
   assert.equal(service.status().lastRejection,'muted');
   state = miss;
   for (let i=0; i<3; i++) await service.refresh();
@@ -350,7 +365,7 @@ test('mute during rebind and shutdown during resolution cannot reactivate an obs
   service.control('mute');
   release.resolve();
   await change;
-  await assert.rejects(connect(t,ws), /403/);
+  await notice(t,ws);
   assert.equal(service.status().muted,true);
   ip = '10.0.0.3';
   wait = Promise.withResolvers();
@@ -382,4 +397,131 @@ test('heartbeat releases a silent socket and leaves a responsive replacement int
     await pong;
   }
   assert.equal(service.status().phase,'listening');
+});
+test('a muted wake shows one notice before hello, discards all input, and closes normally', {timeout:6500}, async t => {
+  const {run,workers} = await fixture(t);
+  const service = await run();
+  const ws = await boot(service.setup());
+  const socket = await notice(t,ws);
+  const start = performance.now();
+  const tail = [], closed = once(socket,'close');
+  socket.on('message',(bytes, binary) => tail.push(binary ? 'binary' : JSON.parse(bytes)));
+  // Even a peer that ignores the protocol and sends audio cannot reach the worker.
+  socket.send(boardHello);
+  socket.send(JSON.stringify({type:'listen',state:'start',mode:'realtime'}));
+  socket.send(Buffer.alloc(200));
+  socket.send('irrelevant text');
+  assert.equal(service.status().connected, false);
+  assert.equal(service.status().phase, 'muted');
+  await assert.rejects(connect(t,ws),/409/);
+  const [code] = await closed;
+  assert.equal(code,1000);
+  assert.ok(performance.now()-start >= 1800);
+  assert.equal(tail.length,1);
+  assert.equal(tail[0].type,'hello');
+  assert.equal(tail[0].transport,'websocket');
+  assert.equal(tail[0].audio_params.frame_duration,60);
+  assert.ok(tail[0].session_id);
+  assert.ok(!JSON.stringify(service.status()).includes(tail[0].session_id));
+  assert.equal(workers.length,0);
+  assert.ok(service.status().muted && !service.status().connected);
+  const again = await notice(t,ws);
+  const done = once(again,'close');
+  service.control('unmute');
+  assert.equal((await done)[0],1000);
+  assert.equal(workers.length,0);
+  await listen(t,ws);
+  assert.equal(workers.length,1);
+});
+
+test('muted socket never becomes a voice connection on unmute, reboot or disconnect', {timeout:5000}, async t => {
+  const {run,workers} = await fixture(t);
+  const service = await run();
+  const ota = service.setup(), ws = await boot(ota);
+  const first = await notice(t,ws);
+  const gone = once(first,'close');
+  assert.equal(await boot(ota),ws);
+  await gone;
+  assert.equal(service.status().wifi,'configured');
+  const second = await notice(t,ws);
+  const lost = once(second,'close');
+  second.terminate();
+  await lost;
+  await boot(ota);
+  const third = await notice(t,ws);
+  const closed = once(third,'close');
+  third.send(Buffer.alloc(20));
+  service.control('unmute');
+  await listen(t,ws);
+  await closed;
+  assert.equal(service.status().muted,false);
+  assert.equal(service.status().connected,true);
+  assert.equal(service.status().phase,'listening');
+  assert.equal(workers.length,1);
+});
+
+test('malformed, binary and missing first messages cannot trigger a muted notice or voice', {timeout:7000}, async t => {
+  const {run,workers} = await fixture(t);
+  const service = await run();
+  const ws = await boot(service.setup());
+  for (const [message,code] of [
+    ['{',1007],[Buffer.alloc(4),1008],['{"type":"listen","state":"start"}',1008],
+    [boardHello.replace('16000','8000'),1008],[null,1006]
+  ]) {
+    const peer = await connect(t,ws);
+    const received = [];
+    peer.on('message', value => received.push(value));
+    const closed = once(peer,'close');
+    if (message !== null) peer.send(message);
+    assert.equal((await closed)[0],code);
+    assert.deepEqual(received,[]);
+    assert.equal(service.status().lastAuthAt,null);
+  }
+  assert.equal(workers.length,0);
+  await notice(t,ws);
+  assert.equal(service.status().lastRejection,'muted');
+});
+test('unmute before hello releases the notice slot but never promotes the old connection', {timeout:5000}, async t => {
+  const {run,workers} = await fixture(t);
+  const service = await run();
+  const ws = await boot(service.setup());
+  const old = await connect(t,ws);
+  service.control('unmute');
+  await listen(t,ws);
+  const ended = once(old,'close');
+  const messages = [];
+  old.on('message', raw => messages.push(JSON.parse(raw).type));
+  old.send(boardHello);
+  old.send('{"type":"listen","state":"start"}');
+  old.send(Buffer.alloc(80));
+  assert.equal((await ended)[0],1000);
+  assert.deepEqual(messages,['hello']);
+  assert.equal(service.status().phase,'listening');
+  assert.equal(service.status().lastRejection,null);
+  assert.equal(workers.length,1);
+  const done = once(workers[0].stdin,'finish');
+  service.control('mute');
+  await done;
+  await boot(service.setup());
+  await notice(t,ws);
+  workers[0].emit('close',1);
+  assert.equal(service.status().lastRejection,'muted');
+  assert.equal(workers.length,1);
+});
+test('a board that never replies to close cannot retain the notice connection', {timeout:6500}, async t => {
+  const {run,workers} = await fixture(t);
+  const service = await run();
+  const url = await boot(service.setup());
+  const peer = await notice(t,url);
+  peer.pause(); // Never consume the server's close frame or respond to it.
+  const state = await fetch(service.panelUrl + 'status').then(r => r.json());
+  assert.equal(state.lastRejection, 'muted');
+  assert.equal(state.connected, false);
+  await new Promise(done => setTimeout(done,3400));
+  assert.equal(workers.length,0);
+  service.control('unmute');
+  await listen(t,url);
+  assert.equal(workers.length,1);
+  assert.equal(service.status().phase,'listening');
+  peer.terminate();
 });

@@ -70,7 +70,7 @@ test('controls post once, ignore stale polls and explain muted rejections', asyn
   await mute;
   stale.resolve(ready);
   await pending;
-  assert.match(ui.hint.textContent,/闭麦拦截.*重新唤醒/);
+  assert.match(ui.hint.textContent,/已向小智发送“麦克风已关闭”提示.*重新唤醒/);
   assert.ok(ui.end.disabled);
   app.data = ready;
   await ui.toggle.onclick();

@@ -30,6 +30,70 @@ export function parseTransport(extra) {
   throw Error('请省略附加参数，或单独指定 --wifi 或 --usb <串口>');
 }
 
+function validHello(msg) {
+  const audio = msg?.audio_params;
+  return msg?.type === 'hello' && msg.transport === 'websocket' && msg.version === 1 &&
+    audio?.format === 'opus' && audio.channels === 1 && audio.sample_rate === 16000 &&
+    [10, 20, 40, 60].includes(audio.frame_duration);
+}
+
+function serverHello(session, frameMs) {
+  return JSON.stringify({type:'hello', version:1, transport:'websocket', session_id:session,
+    audio_params:{format:'opus', sample_rate:24000, channels:1, frame_duration:frameMs}});
+}
+
+// v1.9.4 handles alert synchronously while waiting up to 10 s for server hello.
+// Keep the board in that wait during the notice. This handler has no access
+// to onConnect/onListen and never promotes this socket, even on unmute.
+function mutedNotice(ws, socket, report) {
+  let reply, dismissed = false;
+  let timer = setTimeout(() => ws.terminate(), 3000);
+  ws.on('error', () => ws.terminate());
+  ws.once('close', () => clearTimeout(timer));
+
+  function finish(code = 1000) {
+    if (ws.readyState !== ws.OPEN) return;
+    clearTimeout(timer);
+    // Release OpenAudioChannel and queue a normal close together. Closing
+    // without hello makes the stock board show a timeout after the notice.
+    socket.cork();
+    try {
+      if (reply) ws.send(reply);
+      ws.close(code);
+    } finally {
+      socket.uncork();
+    }
+    // Some board builds do not echo the close control frame.
+    timer = setTimeout(() => ws.terminate(), 1000);
+  }
+
+  // Read just the initial control message. There is no audio listener.
+  ws.once('message', (raw, binary) => {
+    if (ws.readyState !== ws.OPEN) return;
+    if (binary) return finish(1008);
+    let msg;
+    try { msg = JSON.parse(raw.toString()); }
+    catch { return finish(1007); }
+    if (!validHello(msg)) return finish(1008);
+    clearTimeout(timer);
+    reply = serverHello(randomUUID(), msg.audio_params.frame_duration);
+    if (dismissed) return finish();
+    ws.send(JSON.stringify({type:'alert', status:'已闭麦', message:'麦克风已关闭', emotion:'neutral'}));
+    timer = setTimeout(finish, 2200);
+    report('mute-notice');
+  });
+
+  return {
+    get busy() { return !dismissed && ws.readyState === ws.OPEN; },
+    dismiss() {
+      // In-flight hello may still arrive. Finish the original handshake
+      // without an alert, and let a fresh voice wake connect immediately.
+      dismissed = true;
+      if (reply) finish();
+    }
+  };
+}
+
 function handshake(ws, report, onListen, usb) {
   let verified = !usb, listening = false, realtime = false;
   const timeout = setTimeout(() => {
@@ -68,17 +132,13 @@ function handshake(ws, report, onListen, usb) {
     try { msg = JSON.parse(raw.toString()); }
     catch { return ws.close(1007); }
     if (!frameMs) {
-      const audio = msg?.audio_params;
-      if (msg?.type !== 'hello' || msg.transport !== 'websocket' || msg.version !== 1 ||
-          audio?.format !== 'opus' || audio.channels !== 1 || audio.sample_rate !== 16000 ||
-          ![10, 20, 40, 60].includes(audio.frame_duration)) return ws.close(1008);
-      frameMs = audio.frame_duration;
-      report('hello', {frameMs: audio.frame_duration, mcp: msg.features?.mcp === true});
+      if (!validHello(msg)) return ws.close(1008);
+      frameMs = msg.audio_params.frame_duration;
+      report('hello', {frameMs, mcp: msg.features?.mcp === true});
       // In USB mode this socket is provisional. Only the selected physical
       // UART can confirm this fresh UUID. Never accept an echo over Wi-Fi alone.
       usb?.on('session', confirm);
-      ws.send(JSON.stringify({type:'hello', version:1, transport:'websocket', session_id:session,
-        audio_params:{format:'opus', sample_rate:24000, channels:1, frame_duration:audio.frame_duration}}));
+      ws.send(serverHello(session, frameMs));
       return;
     }
     if (msg?.session_id !== session) return;
@@ -194,6 +254,10 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
     return JSON.stringify([req.socket.remoteAddress, id, client]);
   }
   server.setTimeout(10000, socket => socket.destroy());
+  const notices = new WeakMap();
+  function dismissNotice() {
+    if (station) for (const ws of wss.clients) notices.get(ws)?.dismiss();
+  }
   server.on('upgrade', (req, socket, head) => {
     const auth = req.headers.authorization;
     const reason = !configured || usb?.closed || shutdown.signal.aborted ? 'configuration' :
@@ -203,16 +267,23 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
       !wifi && !usb && !auth ? 'missing-token' :
       !wifi && !usb && !matches(auth, 'Bearer ' + token) ? 'token-mismatch' :
       req.headers['protocol-version'] !== '1' ? 'protocol' :
-      isMuted() ? 'muted' : null;
+      !station && isMuted() ? 'muted' : null;
     if (reason) {
       report('upgrade-rejected', {reason});
       return socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n', () => socket.destroy());
     }
-    if ((onListen || usb || wifi) && wss.clients.size) {
+    // A closing notice must not occupy the voice slot on a fresh wake.
+    const busy = station ? [...wss.clients].some(ws => notices.get(ws)?.busy ?? true) : wss.clients.size;
+    if ((onListen || usb || wifi) && busy) {
       report('upgrade-rejected', {reason:'busy'});
       return socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n', () => socket.destroy());
     }
+    const noticeOnly = station && isMuted();
     wss.handleUpgrade(req, socket, head, ws => {
+      if (noticeOnly) {
+        notices.set(ws, mutedNotice(ws, socket, report));
+        return;
+      }
       if (onListen) report('upgraded');
       handshake(ws, report, onListen, usb);
       onConnect?.(ws);
@@ -268,7 +339,7 @@ export async function startEndpoint({host = '127.0.0.1', resumeUrl, report = () 
     server.close();
     server.closeAllConnections();
   }
-  return {otaUrl, close, expiresAt, signal:shutdown.signal};
+  return {otaUrl, close, expiresAt, signal:shutdown.signal, dismissNotice};
 }
 
 if (import.meta.main) {

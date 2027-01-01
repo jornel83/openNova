@@ -50,9 +50,9 @@ export async function startStation({profile, resolve = resolveHost, bind = start
     } else if (event === 'ota') {
       lastBootAt = Date.now();
       lastRejection = null;
-    } else if (event === 'upgraded') {
+    } else if (event === 'upgraded' || event === 'mute-notice') {
       lastAuthAt = Date.now();
-      lastRejection = null;
+      lastRejection = event === 'mute-notice' ? 'muted' : null;
     } else if (event === 'upgrade-rejected') {
       const reason = detail.reason;
       if (reason === 'muted' || reason === 'busy') lastAuthAt = Date.now();
