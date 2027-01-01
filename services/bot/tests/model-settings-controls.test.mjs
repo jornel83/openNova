@@ -66,7 +66,7 @@ test('DeepSeek thinking edits keep the default and expose no credentials across 
   const home=mkdtempSync(join(tmpdir(),'nova-deepseek-controls-'));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
   const store=createModelProviderStore(home);
-  const oauth={chatGPTConnection:async()=>({connected:true,accounts:[]})};
+  const oauth={connected:async()=>true,chatGPTConnection:async()=>({connected:true,accounts:[]})};
   const handle=createModelSettingsControls({store,oauth,exclusive:fn=>fn(),googleSettings:()=>({}),antigravityExecutable:()=>null});
   const id='deepseek', apiKey='fixture-secret';
   const publicState=state=>{
@@ -76,6 +76,15 @@ test('DeepSeek thinking edits keep the default and expose no credentials across 
   };
   const saved=await handle('/model-provider-save',{id,apiKey,thinking:true});
   assert.equal(publicState(saved).thinking,true);
+  const active=await handle('/model-provider-activate',{id});
+  const revision=store.visualRevision();
+  assert.ok(revision);
+  for (const response of [active,await handle('/model-settings',{}),await handle('/model-provider-save',{id,thinking:true})]){
+    assert.doesNotMatch(JSON.stringify(response),/visualRevision|fixture-secret/);
+    assert.equal(JSON.stringify(response).includes(revision),false);
+  }
+  assert.equal(store.visualRevision(),revision);
+  await handle('/model-provider-activate',{id:'chatgpt'});
   assert.equal(publicState(await handle('/model-settings',{})).thinking,true);
   assert.equal(publicState(await handle('/model-provider-save',{id,model:'deepseek-flash'})).thinking,true);
   for (const body of [{id,thinking:'false'}, {id,model:'unknown',thinking:true},

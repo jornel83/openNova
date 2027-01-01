@@ -1,6 +1,6 @@
 import {join} from 'node:path';
 import {existsSync,mkdirSync,writeFileSync} from 'node:fs';
-import {createHash} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
 import {googleOAuthSettings} from '../agent/google-oauth.mjs';
 import {modelCapabilities} from '../agent/model-capabilities.mjs';
 import {ANTIGRAVITY_MODEL,NOVA_MODEL} from '../agent/model.mjs';
@@ -89,6 +89,8 @@ export function createModelProviderStore(home) {
         const template = templateFor(id);
         if (!entry || typeof entry.model !== 'string' || !/^[\w][\w.:/-]{0,199}$/.test(entry.model)) throw Error();
         if (!validThinking(id,entry.model,entry)) throw Error();
+        if (Object.hasOwn(entry,'visualRevision') && (id !== 'deepseek' ||
+            typeof entry.visualRevision !== 'string' || !/^[a-f0-9]{32}$/.test(entry.visualRevision))) throw Error();
         if (id === 'antigravity' && (entry.model !== template.model || Object.keys(entry).some(key => key !== 'model'))) throw Error();
         if (template.authType === 'apiKey' && (typeof entry.apiKey !== 'string' || !entry.apiKey)) throw Error();
         if (id === 'compatible' && apiBase(entry.baseUrl) !== entry.baseUrl) throw Error();
@@ -118,6 +120,21 @@ export function createModelProviderStore(home) {
   function persist(state) {
     saveJson(file(),persisted(state));
     return snapshot(state);
+  }
+  function saveEntry(state,id,entry,activate) {
+    if (id === 'deepseek') {
+      // Scope new visual consent to one selection without changing historical run references.
+      const previous = state.entries[id];
+      if (!previous || entry.apiKey !== previous.apiKey || entry.model !== previous.model ||
+          (entry.thinking === true) !== (previous.thinking === true) || (activate && state.activeProvider !== id)) {
+        entry.visualRevision = randomBytes(16).toString('hex');
+      } else if (previous.visualRevision) {
+        entry.visualRevision = previous.visualRevision;
+      }
+    }
+    state.entries[id] = entry;
+    if (activate) state.activeProvider = id;
+    return persist(state);
   }
   function configured(state,id,binding=state.entries[id]){
     const entry=state.entries[id];
@@ -157,6 +174,10 @@ export function createModelProviderStore(home) {
     },
     // Private transport input. Only snapshot() may cross the HTTP boundary.
     active, selected,
+    visualRevision() {
+      const state = read();
+      return state.activeProvider === 'deepseek' ? state.entries.deepseek.visualRevision ?? null : null;
+    },
     // Bind the model and its thinking mode for this run. Resolve credentials privately at use time.
     activeRef(){
       const provider=active();
@@ -185,7 +206,7 @@ export function createModelProviderStore(home) {
       const model = (input.model ?? previous?.model ?? template.model);
       if (typeof model !== 'string' || !/^[\w][\w.:/-]{0,199}$/.test(model.trim())) throw Error('invalid_model_name');
       const entry = {model:model.trim()};
-      if (!validThinking(id,entry.model,input)) throw Error('invalid_model_settings');
+      if (Object.hasOwn(input,'visualRevision') || !validThinking(id,entry.model,input)) throw Error('invalid_model_settings');
       Object.assign(entry,thinkingSetting(id,entry.model,input.thinking ?? previous?.thinking));
       if (id === 'antigravity' && (entry.model !== template.model ||
           Object.keys(input).some(key => !['id','active','model'].includes(key)))) throw Error('invalid_model_settings');
@@ -199,17 +220,14 @@ export function createModelProviderStore(home) {
         if (apiKey.length > 8192 || /[^\x21-\x7e]/.test(apiKey)) throw Error('invalid_model_api_key');
         Object.assign(entry, {apiKey}, id === 'compatible' ? {baseUrl} : {});
       }
-      state.entries[id] = entry;
-      if (input.active === true) state.activeProvider = id;
-      return persist(state);
+      return saveEntry(state,id,entry,input.active === true);
     },
     activate(id) {
       templateFor(id);
       const state = read();
       if (id === 'google' && !state.entries.google) state.entries.google = {model:templateFor(id).model};
       if (!state.entries[id]) throw Error('model_provider_not_configured');
-      state.activeProvider = id;
-      return persist(state);
+      return saveEntry(state,id,state.entries[id],true);
     },
     remove(id, fallbackProvider) {
       templateFor(id);

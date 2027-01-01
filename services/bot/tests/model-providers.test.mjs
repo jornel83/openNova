@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,statSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,readFileSync,rmSync,statSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
@@ -72,6 +72,71 @@ test('only the official DeepSeek models accept a boolean thinking flag', t => {
   const corrupt={activeProvider:'chatgpt',entries:{chatgpt:{model:'deepseek-flash',thinking:true}}};
   writeFileSync(join(home,'model-providers.json'),JSON.stringify(corrupt));
   assert.throws(()=>store.snapshot(),/invalid_model_settings/);
+});
+
+test('DeepSeek visual consent is stable on no-op edits but never revives after switching away or restoring settings', t=>{
+  const home=mkdtempSync(join(tmpdir(),'nova-visual-revision-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const id='deepseek',model='deepseek-flash',apiKey='fixture-a';
+  const store=createModelProviderStore(home);
+  assert.equal(store.visualRevision(),null);
+  store.save({id,model,apiKey,active:true});
+  const original=store.activeRef(), history=new Set();
+  function rotated(){
+    const revision=store.visualRevision();
+    assert.match(revision,/^[a-f0-9]{32}$/);
+    assert.ok(!history.has(revision));
+    history.add(revision);
+    assert.equal(createModelProviderStore(home).visualRevision(),revision);
+    assert.ok(!JSON.stringify([store.snapshot(),store.active(),store.activeRef(),store.resolveRef(original)]).includes(revision));
+    return revision;
+  }
+  const first=rotated();
+  store.save({id,model,apiKey:' ',thinking:false,active:true});
+  store.save({id,apiKey:' '+apiKey+' '});
+  store.activate(id);
+  store.save({id:'openai',apiKey:'other'});
+  assert.throws(()=>store.save({id,visualRevision:'0'.repeat(32)}),/invalid_model_settings/);
+  assert.throws(()=>store.save({id,apiKey:'bad key'}),/invalid_model_api_key/);
+  assert.equal(store.visualRevision(),first);
+  for(const fields of [{apiKey:'fixture-b'},{apiKey},{model:'deepseek-v4-flash'},{model},{thinking:true},{thinking:false}]){
+    store.save({id,...fields});
+    rotated();
+  }
+  store.activate('chatgpt');
+  assert.equal(store.visualRevision(),null);
+  store.activate(id);
+  rotated();
+  store.save({id:'openai',active:true});
+  assert.equal(store.visualRevision(),null);
+  store.save({id,active:true});
+  rotated();
+  store.remove(id,'chatgpt');
+  assert.equal(store.visualRevision(),null);
+  store.save({id,model,apiKey,active:true});
+  rotated();
+  assert.deepEqual(store.activeRef(),original);
+  assert.equal(store.resolveRef(original).apiKey,apiKey);
+});
+
+test('reading and resaving unchanged DeepSeek settings does not migrate old visual authorizations',t=>{
+  const home=mkdtempSync(join(tmpdir(),'nova-legacy-visual-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const file=join(home,'model-providers.json');
+  const id='deepseek',model='deepseek-flash',apiKey='fixture';
+  const json=JSON.stringify({activeProvider:id,entries:{chatgpt:{model:'legacy'},deepseek:{model,apiKey}}});
+  writeFileSync(file,json,{mode:0o600});
+  const store=createModelProviderStore(home);
+  assert.equal(store.visualRevision(),null);
+  assert.equal(readFileSync(file,'utf8'),json);
+  store.save({id,model,thinking:false,active:true});
+  assert.equal(store.visualRevision(),null);
+  store.save({id,apiKey:'replacement'});
+  assert.ok(store.visualRevision());
+  const changed=JSON.parse(readFileSync(file,'utf8'));
+  changed.entries.deepseek.visualRevision='malformed';
+  writeFileSync(file,JSON.stringify(changed));
+  assert.throws(()=>store.visualRevision(),/invalid_model_settings/);
 });
 
 test('model settings survive restart and expose only credential presence', t => {

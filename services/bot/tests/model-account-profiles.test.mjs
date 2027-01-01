@@ -178,6 +178,10 @@ for(const [profile,[,,purpose]] of Object.entries(profiles)){
     await api('/model-provider-activate',{id});
     const restarted=createModelProviderStore(home);
     const ref=restarted.activeRef();
+    const revision=store.visualRevision();
+    assert.ok(revision);
+    assert.equal(restarted.visualRevision(),revision);
+    assert.throws(()=>createModelProviderStore(foreign).visualRevision(),/invalid_model_settings/);
     assert.equal(ref.dataProfile,profile);
     assert.equal(modelBindingRef(ref).thinking,true);
     assert.equal(restarted.resolveRef(ref).thinking,true);
@@ -188,6 +192,7 @@ for(const [profile,[,,purpose]] of Object.entries(profiles)){
     assert.throws(()=>modelBindingRef(other),/model_provider_changed/);
     await api('/model-provider-save',{id,thinking:false});
     const off=restarted.activeRef();
+    assert.notEqual(restarted.visualRevision(),revision);
     assert.equal(Object.hasOwn(off,'thinking'),false);
     assert.equal(restarted.resolveRef(ref).thinking,true);
     const {dataProfile,...legacy}=off;
