@@ -239,6 +239,7 @@ test('a disconnected Spark account keeps the cover draft and creates no empty pr
   noReviewControls(view);
   assert.equal(toolValue(view,'scene'),'旅行笔记封面');
   assert.equal(ratioText(view),'3:4 · 2K · 1536×2048');
+  noRequestSummary(view);
   assert.equal(view.getByRole('link',{name:'返回'}).getAttribute('href'),'#/work/new/social');
   const prompt=view.getByRole('textbox').value;
   await click(view,'生成图片');
@@ -1687,9 +1688,15 @@ const nativeConfig=()=>config({create:nativeSizes,edit:nativeSizes,multi:nativeS
 const refreshModel=()=>act(async()=>window.dispatchEvent(new window.Event('opennova.image-settings.changed')));
 function toolValue(view,key){
   const tool=view.container.querySelector('.si-'+key+'-tool');
-  assert.equal(tool.textContent,'');
-  assert.equal(tool.querySelectorAll('svg[aria-hidden=true]').length,1);
-  return tool.getAttribute('aria-description');
+  const value=tool.getAttribute('aria-description');
+  assert.equal(tool.textContent,key==='style'?'画面风格':value);
+  assert.equal(tool.querySelectorAll('svg[aria-hidden=true]').length,key==='scene'?2:1);
+  return value;
+}
+function noRequestSummary(view){
+  const base=view.container.querySelector('.si-base');
+  assert.equal(base.querySelector('.si-request-note'),null);
+  assert.doesNotMatch(base.textContent,/原生 \d+ ×|Spark 分两次生成|生成 [12] 张图片/);
 }
 const ratioText=view=>toolValue(view,'ratio');
 const modelButton=view=>view.getByRole('button',{name:/^切换图片模型/});
@@ -1699,7 +1706,7 @@ async function pickModel(view,provider){
   await click(list,provider==='ark'?/^方舟 · Seedream/:provider==='spark'?/^Spark · MiniMax/:/^跟随媒体生成默认/);
 }
 
-test('the four icon tools disclose current values on hover or focus and keep their menu selections',async t=>{
+test('the four tools show their labels at rest and keep their menu selections and keyboard descriptions',async t=>{
   const {requests}=modelService(t);
   const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
   const controls=view.container.querySelector('.si-controls');
@@ -1709,7 +1716,9 @@ test('the four icon tools disclose current values on hover or focus and keep the
     ['count','生成张数','1 张','2 张'],
     ['style','画面风格','未选择','治愈日漫风'],
   ];
-  assert.equal(controls.textContent,'');
+  assert.deepEqual([...controls.querySelectorAll('.si-tool')].map(button=>button.textContent),
+    ['图片生成','1:1 · 1K · 1024×1024','1 张','画面风格']);
+  noRequestSummary(view);
   for(const [key,name,initial,option] of tools){
     const button=within(controls).getByRole('button',{name});
     assert.equal(toolValue(view,key),initial);
@@ -1730,13 +1739,14 @@ test('the four icon tools disclose current values on hover or focus and keep the
     fireEvent.keyDown(selected,{key:'Escape'});
     assert.equal(document.activeElement,button);
     assert.equal(button.getAttribute('aria-expanded'),'false');
-    assert.equal(controls.textContent,'');
+    assert.ok(toolValue(view,key).includes(option));
     fireEvent.mouseEnter(button);
     assert.ok(view.getByRole('tooltip').textContent.includes(option));
     fireEvent.mouseLeave(button);
   }
   assert.equal(ratioText(view),'3:4 · 1K · 960×1280');
-  assert.match(view.container.querySelector('.si-request-note').textContent,/原生 960 × 1280 px.*Spark 分两次生成/);
+  assert.equal(toolValue(view,'count'),'2 张');
+  noRequestSummary(view);
   await click(view,'生成图片');
   assert.deepEqual(requests.map(r=>[r.scene,r.ratio,r.quality,r.count,r.style]),[[1,'3:4','1K',2,2]]);
 });
@@ -1777,7 +1787,9 @@ test('new project selects an in-place model for this draft and keeps its exact n
     return {workflow:workflow(['ready'])};
   });
   const view=await mount(SocialImageStudio,{selectProject,onCreated:id=>opened.push(id)});
-  assert.equal(view.container.querySelector('.si-controls').textContent,'');
+  assert.equal(toolValue(view,'scene'),'图片生成');
+  assert.equal(view.container.querySelector('.si-style-tool').textContent,'画面风格');
+  noRequestSummary(view);
   assert.equal(ratioText(view),'1:1 · 1K · 1024×1024');
   assert.equal(toolValue(view,'count'),'1 张');
   await click(view,'试一试创意产品海报');
@@ -1789,6 +1801,7 @@ test('new project selects an in-place model for this draft and keeps its exact n
   assert.match(view.container.querySelector('.si-provider').textContent,/方舟.*已配置/);
   assert.doesNotMatch(view.container.querySelector('.si-provider').textContent,/提示词发往火山方舟云端/);
   assert.equal(ratioText(view),'1:1 · 2K · 2048×2048');
+  noRequestSummary(view);
   await pickModel(view,'spark');
   assert.equal(ratioText(view),'1:1 · 1K · 1024×1024');
   await pickModel(view,'ark');
