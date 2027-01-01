@@ -2870,3 +2870,247 @@ sys.stdout.buffer.write(bytes.fromhex("89504e470d0a1a0a")+chunk(b'IHDR',header)+
   }
   assert.deepEqual([f.seen.length,f.calls.length],[0,0]);
 });
+
+// Keep the normal Workbench controls, renderer receipts, source checks,
+// native reader and serialization. Only the transport and executor are local.
+async function flashFixture(t,respond){
+  const {createProviderFileReader}=await import('../../agent/provider-file-reader.mjs');
+  const {createModelProviderStore}=await import('../model-providers.mjs');
+  const home=mkdtempSync(join(tmpdir(),'nova-flash-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const models=createModelProviderStore(home);
+  const change=(model,thinking=false)=>models.save({id:'deepseek',model,thinking,active:true,apiKey:'synthetic-token'});
+  change('deepseek-flash');
+  const sent=[];
+  const readNative=createProviderFileReader({getProvider:ref=>models.resolveRef(ref),modelProviderHome:home,
+    readChatGPT:async()=>assert.fail('unexpected fallback'),prepareDocument:async()=>assert.fail('no text fallback'),
+    transportOptions:{fetchImpl:async(url,{body,signal})=>{
+      const data=JSON.parse(body);
+      sent.push({url,data});
+      const value=await respond(sent.length,signal);
+      const event={choices:[{index:0,delta:{content:JSON.stringify(reading(value))},finish_reason:'stop'}]};
+      return new Response('data: '+JSON.stringify(event)+'\n\ndata: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});
+    }}});
+  const f=await fixture(t,async()=>summerPlan,{models,readNative});
+  f.settings.image=()=>png(1536,2048);
+  return Object.assign(f,{sent,change,models});
+}
+async function reviewFields(f,r,index=0){
+  const {analysisTarget}=await f.service.config();
+  return {analysisKey:analysisTarget.key,roundId:r.id,index,fileId:r.candidates[index].file.id,
+    confirmed:true,allowReview:true,...r.order.length&&{allowVision:true},actionId:id(),revision:f.state().revision};
+}
+
+test('Flash reference plan and one manual review use actual JPEG messages and preserve the generation receipt',local,async t=>{
+  const f=await flashFixture(t,n=>n===1?adPlan:reviewFailure);
+  const info=(await f.service.config()).analysisTarget;
+  assert.equal(info.vision,true);
+  assert.equal(info.model,'deepseek-flash');
+  assert.doesNotMatch(JSON.stringify(info),/synthetic-token|endpointKey|apiKey|baseUrl/);
+  const source=png(888,1184),a=await f.upload(source);
+  const request=editFrom(a.reference,'帮我在图1加一句清爽的广告语',{analysisKey:info.key,allowReview:false});
+  await assert.rejects(f.submit('generate',{...request,analysisKey:undefined}),/image_model_changed/);
+  assert.equal(f.sent.length,0);
+  await f.submit('generate',request);
+  const r=await f.wait();
+  assert.equal(r.candidates[0].status,'ready',JSON.stringify(r.report));
+  assert.equal(f.sent.length,1);
+  assert.equal(f.calls[0].args.provider,'spark');
+  assert.deepEqual(f.calls[0].args.references,[a.path]);
+  assert.equal(r.candidates[0].visualReview,undefined);
+  const op=f.calls[0].operationId,before=f.ops.get(op),originalId=r.generationId;
+  const old=await reviewFields(f,r);
+  // A valid project image in place of the actual source is still the wrong grant.
+  f.ops.put({...before,inputs:[{path:before.file.path,sha256:before.file.sha256}]});
+  await assert.rejects(f.submit('review',old),/social_image_changed/);
+  f.ops.put(before);
+  for(const bad of [{confirmed:false},{allowReview:false},{allowVision:undefined},{fileId:'file-wrong'},{analysisKey:undefined},
+    {model:'other'},{prompt:'override'},{index:1}]){
+    await assert.rejects(f.submit('review',{...old,...bad}),/social_image_invalid/);
+  }
+  await assert.rejects(f.handle('/social-image-action',{action:'review',...old},false),/social_image_unavailable/);
+  f.change('deepseek-flash',true);
+  await assert.rejects(f.submit('review',old),/image_model_changed/);
+  await assert.rejects(f.submit('generate',request),/image_model_changed/);
+  assert.equal(f.sent.length,1);
+  const fields=await reviewFields(f,r);
+  assert.notEqual(fields.analysisKey,old.analysisKey);
+  f.settings.identity=null; // Inspecting an existing image requires no generator.
+  const [p]=await Promise.all([f.submit('review',fields),f.submit('review',fields)]);
+  assert.equal(p.workflow.rounds[0].candidates[0].visualReview.status,'pending');
+  const saved=await f.wait();
+  assert.equal(saved.generationId,originalId);
+  assert.equal(saved.candidates[0].visualReview.status,'failed');
+  assert.equal(saved.candidates[0].canRepair,true);
+  assert.equal(f.sent.length,2);
+  assert.deepEqual(f.ops.get(op),before);
+  const {imagePreview}=await import('../images/vision-preview.mjs');
+  const encoded=async bytes=>'data:image/jpeg;base64,'+(await imagePreview({contentType:'image/png',bytes})).toString('base64');
+  const src=await encoded(source),result=await encoded(f.settings.image());
+  for(const [i,{url,data}] of f.sent.entries()){
+    assert.equal(url,'https://api.deepseek.com/chat/completions');
+    assert.equal(data.model,'deepseek-flash');
+    assert.equal(data.thinking.type,i?'enabled':'disabled');
+    assert.equal(data.tools,undefined);
+    const content=data.messages.at(-1).content;
+    assert.deepEqual(content.filter(c=>c.type==='image_url').map(c=>c.image_url.url),i?[result,src]:[src]);
+    assert.doesNotMatch(JSON.stringify(content),/synthetic-token|nova-social-host-|data:image\/png/);
+  }
+  await f.restart();await f.submit('review',fields);
+  await assert.rejects(f.submit('review',{...fields,revision:f.state().revision,actionId:id()}),/social_image_invalid/);
+  assert.equal(f.calls.length,1);
+  assert.equal(f.sent.length,2);
+  assert.equal(f.state().rounds[0].candidates[0].visualReview.status,'failed');
+  assert.doesNotMatch(JSON.stringify(f.state()),/synthetic-token|data:image|endpointKey/);
+});
+
+test('Flash photo grants survive an unchanged save only, not key rotation, recreation or leaving and returning',local,async t=>{
+  const f=await flashFixture(t,()=>reviewSuccess);
+  const {models}=f;
+  const original=models.activeRef();
+  const source=await f.upload(png(888,1184));
+  await f.submit('generate',{...summerPoster,allowReview:false});
+  const r=await f.wait();
+  const initial=await reviewFields(f,r);
+  f.change('deepseek-flash');
+  await f.restart();
+  assert.equal((await reviewFields(f,r)).analysisKey,initial.analysisKey);
+  const replace=()=>models.save({id:'deepseek',active:true,apiKey:'synthetic-replacement'});
+  for(const rotate of [replace,()=>{
+    models.activate('chatgpt');
+    models.activate('deepseek');
+  },()=>{
+    models.activate('chatgpt');
+    models.remove('deepseek');
+    replace();
+  },()=>{f.change('deepseek-flash',true);f.change('deepseek-flash');}]){
+    const prev=await reviewFields(f,r);
+    rotate();
+    assert.deepEqual(models.activeRef(),original);
+    const target=(await f.service.config()).analysisTarget;
+    assert.ok(target.vision);
+    assert.notEqual(target.key,prev.analysisKey);
+    assert.ok(!JSON.stringify(target).includes(models.visualRevision()));
+    await assert.rejects(f.submit('review',prev),/image_model_changed/);
+    await assert.rejects(f.submit('generate',editFrom(source.reference,adRequest,{analysisKey:prev.analysisKey})),/image_model_changed/);
+  }
+  // Change credentials again after the UI grant has passed, while the
+  // service is still waiting for the native dimensions.
+  const entered=Promise.withResolvers(),gate=Promise.withResolvers();
+  const {analysisKey}=await reviewFields(f,r);
+  f.settings.probe=()=>{entered.resolve();return gate.promise;};
+  const request=f.submit('generate',editFrom(source.reference,adRequest,{analysisKey}));
+  await entered.promise;
+  models.save({id:'deepseek',active:true,apiKey:'synthetic-next'});
+  gate.resolve(caps);
+  await assert.rejects(request,/image_model_changed/);
+  assert.equal(f.sent.length,0);
+  assert.equal(f.calls.length,2);
+  delete f.settings.probe;
+  await f.submit('review',await reviewFields(f,r));
+  assert.equal((await f.wait()).candidates[0].visualReview.status,'passed');
+  assert.equal(f.sent.length,1);
+  assert.ok(!JSON.stringify(f.sent).includes(models.visualRevision()));
+  assert.equal(f.calls.length,2);
+});
+
+test('a late Flash verdict is not adopted after changing the analysis settings and never restarts generation',local,async t=>{
+  const pending=Promise.withResolvers(),received=Promise.withResolvers();
+  const f=await flashFixture(t,()=>{received.resolve();return pending.promise;});
+  await f.submit('generate',{...summerPoster,allowReview:false});
+  const r=await f.wait(),op=f.calls[0].operationId,before=f.ops.get(op);
+  const fields=await reviewFields(f,r);
+  await f.submit('review',fields);
+  await received.promise;
+  f.change('deepseek-flash',true);
+  pending.resolve(reviewSuccess);
+  const saved=await f.wait();
+  assert.equal(saved.candidates[0].visualReview.status,'not_checked');
+  assert.equal(saved.candidates[0].canRepair,false);
+  await f.restart();
+  await f.submit('review',fields);
+  assert.equal(f.sent.length,1);
+  assert.equal(f.calls.length,2);
+  assert.deepEqual(f.ops.get(op),before);
+});
+
+test('manual result review checks official Flash variants, rejects Pro and cannot follow another model',local,async t=>{
+  const f=await flashFixture(t,()=>reviewSuccess);
+  f.settings.ark='isolated';
+  await f.submit('generate',{...summerPoster,provider:'ark',modelChoice:'ark',modelRevision:'initial',allowReview:false});
+  const original=await f.wait();
+  assert.equal(f.calls.length,2);
+  assert.ok(f.calls.every(c=>c.args.provider==='ark'));
+  const key=await reviewFields(f,original);
+  for(const model of ['deepseek-v4-pro','deepseek-unknown']){
+    f.models.save({id:'deepseek',model,active:true});
+    assert.equal((await f.service.config()).analysisTarget.vision,false);
+    await assert.rejects(f.submit('review',key),/image_model_changed/);
+    await assert.rejects(f.submit('review',await reviewFields(f,original)),/image_model_changed/);
+  }
+  assert.equal(f.sent.length,0);
+  for(const [index,model] of ['deepseek-v4-flash','deepseek-v4-flash-vision-exp'].entries()){
+    f.change(model);
+    await f.submit('review',await reviewFields(f,original,index));
+    const {candidates}=await f.wait();
+    assert.equal(candidates[index].visualReview.status,'passed');
+    if(!index)assert.equal(candidates[1].visualReview,undefined);
+    assert.equal(f.sent[index].data.model,model);
+    assert.equal(f.sent[index].data.messages.at(-1).content.filter(v=>v.type==='image_url').length,1);
+  }
+  assert.equal(f.calls.length,2);
+});
+
+test('stopping or restarting a pending manual review does not republish or automatically review an image',local,async t=>{
+  for(const stop of [true,false]){
+    const entered=Promise.withResolvers(),gate=Promise.withResolvers();
+    const f=await visualFixture(t,input=>{entered.resolve(input.signal);return gate.promise;});
+    f.settings.image=()=>png(1536,2048);
+    await f.submit('generate',{count:1});
+    const r=await f.wait(),op=f.calls[0].operationId,before=f.ops.get(op);
+    const request=await reviewFields(f,r);
+    await f.submit('review',request);
+    const signal=await entered.promise;
+    if(stop){
+      await f.submit('stop',{roundId:r.id});
+      await f.wait();
+    }else await f.restart();
+    assert.ok(signal.aborted);
+    gate.resolve(reading(reviewSuccess));
+    await f.restart();
+    await f.submit('review',request);
+    const saved=await f.wait();
+    assert.equal(saved.candidates[0].visualReview.status,'not_checked');
+    assert.equal(saved.candidates[0].canRepair,false);
+    assert.deepEqual(f.ops.get(op),before);
+    assert.equal(f.calls.length,1);
+    assert.equal(f.seen.length,1);
+  }
+});
+
+test('manual review checks source integrity and a failed review needs a separate repair confirmation',local,async t=>{
+  const f=await visualFixture(t,d=>reading(d.filename==='result.jpg'?reviewFailure:adPlan));
+  f.settings.image=()=>png(1536,2048);
+  await f.submit('generate',{count:1});
+  const r=await f.wait();
+  const fields=await reviewFields(f,r);
+  const path=f.ops.get(f.calls[0].operationId).file.path;
+  const original=readFileSync(path);
+  writeFileSync(path,png(200,200));
+  await assert.rejects(f.submit('review',fields),/social_image_file_changed/);
+  assert.equal(f.seen.length,0);
+  writeFileSync(path,original);
+  await f.submit('review',fields);
+  const result=await f.wait();
+  assert.equal(result.candidates[0].canRepair,true);
+  assert.equal(f.calls.length,1);
+  const repair={roundId:r.id,index:0,allowVision:true,allowReview:false,provider:'spark',modelRevision:'initial'};
+  await assert.rejects(f.submit('repair',repair),/image_repair_unavailable/);
+  await f.submit('repair',{...repair,confirmed:true});
+  await f.wait();
+  assert.equal(f.calls.length,2);
+  assert.equal(f.seen.length,2);
+  assert.match(f.seen[1].question,/标题左侧缺字/);
+  assert.deepEqual(f.calls[1].args.references,[path]);
+  assert.equal(f.state().rounds[0].candidates[0].canRepair,false);
+});

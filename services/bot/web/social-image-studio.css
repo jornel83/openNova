@@ -251,6 +251,8 @@ html[data-theme="dark"] .si-look-grid button[aria-pressed=true] span { outline-c
   .si-tile:not(:hover):not(:focus-within) .si-actions button:not([aria-pressed=true]) { opacity:0; }
 }
 .si-pixels { display:block; text-align:center; font-size:12px; color:var(--si-sub); margin-top:6px; }
+.si-tile .si-check-image { display:flex; margin:2px auto; color:var(--accent-ink); }
+.si-tile .wb-image-confirm { color:var(--si-hint); overflow-wrap:anywhere; }
 .si-state { display:flex; align-items:center; justify-content:center; flex-direction:column; gap:8px; text-align:center; padding:12px; min-height:112px; color:var(--si-hint); }
 .si-state strong { font-size:13px; }
 .si-wait { background:linear-gradient(100deg,var(--surface-muted) 35%,var(--surface-soft) 50%,var(--surface-muted) 65%); background-size:250% 100%; animation:si-busy 1.5s linear infinite; }

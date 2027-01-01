@@ -2652,3 +2652,242 @@ test('visual workflow: a short take holds its last frame rather than stretching 
   assert.equal(reads.length,1);
   assert.equal(renders.length,0);
 });
+
+// Use the real provider reader and the streaming text client. Only their
+// HTTP boundary is replaced, so a model-only mock cannot hide dropped pixels.
+async function flashRoute(t,reply){
+  const {createProviderFileReader}=await import('../../agent/provider-file-reader.mjs');
+  const selected={id:'deepseek',model:'deepseek-flash',endpointKey:'fixture'},
+    calls=[],models={activeRef:()=>({...selected}),resolveRef:ref=>({...ref,baseUrl:'https://fixture.invalid',apiKey:'mock'})};
+  t.mock.method(globalThis,'fetch',async(url,init)=>{
+    const body=JSON.parse(init.body),content=body.messages.at(-1).content;
+    const images=Array.isArray(content)?content.filter(p=>p.type==='image_url').map(p=>p.image_url.url):[];
+    const text=Array.isArray(content)?content.find(p=>p.type==='text').text:content;
+    calls.push({body,url,images,text});
+    const value=await reply({body,images,text});
+    const delta={content:JSON.stringify(value)};
+    return new Response('data: '+JSON.stringify({choices:[{index:0,delta,finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n',
+      {headers:{'content-type':'text/event-stream'}});
+  });
+  const readNative=createProviderFileReader({getProvider:models.resolveRef,prepareDocument:()=>assert.fail('unexpected OCR')});
+  return {selected,models,readNative,calls};
+}
+const flashReading=content=>({status:'read',content,limitation:null});
+const consentFor=w=>({allowAnalysis:true,expectedVisualModel:w.visualModelKey});
+
+test('DeepSeek Flash: authorized browser sheets and uploaded pixels feed a real planning and storyboard request',async t=>{
+  const directions={recommended:0,options:[1,2,3].map(n=>({title:'主题'+n,format:'演示',synopsis:'第'+n+'种处理',hook:'提问',reason:'直观'}))};
+  const responses=[{title:'菜肴',summary:'逐步演示',hasCharacters:false,seconds:12},directions,
+    {roles:[],scene:{description:'厨房',ref:1},shots:shots()}];
+  const {models,selected,readNative,calls}=await flashRoute(t,({images})=>images.length?
+    flashReading(images.length===2?'F01 油锅特写':'蓝白瓷砖'):responses.shift());
+  const {complete,...browser}=browserModel();
+  const {call,act,upload,state,renders}=await fixture(t,{modelContext:{...browser,models,readNative}});
+  const id=(await upload('private-role.png',picture)).reference.id;
+  const input={brief:{...linkedBrief,refs:[{id,number:1}]}};
+  const access=()=>call('short-video-state',{researchOnly:true});
+  const prior=await access();
+  assert.equal(prior.visualModel,selected.model);
+  await assert.rejects(act('research',input),/analysis_permission/);
+  selected.thinking=true;
+  await assert.rejects(act('research',{...input,...consentFor(prior)}),/analysis_permission/);
+  assert.equal(calls.length,0);
+  const w=await act('research',{...input,...consentFor(await access())});
+  assert.equal(w.research.observation.status,'observed');
+  assert.deepEqual(calls[0].images,captured().images.map(img=>'data:image/jpeg;base64,'+img.bytes.toString('base64')));
+  assert.deepEqual(calls[1].images,['data:image/png;base64,'+picture.toString('base64')]);
+  assert.match(calls[2].text,/F01 油锅特写/);
+  assert.match(calls[2].text,/蓝白瓷砖/);
+  const d=await act('directions',{summary:w.research.summary,selected:[],seconds:12});
+  await act('storyboard',{group:0,choice:d.choice,option:d.groups[0].options[d.choice]});
+  assert.equal(state().board.shots.length,3);
+  assert.equal(calls.length,5);
+  for(const {body,url} of calls){
+    assert.equal(url,'https://fixture.invalid/chat/completions');
+    assert.equal(body.model,selected.model);
+    assert.equal(body.thinking.type,'enabled');
+    assert.equal(body.tools,undefined);
+    assert.doesNotMatch(JSON.stringify(body),/private-role|xsec_token/);
+  }
+  assert.match(calls.at(-1).text,/F01 油锅特写/);
+  assert.equal(renders.length,0);
+});
+
+test('DeepSeek Flash: switching settings during capture prevents sending a sheet until explicitly retried',async t=>{
+  const {models,selected,readNative,calls}=await flashRoute(t,()=>flashReading('F02 菜肴出锅'));
+  selected.model='deepseek-v4-flash-vision-exp';
+  const modelContext={...browserModel(),models,readNative,observeVideo:async()=>{selected.thinking=true;return captured();}};
+  const {call,act,restart,state}=await fixture(t,{modelContext});
+  const prior=await call('short-video-state',{researchOnly:true});
+  const w=await act('research',{brief:linkedBrief,...consentFor(prior)});
+  assert.equal(calls.length,0);
+  assert.equal(w.research.observation.status,'failed');
+  assert.equal(w.research.observation.sheets.length,2);
+  await restart();
+  const retry={summary:'只看画面',selected:[],seconds:12};
+  await assert.rejects(act('retryVideo',{...retry,...consentFor(prior)}),/analysis_permission/);
+  assert.equal(calls.length,0);
+  await act('retryVideo',{...retry,...consentFor(state())});
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].images.length,2);
+  assert.equal(state().research.observation.status,'observed');
+});
+
+test('DeepSeek Flash: real locked frame, local shot and paired final-cut previews use a single explicitly bound reviewer',async t=>{
+  const clean={...visionPass,embeddedKinds:[],cells:[],beforePresent:true,resolved:true,preserved:true};
+  const {models,selected,readNative,calls}=await flashRoute(t,()=>flashReading(JSON.stringify(clean)));
+  selected.model='deepseek-v4-flash';
+  const {act,state,ops,previous,renders,projects}=await mapo94(t,{real:true,visualContext:{models,readVisual:readNative}});
+  const row=ops.list('short_video')[0];
+  row.board.shots[3].keyframe.locked=true;
+  ops.put(row);
+  const target=reviewFrame(state(),3);
+  const local={kind:'shot',index:7,image:row.board.shots[7].media,start:2,end:2.67};
+  const stale=consentFor(state());
+  await assert.rejects(act('visualReview',{allowAnalysis:true,targets:[target]}),/permission/);
+  await act('visualAuto',{enabled:true,...stale});
+  selected.thinking=true;
+  assert.equal(state().visualAuto,false);
+  await assert.rejects(act('visualReview',{targets:[target],...stale}),/permission/);
+  assert.equal(calls.length,0);
+  const checked=await act('visualReview',{targets:[target,local],...consentFor(state())});
+  assert.equal(checked.board.shots[3].keyframe.visualReview.model,selected.model);
+  assert.equal(checked.board.shots[3].keyframe.visualReview.status,'passed');
+  assert.ok(calls[1].text.includes('2.037222'));
+  const lib=materialLibrary(projects,row);
+  const before=lib.get(row.versions[0].video),after=lib.get(row.versions[3].video);
+  const {reviewVisualMedia}=await import('../images/visual-review.mjs');
+  const result=await reviewVisualMedia({kind:'repair',asset:after,refs:[before],start:21,end:21.67,
+    providerRef:models.activeRef(),readNative,allowReview:true,allowVision:true,brief:'检查原片重复字幕'});
+  assert.equal(result.status,'passed');
+  assert.equal(calls[2].images.length,2);
+  assert.equal(calls.length,3);
+  for(const {body,images} of calls){
+    assert.equal(body.model,selected.model);
+    assert.equal(body.thinking.type,'enabled');
+    assert.ok(images.length&&images.every(src=>src.startsWith('data:image/jpeg;base64,')));
+  }
+  for(selected.model of ['deepseek-v4-pro','unknown']){
+    assert.equal(state().visualModel,null);
+    await assert.rejects(act('visualReview',{targets:[target],...consentFor(state())}),/permission/);
+  }
+  assert.equal(calls.length,3);
+  assert.deepEqual(ops.list('short_video')[0].receipts,previous.receipts);
+  assert.equal(state().final,2);
+  assert.equal(renders.length,0);
+});
+
+test('DeepSeek Flash: a resumed material read needs the current model binding, not an old thinking or endpoint grant',async t=>{
+  let fail=true;
+  const {models,selected,readNative,calls}=await flashRoute(t,()=>fail?flashReading(''):flashReading('浅色厨房'));
+  const {call,act,upload,state,restart,renders}=await fixture(t,{modelContext:{...browserModel(),models,readNative}});
+  const main=(await upload('厨房.png',picture)).reference.id;
+  const prior=consentFor(await call('short-video-state',{researchOnly:true}));
+  const stopped=await act('research',{brief:{...brief,main},...prior},'failed');
+  assert.equal(stopped.error,'short_video_plan_vision');
+  assert.equal(stopped.job.researchImages,true);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].body.thinking.type,'disabled');
+  fail=false;selected.endpointKey='updated';await restart();
+  await assert.rejects(act('resume',prior),/analysis_permission/);
+  await assert.rejects(act('resume',{}),/analysis_permission/);
+  assert.equal(calls.length,1);
+  const w=await act('resume',consentFor(state()));
+  assert.equal(calls.length,2);
+  assert.equal(w.research.materialNotes[0].text,'浅色厨房');
+  assert.equal(renders.length,0);
+});
+
+test('DeepSeek Flash: a same-model configuration revision revokes auto and pending single-review consent across reopen',async t=>{
+  const {models,readNative,calls}=await flashRoute(t,()=>flashReading(JSON.stringify(visionPass)));
+  let revision=null;
+  models.visualRevision=()=>revision;
+  const original=models.activeRef();
+  const {act,state,restart,ops,previous,renders}=await mapo94(t,{real:true,visualContext:{models,readVisual:readNative}});
+  const targets=[reviewFrame(state(),3)];
+  for(const next of [randomUUID(),randomUUID()]){
+    const prior=consentFor(state());
+    await act('visualAuto',{enabled:true,...prior});
+    await restart();
+    assert.equal(state().visualAuto,true);
+    revision=next;
+    assert.deepEqual(models.activeRef(),original);
+    assert.equal(state().visualAuto,false);
+    assert.notEqual(state().visualModelKey,prior.expectedVisualModel);
+    await assert.rejects(act('visualReview',{targets,...prior}),/analysis_permission/);
+    await assert.rejects(act('visualAuto',{enabled:true,...prior}),/analysis_permission/);
+    assert.equal(calls.length,0);
+  }
+  await act('visualReview',{targets,...consentFor(state())});
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].body.model,original.model);
+  assert.equal(JSON.stringify(calls[0].body).includes(revision),false);
+  assert.deepEqual(ops.list('short_video')[0].receipts,previous.receipts);
+  assert.equal(renders.length,0);
+});
+
+test('DeepSeek Flash: a same-model configuration revision during browser capture holds the saved sheets for fresh consent',async t=>{
+  const {models,readNative,calls}=await flashRoute(t,()=>flashReading('F01 厨房'));
+  let revision=randomUUID(),captures=0;
+  models.visualRevision=()=>revision;
+  const original=models.activeRef();
+  const modelContext={...browserModel(),models,readNative,observeVideo:async()=>{
+    captures++;
+    await tick();
+    revision=randomUUID();
+    return captured();
+  }};
+  const {call,act,restart,state}=await fixture(t,{modelContext});
+  const prior=consentFor(await call('short-video-state',{researchOnly:true}));
+  const w=await act('research',{brief:linkedBrief,...prior});
+  assert.deepEqual(models.activeRef(),original);
+  assert.equal(calls.length,0);
+  assert.equal(w.research.observation.status,'failed');
+  assert.equal(w.research.observation.sheets.length,2);
+  await restart();
+  const retry={summary:'检查画面',selected:[],seconds:12};
+  await assert.rejects(act('retryVideo',{...retry,...prior}),/analysis_permission/);
+  assert.equal(calls.length,0);
+  await act('retryVideo',{...retry,...consentFor(state())});
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].images.length,2);
+  assert.equal(captures,1);
+});
+
+for(const visual of [true,false])test('DeepSeek Flash: resume preserves the saved '+(visual?'visual':'ASR-only')+' inspection scope',async t=>{
+  const {models,selected,readNative,calls}=await flashRoute(t,()=>assert.fail('unexpected transport'));
+  const started=Promise.withResolvers(),release=Promise.withResolvers(),checks=[];
+  const {board,act,body,call,wait,state,restart,renders}=await fixture(t,{visualContext:{models,readVisual:readNative},
+    audit:async({asr,reviewVisual})=>{
+      if(asr||reviewVisual){
+        checks.push({asr,visual:!!reviewVisual});
+        started.resolve();await release.promise;
+      }
+      return {warnings:[],sourceDuration:4,offset:0,cues:[],missing:[]};
+    }});
+  const w=await board();
+  await act('looks',{shots:w.board.shots,allowGeneration:true});
+  await act('confirm');
+  await act('render',{shots:w.board.shots,allowGeneration:true});
+  const before=renders.length;
+  const fields={visual,asr:!visual,...(visual?consentFor(state()):{allowAnalysis:true})};
+  await call('short-video-action',body('inspect',fields));
+  await started.promise;
+  await call('short-video-action',body('pause'));
+  release.resolve();
+  const {job}=await wait('paused');
+  assert.equal(job.visual,visual);
+  assert.equal(job.asr,!visual);
+  selected.model='deepseek-v4-pro';
+  await restart();
+  if(visual){
+    await assert.rejects(act('resume',{allowAnalysis:true,visual:false}),/analysis_permission/);
+    assert.equal(checks.length,1);
+    selected.model='deepseek-v4-flash';
+    await assert.rejects(act('resume',fields),/analysis_permission/);
+  }
+  await act('resume',{visual,...(visual?consentFor(state()):{allowAnalysis:true})});
+  assert.deepEqual(checks,Array(3).fill({asr:!visual,visual}));
+  assert.equal(renders.length,before);
+  assert.equal(calls.length,0);
+});

@@ -22,6 +22,11 @@ export const creationPrompt='参考图片中的主体和风格，按所选画幅
 export const referenceLabels={auto:'AI 判断',edit:'原图修改',reference:'参考创作'};
 export const referenceNote='参考创作会重新构图，透明区域按白底处理。';
 export const imageAnalysisNote='会将所选图片的预览发给当前模型分析，用于规划画面，可能使用云端服务。预览会压缩并移除元数据。';
+export function previewNotice(target){
+  if(!target)return imageAnalysisNote;
+  if(!target.vision)return '当前分析模型不支持看图。请在模型设置中选择支持图片的模型。';
+  return imageAnalysisNote.replace('当前模型',' '+target.model+' ');
+}
 export const lookKeys=Object.keys(looks);
 export const selectedLooks=draft=>lookKeys.filter(key=>draft[key] && looks[key][draft[key]]);
 export const reviewing=item=>item.visualReview?.status==='pending';
@@ -212,7 +217,7 @@ export function imageRoute(config,prompt,frozen,modelChoice){
   const explicit=frozen?null:requestedProvider(prompt);
   const provider=frozen||modelChoice||explicit||config?.provider||'spark';
   const modelRevision=config?.revision;
-  const route={provider,modelRevision,explicit};
+  const route={provider,modelRevision,explicit,...config?.analysisTarget&&{analysisTarget:config.analysisTarget}};
   if(config?.provider&&(!modelRevision||typeof modelRevision!=='string'))return {...route,error:'image_model_invalid'};
   if(!frozen&&(explicit==='ambiguous'||modelChoice&&explicit&&explicit!==modelChoice))
     return {...route,error:'image_model_ambiguous'};
@@ -271,6 +276,11 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
     // A previous review grant never authorizes sending a new result. Source
     // previews used to plan edits have their own permission (allowVision).
     authorization={provider,modelRevision,...draft?.modelChoice&&{modelChoice:draft.modelChoice},allowReview:false};
+    if(draft?.refs.length||fields?.allowVision){
+      const target=config.analysisTarget;
+      if(route&&route.analysisTarget?.key!==target?.key)throw Error('image_model_changed');
+      if(target)authorization.analysisKey=target.key;
+    }
     if(draft){
       referenceMode=modeFor(draft,caps);
       if(route&&modeFor(draft,route.caps)!==referenceMode)throw Error('unsupported_spark_image_size');

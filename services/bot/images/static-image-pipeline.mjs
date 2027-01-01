@@ -1,5 +1,6 @@
 /** Shared foreground-only image routing. No background task consumes this preference. */
 import {createHash,randomUUID} from 'node:crypto';
+import {supportsChatImages} from '../../agent/chat-vision.mjs';
 import {sparkImageConnection,sparkH3Image} from './spark-api.mjs';
 import {arkImageIdentity} from './ark-credentials.mjs';
 import {staticModels,arkCanvases,requestedProvider,chatFrame} from './static-image-spec.mjs';
@@ -13,7 +14,7 @@ import {withinImageBudget,imageAnalysisTimeoutMs} from '../projects/social-image
 import {staticPreviews,reviewStaticImage,uncertainReview} from './static-image-review.mjs';
 import {chatImageUnderstanding} from './chat-image-understanding.mjs';
 import {sparkErrors} from '../spark-messages.mjs';
-import {mediaModelBinding} from './media-model-binding.mjs';
+import {mediaModelBinding,visualGrantBinding} from './media-model-binding.mjs';
 
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 function profile(home){
@@ -42,6 +43,18 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
   }
   function active(){
     try{return models?.activeRef()??null;}catch{return null;}
+  }
+  function visualBinding(ref){
+    const grant=visualGrantBinding(ref,models);
+    return grant===ref?undefined:hash(grant);
+  }
+  // New foreground grants bind the exact selected analysis route. Do not
+  // expose a private endpoint or reuse a generation credential as consent.
+  function analysisTarget(){
+    const ref=active();
+    const named=typeof ref?.model==='string'&&/^[\w][\w.:/-]{0,199}$/u.test(ref.model)&&!sensitiveBrief.test(ref.model);
+    return {key:visualBinding(ref)??hash(ref),vision:!!(named&&supportsChatImages(ref)&&typeof readNative==='function'),
+      provider:named&&typeof ref.id==='string'&&/^[a-z]{1,32}$/.test(ref.id)?ref.id:'',model:named?ref.model:'',thinking:ref?.thinking===true};
   }
   async function settings(body={}){
     if(!body||typeof body!=='object'||Array.isArray(body))throw Error('image_model_invalid');
@@ -99,14 +112,17 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
     }
     const target=explicit??modelChoice??pref.provider;
     if(provider!==undefined&&target!==provider)changed();
-    const analysis=active();
+    const analysis=active(),grant=visualBinding(analysis);
     return {provider:target,model:staticModels[target],modelRevision:pref.revision,identity:identity(target),
+      ...grant&&{visualBinding:grant},
       analysisModel:analysis?.model??'',analysisBinding:hash(mediaModelBinding(analysis))};
   }
-  function assert(route){
+  function assert(route,vision=false){
+    const ref=active();
     if(!route||!Object.hasOwn(staticModels,route.provider)||route.model!==staticModels[route.provider]||
        route.modelRevision!==preference().revision||identity(route.provider)!==route.identity||
-       route.analysisBinding!==hash(mediaModelBinding(active())))changed();
+       route.analysisBinding!==hash(mediaModelBinding(ref))||
+       vision&&ref?.id==='deepseek'&&route.visualBinding!==visualBinding(ref))changed();
   }
   async function resolve({text,provider,modelRevision,refs=[],signal,width,height,size,ratio,quality,scene=-1,frozen,
     referenceMode,imageMode}){
@@ -147,7 +163,7 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
   // No user file path or credential is placed into the model's brief.
   async function planRound({text,route,refs=[],allowVision,signal,history=[],repair=false,verify:guard,brief,progress,previews,
     roles,poseChange=false}){
-    const check=()=>{signal?.throwIfAborted();guard?.();assert(route);};
+    const check=()=>{signal?.throwIfAborted();guard?.();assert(route,refs.length>0);};
     check();
     if(roles!==undefined&&!validImageRoles(roles,refs.length))throw Error('image_reference_changed');
     // Changing a pose starts a fresh composition. The previous round's
@@ -182,15 +198,29 @@ export function createStaticImagePipeline({home,ops,models,readNative,clientFact
     return {...result,imageMode:mode};
   }
   async function review(options){
-    const check=()=>{options.signal?.throwIfAborted();options.verify?.();assert(options.route);};
+    const check=()=>{options.signal?.throwIfAborted();options.verify?.();assert(options.route,true);};
     try{
       check();
       return await reviewStaticImage({...options,verify:check,providerRef:active(),readNative});
     }catch{return uncertainReview('已保留成图，当前账号、设置或项目已变化，请人工核对。');}
   }
+  // A saved result can be checked even when its old renderer is offline.
+  // The new permission only covers this read, never a generation or repair.
+  async function reviewOnce(options,key){
+    const providerRef=structuredClone(active());
+    const verify=()=>{
+      options.signal.throwIfAborted();
+      options.verify();
+      if(!key||hash(providerRef)!==hash(active())||analysisTarget().key!==key)changed();
+    };
+    verify();
+    const verdict=await reviewStaticImage({...options,providerRef,readNative,verify});
+    verify();
+    return verdict;
+  }
   // An injected planner is an isolated pipeline. Do not fall through to a
   // production model for follow-ups when it has no delta implementation.
-  const understanding=chatImageUnderstanding({home,models,clientFactory,readNative,active,assert,
+  const understanding=chatImageUnderstanding({home,models,clientFactory,readNative,active,assert:route=>assert(route,true),
     completeDelta:completeDelta??(plan?async()=>null:undefined)});
-  return {settings,preference,config,bind,resolve,identity,assert,verify,plan:planRound,review,...understanding};
+  return {settings,preference,config,bind,resolve,identity,assert,verify,plan:planRound,review,analysisTarget,reviewOnce,...understanding};
 }

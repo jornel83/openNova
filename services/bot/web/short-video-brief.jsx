@@ -4,7 +4,7 @@ import {ProjectDirectoryField} from './ai-edit-studio.jsx';
 import {SocialBack} from './social-back.jsx';
 import {LinkAccess,useLinkAccess} from './short-video-access.jsx';
 import {extraLink,ideaTitle,linkedIdea} from './short-video-reference.mjs';
-import {Btn,FileButton,Media,Segment,Steps,explain,images,pixels,upload} from './short-video-shared.jsx';
+import {Btn,FileButton,Media,ResearchImageNotice,Segment,Steps,explain,images,pixels,upload} from './short-video-shared.jsx';
 
 const presets=[15,30,60,90,180,300];
 const formats=images+',.mp4,.mov,.m4v,.webm,.doc,.docx,.pdf,.txt,.md,.markdown';
@@ -32,7 +32,10 @@ function VideoBrief({onCreated,selectProject,w,back}){
   const local=!!observations.length||!!(main?.type||main?.file?.type)?.startsWith('video/');
   const extra=extraLink(source.topic);
   const access=useLinkAccess(w?.projectId,extra?'':source.url,{local});
-  const general=useWorkbenchRead(hasLink||extra?null:'short-video-state',{researchOnly:true},60000);
+  const [refs,setRefs]=useState(()=>b.files?.filter(f=>f.number)||[]);
+  const visual=!!(access.site||refs.length||observations.length||/^(image|video)\//.test(main?.type||main?.file?.type));
+  const general=useWorkbenchRead(!visual&&(hasLink||extra)?null:'short-video-state',{researchOnly:true},60000);
+  const analysis=visual&&general.value?.visualModel&&general.value.visualModelKey;
   const web=hasLink?access:general.value?.webAccess;
   function clearLink(){if(link)setTopic(link.topic);setUrl('');}
   const network=web?.search?'已启用主题搜索，选题文字将用于检索。':web?.read?'可读取公开链接，未启用主题搜索。':
@@ -49,7 +52,6 @@ function VideoBrief({onCreated,selectProject,w,back}){
     if(rest.length>6000)return;
     event.preventDefault();promote({...candidate,topic:rest});
   }
-  const [refs,setRefs]=useState(()=>b.files?.filter(f=>f.number)||[]);
   const nextNumber=useRef(Math.max(0,...refs.map(r=>r.number))+1);
   const [mode,select]=useState(main?2:url?1:0);
   const [ratio,orient]=useState(b.ratio||'9:16'),[quality,resolution]=useState(b.quality||720);
@@ -62,7 +64,8 @@ function VideoBrief({onCreated,selectProject,w,back}){
   useEffect(()=>{active.current=true;return()=>{active.current=false;};},[]);
   const seconds=duration==='auto'?null:Number(duration==='custom'?custom:duration);
   const valid=(seconds===null||Number.isInteger(seconds)&&seconds>=1&&seconds<=300)&&
-    (topic.trim()||hasLink||main||refs.length||observations.length)&&!extra&&(!hasLink||access.ready);
+    (topic.trim()||hasLink||main||refs.length||observations.length)&&!extra&&(!hasLink||access.ready)&&
+    (!visual||!!general.value&&!general.error);
   async function start(){
     const op=attempt.current;
     if(op.busy||!valid)return;
@@ -99,9 +102,13 @@ function VideoBrief({onCreated,selectProject,w,back}){
       const expectedProject=await selectProject(id,state);
       if(!active.current)return;
       update({status:'正在启动调研…'});
-      await api.call('short-video-action',{expectedProject,action:'research',revision:w?.revision||0,actionId:crypto.randomUUID(),brief});
+      await api.call('short-video-action',{expectedProject,action:'research',revision:w?.revision||0,actionId:crypto.randomUUID(),brief,
+        ...(analysis?{allowAnalysis:true,expectedVisualModel:analysis}:{})});
       if(active.current)onCreated(id);
-    }catch(error){if(active.current)update({error:explain(error)});}
+    }catch(error){if(active.current){
+      if(visual)general.reload();
+      update({error:explain(error)});
+    }}
     finally{op.busy=false;if(active.current)update({status:''});}
   }
   function insert(n){
@@ -153,6 +160,8 @@ function VideoBrief({onCreated,selectProject,w,back}){
           {presets.map(n=><option value={n} key={n}>{n} 秒</option>)}<option value="custom">自定义</option></select></label>
         {duration==='custom'&&<label>秒数（1–300）<input type="number" min="1" max="300" step="1" value={custom} onChange={e=>setCustom(e.target.value)}/></label>}
       </div>
+      {visual&&(general.error?<small role="alert">无法核对分析模型。<Btn onClick={general.reload}>重新核对</Btn></small>:
+        <ResearchImageNotice model={general.value?.visualModel}/>)}
       <div className="sv-row"><small className="sv-grow">{duration==='auto'?'AI 规划时长，最长 5 分钟。':'最长 5 分钟。'}按目标分辨率直接缩放。</small>
         <Btn primary icon="spark" disabled={!valid} onClick={start}>{draft.status||'开始调研'}</Btn></div>
     </fieldset>

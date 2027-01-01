@@ -122,12 +122,12 @@ async function analyze({brief,providerRef,plan=planSocialImage,readNative,home,m
   }
   if(signal?.aborted)return fail(transportCode(signal.reason,signal));
   if(visual&&!images)return fail('preview');
-  verify();
   const instructions=planningInstructions(brief);
   let raw;
   progress.update('正在准备模型请求');
   try{
     const result=await withinImageBudget(signal,imageModelTimeoutMs,requestSignal=>{
+      verify();
       const onModelRequest=()=>{
         if(!requestSignal.aborted)progress.request();
       };

@@ -1,5 +1,5 @@
 import React,{useState} from 'react';
-import {Btn,Dialog,Media,total} from './short-video-shared.jsx';
+import {Btn,Dialog,Media,ResearchImageNotice,total} from './short-video-shared.jsx';
 import {LinkAccess,useLinkAccess} from './short-video-access.jsx';
 import {OverlayEditor} from './short-video-overlays.jsx';
 import {normalizeOverlays} from '../projects/short-video-overlays.mjs';
@@ -29,9 +29,10 @@ function Observation({w,retry,disabled}){
         {stats.length>0&&<p>{stats.join(' · ')} · 仅分析画面和可见字幕</p>}
         {o?.message&&<p>{o.message}</p>}
       </div>
-      {canRetry&&<Btn disabled={disabled||!sheets.length&&!access.ready} onClick={observe}>
+      {canRetry&&<Btn disabled={disabled||w.visualModel===null||!sheets.length&&!access.ready} onClick={observe}>
         {o?'重试视频观察':'用浏览器查看视频'}</Btn>}
     </div>
+    {canRetry&&<ResearchImageNotice model={w.visualModel}/>}
     {canRetry&&(sheets.length?<small>重试将复用已保存的拼图和调研文字，无需重新打开视频。</small>:<LinkAccess access={access} retry/>)}
     {sheets.length>0&&<details onToggle={e=>expand(e.currentTarget.open)}>
       <summary>查看抽帧拼图（{sheets.length} 页）</summary>
@@ -108,7 +109,7 @@ export function Research({w,act,go}){
       <div className="sv-row"><h2 className="sv-grow">{result.title}</h2>
         <span className="sv-tag">{needsVideo?'等待视频':result.hasCharacters?'角色与场景':'无角色 · 关键帧'}</span></div>
       {!!result.webNotes?.length&&<div role="status" className="sv-tip">{result.webNotes.join(' ')}</div>}
-      <Observation w={w} retry={()=>act('retryVideo',{summary,seconds,selected})} disabled={invalid}/>
+      <Observation w={w} retry={()=>act('retryVideo',{summary,seconds,selected,...(w.visualModel?{allowAnalysis:true}:{})})} disabled={invalid}/>
       {!!notes?.length&&<details><summary>查看参考视频的画面依据</summary>
         {notes.map(({id,text,note},i)=><div className="sv-tip" key={i}>
           <strong>{id}</strong><p>{text}</p><small>{note}</small></div>)}

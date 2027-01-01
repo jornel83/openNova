@@ -2,7 +2,7 @@ import React,{useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {api} from './workbench-data.mjs';
 import {sparkErrors} from '../spark-messages.mjs';
 import {videoEditScope} from './short-video-discussion.mjs';
-import {Btn,Dialog,Steps,explain,upload,Media,MediaSource} from './short-video-shared.jsx';
+import {Btn,Dialog,Steps,explain,upload,Media,MediaSource,ResearchImageNotice} from './short-video-shared.jsx';
 import {VisualBadge,VisualResult} from './short-video-visual.jsx';
 import {ShortVideoStudio} from './short-video-brief.jsx';
 import {Research,ResearchTasks,Directions,Board} from './short-video-planning.jsx';
@@ -62,6 +62,11 @@ export function Progress({w,act}){
   const failedModel=j.seedance&&!j.cloud?'Seedance 生成失败，请检查火山方舟配置和服务状态。':
     j.cloud&&!j.seedance?'HappyWan 生成失败，请检查百炼配置和服务状态。':'';
   const paid=['looks','candidate','shots','compose','frames','pickups'].includes(j.kind);
+  const inspect=j.kind==='inspect';
+  const needsVision=inspect&&j.visual;
+  const blocked=needsVision&&(!w.visualModel||!w.visualModelKey);
+  const resume=inspect?{allowAnalysis:true,visual:j.visual}:j.researchImages&&w.visualModel?{allowAnalysis:true}:
+    j.kind==='research'?{}:{allowGeneration:true,...videoApproval(j)};
   const checkFrame=['short_video_frame_text','short_video_frame_unknown'].includes(w.error)&&!j.hasReceipt;
   const hold=status==='failed'&&!j.hasReceipt&&j.frameHold;
   return <div className="sv-card sv-stack sv-progress" role="status">
@@ -97,13 +102,16 @@ export function Progress({w,act}){
       {j.kind==='visualReview'&&<Btn disabled={j.stop} onClick={()=>act('pause')}>{j.stop?'正在停止审阅':'停止审阅'}</Btn>}
       {['looks','shots','frames','pickups','inspect'].includes(j.kind)&&<Btn disabled={j.stop} onClick={()=>act('pause')}>{j.stop?'等待当前项完成':'完成当前项后暂停'}</Btn>}</div>:
       <div className="sv-stack">
-        {j.kind==='inspect'&&<small>继续后将按上次选择发送未完成镜头的抽帧或音频给分析服务，可能计费。</small>}
+        {j.researchImages&&<ResearchImageNotice model={w.visualModel}/>}
+        {needsVision&&<small>{blocked?'当前模型不支持视觉审阅。请切换到支持看图的模型后再继续。':
+          <>继续后将把未完成镜头的抽帧拼图和分镜说明发给 {w.visualModel}，可能使用云端服务并计费。</>}</small>}
+        {inspect&&j.asr&&!blocked&&<small>继续后将把未完成镜头的音频发给已配置的豆包语音识别服务，可能计费。</small>}
         {!locked&&j.cloud&&<small>继续时，如有未提交的 HappyWan 镜头，将向阿里云百炼发送参考图和提示词，可能计费。</small>}
         {!locked&&j.seedance&&<small>继续时，如有未提交的 Seedance 2.5 镜头，将向火山方舟发送参考图和提示词，可能计费。</small>}
         <small>{checkFrame?'当前首帧已保留。返回后点选首帧，可重新审阅或人工确认，已锁定的图片无需解锁。':refreshing?'原调研结果已保留，可返回查看或重新尝试。':locked?'请核对生成任务和回执，系统已阻止重复提交。':j.hasReceipt?'先续取原任务，不会重新提交已完成的镜头。':
           paid?'继续将执行剩余任务。失败镜头可能需要重新生成首帧。':'输入已保存，可以重试或返回修改。'}</small>
         <div className="sv-row">{!locked&&(status==='failed'||status==='paused'&&j.canDismiss)&&<Btn primary={checkFrame} onClick={()=>act('dismiss')}>{checkFrame?'返回复核首帧':refreshing?'返回原调研结果':'返回修改'}</Btn>}
-          {!locked&&j.kind!=='visualReview'&&w.error!=='short_video_repair_receipt'&&!checkFrame&&<Btn primary onClick={()=>act('resume',j.kind==='inspect'?{allowAnalysis:true}:{allowGeneration:true,...videoApproval(j)})}>
+          {!locked&&j.kind!=='visualReview'&&w.error!=='short_video_repair_receipt'&&!checkFrame&&<Btn primary disabled={blocked} onClick={()=>act('resume',resume)}>
             {j.hasReceipt||w.error==='short_video_music_paused'?'续取原任务':paid?'确认继续':'重新尝试'}</Btn>}</div>
       </div>}
   </div>;
