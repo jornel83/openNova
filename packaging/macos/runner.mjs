@@ -3,6 +3,7 @@ import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {createInterface} from 'node:readline';
 import {request} from 'node:http';
+import {createServer} from 'node:net';
 import {existsSync,lstatSync,readFileSync,writeFileSync,mkdirSync,renameSync,rmSync,appendFileSync,chmodSync,constants,openSync,closeSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
@@ -23,13 +24,18 @@ export function runtimeLayout(root=resolve(HERE,'../..'),env=process.env,home=ho
     node:join(bin,'node'),python:join(runtime,'python/bin/python3.11'),url:`http://127.0.0.1:${port}`};
 }
 const betaID='local.opennova.friends-beta';
-const profiles=new Map([
-  ['local.opennova.workbench-candidate',['OpenNova Workbench Candidate',19760,19761,19762]],
-  ['local.opennova.workbench-trial',['OpenNova Workbench Trial',19860,19861,19862]],
-  [betaID,['OpenNova Beta',19960,19961,19962]],
+const candidateID='local.opennova.workbench-candidate';
+const spaces=new Map([
+  ['main',['OpenNova Workbench Candidate',19760,19761,19762]],
+  ['beta',['OpenNova Beta',19960,19961,19962]],
+  ['test',['OpenNova Test',20060,20061,20062]],
 ]);
-// The signed launcher's bundle ID selects the persistent profile. Window mode alone
-// cannot distinguish two installed editions, and inherited overrides may point at live data.
+const profiles=new Map([
+  ['local.opennova.workbench-trial',['OpenNova Workbench Trial',19860,19861,19862]],
+  [betaID,spaces.get('beta')],
+]);
+// The signed launcher passes a closed set of selectors. Never take paths,
+// keychain names or a profile from inherited variables or a renderer.
 export function controllerLayout(args,root=resolve(HERE,'../..'),home=homedir(),env=process.env){
   const ids=args.filter(arg=>arg.startsWith('--bundle-id=')).map(arg=>arg.slice('--bundle-id='.length));
   // Do not allow a Beta bundle to run with an owner profile (or vice versa).
@@ -41,14 +47,30 @@ export function controllerLayout(args,root=resolve(HERE,'../..'),home=homedir(),
         args.some(arg=>!allowed.includes(arg))||new Set(args).size!==args.length)
       throw Error('OpenNova Beta 的应用标识或启动参数无效，已停止启动。');
   }
+  const selected=args.filter(arg=>arg.startsWith('--data-profile'));
+  const unified=ids.length===1&&ids[0]===candidateID;
+  const dataProfile=selected.length?selected[0].slice('--data-profile='.length):'main';
+  if(selected.length&&(!unified||selected.length!==1||!spaces.has(dataProfile)||
+    selected[0]!=='--data-profile='+dataProfile))throw Error('无法确认 OpenNova 数据空间。');
   if(!args.includes('--native-windows')&&!ids.length)return runtimeLayout(root,env,home);
-  const profile=ids.length===1&&profiles.get(ids[0]);
+  const profile=unified?spaces.get(dataProfile):ids.length===1&&profiles.get(ids[0]);
   if(!profile||!args.includes('--native-windows'))throw Error('无法确认 OpenNova 的数据目录，已停止启动。');
+  if(unified){
+    const allowed=['--native-windows','--bundle-id='+candidateID,'--diagnose','--authorize','--data-profile='+dataProfile];
+    if(new Set(args).size!==args.length||args.some(arg=>!allowed.includes(arg))||
+       args.includes('--diagnose')&&args.includes('--authorize'))throw Error('OpenNova 启动参数无效。');
+  }
   const [folder,port,webPort,ttsPort]=profile;
   const layout=runtimeLayout(root,{OPENNOVA_APP_DATA:join(home,'Library/Application Support',folder),
     OPENNOVA_BOT_PORT:String(port),OPENNOVA_BOT_WEB_PORT:String(webPort)},home);
   layout.ttsPort=ttsPort;
   if(marker)return {...layout,friendsBeta:true,userHome:home};
+  if(unified){
+    layout.dataProfile=dataProfile;
+    layout.mainData=join(dirname(layout.data),spaces.get('main')[0]);
+    layout.userHome=home;
+    layout.keychain=join(root,'output/bin/siwc-keychain'+(dataProfile==='main'?'':'-'+dataProfile));
+  }
   layout.upgradeDirectory=join(dirname(layout.data),'OpenNova Upgrades.noindex',ids[0].slice('local.opennova.'.length));
   return layout;
 }
@@ -61,16 +83,20 @@ function atomicJSON(path,value){
 export function validateWritableLayout(layout){
   const paths=[layout.data,layout.config,layout.logs,layout.botHome,layout.workspace,layout.settings,layout.secrets,
     join(layout.data,'auth'),join(layout.data,'application.lock'),join(layout.logs,'application.log')];
-  if(layout.friendsBeta)paths.push(...['application.lock/owner.json','config/veda.json','config/ark.key',
+  const isolated=layout.friendsBeta||layout.dataProfile;
+  if(isolated)paths.push(...['application.lock/owner.json','config/veda.json','config/ark.key',
     'config/github.token','bot/credentials','bot/client.token','bot/bridge.sqlite','bot/model-providers.json',
+    'bot/bridge.sqlite-shm','bot/bridge.sqlite-wal','bot/google-model-oauth.json','bot/harness',
+    'bot/experiment.patch.yml','bot/credentials/spark-api.json','bot/credentials/minimax-image.key',
+    'bot/credentials/bailian.key','bot/spark-quick','logs/voice','accounts','auth/google-model-oauth.json',
     'auth/chatgpt-auth.json','auth/chatgpt-host.json','auth/.chatgpt-auth.lock'].map(p=>join(layout.data,p)));
   // Validate every destination before the first write, including existing symlinks.
   for(const path of paths){
-    if(layout.friendsBeta){
+    if(isolated){
       // A preexisting alias to Workbench would defeat the independent profile.
       const info=lstatSync(path,{throwIfNoEntry:false});
       if(info&&(info.isSymbolicLink()||!info.isDirectory()&&(!info.isFile()||info.nlink!==1)))
-        throw Error('OpenNova Beta 数据目录包含不安全的链接或文件，已停止启动。');
+        throw Error('OpenNova 数据目录包含不安全的链接或文件，已停止启动。');
     }
     try{writableRuntimePath(path,{OPENNOVA_PACKAGED:'1'},layout.root);}
     catch(error){if(error.message==='packaged_state_must_be_outside_application')throw Error('用户数据、配置和工作目录必须位于 OpenNova.app 之外，请检查 OPENNOVA_APP_DATA / OPENNOVA_WORKSPACE / OPENNOVA_BOT_HOME。');throw error;}
@@ -106,14 +132,16 @@ export function settingsSummary(layout){
   return {proxy:config.app?.proxy||'',hasAsrKey:!!secrets.doubao?.api_key,hasTtsKey:!!secrets.doubao?.tts_api_key};
 }
 export function appEnvironment(layout,source=process.env){
-  if(layout.friendsBeta)validateWritableLayout(layout);
+  if(layout.friendsBeta||layout.dataProfile)validateWritableLayout(layout);
   const settings=layout.friendsBeta?{}:readJSON(layout.settings);
   const configuredProvider=settings.tts?.provider||'doubao';
   const provider=configuredProvider==='cloud'?'doubao':configuredProvider;
   if(!['studio','doubao'].includes(provider))throw Error('TTS 后端必须为 studio 或 doubao（cloud 为 doubao 别名）。');
   // A Finder launch must not inherit developer-side account, model, or proxy credentials.
-  const env=layout.friendsBeta?{HOME:layout.userHome,OPENNOVA_FRIENDS_BETA:'1',OPENNOVA_SPARK_API_ONLY:'1'}:withoutInheritedGit(source);
-  if(layout.friendsBeta){
+  const env=layout.userHome?{HOME:layout.userHome}:withoutInheritedGit(source);
+  if(layout.userHome){
+    if(layout.friendsBeta)Object.assign(env,{OPENNOVA_FRIENDS_BETA:'1',OPENNOVA_SPARK_API_ONLY:'1'});
+    if(layout.dataProfile)Object.assign(env,{OPENNOVA_DATA_PROFILE:layout.dataProfile,OPENNOVA_KEYCHAIN_HELPER:layout.keychain});
     for(const name of ['USER','LOGNAME','TMPDIR','LANG','LC_CTYPE','LC_ALL','TZ'])
       if(source[name])env[name]=source[name];
   }else{
@@ -168,8 +196,8 @@ function guardAgainstUpgrade(layout){
     process.once('exit',()=>closeSync(fd));
     // The in-app driver takes its own lock before the installer starts.
     // Probe only: the running controller must be able to initiate an upgrade.
-    if(layout.port===19760){
-      try{closeSync(openSync(join(layout.data,'feature-upgrades','.launch-lock'),flags));}
+    if(layout.mainData){
+      try{closeSync(openSync(join(layout.mainData,'feature-upgrades','.launch-lock'),flags));}
       catch(error){
         if(error.code==='EAGAIN'||error.code==='EWOULDBLOCK')throw Error('正在升级 OpenNova，请在升级进度窗口查看进度。');
         if(error.code!=='ENOENT')throw error;
@@ -189,35 +217,82 @@ function acquireInstance(layout){
     try{const owner=readJSON(join(directory,'owner.json'));if(!Number.isInteger(owner.pid)||owner.pid<2)throw Error('应用锁无效，请检查日志目录。');
       try{process.kill(owner.pid,0);}catch(error){if(error.code==='ESRCH')stale=true;else throw error;}
     }catch(error){throw Error('应用锁缺失或损坏，未自动删除。请先完全退出 OpenNova；确认没有实例运行后，将此目录移到备份位置再重新打开：'+directory);}
-    if(!stale)throw Error('OpenNova 已在运行，请切换到已打开的应用。');
+    if(!stale)throw Error(layout.dataProfile==='beta'
+      ?'旧 Beta 空间正在使用。请先完全退出 OpenNova Beta 或其他使用此空间的窗口，再重试。'
+      :'OpenNova 已在运行，请切换到已打开的应用。');
     rmSync(directory,{recursive:true});mkdirSync(directory,{mode:0o700});
   }
   const id=randomUUID();writeFileSync(join(directory,'owner.json'),JSON.stringify({pid:process.pid,id}),{mode:0o600,flag:'wx'});
   return ()=>{try{if(readJSON(join(directory,'owner.json')).id===id)rmSync(directory,{recursive:true});}catch{}};
 }
+
+// A previous controller may have crashed while its detached host survived.
+// Do not send that host a client token, adopt its session, or shut it down.
+async function checkColdPorts(layout){
+  const sockets=[];
+  try{
+    for(const port of [layout.port,layout.webPort]){
+      const server=createServer(socket=>socket.destroy());
+      sockets.push(server);
+      await new Promise((resolve,reject)=>{
+        server.once('error',reject);
+        server.listen({host:'127.0.0.1',port,exclusive:true},resolve);
+      });
+    }
+  }catch{
+    throw Error(`本地端口 ${layout.port} 或 ${layout.webPort} 不可用。请完全退出使用此数据空间的旧程序，再重试。`);
+  }finally{
+    await Promise.all(sockets.filter(server=>server.listening).map(server=>new Promise(resolve=>server.close(resolve))));
+  }
+}
+
+export async function openSpace(layout,authorize=false){
+  validateWritableLayout(layout);
+  if(authorize&&layout.dataProfile){
+    // Only the matching controller can ask its authorization child to enter.
+    const owner=readJSON(join(layout.data,'application.lock/owner.json'));
+    if(owner.pid!==process.ppid)throw Error('请从当前数据空间打开账号授权。');
+  }
+  let unlock;
+  try{
+    if(!authorize){
+      mkdirSync(layout.data,{recursive:true,mode:0o700});
+      unlock=acquireInstance(layout);
+    }
+    // If a detached host survived its controller, do not repair or add
+    // anything to its existing profile before checking both listeners.
+    const cold = layout.dataProfile && !authorize;
+    const existingHost = cold && existsSync(layout.botHome);
+    if(existingHost)await checkColdPorts(layout);
+    ensureConfiguration(layout);
+    const env=appEnvironment(layout);
+    if(cold&&!existingHost)await checkColdPorts(layout);
+    return {env,unlock};
+  }catch(error){unlock?.();throw error;}
+}
+
 export async function main(args=process.argv.slice(2),{startupMs=args.includes('--native-windows')?45000:120000}={}){
   process.umask(0o077);
   const nativeWindows=args.includes('--native-windows');
   const layout=controllerLayout(args);
   if(args.includes('--diagnose')){
-    const required={node:layout.node,python:layout.python,keychain:join(layout.root,'output/bin/siwc-keychain'),web:join(layout.root,'output/bot/web/index.html'),harness:join(layout.root,'engine/harness/apps/cli/lib/bin.js'),vad:join(layout.runtime,'models/silero_vad.onnx')};
+    const required={node:layout.node,python:layout.python,keychain:layout.keychain??join(layout.root,'output/bin/siwc-keychain'),web:join(layout.root,'output/bot/web/index.html'),harness:join(layout.root,'engine/harness/apps/cli/lib/bin.js'),vad:join(layout.runtime,'models/silero_vad.onnx')};
     if(nativeWindows)required.workbench=join(layout.root,'output/bot/web/workbench.html');
     if(layout.friendsBeta)delete required.vad;
     const files=Object.fromEntries(Object.entries(required).map(([key,path])=>[key,{path,exists:existsSync(path)}]));
     console.log(JSON.stringify({type:'diagnostic',platform:process.platform,arch:process.arch,node:process.versions.node,
-      data:layout.data,port:layout.port,webPort:layout.webPort,files},null,2));
+      data:layout.data,dataProfile:layout.dataProfile,port:layout.port,webPort:layout.webPort,ttsPort:layout.ttsPort,files},null,2));
     process.exitCode=Object.values(files).every(item=>item.exists)?0:1;return;
   }
   guardAgainstUpgrade(layout);
-  ensureConfiguration(layout);
-  const env=appEnvironment(layout);for(const key of Object.keys(process.env))if(!(key in env))delete process.env[key];Object.assign(process.env,env);
+  const {env,unlock}=await openSpace(layout,args.includes('--authorize'));
+  for(const key of Object.keys(process.env))if(!(key in env))delete process.env[key];Object.assign(process.env,env);
   if(args.includes('--authorize')){
     const {authorizeAccount}=await import('../../services/agent/authorize.mjs');
     const abort=new AbortController();for(const sig of ['SIGINT','SIGTERM'])process.once(sig,()=>abort.abort());
     try{await authorizeAccount([],{port:0,signal:abort.signal});}catch(error){console.error('授权未完成：'+String(error.code||error.message||'authorization_failed').slice(0,200));process.exitCode=1;}
     return;
   }
-  const unlock=acquireInstance(layout);
   const logFile=join(layout.logs,'application.log');
   let closing=false,launchTask=null,stopTask=null,abort=null,ownRuntime=null,ownedBot=null,login=null,lastStatus='',poll=null;
   const redact=value=>{

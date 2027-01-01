@@ -16,6 +16,7 @@ import select
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -143,7 +144,27 @@ def web_files(root, files):
                 '已应用的文件与本次升级不一致，请检查源码和构建产物。')
 
 
+def require_main_profile():
+    # A cold launch can open a different library under the same bundle ID.
+    # Do not let the upgrade or its automatic recovery launch/quit that instance.
+    message = '请将下次启动设置为主数据空间，再从主数据空间升级。'
+    require(os.environ.get('OPENNOVA_DATA_PROFILE', 'main') == 'main', message)
+    try:
+        fd = os.open(DATA.parent / 'OpenNova Data Space', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return  # Original candidate, no profile preference.
+    except OSError as error:
+        raise Stopped(message) from error
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                and not info.st_mode & 0o022 and info.st_size == 4 and os.read(fd, 5) == b'main', message)
+    finally:
+        os.close(fd)
+
+
 def request_for(path):
+    require_main_profile()
     base = DATA / 'feature-upgrades'
     require(path.parent.parent == base and path.name == 'request.json' and path.resolve() == path and
             path.is_file() and path.stat().st_size <= 1_000_000, '升级请求位置无效。')
@@ -330,6 +351,7 @@ def stop_for_recovery():
         require(service('/background-task-admission').get('foregroundBusy') is False,
                 '工作台正在处理请求，已暂停自动恢复。')
     owner = live_owner()
+    require_main_profile()
     if owner:
         quit_workbench(owner)
     else:
@@ -379,6 +401,17 @@ def archive(folder, path, source=False):
 
 def archive_plan(source, projects):
     """Use precisely the same directories for estimation and for offline backup."""
+    # Project paths may be registered outside Workspace. Never pull another
+    # profile into the main snapshot, even via a link or a differently cased
+    # name on macOS. No need to open or enumerate either sibling library.
+    separate = [Path(str(DATA.parent / name).casefold()) for name in ('OpenNova Beta', 'OpenNova Test')]
+
+    def separate_from_profiles(path):
+        root = Path(os.path.abspath(path).casefold())
+        require(not any(root.is_relative_to(other) or other.is_relative_to(root) for other in separate),
+                '源码或外部项目与其他数据空间重叠，请检查后再升级。')
+
+    separate_from_profiles(source)
     require(source.resolve() == source and not source.is_relative_to(BACKUPS)
             and not BACKUPS.is_relative_to(source) and (DATA / 'bot').resolve() == DATA / 'bot',
             '工作台源码、数据或备份路径异常。')
@@ -387,7 +420,9 @@ def archive_plan(source, projects):
         for location in {project.get('directory'), project.get('workspace')}:
             if not location:
                 continue
+            separate_from_profiles(location)
             root = Path(location).resolve()
+            separate_from_profiles(root)
             if root.is_relative_to(DATA / 'bot') or root.is_relative_to(DATA / 'Workspace'):
                 continue
             require(not BACKUPS.is_relative_to(root) and not root.is_relative_to(BACKUPS)
@@ -568,6 +603,7 @@ class Upgrade:
         return projects
 
     def open_app(self):
+        require_main_profile()
         env = {k: os.environ[k] for k in ('HOME', 'TMPDIR', 'USER', 'LOGNAME', 'LANG') if k in os.environ}
         subprocess.run(['/usr/bin/open', APP], env=env, timeout=30, check=True)
         wait_until(ready, 90, '工作台服务在 90 秒内未就绪。')
@@ -587,6 +623,7 @@ class Upgrade:
             except OSError:
                 pass
             fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require_main_profile()
             previous_in_place = os.path.samestat(self.original_stat, APP.lstat())
             if previous_in_place:
                 require(identity(APP, self.previous) == self.original, '原程序已变化，无法安全重启。')
@@ -613,6 +650,7 @@ class Upgrade:
 
     def execute(self, gate):
         self.publish('preflight')
+        require_main_profile()
         self.original_stat = APP.lstat()
         self.original = identity(APP, self.previous)
         self.previous_entries = entry_digests(APP / 'Contents/Resources/app')
@@ -641,6 +679,7 @@ class Upgrade:
         require(progress.poll() is None, '进度窗口已退出，工作台保持打开。请重试升级。')
         require(os.path.samestat(self.original_stat, APP.lstat()), '正式版在构建期间发生变化，请重新确认。')
         self.publish('quit')
+        require_main_profile()
         quit_workbench(owner)
         self.quit_requested = True
         wait_until(offline, 70, '工作台未完全退出，已停止升级。')

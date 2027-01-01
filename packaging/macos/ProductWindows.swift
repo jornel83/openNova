@@ -167,7 +167,8 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     var workWindow: NSWindow { work.window }
 
-    init(screen: NSScreen, onRetry: @escaping () -> Void, onSettings: @escaping () -> Void) {
+    init(screen: NSScreen, storeID: UUID? = nil, spaceTitle: String? = nil,
+         onRetry: @escaping () -> Void, onSettings: @escaping () -> Void) {
         let frame = screen.visibleFrame.insetBy(dx: 16, dy: 16)
         let workWidth = min(1320, max(960, floor(frame.width * 0.84)))
         let workHeight = min(860, max(660, floor(frame.height * 0.88)))
@@ -187,7 +188,9 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         )
         let workConfig = WKWebViewConfiguration(), chatConfig = WKWebViewConfiguration()
         workConfig.preferences.isElementFullscreenEnabled = true
-        let store = WKWebsiteDataStore.default()
+        // Cookies on loopback are shared across ports unless each library
+        // owns a separate website data store. Both windows share just theirs.
+        let store = storeID.map { WKWebsiteDataStore(forIdentifier: $0) } ?? WKWebsiteDataStore.default()
         workConfig.websiteDataStore = store
         chatConfig.websiteDataStore = store
         let desktopMarker = WKUserScript(
@@ -197,7 +200,8 @@ final class ProductWindows: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         )
         workConfig.userContentController.addUserScript(desktopMarker)
         chatConfig.userContentController.addUserScript(desktopMarker)
-        let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "OpenNova"
+        let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "OpenNova"
+        let name = spaceTitle.map { appName + " · " + $0 } ?? appName
         work = Page(
             title: name,
             frame: workRect,
