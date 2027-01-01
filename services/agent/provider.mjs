@@ -8,7 +8,7 @@ import { responseToolChunks } from './responses-protocol.mjs';
 import {chatImageTarget,prepareVisionRequest,supportsChatImages} from './chat-vision.mjs';
 import {chatCompletionChunks} from './chat-completions.mjs';
 import {createModelProviderStore} from '../bot/model-providers.mjs';
-import {friendsBeta} from './settings.mjs';
+import {accounts,friendsBeta} from './settings.mjs';
 import {errorEvent} from './errors.mjs';
 import {toolFailureMessage} from './tool-diagnostic.mjs';
 import {MODEL_RETRY_POLICY} from './model-retry.mjs';
@@ -40,12 +40,12 @@ export function createSubscriptionAdapter({LlmAdapter,LlmError},client,config,fi
   const selection = (catalog=false) => {
     if (pinned) return pinned;
     if (store) {
-      // The Harness queries capabilities before a fresh Beta has a model.
+      // The Harness queries capabilities before a fresh profile has a model.
       // A catalog entry cannot authorize an actual request.
       if (catalog) return store.selected() ?? {id:'unconfigured',model:'unconfigured'};
       return store.active();
     }
-    if (friendsBeta) throw Error('spark_beta_chat_model_required');
+    if (accounts.unified || friendsBeta) throw Error('spark_beta_chat_model_required');
     return {id:'chatgpt',model:NOVA_MODEL};
   };
   return new class SubscriptionAdapter extends LlmAdapter {

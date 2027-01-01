@@ -189,7 +189,7 @@ test('empty Beta settings never initialize an SDK or a Keychain while inspecting
   for (const file of ['chatgpt.mjs','model-oauth.mjs','google-oauth.mjs'])
     copyFileSync(new URL('../'+file,import.meta.url),join(home,file));
   writeFileSync(join(home,'settings.mjs'),`
-    export const friendsBeta=true;
+    export const modelCredentialFile=()=>{ throw Error('unexpected Google grant access'); };
     export const loadSettings=()=>({storageDir:import.meta.dirname});`);
   writeFileSync(join(home,'siwc.mjs'),`
     export let attempts=0;

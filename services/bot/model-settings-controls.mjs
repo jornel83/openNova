@@ -1,5 +1,5 @@
 import {getAntigravityExecutable} from '../agent/antigravity.mjs';
-import {friendsBeta} from './friends-beta.mjs';
+import {accounts as accountSpace,friendsBeta} from '../agent/settings.mjs';
 
 /** The browser receives provider metadata. Credentials stay with the model runtime. */
 export const modelSettingsRoutes = [
@@ -11,10 +11,10 @@ const oauthProvider = id => id === 'chatgpt' || id === 'google';
 
 export function createModelSettingsControls({store, oauth, googleSettings, exclusive, antigravityExecutable=getAntigravityExecutable}) {
   async function view() {
-    const {connected,accountLabel,accounts} = await oauth.chatGPTConnection();
+    const {connected,accountLabel,accounts=[]} = await oauth.chatGPTConnection();
     const google = googleSettings();
     const {activeProvider, providers} = store.snapshot();
-    const disconnected = friendsBeta && activeProvider === 'chatgpt' && !connected;
+    const disconnected = (accountSpace.unified || friendsBeta) && activeProvider === 'chatgpt' && !connected;
     return {
       activeProvider: disconnected ? null : activeProvider,
       providers: providers.map(provider => {
@@ -43,6 +43,7 @@ export function createModelSettingsControls({store, oauth, googleSettings, exclu
       case '/model-oauth-start': {
         const {id, ...options} = body;
         if (!oauthProvider(id)) throw Error('invalid_model_settings');
+        if (id==='chatgpt') store.prepareChatGPTLogin?.();
         return oauth.start(id, options);
       }
       case '/model-oauth-status':

@@ -2,11 +2,11 @@
 import {createHash, randomBytes, randomUUID, timingSafeEqual} from 'node:crypto';
 import {mkdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {createServer} from 'node:http';
-import {join} from 'node:path';
+import {modelCredentialFile} from './settings.mjs';
 
 const scope = 'https://www.googleapis.com/auth/cloud-platform';
 const tokenEndpoint = 'https://oauth2.googleapis.com/token';
-const credentialFile = home => join(home, 'google-model-oauth.json');
+const credentialFile = home => modelCredentialFile(home, 'google-model-oauth.json');
 const accessCache = new Map();
 const projectPattern = /^(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]{6,20})$/;
 const clientPattern = /^[a-zA-Z0-9_-]{1,240}\.apps\.googleusercontent\.com$/;

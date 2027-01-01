@@ -1,8 +1,9 @@
 /** User-driven official authorization. Passwords and credentials stay out of this UI. */
 import {createServer} from 'node:http';
 import {fileURLToPath} from 'node:url';
-import {resolve} from 'node:path';
+import {join,resolve} from 'node:path';
 import {createClient} from './chatgpt.mjs';
+import {accounts} from './settings.mjs';
 
 export function parseAuthorizationArgs(args){
   if(!args.length)return {mode:'signin'};
@@ -33,6 +34,12 @@ export async function authorizeAccount(args,{clientFactory=createClient,log=cons
   }else if(options.mode==='signin'){
     const existing=await client.getSession();
     if(existing.status==='connected'&&existing.sharing){log('OpenNova 已授权。换账号请使用 --add-account，查看已保存账号请使用 --list-accounts。');return existing;}
+  }
+  // The native --authorize child bypasses the workbench settings routes.
+  // Apply the same first-login rule without changing an existing selection.
+  if(accounts.unified && accounts.profile==='main'){
+    const {createModelProviderStore}=await import('../bot/model-providers.mjs');
+    createModelProviderStore(join(accounts.dataRoot,'bot')).prepareChatGPTLogin();
   }
   try{
     server=createServer((request,response)=>{
