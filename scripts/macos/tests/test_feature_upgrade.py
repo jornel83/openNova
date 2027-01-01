@@ -533,6 +533,89 @@ class FeatureUpgradeTests(unittest.TestCase):
         self.assertEqual(self.upgrade.start(), 1)
         self.assertEqual(self.calls, [])
 
+    def test_upgrade_request_cannot_cross_data_profiles(self):
+        for name in ('beta', 'test', '', 'unknown'):
+            with patch.dict(os.environ, OPENNOVA_DATA_PROFILE=name), self.assertRaisesRegex(driver.Stopped, '主数据空间'):
+                driver.Upgrade(self.source, self.path)
+        with patch.dict(os.environ, OPENNOVA_DATA_PROFILE='main'):
+            self.assertEqual(driver.request_for(self.path), self.doc)
+            for name in ('OpenNova Beta', 'OpenNova Test'):
+                path = self.root / name / self.path.relative_to(self.data)
+                path.parent.mkdir(parents=True)
+                driver.write(path, self.doc)
+                with self.assertRaisesRegex(driver.Stopped, '请求位置'):
+                    driver.Upgrade(self.source, path)
+                self.assertEqual(list(path.parent.iterdir()), [path])
+        self.assertEqual(self.calls, [])
+        self.quit.assert_not_called()
+        self.reopen.assert_not_called()
+
+    def test_pending_non_main_or_invalid_selection_prevents_upgrade(self):
+        choice = self.data.parent / 'OpenNova Data Space'
+        for value in (b'beta', b'test', b'', b'main\n', b'other'):
+            choice.write_bytes(value)
+            with self.assertRaisesRegex(driver.Stopped, '主数据空间'):
+                driver.request_for(self.path)
+        choice.write_bytes(b'main')
+        choice.chmod(0o600)
+        self.assertEqual(driver.request_for(self.path), self.doc)
+        alias = choice.with_suffix('.alias')
+        choice.rename(alias)
+        choice.symlink_to(alias)
+        with self.assertRaisesRegex(driver.Stopped, '主数据空间'):
+            driver.request_for(self.path)
+        choice.unlink()
+        choice.write_bytes(b'beta')
+        self.assertEqual(self.upgrade.start(), 1)
+        self.assertIn('主数据空间', driver.read(self.upgrade.status)['message'])
+        self.progress.assert_not_called()
+        self.assertEqual(self.calls, [])
+        self.quit.assert_not_called()
+        self.reopen.assert_not_called()
+
+    def test_pending_switch_before_quit_stops_without_installing(self):
+        publish = self.upgrade.publish
+        def choose(stage, *args, **kwargs):
+            publish(stage, *args, **kwargs)
+            if stage == 'quit' and not args and not kwargs:
+                (self.data.parent / 'OpenNova Data Space').write_text('test')
+        with patch.object(self.upgrade, 'publish', side_effect=choose):
+            self.assertEqual(self.upgrade.start(), 1)
+        self.quit.assert_not_called()
+        self.reopen.assert_not_called()
+        self.assertFalse(any('scripts/macos/install.py' in args for args in self.calls))
+        self.assertIn('主数据空间', driver.read(self.upgrade.status)['message'])
+
+    def test_recovery_never_stops_another_profile_after_restart(self):
+        def changed():
+            (self.data.parent / 'OpenNova Data Space').write_text('beta')
+            raise driver.Stopped('无法核对主空间')
+        self.reopen.side_effect = changed
+        with patch.object(driver, 'stop_for_recovery') as stop:
+            self.assertEqual(self.upgrade.start(), 1)
+            stop.assert_not_called()
+        self.assertEqual(self.quit.call_count, 1)
+        self.reopen.assert_called_once()
+        self.action.assert_not_called()
+        self.assertEqual(driver.read(self.upgrade.status)['recovery'], 'unverified')
+
+    def test_main_archive_refuses_other_profiles_and_preserves_external_projects(self):
+        for name in ('OpenNova Beta', 'OpenNova Test'):
+            other = self.root / name
+            credentials = other / 'bot/credentials'
+            credentials.mkdir(parents=True)
+            link = self.root / ('alias-' + name)
+            link.symlink_to(other)
+            for root in (other, credentials, link / 'bot', self.root / name.lower() / 'Workspace'):
+                with self.assertRaisesRegex(driver.Stopped, '其他数据空间'):
+                    driver.archive_plan(self.source, [dict(directory=str(self.external), workspace=str(root))])
+            with self.assertRaisesRegex(driver.Stopped, '其他数据空间'):
+                driver.archive_plan(other, [])
+        plan, absent = driver.archive_plan(self.source, [dict(directory=str(self.external))])
+        self.assertEqual({root for root, _ in plan},
+                         {self.source, self.external, self.data / 'Workspace', self.data / 'config'})
+        self.assertEqual(absent, [])
+
     def test_concurrent_upgrade_does_not_replace_application(self):
         fd = os.open(self.requests, os.O_DIRECTORY)
         try:

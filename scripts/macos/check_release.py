@@ -17,6 +17,11 @@ CHANNELS = {
     'workbench-candidate': ('OpenNova Workbench Candidate', 19760, 38),
     'workbench-trial': ('OpenNova Workbench Trial', 19860, 39),
 }
+DATA_PROFILES = {
+    'main': CHANNELS['workbench-candidate'][:2],
+    'beta': ('OpenNova Beta', 19960),
+    'test': ('OpenNova Test', 20060),
+}
 OUTPUTS = ('bin/siwc-keychain', 'bot/web/index.html', 'bot/web/workbench.html',
            'bot/web/assets/app.js', 'bot/web/assets/app.css',
            'bot/web/assets/workbench.js', 'bot/web/assets/workbench.css')
@@ -27,10 +32,14 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def diagnose(launcher, folder, port, build):
+def diagnose(launcher, folder, port, build, profile=None):
     # Do not inherit account paths, credentials, proxy settings or NODE_OPTIONS.
     home = '/nonexistent/opennova-preflight'
-    result = subprocess.run([launcher, '--diagnose'], check=True, timeout=30, capture_output=True,
+    args = [launcher, '--diagnose']
+    # Exercise the default main routing without an explicit override.
+    if profile and profile != 'main':
+        args.append('--data-profile=' + profile)
+    result = subprocess.run(args, check=True, timeout=30, capture_output=True,
                             text=True, cwd=launcher.parent, env={'HOME': home, 'PATH': '/usr/bin:/bin'})
     report = json.loads(result.stdout)
     require(report['type'] == 'diagnostic' and report['platform'] == 'darwin' and report['arch'] == 'arm64',
@@ -38,9 +47,15 @@ def diagnose(launcher, folder, port, build):
     require(report['data'] == f'{home}/Library/Application Support/{folder}', '数据目录隔离检查失败')
     for key in ('node', 'python', 'keychain', 'web', 'workbench', 'harness', 'vad'):
         require(report['files'][key]['exists'] is True, f'启动器缺少 {key}')
-    if build == '38' and 'port' not in report and 'webPort' not in report:
+    if profile:
+        helper = launcher.parent.parent / 'Resources/app' / BUILD['PROFILE_HELPERS'][profile][0]
+        require(report.get('dataProfile') == profile and report.get('ttsPort') == port + 2
+                and report['files']['keychain'].get('path') == str(helper), f'{profile} 空间隔离检查失败')
+    elif build == '38' and 'port' not in report and 'webPort' not in report:
         return 'Build 38 未报告端口'
     require((report['port'], report['webPort']) == (port, port + 1), '端口隔离检查失败')
+    if profile:
+        return f'{profile} 端口 {port}/{port + 1}/{port + 2}'
     return f'端口 {port}/{port + 1}'
 
 
@@ -58,6 +73,9 @@ def metadata(bundle, expected_channel=None):
     channel, build = manifest['channel'], info['CFBundleVersion']
     require(channel in CHANNELS and (expected_channel is None or channel == expected_channel),
             f'未识别的发布通道、通道不匹配或旧版内部包 {bundle}')
+    if 'dataProfiles' in manifest:
+        require(channel == BUILD['CANDIDATE'] and manifest['dataProfiles'] == list(DATA_PROFILES),
+                '统一版数据空间清单不符')
     minimum = CHANNELS[channel][2]
     identifier = f'local.opennova.{channel}'
     require(info['CFBundleIdentifier'] == identifier and info['CFBundlePackageType'] == 'APPL'
@@ -109,12 +127,19 @@ def check(bundle, release=False):
                     and BUILD['sha'](helper) == manifest['runtimeFiles'].get('bin/' + name),
                     f'{name} 缺失或与签名清单不符')
     artifacts = json.loads((code / 'output/build/manifest.json').read_text())['artifacts']
+    unified = 'dataProfiles' in manifest
+    if unified:
+        BUILD['verify_keychains'](code, artifacts)
     for name in OUTPUTS:
         path = code / 'output' / name
         require(path.resolve() == path and path.is_file() and BUILD['sha'](path) == artifacts.get('output/' + name),
                 f'缺失或损坏的构建产物 {name}')
     computer_use_probe(bundle)
-    ports = diagnose(launcher, folder, port, build)
+    if unified:
+        ports = ' · '.join(diagnose(launcher, directory, base, build, profile)
+                           for profile, (directory, base) in DATA_PROFILES.items())
+    else:
+        ports = diagnose(launcher, folder, port, build)
     print(f"OpenNova {manifest['version']} Build {build} · {channel} · {folder} · {ports}", flush=True)
     if release:
         # No public distribution channel is defined. Never promote a local build

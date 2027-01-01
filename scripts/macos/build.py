@@ -36,6 +36,16 @@ CANDIDATE = 'workbench-candidate'
 TRIAL = 'workbench-trial'
 WORKBENCH_BUILD = '85'
 STAGE = Path('stage.noindex/OpenNova.payload')
+PROFILE_HELPERS = {
+    'main': ('output/bin/siwc-keychain', None),
+    'beta': ('output/bin/siwc-keychain-beta', 'FRIENDS_BETA'),
+    'test': ('output/bin/siwc-keychain-test', 'TEST_PROFILE'),
+}
+PROFILE_SERVICES = {
+    'main': b'OpenNova.SIWC.Probe',
+    'beta': b'local.opennova.friends-beta.device-key',
+    'test': b'local.opennova.test.device-key',
+}
 
 
 @contextmanager
@@ -211,9 +221,14 @@ def build_computer_use():
     # Use upstream's signer, receipt writer and digest format, including the
     # nested capture companion. Local signing requires no Keychain identity.
     publish = runpy.run_path(str(native / 'build_app.py'))['publish']
-    publish(scratch / 'release/dsh-cua-native', output, '-', native / 'Info.plist',
-            scratch / 'app-cast/dsh-app-cast-helper', variant='release')
     with tempfile.TemporaryDirectory(dir=CUA_OUTPUT) as stage:
+        # SwiftPM release binaries retain absolute source and object paths
+        # in the debug map. Strip only the temporary input to upstream's
+        # signer, before it computes the immutable generation receipt.
+        executable = Path(stage) / 'dsh-cua-native'
+        run(['/usr/bin/strip', '-S', '-o', executable, scratch / 'release/dsh-cua-native'])
+        publish(executable, output, '-', native / 'Info.plist',
+                scratch / 'app-cast/dsh-app-cast-helper', variant='release')
         practice = Path(stage) / PRACTICE
         executable = practice / 'Contents/MacOS/OpenNovaPractice'
         executable.parent.mkdir(parents=True)
@@ -451,6 +466,67 @@ def bundle_info(channel, release_date=None):
     return info
 
 
+def compile_keychains(channel):
+    for profile, (relative, flag) in PROFILE_HELPERS.items():
+        if profile != 'main' and channel != CANDIDATE:
+            continue
+        helper = CODE / relative
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        run(['/usr/bin/xcrun', 'swiftc', '-O', '-target', 'arm64-apple-macos15.0',
+             *(['-D', flag] if flag else []), ROOT / 'services/agent/keychain.swift', '-o', helper])
+
+
+def verify_keychains(code, artifacts):
+    hashes = set()
+    for profile, (relative, _) in PROFILE_HELPERS.items():
+        helper = code / relative
+        if helper.resolve() != helper or not macho(helper) or not os.access(helper, os.X_OK) or \
+                sha(helper) != artifacts.get(relative) or artifacts[relative] in hashes:
+            raise RuntimeError('数据空间钥匙串助手缺失、重复或与签名清单不一致 ' + relative)
+        # Signing and executable names can change a digest even when a
+        # missing Swift condition routed two helpers to the same key.
+        binary = helper.read_bytes()
+        if [name for name, service in PROFILE_SERVICES.items() if service in binary] != [profile]:
+            raise RuntimeError('数据空间钥匙串服务不匹配 ' + relative)
+        hashes.add(artifacts[relative])
+
+
+def record_artifacts(channel):
+    # Add only packaged helpers. A source build and archived editions still use one helper.
+    extra = [path for path, flag in PROFILE_HELPERS.values() if flag and channel == CANDIDATE]
+    run([BIN / 'node', '--input-type=module', '-e',
+         "import {buildArtifacts,recordBuild} from './scripts/build-record.mjs';"
+         "recordBuild(process.cwd(),buildArtifacts().concat(" + json.dumps(extra) + "));"], cwd=CODE)
+    if channel == CANDIDATE:
+        verify_keychains(CODE, json.loads((CODE / 'output/build/manifest.json').read_text())['artifacts'])
+
+
+def clean_generated_paths():
+    """Remove known build-machine references before signing. Never modify first-party sources."""
+    lib = RUNTIME / 'python/lib/libpython3.11.dylib'
+    if lib.parent.resolve() != lib.parent or CODE.resolve() != CODE:
+        raise RuntimeError('暂存目录中的运行时路径不能经过符号链接')
+    if lib.is_file() and not lib.is_symlink():
+        ids = capture(['/usr/bin/otool', '-D', lib]).splitlines()[1:]
+        if any(value.strip().startswith('/Users/') for value in ids):
+            run(['/usr/bin/install_name_tool', '-id', '@rpath/' + lib.name, lib])
+    for root, suffix in ((RUNTIME / 'python', '*.py'), (CODE, '*.js')):
+        for path in root.rglob(suffix):
+            if path.is_symlink() or not path.is_file():
+                continue
+            if root == CODE:
+                parts = path.relative_to(CODE).parts
+                if 'node_modules' not in parts and not (parts[0] == 'engine' and ('lib' in parts or 'dist' in parts)):
+                    continue
+            raw = path.read_bytes()
+            if b'/Users/' in raw:
+                cleaned = re.sub(rb'/Users/[^/\s"\x27]+/(?=\.local/share/uv/python/|Documents/work/project/)',
+                                 b'/Users/build/', raw)
+                if cleaned != raw:
+                    path.chmod(path.stat().st_mode | 0o200)
+                    path.write_bytes(cleaned)
+
+
 def assemble(channel=INTERNAL):
     candidate = channel in (CANDIDATE, TRIAL)
     # Fail before changing staging when the ignored native build output is absent.
@@ -535,10 +611,7 @@ def assemble(channel=INTERNAL):
                              ('ProjectTrash.swift', 'opennova-project-trash')]:
             run(['/usr/bin/xcrun', 'swiftc', '-O', '-parse-as-library', '-target', 'arm64-apple-macos15.0',
                  ROOT / 'packaging/macos' / source, '-o', BIN / name])
-    helper = CODE / 'output/bin/siwc-keychain'
-    helper.parent.mkdir(parents=True, exist_ok=True)
-    run(['/usr/bin/xcrun', 'swiftc', '-O', '-target', 'arm64-apple-macos15.0',
-         ROOT / 'services/agent/keychain.swift', '-o', helper])
+    compile_keychains(channel)
     executable = APP / 'Contents/MacOS/OpenNova'
     executable.parent.mkdir(parents=True, exist_ok=True)
     run(['/usr/bin/xcrun', 'swiftc', '-O', '-parse-as-library', '-target', 'arm64-apple-macos15.0',
@@ -557,6 +630,8 @@ def finalize(channel=INTERNAL):
     candidate = info.get('OpenNovaNativeWindows', False)
     nested = (CODE / CUA_NATIVE / 'bin' / CUA_PLATFORM, APP / 'Contents/Helpers' / PRACTICE)
     sealed = verify_computer_use(*nested) if candidate else ()
+    if channel == CANDIDATE:
+        clean_generated_paths()
     native = [path for path in APP.rglob('*') if macho(path)]
     libs = Dylibs()
     for name in ('ffmpeg', 'ffprobe'):
@@ -603,8 +678,7 @@ def finalize(channel=INTERNAL):
         cwd=CODE, stdout=subprocess.DEVNULL)
     verify_system_artifact(CODE)
     run([BIN / 'node', CODE / 'scripts/macos/probe-system-lock.mjs', '--code', CODE], cwd=CODE)
-    run([BIN / 'node', '--input-type=module', '-e',
-         "import {recordBuild} from './scripts/build-record.mjs'; recordBuild();"], cwd=CODE)
+    record_artifacts(channel)
     version = json.loads((CODE / 'package.json').read_text())['version']
     manifest = {'product': 'OpenNova', 'version': version, 'channel': channel, 'architecture': 'arm64',
                 'build': info['CFBundleVersion'], 'bundleIdentifier': info['CFBundleIdentifier'],
@@ -616,7 +690,8 @@ def finalize(channel=INTERNAL):
         manifest['computerUse'] = {'helperBundle': sealed[0].parent.name, 'practiceBundleId': PRACTICE_ID,
                                    'signing': 'ad-hoc', 'swiftLanguageMode': '5'}
     if channel == CANDIDATE:
-        manifest.update(version=info['CFBundleShortVersionString'], releaseDate=info['OpenNovaReleaseDate'],
+        manifest.update(dataProfiles=list(PROFILE_HELPERS), version=info['CFBundleShortVersionString'],
+                        releaseDate=info['OpenNovaReleaseDate'],
                         packageVersion=version, builtAt=datetime.now().astimezone().isoformat(timespec='seconds'))
     (RESOURCES / 'release.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
     (OUT / 'deployment-targets.json').write_text(json.dumps(deployment, indent=2) + '\n')
@@ -681,13 +756,16 @@ def main():
         WORKBENCH_BUILD = str(args.feature_build)
     if sys.platform != 'darwin' or capture(['/usr/bin/uname', '-m']) != 'arm64':
         parser.error('This internal builder requires Apple Silicon macOS.')
-    if args.channel != INTERNAL and args.phase == 'dmg':
-        parser.error('Local workbench editions are delivered as separate .app bundles.')
+    if args.channel == TRIAL and args.phase == 'dmg':
+        parser.error('The archived trial edition has no DMG target.')
     configure_output(args.channel)
     OUT.mkdir(parents=True, exist_ok=True)
     phases = {'runtime': runtime, 'assemble': lambda: assemble(args.channel), 'finalize': lambda: finalize(args.channel)}
     if args.channel == INTERNAL:
         phases['dmg'] = disk_image
+    elif args.channel == CANDIDATE and args.phase == 'dmg':
+        # Explicit only. A normal local upgrade must not produce a distribution image.
+        phases['dmg'] = runpy.run_path(str(ROOT / 'scripts/macos/unified_dmg.py'))['create']
     with exclusive(ROOT / 'output/macos'):
         if APP.resolve() != APP or CUA_OUTPUT.resolve() != CUA_OUTPUT:
             parser.error('打包目录不能经过符号链接')

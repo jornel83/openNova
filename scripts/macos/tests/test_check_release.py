@@ -60,6 +60,103 @@ class PreflightTests(unittest.TestCase):
         (self.resources / 'release.json').write_text(json.dumps(self.manifest))
         self.run.return_value.stdout = json.dumps(self.report)
 
+    def unified(self):
+        channel = 'workbench-candidate'
+        self.bundle = shutil.copytree(self.bundle, preflight.STAGING / channel / preflight.BUILD['STAGE'])
+        self.launcher = self.bundle / 'Contents/MacOS/OpenNova'
+        self.resources = self.bundle / 'Contents/Resources'
+        self.code = self.resources / 'app'
+        self.info.update(CFBundleIdentifier='local.opennova.' + channel, CFBundleVersion='109',
+                         OpenNovaReleaseDate='2026-12-30', CFBundleShortVersionString='26.1230.109')
+        self.manifest.update(channel=channel, build='109', bundleIdentifier=self.info['CFBundleIdentifier'],
+                             version='26.1230.109', releaseDate='2026-12-30', packageVersion='0.1.0',
+                             runtimeFiles={}, dataProfiles=['main', 'beta', 'test'])
+        for name in ('opennova-upgrade-progress', 'opennova-project-trash'):
+            helper = self.resources / 'runtime/bin' / name
+            helper.write_bytes(b'fixture')
+            helper.chmod(0o755)
+            self.manifest['runtimeFiles']['bin/' + name] = preflight.BUILD['sha'](helper)
+        self.record = self.code / 'output/build/manifest.json'
+        self.artifacts = json.loads(self.record.read_text())['artifacts']
+        self.reports = []
+        for space, folder, port, suffix in [('main', 'Workbench Candidate', 19760, ''),
+                                             ('beta', 'Beta', 19960, '-beta'), ('test', 'Test', 20060, '-test')]:
+            helper = self.code / ('output/bin/siwc-keychain' + suffix)
+            helper.write_bytes(b'\xcf\xfa\xed\xfe' + preflight.BUILD['PROFILE_SERVICES'][space])
+            helper.chmod(0o755)
+            self.artifacts[str(helper.relative_to(self.code))] = preflight.BUILD['sha'](helper)
+            self.reports.append(dict(self.report, dataProfile=space, port=port, webPort=port + 1, ttsPort=port + 2,
+                                     data=self.report['data'].replace('Workbench Trial', folder),
+                                     files={**self.report['files'], 'keychain': dict(exists=True, path=str(helper))}))
+        self.record.write_text(json.dumps({'artifacts': self.artifacts}))
+        self.save()
+
+    def mock_diagnostics(self):
+        self.run.side_effect = [subprocess.CompletedProcess([], 0, json.dumps(r)) for r in self.reports]
+
+    def test_candidate_probes_main_by_default_and_the_two_isolated_profiles(self):
+        self.unified()
+        self.mock_diagnostics()
+        preflight.check(self.bundle)
+        base = [self.launcher, '--diagnose']
+        self.assertEqual([c.args[0] for c in self.run.call_args_list],
+                         [base, base + ['--data-profile=beta'], base + ['--data-profile=test']])
+        for call in self.run.call_args_list:
+            self.assertEqual(call.kwargs['env'], {'HOME': '/nonexistent/opennova-preflight', 'PATH': '/usr/bin:/bin'})
+
+    def test_previous_candidate_with_only_the_original_helper_still_checks_main_once(self):
+        self.unified()
+        del self.manifest['dataProfiles']
+        for space in ('beta', 'test'):
+            key = 'output/bin/siwc-keychain-' + space
+            del self.artifacts[key]
+            (self.code / key).unlink()
+        self.record.write_text(json.dumps({'artifacts': self.artifacts}))
+        self.report.update(port=19760, webPort=19761, data=self.reports[0]['data'])
+        self.save()
+        preflight.check(self.bundle)
+        self.assertEqual(self.run.call_count, 1)
+        self.assertEqual(self.run.call_args.args[0], [self.launcher, '--diagnose'])
+
+    def test_mixed_routing_fails_even_when_all_artifacts_exist(self):
+        self.unified()
+        main, beta, isolated = self.reports
+        for report, other in [(main, beta), (beta, isolated), (isolated, main)]:
+            for key in ('dataProfile', 'port', 'webPort', 'ttsPort', 'data', 'files'):
+                with self.subTest(profile=report['dataProfile'], key=key), patch.dict(report, {key: other[key]}):
+                    self.mock_diagnostics()
+                    with self.assertRaisesRegex(ValueError, '隔离'):
+                        preflight.check(self.bundle)
+
+    def test_profile_declaration_and_helpers_checked_before_running_the_bundle(self):
+        self.unified()
+        for bad in [None, ['main'], ['main', 'beta', 'beta']]:
+            with patch.dict(self.manifest, dataProfiles=bad):
+                self.save()
+                with self.assertRaisesRegex(ValueError, '数据空间清单'):
+                    preflight.check(self.bundle)
+        self.save()
+        for suffix in ('', '-beta', '-test'):
+            key = 'output/bin/siwc-keychain' + suffix
+            helper = self.code / key
+            helper.chmod(0o644)
+            with self.assertRaisesRegex(RuntimeError, '钥匙串助手'):
+                preflight.check(self.bundle)
+            helper.chmod(0o755)
+            self.record.write_text(json.dumps({'artifacts': {k: v for k, v in self.artifacts.items() if k != key}}))
+            with self.assertRaisesRegex(RuntimeError, '钥匙串助手'):
+                preflight.check(self.bundle)
+            self.record.write_text(json.dumps({'artifacts': self.artifacts}))
+        helper.write_bytes((self.code / 'output/bin/siwc-keychain').read_bytes())
+        with self.assertRaisesRegex(RuntimeError, '钥匙串助手'):
+            preflight.check(self.bundle)
+        self.artifacts[key] = preflight.BUILD['sha'](helper)
+        self.record.write_text(json.dumps({'artifacts': self.artifacts}))
+        with self.assertRaisesRegex(RuntimeError, '钥匙串助手'):
+            preflight.check(self.bundle)
+        self.probe.assert_not_called()
+        self.run.assert_not_called()
+
     def test_trial_copy_uses_isolated_diagnosis_and_never_promotes(self):
         copy = shutil.copytree(self.bundle, preflight.STAGING / 'Installed.app')
         preflight.check(copy)

@@ -1,15 +1,18 @@
 # OpenNova macOS packaging
 
-**For a local upgrade, choose one workbench channel below.** Only the installer writes the installed application. The builder leaves a signed `OpenNova.payload` in a `stage.noindex` directory. Never rename it to `.app`, open a staging copy, or keep an old `.app` beside an installation. Such copies can appear as extra launch targets and share the same profile.
+**Use `--candidate` for development, testing and local upgrades.** The builder leaves a signed `OpenNova.payload` in a `stage.noindex` directory. Never rename it to `.app`, open a staging copy, or keep an old `.app` beside an installation. Such copies can appear as extra launch targets and share the same profile.
 
 ## Native workbench candidate
 
-The local main application keeps its historical `workbench-candidate` identity. The trial is independent. Both use local signatures and have no Developer ID signature or notarization. Neither workbench channel produces a DMG.
+The unified app keeps `local.opennova.workbench-candidate` and installs at `/Applications/OpenNova.app`. Use **OpenNova → 数据空间** to select a space, confirm, finish active work and quit with ⌘Q. Reopening a window or retrying startup keeps the current space. The selection takes effect on the next full launch. The old trial and separate friends Beta builds remain archived.
 
-| Channel | Build and install flag | Installed application | Bundle identifier | Profile under `~/Library/Application Support` | Bot / Web / Studio TTS ports |
-| --- | --- | --- | --- | --- | --- |
-| Main | `--candidate` | `/Applications/OpenNova.app` | `local.opennova.workbench-candidate` | `OpenNova Workbench Candidate` | 19760/19761/19762 |
-| Trial | `--trial` | `~/Applications/OpenNova 试用版.app` | `local.opennova.workbench-trial` | `OpenNova Workbench Trial` | 19860/19861/19862 |
+| Space | Profile under `~/Library/Application Support` | Bot / Web / Studio TTS ports | Keychain helper in `output/bin` |
+| --- | --- | --- | --- |
+| 主空间 (default) | `OpenNova Workbench Candidate` | 19760/19761/19762 | `siwc-keychain` |
+| 旧 Beta 空间 | `OpenNova Beta` | 19960/19961/19962 | `siwc-keychain-beta` |
+| 测试空间 | `OpenNova Test` | 20060/20061/20062 | `siwc-keychain-test` |
+
+The launcher records only `main`, `beta` or `test` in the private file `~/Library/Application Support/OpenNova Data Space`. A missing file selects main. An invalid file stops startup before opening a database. Each space keeps its own WebKit sessions, projects, model settings and credentials. The app opens existing data in place. External projects remain at their original paths. Opening the same external project in different spaces edits the same files. Spark permissions follow the account in that space. Selecting a space does not change developer access.
 
 During installation, the controller and installer coordinate on the channel directory under `~/Library/Application Support/OpenNova Upgrades.noindex`. For in-app upgrades starting with Build 75, the driver also holds an exclusive lock on `feature-upgrades/.launch-lock` in the main profile until it is safe to relaunch. The native launcher redirects Dock clicks to the independent progress window. The controller and its authorization child check the same lock before writing configuration. The directory may remain after an upgrade. Its presence alone never blocks startup.
 
@@ -25,7 +28,7 @@ Starting with sequence 85, the main app shows `YY.MMDD.sequence` in **关于 Ope
 
 Each signed candidate writes a small JSON record to `output/macos/workbench-candidate/releases/` with the public version, time, source digest and signed launcher SHA-256. Match the latter against `shasum -a 256 /Applications/OpenNova.app/Contents/MacOS/OpenNova` to identify the exact installed artifact. A packaging record alone does not confirm installation.
 
-Run `python3.11 -I -B scripts/macos/install.py --audit` to check only the main installation at `/Applications/OpenNova.app`. It verifies the app identity and registration, checks for duplicate main apps, and reports the build and running status. This read-only check requires no channel flag, staged build, or trial installation. To prepare the main application, run the following checks. For the trial, replace `--candidate` with `--trial` and set `payload=output/macos/workbench-trial/stage.noindex/OpenNova.payload`.
+Run `python3.11 -I -B scripts/macos/install.py --audit` to check the main installation at `/Applications/OpenNova.app`. It verifies the app identity and registration, checks for duplicate main apps, and reports the build and running status. Integrate the profile-aware host and account services before building. The builder rejects a missing or mismatched Keychain service for the default, `FRIENDS_BETA` or `TEST_PROFILE` compilation.
 
 ```sh
 pnpm run build
@@ -41,15 +44,32 @@ Keep the signed payload in this checkout for preflight checks against installed 
 
 If the builder reports an old `.app` in a legacy `stage` directory, verify the path, channel and build before moving that specific inactive build into a separate `.noindex` archive directory as `OpenNova.payload`. Keep it separate from the current staging payload. Retry the build after resolving the conflict.
 
-### Install or upgrade one channel
+### Unified DMG and compatibility checks
 
-Finish or pause jobs in the selected application, then use ⌘Q to quit it completely. Closing its windows can leave services running. The other channel may stay open. If the update changes stored data, take a separate [offline data backup](../../docs/research/opennova-team-recovery.md) first. Preview the target and check the channel and build number before installing.
+The release manager can produce a single DMG from the verified candidate above. Keep the same checkout, guide and signed payload throughout. The normal build and local upgrade do not create a disk image.
+
+```sh
+python3.11 -I -B scripts/macos/build.py --candidate --phase dmg
+(cd output/macos/workbench-candidate/release && shasum -a 256 -c SHA256SUMS.txt)
+```
+
+The packager checks for local paths, account material and unexpected source files. It verifies the image, mounts it read-only and checks the enclosed app, all three profiles, the installation shortcut and guide before publishing `OpenNova-<version>-mac-arm64.dmg`, `SHA256SUMS.txt` and [安装说明.txt](统一版安装说明.txt). This build is ad hoc signed and has no Developer ID signature or Apple notarization. Manual replacement from the DMG does not run the local backup procedure.
+
+Keep the original build inputs available through the DMG check. A few locked parsers contain PEM labels, and the pinned GnuTLS library embeds complete fixed samples. For those locations only, the audit compares the full original and signed file digests, the exact offsets and surrounding bytes, and both copies of the package lock or the local `native-build-inputs.json` record. API keys, invitations, additional markers and local paths still block delivery. On dependency or toolchain drift, independently verify the upstream package and review the full set of matches before updating the evidence in `unified_dmg.py`. Never derive new trusted hashes from a flagged payload alone or log the matching bytes.
+
+1. Run `node --test packaging/macos/tests/data-spaces.test.mjs` for synthetic old Beta state, occupied ports, lock conflicts, cold starts, child environments and receipt preservation. The Python suite above simulates installation, recovery, signing and a mounted image. For an assembled app, `check_release.py` runs read-only diagnostics with a synthetic home and checks each helper against the build record.
+2. For interactive acceptance use a disposable macOS account with a synthetic old Beta library, a project outside the library, simulated services and a pending test receipt. Never copy a personal library or Keychain. Verify the first launch opens main. Cancel a switch, then confirm Beta. Verify the current session stays in main. Quit and reopen. Confirm that Beta shows the original project and receipt without resubmitting any jobs.
+3. Repeat with test and main. Confirm test starts empty and no space has acquired another space's account, cookies or settings. In the test fixture, hold the legacy library lock or either service port and check that opening the same space stops without changing its configuration. Release the fixture and retry. Check that a pending switch away from main blocks an in-app upgrade.
+
+### Install or upgrade the local workbench
+
+Finish or pause jobs, retain receipts and quit OpenNova and the old Beta with ⌘Q. Closing windows can leave services running. The local upgrade backs up the main profile only. For a data migration, take a separate [offline data backup](../../docs/research/opennova-team-recovery.md) first. Preview the target and check the channel and build number before installing.
 
 ```sh
 python3.11 -I -B scripts/macos/install.py --candidate --dry-run
 ```
 
-After the checks pass, run the command for **one** channel. Use `python3.11 -I -B scripts/macos/install.py --candidate` for the main application or `python3.11 -I -B scripts/macos/install.py --trial` for the trial. After installing the main application, recheck it with `python3.11 -I -B scripts/macos/install.py --audit`. Launch only the installed path in the table. If a different application occupies the target, inspect it before proceeding. Do not delete apps by name.
+After the checks pass, use `python3.11 -I -B scripts/macos/install.py --candidate` and recheck with `python3.11 -I -B scripts/macos/install.py --audit`. Launch only `/Applications/OpenNova.app`. If a different application occupies the target, inspect it before proceeding. Do not delete apps by name.
 
 When Bot data exists, `install.py --candidate` automatically creates and verifies an offline backup before replacing an existing main application. Each backup set under `~/.local/share/opennova/backups/` includes Bot state, Workspace, configuration, source code, external projects and the local `accounts` and `auth` directories when present. Routine upgrades and acceptance checks need no extra snapshots.
 

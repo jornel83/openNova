@@ -6,19 +6,84 @@ private let nativeWindows = Bundle.main.object(forInfoDictionaryKey: "OpenNovaNa
 private let bundleID = Bundle.main.bundleIdentifier ?? ""
 private let trial = bundleID == "local.opennova.workbench-trial"
 private let friendsBeta = bundleID == "local.opennova.friends-beta"
+private let unified = nativeWindows && bundleID == "local.opennova.workbench-candidate"
 private let edition = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "OpenNova"
 
+// A profile is chosen once per application process. It is never a user path,
+// a license, a development permission or a Spark identity.
+enum DataSpace: String, CaseIterable {
+    case main, beta, test
+
+    var title: String {
+        switch self {
+        case .main: return "主空间"
+        case .beta: return "旧 Beta 空间"
+        case .test: return "测试空间"
+        }
+    }
+
+    var webStore: UUID? {
+        switch self {
+        case .main: return nil // Preserve the original main site data.
+        case .beta: return UUID(uuidString: "4d4c8165-ae41-4422-9fc9-46f474f2e194")!
+        case .test: return UUID(uuidString: "a0e884d3-e33d-47b0-9097-aa9876fe73e9")!
+        }
+    }
+
+    static var preference: URL {
+        accountHome.appendingPathComponent("Library/Application Support/OpenNova Data Space")
+    }
+
+    static func load(from file: URL) throws -> DataSpace {
+        let fd = open(file.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+        if fd == -1 && errno == ENOENT { return .main }
+        guard fd >= 0 else { throw POSIXError(.EACCES) }
+        defer { close(fd) }
+        var info = stat()
+        var buffer = [UInt8](repeating: 0, count: 5)
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_nlink == 1, info.st_uid == getuid(), info.st_mode & 0o022 == 0,
+              info.st_size == 4, Darwin.read(fd, &buffer, 5) == 4,
+              let value = DataSpace(rawValue: String(decoding: buffer.prefix(4), as: UTF8.self))
+        else { throw POSIXError(.EINVAL) }
+        return value
+    }
+
+    func save(to file: URL) throws {
+        let parent = file.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        // Replace a preference in the same directory, never follow an alias
+        // or modify any file in a workspace or credential store.
+        let temp = parent.appendingPathComponent(".opennova-" + UUID().uuidString)
+        let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw POSIXError(.EACCES) }
+        defer { close(fd); unlink(temp.path) }
+        let bytes = Array(rawValue.utf8)
+        guard bytes.withUnsafeBytes({ Darwin.write(fd, $0.baseAddress, $0.count) }) == bytes.count,
+              fsync(fd) == 0, rename(temp.path, file.path) == 0 else { throw POSIXError(.EIO) }
+    }
+}
+
+private let accountHome = URL(fileURLWithPath: String(cString: getpwuid(getuid()).pointee.pw_dir),
+                              isDirectory: true)
+
 // Node processes NODE_OPTIONS before runner.mjs can filter its environment.
-// Never pass inherited interpreter options or machine credentials to Beta.
-private func controllerEnvironment() -> [String: String] {
+// Only a read-only diagnostic can use a caller's synthetic HOME.
+private func controllerEnvironment(diagnose: Bool = false) -> [String: String] {
     let inherited = ProcessInfo.processInfo.environment
-    guard friendsBeta else { return inherited }
+    guard friendsBeta || unified else { return inherited }
+    return packagedEnvironment(inherited, diagnose: diagnose)
+}
+
+func packagedEnvironment(_ inherited: [String: String], diagnose: Bool) -> [String: String] {
     let pass = ["LANG", "LC_ALL", "LC_CTYPE", "TZ"]
     var env = inherited.filter { pass.contains($0.key) }
-    env["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
+    env["HOME"] = diagnose ? (inherited["HOME"] ?? "/nonexistent/opennova-preflight") : accountHome.path
     env["USER"] = NSUserName()
     env["LOGNAME"] = NSUserName()
-    env["TMPDIR"] = FileManager.default.temporaryDirectory.path
+    var temp = [CChar](repeating: 0, count: Int(PATH_MAX))
+    let size = confstr(_CS_DARWIN_USER_TEMP_DIR, &temp, temp.count)
+    if size > 0, size <= temp.count { env["TMPDIR"] = String(cString: temp) }
     env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
     return env
 }
@@ -37,7 +102,7 @@ enum UpgradeLaunchGate {
 
     @MainActor static func redirectIfNeeded() -> Bool {
         guard bundleID == "local.opennova.workbench-candidate" else { return false }
-        let gate = FileManager.default.homeDirectoryForCurrentUser
+        let gate = accountHome
             .appendingPathComponent("Library/Application Support/OpenNova Workbench Candidate/feature-upgrades/.launch-lock")
         do {
             guard try blocked(at: gate) else { return false }
@@ -53,12 +118,13 @@ enum UpgradeLaunchGate {
     }
 }
 
-private func runnerArguments(_ runner: URL, diagnose: Bool = false) -> [String] {
+private func runnerArguments(_ runner: URL, space: DataSpace, diagnose: Bool = false) -> [String] {
     var arguments = [runner.path]
     if nativeWindows { arguments.append("--native-windows") }
     if nativeWindows || friendsBeta || bundleID.hasPrefix("local.opennova.workbench-") {
         arguments.append("--bundle-id=" + bundleID)
     }
+    if unified { arguments.append("--data-profile=" + space.rawValue) }
     if diagnose { arguments.append("--diagnose") }
     return arguments
 }
@@ -87,7 +153,13 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var nodeURL: URL
     private var statusItem: NSStatusItem?
 
-    override init() {
+    private let space: DataSpace
+    private var nextSpace: DataSpace
+    private let spaceMenu = NSMenu(title: "数据空间")
+
+    init(space: DataSpace) {
+        self.space = space
+        self.nextSpace = space
         if !nativeWindows {
             let fallback = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/OpenNova")
             let data = ProcessInfo.processInfo.environment["OPENNOVA_APP_DATA"].map { URL(fileURLWithPath: $0) } ?? fallback
@@ -104,7 +176,9 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         setupMenu()
         buildWindow()
         if nativeWindows, let screen = NSScreen.main ?? NSScreen.screens.first {
-            product = ProductWindows(screen: screen, onRetry: { [weak self] in self?.startService() },
+            product = ProductWindows(screen: screen, storeID: space.webStore,
+                                     spaceTitle: unified && space != .main ? space.title : nil,
+                                     onRetry: { [weak self] in self?.startService() },
                                      onSettings: { [weak self] in self?.showWindow() })
             product?.showWorkbench()
         }
@@ -119,6 +193,11 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         app.addItem(withTitle: "关于 " + edition, action: #selector(showAbout), keyEquivalent: "").target = self
         app.addItem(NSMenuItem.separator())
         app.addItem(withTitle: nativeWindows ? "设置与诊断…" : "显示 OpenNova 控制面板", action: #selector(showWindow), keyEquivalent: nativeWindows ? "," : "0").target = self
+        if unified {
+            let item = app.addItem(withTitle: "数据空间", action: nil, keyEquivalent: "")
+            item.submenu = spaceMenu
+            updateSpaceMenu()
+        }
         app.addItem(NSMenuItem.separator())
         app.addItem(withTitle: "隐藏 OpenNova", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(NSMenuItem.separator())
@@ -161,6 +240,49 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         statusMenu.addItem(NSMenuItem.separator())
         statusMenu.addItem(withTitle: "退出 OpenNova", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         statusItem?.menu = statusMenu
+    }
+
+    private func updateSpaceMenu() {
+        spaceMenu.removeAllItems()
+        spaceMenu.addItem(withTitle: "当前使用" + space.title, action: nil, keyEquivalent: "")
+        spaceMenu.addItem(.separator())
+        for option in DataSpace.allCases {
+            let selected = nextSpace == option
+            let pending = selected && nextSpace != space
+            let item = spaceMenu.addItem(withTitle: option.title + (pending ? "（下次启动）" : ""),
+                                         action: #selector(selectSpace(_:)), keyEquivalent: "")
+            item.target = self
+            item.state = selected ? .on : .off
+            item.representedObject = option.rawValue
+        }
+    }
+
+    @MainActor @objc private func selectSpace(_ item: NSMenuItem) {
+        guard unified, !pendingTermination, let raw = item.representedObject as? String,
+              let choice = DataSpace(rawValue: raw), choice != nextSpace else { return }
+        let alert = NSAlert()
+        alert.messageText = "下次启动使用\(choice.title)？"
+        let note: String
+        switch choice {
+        case .main: note = "打开原正式版的项目、账号和生成记录。"
+        case .beta: note = "直接打开原 OpenNova Beta 的项目、账号和生成记录。请先完全退出旧 Beta。"
+        case .test: note = "测试空间独立保存设置和项目，首次使用时为空。实际生成仍会消耗所选账号的额度。"
+        }
+        alert.informativeText = note + "\n\n当前窗口仍使用\(space.title)。不会复制项目或登录凭据。各空间打开同一外部项目时，修改的是同一份文件。\n\n请先保存工作，等待任务完成或保留回执，再按 ⌘Q 完全退出并重新打开。"
+        alert.addButton(withTitle: "设为下次启动空间")
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn, !pendingTermination,
+              !UpgradeLaunchGate.redirectIfNeeded() else { return }
+        do {
+            try choice.save(to: DataSpace.preference)
+            nextSpace = choice
+            updateSpaceMenu()
+        } catch {
+            let failure = NSAlert()
+            failure.messageText = "未能保存数据空间选择"
+            failure.informativeText = "请检查个人应用支持目录的写入权限，当前数据空间保持不变。"
+            failure.runModal()
+        }
     }
 
     @objc private func showAbout() {
@@ -243,7 +365,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private func buildWindow() {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 760),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = nativeWindows ? (friendsBeta ? edition : trial ? "OpenNova 试用版" : "OpenNova 候选版") + " · 设置与诊断" : "OpenNova · 内部测试版"
+        window.title = nativeWindows ? (friendsBeta ? edition : trial ? "OpenNova 试用版" : "OpenNova · " + space.title) + " · 设置与诊断" : "OpenNova · 内部测试版"
         window.minSize = NSSize(width: 640, height: 720)
         window.delegate = self
         window.isReleasedWhenClosed = false
@@ -341,7 +463,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let stream = ControllerOutput()
         currentOutput = stream
         process.executableURL = nodeURL
-        process.arguments = runnerArguments(runnerURL)
+        process.arguments = runnerArguments(runnerURL, space: space)
         process.standardInput = input
         process.standardOutput = output
         process.standardError = errors
@@ -553,18 +675,36 @@ enum OpenNovaApplication {
         if CommandLine.arguments.contains("--diagnose") { diagnose(); return }
         if UpgradeLaunchGate.redirectIfNeeded() { return }
         let app = NSApplication.shared
-        let delegate = OpenNovaDelegate()
+        let space: DataSpace
+        do {
+            space = unified ? try DataSpace.load(from: DataSpace.preference) : .main
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "无法确认要打开的数据空间"
+            alert.informativeText = "未打开任何数据库。请检查 ~/Library/Application Support/OpenNova Data Space 的内容与访问权限。确认后可将该文件移到备份位置，再打开主空间。"
+            alert.runModal()
+            return
+        }
+        let delegate = OpenNovaDelegate(space: space)
         app.delegate = delegate
         app.setActivationPolicy(.regular)
         withExtendedLifetime(delegate) { app.run() }
     }
 
     private static func diagnose() {
+        let flags = CommandLine.arguments.dropFirst().filter { $0.hasPrefix("--data-profile") }
+        var space: DataSpace = .main
+        if let flag = flags.first {
+            guard unified, flags.count == 1, flag.hasPrefix("--data-profile="),
+                  let selected = DataSpace(rawValue: String(flag.dropFirst("--data-profile=".count)))
+            else { exit(2) }
+            space = selected
+        }
         let resources = Bundle.main.resourceURL!
         let process = Process()
         process.executableURL = resources.appendingPathComponent("runtime/bin/node")
-        process.arguments = runnerArguments(resources.appendingPathComponent("app/packaging/macos/runner.mjs"), diagnose: true)
-        process.environment = controllerEnvironment()
+        process.arguments = runnerArguments(resources.appendingPathComponent("app/packaging/macos/runner.mjs"), space: space, diagnose: true)
+        process.environment = controllerEnvironment(diagnose: true)
         process.standardOutput = FileHandle.standardOutput
         process.standardError = FileHandle.standardError
         do { try process.run(); process.waitUntilExit(); exit(process.terminationStatus) }

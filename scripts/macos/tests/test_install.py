@@ -199,6 +199,35 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(installer.installed(MAIN), 61)
         self.assertEqual(list((self.backups / MAIN).iterdir()), [])
 
+    def test_candidate_uses_its_install_lock_and_main_snapshot_only(self):
+        self.update(MAIN, 61)
+        self.stage_build(MAIN, 62)
+        main = self.hint.parent.parent
+        (main / 'bot').mkdir(parents=True)
+        legacy = self.support / 'OpenNova Beta'
+        (legacy / 'application.lock').mkdir(parents=True)
+        (legacy / 'application.lock/owner.json').write_text(json.dumps(dict(pid=os.getpid())))
+        receipt = legacy / 'bot/receipt'
+        receipt.parent.mkdir()
+        receipt.write_text('unchanged')
+        with patch.object(installer, 'candidate_backup', return_value=contextlib.nullcontext()) as backup:
+            # The unified app takes this same shared bundle lock under every profile.
+            fd = os.open(self.backups / MAIN, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(ValueError, '完全退出'):
+                    installer.install(MAIN)
+                backup.assert_not_called()
+            finally:
+                os.close(fd)
+            # The old Beta has an independent bundle ID and only its profile lock.
+            installer.install(MAIN)
+            backup.assert_called_once()
+            self.assertEqual(backup.call_args.args[0], main)
+        self.assertEqual(receipt.read_text(), 'unchanged')
+        self.assertEqual(set(legacy.iterdir()), {legacy / 'bot', legacy / 'application.lock'})
+        self.assertFalse((self.support / 'OpenNova Test').exists())
+
     def test_source_hint_tracks_only_successfully_installed_candidate_checkouts(self):
         self.prepare_checkout()
         self.stage_build(MAIN, 61)
