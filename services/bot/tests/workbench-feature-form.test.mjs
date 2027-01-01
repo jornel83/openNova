@@ -265,6 +265,10 @@ test('only an incomplete current feature suggests a verification-only continuati
   assert.equal(calls[0].name,'background-task-continue');
 });
 
+test('upgrade error directs the user to select the main space and fully relaunch',()=>{
+  assert.match(errorText({code:'feature_upgrade_main_required'}),/Mac.*OpenNova → 数据空间 → 主空间.*完全退出.*重新打开.*重试/);
+});
+
 test('the task header offers one verified upgrade without expanding the diff, only for the latest run',async()=>{
   const task={id:'dev',title:'优化卡片',kind:'agent',runId:'run',reportId:'report',status:'completed',workspaceMode:'code',
     permission:'full',selfDevelopment:true,canContinue:true,reviewStatus:'accepted'};
