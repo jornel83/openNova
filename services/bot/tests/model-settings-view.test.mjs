@@ -376,6 +376,86 @@ test('a rejected composer switch preserves the previous default and allows a ret
   assert.equal(view.queryByRole('alert'), null);
 });
 
+test('DeepSeek Flash offers vision, preserves the thinking draft on retry and only saves explicit edits',async t=>{
+  let provider={id:'deepseek',name:'DeepSeek',model:'deepseek-flash',authType:'apiKey',configured:false,hasApiKey:false};
+  const writes=[];
+  t.mock.method(api,'call',async (name,body)=>{
+    if(name==='model-provider-save'){
+      writes.push(body);
+      if(writes.length===1)throw Error('invalid_model_settings');
+      provider={...provider,model:body.model,thinking:body.thinking,configured:true,hasApiKey:true};
+    }else assert.equal(name,'model-settings');
+    return {activeProvider:custom.id,providers:[custom,provider]};
+  });
+  const view=open();
+  const button=name=>view.getByRole('button',{name});
+  const toggle=()=>view.getByRole('checkbox',{name:'深度思考'});
+  const save=()=>act(async()=>fireEvent.click(button('保存')));
+  fireEvent.click(await view.findByRole('button',{name:'添加模型提供商'}));
+  fireEvent.click(button(/DeepSeek.*V4.1 Flash.*支持看图/));
+  assert.ok(view.getByText('DeepSeek V4.1 Flash · 支持看图'));
+  assert.equal(toggle().checked,false);
+  assert.ok(view.getByText(/增加用量和等待时间/));
+  assert.ok(button('保存').disabled);
+  fireEvent.change(view.getByLabelText('API 密钥'),{target:{value:'offline-test-key'}});
+  fireEvent.click(toggle());
+  await save();
+  assert.ok(view.getByRole('alert'));
+  assert.equal(toggle().checked,true);
+  await act(async()=>fireEvent.focus(window));
+  assert.equal(toggle().checked,true);
+  await save();
+  assert.deepEqual(writes[0],{id:'deepseek',model:'deepseek-flash',apiKey:'offline-test-key',thinking:true,active:false});
+  assert.deepEqual(writes[1],writes[0]);
+  assert.ok(view.getByText(/支持看图.*深度思考已开启/));
+  fireEvent.click(button('编辑 DeepSeek'));
+  assert.equal(view.getByLabelText('API 密钥').value,'');
+  assert.equal(toggle().checked,true);
+  fireEvent.click(toggle());
+  fireEvent.click(button('取消'));
+  fireEvent.click(button('编辑 DeepSeek'));
+  assert.equal(toggle().checked,true);
+  fireEvent.click(toggle());
+  await save();
+  assert.deepEqual(writes[2],{id:'deepseek',model:'deepseek-flash',thinking:false,active:false});
+  assert.equal(view.queryByText(/深度思考已开启/),null);
+});
+
+test('DeepSeek model edits immediately gate vision and thinking without granting a compatible endpoint the switch', async t=>{
+  const flash={id:'deepseek',name:'DeepSeek',model:'deepseek-flash',authType:'apiKey',configured:true,hasApiKey:true,thinking:true};
+  const writes=[];
+  t.mock.method(api,'call',async (name,body)=>{
+    if(name==='model-provider-save')writes.push(body);
+    else assert.equal(name,'model-settings');
+    return {activeProvider:custom.id,providers:[custom,flash]};
+  });
+  const view=render(React.createElement(WorkbenchSettings,{theme:'dark',onClose:()=>{},onThemeChange:()=>{}}));
+  const choose=value=>fireEvent.change(view.getByLabelText('模型 ID'),{target:{value}});
+  const toggle=()=>view.queryByRole('checkbox',{name:'深度思考'});
+  const save=()=>act(async()=>fireEvent.click(view.getByRole('button',{name:'保存'})));
+  fireEvent.click(await view.findByRole('button',{name:'编辑 DeepSeek'}));
+  fireEvent.click(view.getByText('自定义设置'));
+  for(const id of ['deepseek-v4-flash',' deepseek-v4-flash-vision-exp ']){
+    choose(id);
+    assert.ok(view.getByText('DeepSeek V4.1 Flash · 支持看图'));
+    assert.equal(toggle().checked,true);
+  }
+  choose('deepseek-v4-pro');
+  assert.ok(view.getByText(/V4 Pro.*仅支持文本/));
+  assert.equal(view.queryByText(/支持看图/),null);
+  assert.equal(toggle().checked,true);
+  choose('unknown-flash');
+  assert.equal(toggle(),null);
+  assert.ok(view.getByText(/当前型号未启用看图和深度思考/));
+  await save();
+  assert.deepEqual(writes,[{id:'deepseek',model:'unknown-flash',active:false}]);
+  fireEvent.click(view.getByRole('button',{name:'编辑 OpenAI 兼容 API'}));
+  choose('deepseek-flash');
+  assert.equal(toggle(),null);
+  await save();
+  assert.deepEqual(writes[1],{id:'compatible',model:'deepseek-flash',active:false,baseUrl:custom.baseUrl});
+});
+
 test('editing a saved provider omits its existing key and requires a replacement for a new endpoint', async t => {
   const saves = [];
   t.mock.method(api, 'call', async (name, body) => {

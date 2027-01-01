@@ -28,6 +28,10 @@ test('model settings drive project routing and conversation immediately and surv
   const first = await host.api('/model-settings');
   assert.equal(first.activeProvider,'chatgpt');
   assert.equal(first.providers.find(p => p.id === 'chatgpt').connected,false);
+  const flash = await host.api('/model-provider-save',{id:'deepseek',apiKey:'offline-deepseek-only',thinking:true});
+  assert.equal(flash.activeProvider,'chatgpt');
+  assert.equal(flash.providers.find(p => p.id==='deepseek').thinking,true);
+  assert.doesNotMatch(JSON.stringify(flash),/offline-deepseek-only/);
   const saved = await host.api('/model-provider-save',{id:'compatible',model:'first-model',baseUrl,apiKey:key,active:true});
   assert.equal(saved.activeProvider,'compatible');
   assert.equal(JSON.stringify(saved).includes(key),false);
@@ -65,6 +69,8 @@ test('model settings drive project routing and conversation immediately and surv
   await host.stop();await host.start();
   const restored = await host.api('/model-settings');
   assert.equal(restored.activeProvider,'compatible');
+  assert.equal(restored.providers.find(p => p.id==='deepseek').thinking,true);
+  assert.doesNotMatch(JSON.stringify(restored),/offline-deepseek-only/);
   assert.equal(restored.providers.find(p => p.active).model,'edited-model');
   assert.equal(JSON.stringify(restored).includes(key),false);
   await ask('model-restored','edited-model');

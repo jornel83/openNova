@@ -37,6 +37,9 @@ export function createModelSettingsControls({store, oauth, googleSettings, exclu
   }
 
   return async (path, body) => {
+    if (body && Object.hasOwn(body,'thinking') &&
+        (path !== '/model-provider-save' || body.id !== 'deepseek' || typeof body.thinking !== 'boolean'))
+      throw Error('invalid_model_settings');
     switch (path) {
       case '/model-settings':
         return view();

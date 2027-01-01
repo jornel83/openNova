@@ -2,6 +2,7 @@ import {join} from 'node:path';
 import {existsSync,mkdirSync,writeFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {googleOAuthSettings} from '../agent/google-oauth.mjs';
+import {modelCapabilities} from '../agent/model-capabilities.mjs';
 import {ANTIGRAVITY_MODEL,NOVA_MODEL} from '../agent/model.mjs';
 import {readJson,saveJson} from './tasks/agent-files.mjs';
 import {accounts,modelCredentialFile} from '../agent/settings.mjs';
@@ -40,6 +41,18 @@ function templateFor(id) {
   return template;
 }
 
+function supportsThinking(id,model) {
+  return id === 'deepseek' && modelCapabilities({id,model}).thinking;
+}
+
+function validThinking(id,model,source) {
+  return !Object.hasOwn(source,'thinking') || (typeof source.thinking === 'boolean' && supportsThinking(id,model));
+}
+
+function thinkingSetting(id,model,value) {
+  return supportsThinking(id,model) ? {thinking:value === true} : {};
+}
+
 function apiBase(value) {
   let url;
   try { url = new URL(value); } catch { throw Error('invalid_model_base_url'); }
@@ -75,6 +88,7 @@ export function createModelProviderStore(home) {
       for (const [id, entry] of Object.entries(state.entries)) {
         const template = templateFor(id);
         if (!entry || typeof entry.model !== 'string' || !/^[\w][\w.:/-]{0,199}$/.test(entry.model)) throw Error();
+        if (!validThinking(id,entry.model,entry)) throw Error();
         if (id === 'antigravity' && (entry.model !== template.model || Object.keys(entry).some(key => key !== 'model'))) throw Error();
         if (template.authType === 'apiKey' && (typeof entry.apiKey !== 'string' || !entry.apiKey)) throw Error();
         if (id === 'compatible' && apiBase(entry.baseUrl) !== entry.baseUrl) throw Error();
@@ -84,8 +98,8 @@ export function createModelProviderStore(home) {
   }
   function snapshot(state = read()) {
     const providers = Array.from(templates, ([id, template]) => {
-      const saved = state.entries[id];
-      return {id, ...template, model:saved?.model ?? template.model,
+      const saved = state.entries[id], model = saved?.model ?? template.model;
+      return {id, ...template, model, ...thinkingSetting(id,model,saved?.thinking),
         ...(id === 'compatible' ? {baseUrl:saved?.baseUrl ?? ''} : {}),
         configured:!!saved, active:id === state.activeProvider, hasApiKey:!!saved?.apiKey};
     });
@@ -105,11 +119,12 @@ export function createModelProviderStore(home) {
     saveJson(file(),persisted(state));
     return snapshot(state);
   }
-  function configured(state,id){
+  function configured(state,id,binding=state.entries[id]){
     const entry=state.entries[id];
     if(!entry)throw Error('model_provider_changed');
-    const {model,apiKey}=entry;
-    return {id,...templateFor(id),model,...(id==='compatible'?{baseUrl:entry.baseUrl}:{}),apiKey};
+    const {model}=binding;
+    return {id,...templateFor(id),model,...thinkingSetting(id,model,binding.thinking),
+      ...(id==='compatible'?{baseUrl:entry.baseUrl}:{}),apiKey:entry.apiKey};
   }
   function selected(){
     const state=read();
@@ -122,7 +137,10 @@ export function createModelProviderStore(home) {
   }
   function endpointKey(provider){
     const target=provider.id==='google'?googleOAuthSettings(home).projectId:provider.baseUrl;
-    return createHash('sha256').update(JSON.stringify([provider.id,target])).digest('hex');
+    // Desktop retry also checks this key. Keep pre-switch digests byte-for-byte when off.
+    const binding=[provider.id,target];
+    if(provider.thinking === true) binding.push('thinking');
+    return createHash('sha256').update(JSON.stringify(binding)).digest('hex');
   }
   return {
     snapshot:() => snapshot(),
@@ -139,10 +157,11 @@ export function createModelProviderStore(home) {
     },
     // Private transport input. Only snapshot() may cross the HTTP boundary.
     active, selected,
-    // Run specs carry only the destination identity. Resolve credentials privately at use time.
+    // Bind the model and its thinking mode for this run. Resolve credentials privately at use time.
     activeRef(){
       const provider=active();
       return {id:provider.id,model:provider.model,endpointKey:endpointKey(provider),
+        ...(provider.thinking === true ? {thinking:true} : {}),
         ...(accounts.unified?{dataProfile:accounts.profile}:{})};
     },
     resolveRef(ref){
@@ -151,11 +170,14 @@ export function createModelProviderStore(home) {
       // is checked above. Newly created runs cannot move across profiles.
       checkProfile(ref);
       if (allowEmpty && ref.id==='chatgpt' && state.activeProvider!=='chatgpt') throw Error('model_provider_changed');
-      const provider=configured(state,ref.id);
-      if(ref.endpointKey!==endpointKey(provider)||typeof ref.model!=='string'||!/^[\w][\w.:/-]{0,199}$/.test(ref.model))
+      // A missing flag in an old run means off, even if the user enabled it later.
+      if(typeof ref.model!=='string'||!/^[\w][\w.:/-]{0,199}$/.test(ref.model))
         throw Error('model_provider_changed');
-      if (provider.id === 'antigravity' && ref.model !== provider.model) throw Error('model_provider_changed');
-      return {...provider,model:ref.model};
+      if(!validThinking(ref.id,ref.model,ref)) throw Error('model_provider_changed');
+      const provider=configured(state,ref.id,ref);
+      if(ref.endpointKey!==endpointKey(provider) ||
+          (ref.id === 'antigravity' && ref.model !== state.entries[ref.id].model)) throw Error('model_provider_changed');
+      return provider;
     },
     save(input) {
       const {id} = input;
@@ -163,6 +185,8 @@ export function createModelProviderStore(home) {
       const model = (input.model ?? previous?.model ?? template.model);
       if (typeof model !== 'string' || !/^[\w][\w.:/-]{0,199}$/.test(model.trim())) throw Error('invalid_model_name');
       const entry = {model:model.trim()};
+      if (!validThinking(id,entry.model,input)) throw Error('invalid_model_settings');
+      Object.assign(entry,thinkingSetting(id,entry.model,input.thinking ?? previous?.thinking));
       if (id === 'antigravity' && (entry.model !== template.model ||
           Object.keys(input).some(key => !['id','active','model'].includes(key)))) throw Error('invalid_model_settings');
       if (template.authType === 'apiKey') {
