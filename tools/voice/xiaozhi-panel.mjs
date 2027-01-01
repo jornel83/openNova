@@ -4,8 +4,8 @@ import {createServer} from 'node:http';
 
 // Never expose controls on the board's LAN listener. Enforce the loopback
 // authority and same-origin requests, including against DNS rebinding.
-export async function startPanel(service) {
-  const page = readFileSync(new URL('./xiaozhi-panel.html', import.meta.url));
+export async function startPanel(service, {port = 0, station = false} = {}) {
+  const page = readFileSync(new URL(station ? './xiaozhi-station.html' : './xiaozhi-panel.html', import.meta.url));
   const server = createServer({headersTimeout:5000, requestTimeout:5000}, (req, res) => {
     const reply = (code, data = '', type = 'application/json') => {
       res.writeHead(code, {'Content-Type':type + '; charset=utf-8', 'Cache-Control':'no-store',
@@ -16,11 +16,16 @@ export async function startPanel(service) {
     if (req.headers.host !== host || (req.headers.origin && req.headers.origin !== origin)) return reply(403);
     if (req.method === 'GET' && req.url === '/') return reply(200, page, 'text/html');
     if (req.method === 'GET' && req.url === '/status') return reply(200, JSON.stringify(service.status()));
-    if (req.method !== 'POST' || !['/mute', '/unmute', '/end'].includes(req.url)) return reply(404);
+    const setup = station && req.url === '/setup';
+    if (req.method !== 'POST' || (!setup && !['/mute', '/unmute', '/end'].includes(req.url))) return reply(404);
     if (req.headers.origin !== origin || req.headers['x-voice-control'] !== '1') return reply(403);
+    if (setup) {
+      const url = service.setup();
+      return url ? reply(200, JSON.stringify({url})) : reply(409);
+    }
     return reply(200, JSON.stringify(service.control(req.url.slice(1))));
   });
-  server.listen(0, '127.0.0.1');
+  server.listen(port, '127.0.0.1');
   await once(server, 'listening');
   const host = '127.0.0.1:' + server.address().port;
   const origin = 'http://' + host;
