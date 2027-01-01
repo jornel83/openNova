@@ -1,4 +1,4 @@
-import React,{useEffect,useId,useLayoutEffect,useRef,useState} from 'react';
+import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {Icon} from './icons.jsx';
 import {imageAnalysisNote,insertImageMention,invalidDraft,lookKeys,looks,lookTitles,maxPrompt,maxRefs,promptHint,ratioLabel,
   creationPrompt,referenceLabels,referenceNote,referencePrompt,suggestedPrompt,
@@ -141,24 +141,6 @@ function ModelStatus({route,reload,refs,supported,models,defaultModel,choice,ope
     {!ark&&Object.hasOwn(sparkErrors,error)&&error!=='spark_image_capabilities_unavailable'
       ?<span role="status">{sparkErrors[error]}</span>:(ark||refs)&&<span>{destination}</span>}
     </>}
-  </div>;
-}
-
-function ReviewControl({checked,onChange,refs}){
-  const id=useId();
-  const [hint,setHint]=useState('');
-  return <div className="si-review-control">
-    <label><input type="checkbox" checked={checked} onChange={e=>onChange(e.target.checked)}/>AI 审图</label>
-    <button type="button" aria-label="AI 审图说明" aria-expanded={!!hint} aria-describedby={hint?id:undefined}
-      onMouseEnter={()=>setHint(s=>s||'hover')} onMouseLeave={()=>setHint(s=>s==='hover'?'':s)}
-      onFocus={()=>setHint('focus')} onBlur={()=>setHint('')}
-      onClick={e=>{e.currentTarget.focus();setHint(s=>s==='pinned'?'':'pinned');}}
-      onKeyDown={e=>{if(e.key==='Escape')setHint('');}}>
-      <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
-        <circle cx="10" cy="10" r="8"/><path strokeLinecap="round" d="M10 9v5M10 6v.2"/>
-      </svg>
-    </button>
-    {hint&&<div role="tooltip" id={id}>开启后，将创作要求和成图{refs?'、引用图':''}的压缩预览发给当前分析模型，检查文字、构图和细节。可能使用云端服务并产生费用。关闭后不发送成图预览。返工需另行确认。</div>}
   </div>;
 }
 
@@ -375,7 +357,6 @@ export function Composer({projectId,draft,resolved,canvas,reload,suggestion,roun
         <ModelStatus {...{route,models,defaultModel,reload}} refs={!!resolved.refs.length} supported={canvas.supported}
           choice={draft.modelChoice} open={menu==='model'} toggle={show=>setMenu(show?'model':'')}
           select={chooseModel}/>
-        <ReviewControl checked={draft.allowReview!==false} refs={!!resolved.refs.length} onChange={allowReview=>change({...draft,allowReview})}/>
       </div>
       <div className="si-controls">
         {tool('scene','创作场景','image',scenes[draft.scene]?.title||'图片生成')}

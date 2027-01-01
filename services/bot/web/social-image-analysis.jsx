@@ -86,8 +86,7 @@ function PlanDetails({report,items,order}){
 
 export function ImageAnalysis({round,items,context,latest}){
   const {report,refs,id:roundId}=round;
-  const {busy,live,uncertain,allowReview,provider}=context;
-  const run=fields=>context.run({...fields,allowReview});
+  const {busy,live,uncertain,run,provider}=context;
   const [confirming,confirm]=useState(false);
   if(!report)return <details className="si-plan si-plan-history">
     <summary>本轮分析与提示词</summary>

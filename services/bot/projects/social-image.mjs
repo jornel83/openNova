@@ -413,7 +413,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
     return r;
   }
 
-  function commit(w,r,c,result){
+  function commit(w,r,c,result,recoverOnly){
     const original=!r.nativeVersion&&!r.order.length&&r.width!==r.height&&r.size==='2048x2048';
     const output=original?join(dirname(c.outputPath),'.social-native-'+c.operationId+'.png'):c.outputPath;
     const width=original?2048:r.width,height=original?2048:r.height;
@@ -429,7 +429,12 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
        generation.model!==staticModels[r.provider??'spark']||
        r.imageMode&&generation.mode!==r.imageMode)throw Error('social_image_invalid_receipt');
     const receipt={artifact,file,status,phase,generation,inputs,runtime,fileValidation,visualReview,finishedAt,contextSelected:false};
-    c.visualReview=receipt.visualReview={status:'pending',issues:[],reason:'成图已保存，正在核对画面。'};
+    // Commit an unreviewed result in one step. A receipt lookup never
+    // authorizes a new review or supplies evidence for a paid repair.
+    if(recoverOnly)
+      c.visualReview=receipt.visualReview={status:'not_checked',reason:'已取回原图，未重新发送审阅预览，请人工核对。'};
+    else if(r.allowReview===true)
+      c.visualReview=receipt.visualReview={status:'pending',issues:[],reason:'成图已保存，正在核对画面。'};
     const {id,name,sha256,ino}=file;
     projects.store.transaction(()=>{
       ops.put({...receipt.file,kind:'file',createdAt:c.createdAt,requestId:c.requestId});
@@ -452,9 +457,8 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       save(w);
     });
   }
-  async function review(job,c,recoverOnly){
+  async function review(job,c){
     const {workflow:w,round:r,expectedProject,controller:{signal}}=job;
-    if(recoverOnly)return uncertainReview('已取回原图，未重新发送审阅预览，请人工核对。');
     const verify=()=>{
       signal.throwIfAborted();
       projects.validateExpected(expectedProject);
@@ -503,7 +507,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
             save(w);
           }});
         assertCurrent();
-        commit(w,r,c,result);
+        commit(w,r,c,result,recoverOnly);
       }catch(error){
         if(closed)return; // Leave in-flight operations for receipt-only recovery.
         delete c.file;
@@ -519,7 +523,8 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       // The published receipt is final. Review failure, cancellation or loss
       // of access must never turn it back into a generation retry.
       events?.publish('delivery.updated',{projectId:w.projectId});
-      const verdict=await review(job,c,recoverOnly).catch(()=>uncertainReview());
+      if(c.visualReview?.status!=='pending')continue;
+      const verdict=await review(job,c).catch(()=>uncertainReview());
       if(closed)return;
       storeReview(w,c,signal.aborted?uncertainReview('审阅已停止，已保留成图，请人工核对。'):verdict);
     }
