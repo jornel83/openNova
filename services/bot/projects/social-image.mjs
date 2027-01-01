@@ -51,10 +51,11 @@ function directoryOf(projects,projectId,prior){
 }
 
 const publicFile=({id,name,width,height})=>({id,name,width,height});
-function candidateView({index,status,error,file,prompt,taskId,visualReview,remoteReceipt}){
+function candidateView({index,status,error,file,prompt,taskId,visualReview,remoteReceipt,generationTiming}){
   const dispatch=taskId||remoteReceipt||status==='ready'?'submitted':status==='pending'?'pending':
     ['running','unknown'].includes(status)?'unconfirmed':'not_sent';
   return {index,status,error,...file&&{file:publicFile(file)},dispatch,
+    ...generationTiming&&{generationTiming:{...generationTiming}},
     ...visualReview&&{visualReview:structuredClone(visualReview)},
     ...typeof prompt==='string'&&!sensitiveBrief.test(prompt)&&{prompt}};
 }
@@ -68,6 +69,7 @@ function view(w){
     const candidates=r.candidates.map(c=>({...candidateView(c),
       ...c.visualReview&&{canRepair:c.status==='ready'&&['failed','uncertain'].includes(c.visualReview.status)&&!repaired.has(c.operationId)}}));
     return {id,scene,prompt,ratio,quality,count,camera,tone,style,width,height,frame,selected,createdAt,order:r.order,
+      ...Number.isInteger(r.retryIndex)&&{retryIndex:r.retryIndex},
       provider:r.provider??'spark',model:r.model??staticModels[r.provider??'spark'],allowReview:r.allowReview===true,
       ...r.referenceMode&&{referenceMode:r.referenceMode},...r.imageMode&&{imageMode:r.imageMode},
       ...r.repairOf&&{repairOf:r.repairOf},
@@ -128,6 +130,13 @@ function allocate(r,index,prompt,taken){
   return {index,prompt,operationId:'social-'+key,requestId:'social-request-'+key,
     outputPath:'图片创作-'+key+'.png',createdAt:Date.now(),status:'pending',
     ...(seed&&{seed})};
+}
+
+// Allocation covers the entire queue. Only the executor interval for this
+// candidate counts, and a later receipt lookup cannot establish its end time.
+function finishGeneration(c,at=Date.now()){
+  const timing=c.generationTiming;
+  if(timing&&!timing.lookupOnly)timing.finishedAt??=at;
 }
 
 export function createSocialImageService({home,ops,projects,getRuntime,events,models,clientFactory,readNative,
@@ -441,6 +450,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       ops.put({...row,...receipt});
       c.file={id,name,sha256,ino,path:output,width,height,bytes:result.bytes};
       c.taskId=result.taskId;
+      finishGeneration(c,finishedAt);
       c.status='ready';
       delete c.error;
       save(w);
@@ -491,6 +501,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
           projects.validateExpected(job.expectedProject);
         }
         const refs=inputs(w,r);
+        if(!recoverOnly)c.generationTiming={startedAt:Date.now()};
         c.status='running';
         delete c.error;
         save(w); // A crash beyond this point can only resume the same operation.
@@ -510,6 +521,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
         commit(w,r,c,result,recoverOnly);
       }catch(error){
         if(closed)return; // Leave in-flight operations for receipt-only recovery.
+        finishGeneration(c);
         delete c.file;
         c.taskId??=error?.taskId;
         if(error?.remoteReceipt)c.remoteReceipt=error.remoteReceipt;
@@ -725,7 +737,13 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       const c=Number.isInteger(index)&&index>=0?r.candidates[index]:undefined;
       if(action==='stop'){
         if(!job||job.round!==r)changed();
-        for(const item of job.items)if(item.status==='pending')item.status='cancelled';
+        for(const item of job.items){
+          if(item.status==='pending')item.status='cancelled';
+          if(item.status==='running'){
+            finishGeneration(item);
+            item.generationTiming={...item.generationTiming,stopped:true};
+          }
+        }
       }else if(action==='select'){
         if(index!==null){
           if(c?.status!=='ready')invalid();
@@ -745,8 +763,10 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
           const next=allocate(r,index,c.prompt,usedSeeds(w));
           next.attempts=[...attempts,old];
           r.candidates[index]=next;
+          r.retryIndex=index;
           items=[next];
         }else{
+          c.generationTiming={lookupOnly:true};
           c.status='running';
           items=[c];
         }
@@ -765,6 +785,7 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
       for(const r of w.rounds){
         for(const c of r.candidates){
           if(c.status==='pending')c.status='cancelled';
+          if(c.status==='running')c.generationTiming={lookupOnly:true};
           if(c.status==='ready'&&c.visualReview?.status==='pending')
             storeReview(w,c,uncertainReview('上次审阅中断，已保留成图，请人工核对。'));
         }

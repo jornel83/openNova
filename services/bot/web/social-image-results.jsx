@@ -166,8 +166,10 @@ export function ImagePreview({round,index,context,close,jump,error}){
 function CandidateStatus({round,item,context}){
   const recover=item.status==='unknown';
   const retry=item.status==='failed'||item.status==='cancelled';
+  const timing=item.status==='running'&&item.generationTiming;
+  const label=timing?.stopped?'已停止等待':timing?.lookupOnly?'正在取回原图':statusText[item.status];
   return <div className={'si-state'+(running(item)?' si-wait':'')}>
-    <strong>第 {item.index+1} 张 · {statusText[item.status]||'结果暂不可用'}</strong>
+    <strong>第 {item.index+1} 张 · {label||'结果暂不可用'}</strong>
     {item.error&&<small>{message(item.error)}</small>}
     {retry&&round.provider==='ark'&&item.dispatch==='submitted'&&<small>已向方舟发送请求，未能交付图片。重试会发起新请求，可能产生费用。</small>}
     {recover&&<small>仅查询原任务，不会重复生成。</small>}

@@ -636,6 +636,134 @@ test('analysis timing distinguishes model invocation from entering analysis, wit
   assert.doesNotMatch(details(),/分析耗时|调用耗时|已发送/);
 });
 
+test('generation timing ticks locally in the collapsed summary across polling, suspension, project switches and remount',async t=>{
+  const start=Date.now(),timers=new Map(),requests=[];
+  let now=start+13100,serial=0;
+  t.mock.method(Date,'now',()=>now);
+  t.mock.method(globalThis,'setInterval',(fn,ms)=>{
+    assert.equal(ms,1000);
+    timers.set(++serial,fn);
+    return serial;
+  });
+  t.mock.method(globalThis,'clearInterval',id=>timers.delete(id));
+  t.mock.method(api,'call',async name=>{
+    requests.push(name);
+    if(name==='social-image-config')return config();
+    if(name==='social-image-media')return media('result');
+    assert.fail(name);
+  });
+  const w=analysisWorkflow('submitted',2,{timing:{startedAt:start-95000,elapsedMs:12330}});
+  const round=w.rounds[0];
+  round.refs=[];
+  round.createdAt=start-70000;
+  round.candidates=[{status:'running',index:0,generationTiming:{startedAt:start},prompt:'绿叶与水珠'}];
+  const props={projectId,selectProject,read:read(w)};
+  let view=await mount(SocialImageProject,props);
+  const summary=()=>view.container.querySelector('.si-plan summary');
+  assert.equal(summary().parentElement.open,false);
+  assert.equal(summary().textContent,'本轮分析与提示词 · 生成中 · 已用 13 秒');
+  assert.equal(timers.size,1);
+  const before=[...requests];
+  await act(async()=>{now+=1000;timers.get(1)();});
+  assert.equal(view.getByRole('timer').textContent,'已用 14 秒');
+  fireEvent.click(summary());
+  assert.match(view.container.querySelector('.si-plan dl').textContent,/分析耗时12.33 秒/);
+  assert.match(view.container.querySelector('.si-plan-prompt').textContent,/绿叶与水珠/);
+  await updateProject(view,{read:read(structuredClone(w))});
+  assert.equal(serial,1);
+  assert.equal(summary().parentElement.open,true);
+  await act(async()=>{now+=41000;document.dispatchEvent(new window.Event('visibilitychange'));});
+  assert.match(summary().textContent,/已用 55 秒/);
+  assert.deepEqual(requests,before);
+  await updateProject(view,{read:{...read(w),error:'offline'}});
+  assert.match(summary().textContent,/等待同步/);
+  assert.equal(timers.size,0);
+  await updateProject(view,{projectId:'another',read:read(null)});
+  assert.equal(timers.size,0);
+  now+=4000;
+  await updateProject(view,props);
+  assert.match(summary().textContent,/已用 59 秒/);
+  assert.equal(timers.size,1);
+  view.unmount();
+  assert.equal(timers.size,0);
+  now+=10000;
+  view=await mount(SocialImageProject,props);
+  assert.match(summary().textContent,/已用 69 秒/);
+  assert.equal(timers.size,1);
+  const done=structuredClone(w);
+  done.revision++;
+  Object.assign(done.rounds[0].candidates[0],{status:'ready',file:file(0),
+    generationTiming:{startedAt:start,finishedAt:now+1000}});
+  now+=4000;
+  await updateProject(view,{read:read(done)});
+  assert.equal(summary().textContent,'本轮分析与提示词 · 生成完成 · 用时 70 秒');
+  assert.equal(timers.size,0);
+  assert.ok(requests.every(name=>['social-image-config','social-image-media'].includes(name)));
+});
+
+test('generation timing adds only measured intervals, freezes for review and isolates a single retry',async t=>{
+  mockProject(t,()=>assert.fail('view only'));
+  const start=Date.now()-100000;
+  let now=start+60000;
+  t.mock.method(Date,'now',()=>now);
+  const w=workflow(['ready','pending']);
+  const r=w.rounds[0];
+  r.report={state:'submitted',timing:{elapsedMs:12330}};
+  const [a,b]=r.candidates;
+  a.generationTiming={startedAt:start,finishedAt:start+8750};
+  a.visualReview={status:'pending'};
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(w)});
+  const refresh=()=>updateProject(view,{read:read(structuredClone(w))});
+  const summary=()=>view.container.querySelector('.si-plan summary').textContent;
+  assert.match(summary(),/审阅中 · 生成用时 8 秒/);
+  assert.equal(view.queryByRole('timer'),null);
+  delete a.visualReview;
+  b.status='running';
+  b.generationTiming={startedAt:now-5250};
+  await refresh();
+  assert.match(summary(),/生成中 · 已用 14 秒/);
+  b.generationTiming.finishedAt=now;
+  b.status='failed';
+  await refresh();
+  assert.match(summary(),/部分生成失败 · 用时 14 秒/);
+  assert.equal(view.queryByRole('timer'),null);
+  now+=300000;
+  r.retryIndex=1;
+  b.status='running';
+  b.generationTiming={startedAt:now-1800};
+  await refresh();
+  assert.match(summary(),/第 2 张重试 · 生成中 · 已用 1 秒/);
+  b.status='ready';b.file=file(1);
+  b.generationTiming.finishedAt=now+600;
+  now+=10000;
+  await refresh();
+  assert.match(summary(),/第 2 张重试 · 生成完成 · 用时 2 秒/);
+  assert.equal(view.queryByRole('timer'),null);
+});
+
+test('generation timing never conflates pending, interrupted, lookup or old records with an active generation',async t=>{
+  mockProject(t,()=>assert.fail('view only'));
+  const start=Date.now()-360000;
+  const w=workflow(['pending']);
+  const r=w.rounds[0];
+  r.createdAt=start;
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(w)});
+  for(const [status,generationTiming,label] of [
+    ['pending',undefined,'等待生成'],['running',undefined,'生成中'],['ready',undefined,'生成完成'],
+    ['ready',{startedAt:start},'生成完成'],['ready',{startedAt:start,finishedAt:start-1},'生成完成'],
+    ['running',{startedAt:start,finishedAt:start+5000,stopped:true},'已停止等待 · 用时 5 秒'],
+    ['unknown',{startedAt:start,finishedAt:start+7000},'待核对 · 用时 7 秒'],
+    ['running',{lookupOnly:true},'正在取回原图'],['ready',{lookupOnly:true},'已取回原图'],
+    ['failed',{startedAt:start,finishedAt:start+9000},'生成失败 · 用时 9 秒'],
+    ['cancelled',undefined,'已取消'],
+  ]){
+    r.candidates=[{index:0,status,generationTiming,createdAt:start,...status==='ready'&&{file:file(0)}}];
+    await updateProject(view,{read:read(structuredClone(w))});
+    assert.equal(view.container.querySelector('.si-plan summary').textContent,'本轮分析与提示词 · '+label);
+    assert.equal(view.queryByRole('timer'),null);
+  }
+});
+
 test('a first text creation polls only its own action, ticks locally and cancels once without restarting generation',async t=>{
   const originalWidth=window.innerWidth;
   window.innerWidth=390;

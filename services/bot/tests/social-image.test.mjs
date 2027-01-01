@@ -252,6 +252,98 @@ test('bad, changed, revoked and cross-project references cannot leave the projec
   assert.equal(f.calls.length,2);
 });
 
+test('generation timing starts after approval and measures each executor without the reviews between them',async t=>{
+  let now=Date.now(),reads=0;
+  t.mock.method(Date,'now',()=>now);
+  const f=await fixture(t,async()=>{now+=12330;return summerPlan;},{models:analysisModels});
+  f.settings.probe=()=>++reads===1?caps:{...caps,create:['2048x2048']};
+  await f.submit('generate',{...summerPoster,ratio:'auto'});
+  const proposal=await f.wait();
+  assert.equal(proposal.report.state,'planned');
+  assert.deepEqual(proposal.candidates,[]);
+  now+=80000;
+  f.settings.probe=()=>{now+=3000;return caps;};
+  const starts=[],atReview=[];
+  f.settings.before=()=>{
+    starts.push(f.state().rounds[0].candidates.map(c=>c.generationTiming));
+    now+=f.calls.length===1?8750:5250;
+  };
+  f.pipeline.review=async()=>{
+    atReview.push(f.state().rounds[0].candidates.map(c=>c.generationTiming));
+    now+=45000;
+    return reviewSuccess;
+  };
+  const first=now+3000,second=first+8750+45000+3000;
+  const a={startedAt:first,finishedAt:first+8750},b={startedAt:second,finishedAt:second+5250};
+  await f.submit('confirmPlan',{roundId:proposal.id,...enabled});
+  const result=await f.wait();
+  assert.equal(result.createdAt,first-83000);
+  assert.deepEqual(starts,[[{startedAt:first},undefined],[a,{startedAt:second}]]);
+  assert.deepEqual(atReview,[[a,undefined],[a,b]]);
+  assert.deepEqual(result.candidates.map(c=>c.generationTiming),[a,b]);
+  assert.deepEqual(f.calls.map(c=>f.ops.get(c.operationId).finishedAt),[a.finishedAt,b.finishedAt]);
+  now+=3600000;
+  await f.restart();
+  assert.deepEqual(f.state().rounds[0].candidates.map(c=>c.generationTiming),[a,b]);
+  assert.equal(f.calls.length,2);
+});
+
+test('Ark timing freezes on failure and retry measures only the new attempt',async t=>{
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const f=await fixture(t,async()=>coverPlan,{models:analysisModels});
+  f.settings.ark='private-only';
+  const grant={...grantFor(await configFor(f,{provider:'ark',revision:'initial'})),allowReview:false};
+  f.settings.before=()=>{now+=f.calls.length===1?7800:2400;};
+  f.settings.fail=n=>n===1?'rejected':false;
+  const first=now;
+  await f.submit('generate',grant);
+  const failed=await f.wait();
+  assert.deepEqual(failed.candidates.map(c=>c.status),['failed','cancelled']);
+  assert.deepEqual(failed.candidates[0].generationTiming,{startedAt:first,finishedAt:first+7800});
+  assert.equal(failed.candidates[1].generationTiming,undefined);
+  now+=80000;
+  const second=now;
+  await f.submit('retry',{...grant,roundId:failed.id,index:0});
+  const result=await f.wait();
+  assert.equal(result.retryIndex,0);
+  assert.deepEqual(result.candidates[0].generationTiming,{startedAt:second,finishedAt:second+2400});
+  assert.deepEqual(f.ops.list('social_image')[0].rounds[0].candidates[0].attempts[0].generationTiming,
+    failed.candidates[0].generationTiming);
+  assert.deepEqual(f.calls.map(c=>c.args.provider),['ark','ark']);
+});
+
+test('stopping freezes generation before abort settles and receipt lookup never resumes its clock',async t=>{
+  const start=Date.now(),entered=Promise.withResolvers(),release=Promise.withResolvers();
+  let now=start;
+  t.mock.method(Date,'now',()=>now);
+  const f=await legacyFixture(t);
+  f.settings.before=()=>{entered.resolve();return release.promise;};
+  await f.submit('generate');
+  await entered.promise;
+  const roundId=f.state().rounds[0].id;
+  const frozen={startedAt:start,finishedAt:start+13700,stopped:true};
+  try{
+    now+=13700;
+    const stopped=await f.submit('stop',{roundId});
+    assert.deepEqual(stopped.workflow.rounds[0].candidates[0].generationTiming,frozen);
+    now+=10000;
+  }finally{release.reject(Error('interrupted'));}
+  const stopped=await f.wait();
+  assert.deepEqual(stopped.candidates.map(c=>c.status),['unknown','cancelled']);
+  assert.deepEqual(stopped.candidates[0].generationTiming,frozen);
+  await f.restart();
+  now+=90000;
+  f.settings.before=()=>{now+=5000;};
+  const lookup=await f.submit('recover',{roundId,index:0});
+  assert.equal(lookup.workflow.rounds[0].candidates[0].generationTiming.lookupOnly,true);
+  const result=await f.wait();
+  assert.equal(result.candidates[0].status,'ready');
+  assert.equal(result.candidates[0].generationTiming.lookupOnly,true);
+  assert.deepEqual(f.calls.map(c=>c.recoverOnly),[false,true]);
+  assert.equal(f.calls[1].operationId,f.calls[0].operationId);
+});
+
 test('known failure retries only its own frozen composition, keeping the earlier receipt across restart',async t=>{
   let plans=0;
   const f=await legacyFixture(t,async()=>{plans++;return portraitPlan;});
@@ -264,6 +356,7 @@ test('known failure retries only its own frozen composition, keeping the earlier
   await assert.rejects(f.submit('retry',{roundId:r.id,index:0}),/social_image_invalid/);
   await f.submit('retry',{roundId:r.id,index:1});
   const fixed=await f.wait();
+  assert.equal(fixed.retryIndex,1);
   assert.deepEqual(fixed.candidates.map(c=>c.status),['ready','ready']);
   assert.deepEqual(fixed.candidates[0],r.candidates[0]);
   assert.equal(f.calls.length,3);
@@ -323,6 +416,7 @@ test('restart recovers the legacy frozen request only, never posts the second on
   await f.restart();
   const r=await f.wait();
   assert.deepEqual(r.candidates.map(c=>c.status),['ready','cancelled']);
+  assert.equal(r.candidates[0].generationTiming.lookupOnly,true);
   assert.deepEqual(f.calls.map(x=>x.recoverOnly),[false,true]);
   assert.equal(f.calls[0].operationId,f.calls[1].operationId);
   assert.equal(f.calls[1].args.prompt,legacy);
