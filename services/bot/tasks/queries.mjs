@@ -99,8 +99,14 @@ export class TaskQueries {
   }
   holdsSlot(){return this.currentWork().length>0;}
   nextQueued(){
-    const row=this.db.prepare(`SELECT t.body FROM background_task t JOIN background_run r ON r.id=${field('runId')} WHERE ${field('status')}='queued' AND ${open} AND NOT ${closedAncestorSql()} ORDER BY (${field('managementReview')} IS NOT NULL) DESC,CASE ${field('priority')} WHEN 'high' THEN 2 WHEN 'low' THEN 0 ELSE 1 END DESC,COALESCE(${field('dueAt')},1e100),${field('createdAt','r')},t.rowid LIMIT 1`).get();
-    return row?JSON.parse(row.body):null;
+    const rows=this.db.prepare(`SELECT t.body FROM background_task t JOIN background_run r ON r.id=${field('runId')} WHERE ${field('status')}='queued' AND ${open} AND NOT ${closedAncestorSql()} ORDER BY (${field('managementReview')} IS NOT NULL) DESC,CASE ${field('priority')} WHEN 'high' THEN 2 WHEN 'low' THEN 0 ELSE 1 END DESC,COALESCE(${field('dueAt')},1e100),${field('createdAt','r')},t.rowid`).iterate();
+    // Older profiles can contain queued development work. Preserve its place
+    // while still letting normal work behind it run in standard mode.
+    for(const row of rows){
+      const task=JSON.parse(row.body);
+      if(!this.tasks.developmentLocked?.(task))return task;
+    }
+    return null;
   }
   assignmentCandidates(){
     return this.db.prepare(`SELECT t.body FROM background_task t WHERE ${visible} AND ${open} AND NOT ${closedAncestorSql()} AND t.id IN (

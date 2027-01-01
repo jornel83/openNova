@@ -5,6 +5,7 @@ import {join} from 'node:path';
 import {documentReviewChoices,documentUndoChoices} from '../documents/decision-tool.mjs';
 import {safeError} from '../../agent/errors.mjs';
 import {projectRoutingFailure} from './routing-failure.mjs';
+import {assertProjectBinding,developmentLocked} from './development.mjs';
 import {canContinueProjectRequest} from './continuation.mjs';
 
 const frozen=value=>{if(value&&typeof value==='object'){for(const x of Object.values(value))frozen(x);Object.freeze(value);}return value;};
@@ -22,7 +23,7 @@ export class ProjectService {
     // SQLite is the durable selection. Repair a crash between the session save
     // and selection commit by restoring that selection before accepting work.
     const project=this.store.get(state.projectId);
-    if(state.focus==='work'&&this.availability(project)!=='available'){
+    if(state.focus==='work'&&(developmentLocked(this.store,project)||this.availability(project)!=='available')){
       await this.sessions.activate({project,focus:'daily'});
       this.store.select({projectId:project.id,focus:'daily',revision:state.revision,actionId:'directory-unavailable-'+state.revision+'-'+project.id});
       state=this.state();
@@ -37,6 +38,7 @@ export class ProjectService {
   admit({expectedProject,projectScoped,continuationOf,filmShot,deliveryRef,deliveryTitle,deliveryContext,shortVideoRef,shortVideoContext,images,assets}){
     const state=this.validateExpected(expectedProject);
     if(projectScoped&&(!expectedProject||state.focus!=='work'||this.store.get(state.projectId).status!=='active'))throw Error('project_state_changed');
+    if(state.focus==='work')assertProjectBinding(this.store,this.store.get(state.projectId));
     if(continuationOf){
       const latest=this.latestWorkRequest(state.projectId);
       const session=this.sessions.capture();
@@ -63,7 +65,7 @@ export class ProjectService {
     if(!projectId||!sessionId||binding?.focus!=='work'||binding.projectId!==projectId||
        this.latestWorkRequest(projectId)?.id!==record.id)return 'stale';
     const project=this.store.get(projectId),scope=this.sessions.scopeOf(projectId);
-    if(project.status!=='active'||scope?.sessionId!==sessionId||this.availability(project)!=='available'||
+    if(developmentLocked(this.store,project)||project.status!=='active'||scope?.sessionId!==sessionId||this.availability(project)!=='available'||
        realpathSync(project.workspace)!==binding.cwd)return 'stale';
     return null;
   }
@@ -106,6 +108,7 @@ export class ProjectService {
   }
   async activateProject({project,focus,before,signal},commit){
     const projectId=project.id;
+    if(focus==='work')assertProjectBinding(this.store,project);
     if(focus==='work'&&project.status!=='active')throw Error('project_archived');
     if(focus==='work'&&this.availability(project)!=='available')throw Error('project_directory_unavailable');
     signal?.throwIfAborted();
@@ -145,9 +148,11 @@ export class ProjectService {
     let candidate=previous,focus=before.focus;
     if(affectsCurrent){
       this.store.expected(projectId,input.revision,{archived:true});
+      if(input.action==='update')assertProjectBinding(this.store,previous);
       if(input.action==='archive')focus='daily';
       if(input.action==='update'&&Object.hasOwn(input,'directory')){
         const workspace=input.directory?realpathSync(input.directory):join(this.store.home,'projects',projectId,'workspace');
+        assertProjectBinding(this.store,{workspace});
         if(!input.directory)mkdirSync(workspace,{recursive:true,mode:0o700});
         candidate={...previous,workspace};
       }
@@ -221,7 +226,7 @@ export class ProjectService {
     let route;
     if(record.projectScoped||record.filmShot||record.images?.length)route={focus:'work',projectId:entry.projectId};
     else if(useSelectedScope)route={focus:entry.focus,projectId:entry.focus==='work'?entry.projectId:null};
-    else route=await this.router.classify({record,active,projects:this.store.list(),context:{...entry,resumableProjectId:entry.projectId,tasks:this.routingTasks(),documentReviews,documentUndos},recent:this.recent()});
+    else route=await this.router.classify({record,active,projects:this.store.list().filter(p=>!p.selfDevelopment||this.store.developerMode?.enabled===true),context:{...entry,resumableProjectId:entry.projectId,tasks:this.routingTasks(),documentReviews,documentUndos},recent:this.recent()});
     active.signal.throwIfAborted();
     this.validateExpected(entry);
     if(route.focus==='work'&&this.availability(this.store.get(route.projectId))!=='available')route={focus:'clarify',projectId:null,reason:'project_directory_unavailable',question:'这个项目的目录暂时不可用。请在项目概览修正目录，或先继续其他话题。'};
@@ -247,6 +252,7 @@ export class ProjectService {
     if(!projectId)throw Error('project_required');
     if(!same(entry,{projectId,focus:route.focus}))await this.transition({projectId,focus:route.focus,revision:entry.revision,actionId:'route-'+record.id,signal:active.signal});
     const project=this.store.get(projectId),session=this.sessions.capture();
+    if(route.focus==='work')assertProjectBinding(this.store,project);
     if(record.projectScoped&&!record.filmShot&&!record.deliveryRef&&!record.shortVideoRef&&!record.images?.length&&!record.assets?.length&&(documentReviews.length||documentUndos.length))
       active.documentChoices=frozen({documentReviews,documentUndos});
     const binding=frozen({...session,focus:route.focus,projectId:route.focus==='work'?projectId:null,
@@ -278,10 +284,12 @@ export class ProjectService {
     if(requestId){
       const {binding}=this.ops.request(requestId);
       if(binding?.focus!=='work')throw Error('project_work_request_required');
+      assertProjectBinding(this.store,{directory:binding.cwd,selfDevelopment:binding.projectContext?.project?.selfDevelopment});
       return {...binding,fileReferences:binding.projectContext?.references,projectContext:this.store.taskContext(requestId,binding.projectContext)};
     }
     const state=this.state();if(state.focus!=='work')throw Error('project_work_request_required');
     const project=this.store.get(state.projectId);if(project.status!=='active')throw Error('project_archived');if(this.availability(project)!=='available')throw Error('project_directory_unavailable');
+    assertProjectBinding(this.store,project);
     return {projectId:project.id,cwd:project.workspace,projectRevision:project.revision,projectContext:this.store.context(project.id),context:this.context?.capture()??{kind:'none'}};
   }
 }

@@ -49,6 +49,7 @@ test('opening a development directory selects a real project session and dedupli
   const calls=f.calls.length;
   assert.equal((await f.service.openDevelopment(open)).replayed,true);
   assert.equal(f.calls.length,calls);
+  f.store.developerMode={enabled:true};
   await assert.rejects(f.service.openDevelopment({...open,selfDevelopment:true}),/project_action_conflict/);
   await assert.rejects(f.service.openDevelopment({...open,actionId:'stale'}),/project_state_changed/);
   await f.select(f.b.id);
@@ -66,6 +67,7 @@ test('opening a development directory selects a real project session and dedupli
 
 test('self-development reuses the selected checkout, keeps its name and resets on directory or scene change',async t=>{
   const f=await fixture(t);
+  f.store.developerMode={enabled:true};
   const open=async(actionId,selfDevelopment=true)=>(await f.service.openDevelopment({
     actionId,directory:f.other,selfDevelopment,revision:f.store.state().revision})).result;
   const local=await open('local',false);

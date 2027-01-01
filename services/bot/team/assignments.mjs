@@ -89,7 +89,7 @@ export class TeamAssignments {
   tick(){
     const tasks=this.tasks;
     for(let t of tasks.queries?.assignmentCandidates()??tasks.all()){
-      if(t.managementReview||taskIsClosed(t))continue;
+      if(t.managementReview||taskIsClosed(t)||tasks.developmentLocked?.(t))continue;
       if(t.handoff?.status==='stopping'){this.finishHandoff(t);continue;}
       if(t.dependencyInputs?.length){
         const stale=this.staleInputs(t);

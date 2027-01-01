@@ -1,10 +1,11 @@
 /** Host-owned confirmation, exact task binding and handoff to the local macOS installer. */
 import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
-import {accessSync,constants,existsSync,mkdirSync,realpathSync} from 'node:fs';
+import {accessSync,closeSync,constants,existsSync,fstatSync,mkdirSync,openSync,readFileSync,realpathSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {homedir} from 'node:os';
 import {ROOT} from '../../runtime/sources.mjs';
+import {requireDeveloperMode} from '../developer-mode.mjs';
 import {installedSource} from '../projects/development.mjs';
 import {readJson,saveJson} from './agent-files.mjs';
 import {appliedFeature,appliedWebFiles,appVersion,candidateBuild,featureRelease,matchesFiles} from './feature-release.mjs';
@@ -28,8 +29,26 @@ async function nativeConfirmation({source,patchSha256,apply}){
   return stdout.trim()===action;
 }
 
+// Match the installer preflight before applying any patch. A restart must
+// open the same main library, even if the next launch preference has changed.
+function requireMainProfile(home){
+  const profile=process.env.OPENNOVA_DATA_PROFILE;
+  if(profile===undefined)return; // Legacy candidate without a space selector.
+  if(profile!=='main')throw Error('feature_upgrade_main_required');
+  let fd;
+  try{
+    fd=openSync(join(dirname(dirname(home)),'OpenNova Data Space'),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    const stat=fstatSync(fd);
+    if(stat.isFile()&&stat.uid===process.getuid()&&stat.nlink===1&&!(stat.mode&0o022)&&
+       stat.size===4&&readFileSync(fd,'utf8')==='main')return;
+  }catch(error){
+    if(error.code==='ENOENT')return;
+  }finally{if(fd!==undefined)closeSync(fd);}
+  throw Error('feature_upgrade_main_required');
+}
+
 function launch({python,request,source}){
-  const env={HOME:homedir(),USER:process.env.USER,LOGNAME:process.env.LOGNAME,TMPDIR:process.env.TMPDIR,
+  const env={OPENNOVA_DATA_PROFILE:'main',HOME:homedir(),USER:process.env.USER,LOGNAME:process.env.LOGNAME,TMPDIR:process.env.TMPDIR,
     LANG:'en_US.UTF-8',PATH:[join(source,'output/verification/general-chat/node-v24.24.0-darwin-arm64/bin'),'/opt/homebrew/opt/node@24/bin',
       join(homedir(),'.local/bin'),'/opt/homebrew/bin','/usr/local/bin','/usr/bin','/bin','/usr/sbin','/sbin'].join(':')};
   return new Promise((resolve,reject)=>{
@@ -71,6 +90,8 @@ export class FeatureUpgrade {
     return {phase:'installing',...info,message:[versions,current?.message||'正在准备本机升级。'].filter(Boolean).join(' · ')};
   }
   check(body){
+    requireDeveloperMode(this.tasks.developerMode);
+    requireMainProfile(this.tasks.home);
     const {tasks}=this,task=tasks.row('task',body.id);
     tasks.assertOpen(task);
     if(!this.build||!this.python||task.selfDevelopment!==true||task.status!=='completed'||task.mode!=='edit'||

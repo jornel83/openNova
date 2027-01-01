@@ -5,6 +5,7 @@ import {basename,extname,isAbsolute,join,resolve} from 'node:path';
 import {nativeFileMime} from '../desktop/file-types.mjs';
 import {hasImageSubmission} from '../images/chat-image-messages.mjs';
 import {validateSocialBrief, socialBriefGoal} from './social-brief.mjs';
+import {assertProjectBinding} from './development.mjs';
 import {projectScenes} from './scenes.mjs';
 import {filmOverview} from '../tasks/film-production.mjs';
 
@@ -74,9 +75,9 @@ function fitContext(result,maxChars,requestId){
 }
 
 export class ProjectStore {
-  constructor({ops,home,workspace,events,now=Date.now}){
+  constructor({ops,home,workspace,events,developerMode,now=Date.now}){
     if(!ops?.db)throw Error('project_database_required');
-    Object.assign(this,{ops,db:ops.db,home:resolve(home),workspace:directory(workspace),events,now,sequence:0});
+    Object.assign(this,{ops,developerMode,db:ops.db,home:resolve(home),workspace:directory(workspace),events,now,sequence:0});
     this.filmFileCache=new Map();
     this.db.exec(`CREATE TABLE IF NOT EXISTS opennova_project (id TEXT PRIMARY KEY,body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS opennova_project_state (id TEXT PRIMARY KEY,body TEXT NOT NULL);
@@ -133,7 +134,7 @@ export class ProjectStore {
     if(project.status==='deleted'&&!includeDeleted)throw Error('project_deleted');
     return project;
   }
-  active(id){const project=this.get(id);if(project.status!=='active')throw Error('project_archived');return project;}
+  active(id){const project=this.get(id);if(project.status!=='active')throw Error('project_archived');assertProjectBinding(this,project);return project;}
   expected(id,revision,{archived=false}={}){
     const project=archived?this.get(id):this.active(id);
     if(!Number.isSafeInteger(revision)||project.revision!==revision)throw Error('project_changed');return project;
@@ -145,6 +146,7 @@ export class ProjectStore {
   newProject(input){
     const id='project-'+randomUUID(),name=text(input.name,160,'invalid_project_name'),goal=text(input.goal??'',2000,'invalid_project_goal',{empty:true}),external=directory(input.directory??null),workspace=external??join(this.home,'projects',id,'workspace');
     if(!external)mkdirSync(workspace,{recursive:true,mode:0o700});
+    assertProjectBinding(this,{directory:external});
     return {id,name,goal,...(input.sceneId?{sceneId:input.sceneId}:{}),...(input.socialImage?{socialImage:true}:{}),...(input.recastMode?{recastMode:input.recastMode}:{}),directory:external,workspace,managedWorkspace:external===null,status:'active',revision:1,createdAt:this.now(),updatedAt:this.now()};
   }
   // Prepare without side effects. Selecting a new conversation may fail, so
@@ -153,6 +155,7 @@ export class ProjectStore {
     fields(input,['actionId','directory','revision','selfDevelopment']);
     if(!ident(input.actionId))throw Error('invalid_project_action_id');
     if(has(input,'selfDevelopment')&&typeof input.selfDevelopment!=='boolean')throw Error('invalid_project_action');
+    assertProjectBinding(this,input);
     if(this.db.prepare('SELECT id FROM opennova_project_action WHERE id=?').get(input.actionId))
       return {replay:this.action('development',input)};
     if(input.revision!==this.state().revision)throw Error('project_state_changed');
@@ -160,12 +163,14 @@ export class ProjectStore {
     if(!root||!basename(root))throw Error('invalid_project_directory');
     const find=()=>this.list({includeArchived:false}).find(p=>p.sceneId==='development'&&p.directory===root);
     const prior=find();
+    if(prior)assertProjectBinding(this,prior);
     let project=prior??this.newProject({sceneId:'development',directory:root,name:input.selfDevelopment?'OpenNova 自主开发':basename(root).slice(0,160)});
     if(input.selfDevelopment&&!project.selfDevelopment){
       project={...project,selfDevelopment:true,...(prior?{revision:prior.revision+1,updatedAt:this.now()}:{})};
     }
     return {project,commit:()=>this.action('development',input,()=>{
       if(input.revision!==this.state().revision)throw Error('project_state_changed');
+      assertProjectBinding(this,project);
       if(directory(input.directory)!==root)throw Error('project_directory_unavailable');
       const current=find();
       if(current?.id!==prior?.id||current?.revision!==prior?.revision)throw Error('project_changed');
@@ -196,6 +201,7 @@ export class ProjectStore {
     if(has(input,'recastMode')&&(input.action!=='create'||input.sceneId!=='film'||input.recastMode!=='fixed-template'))throw Error('invalid_project_scene');
     if(!['create','update','archive','restore'].includes(input.action))throw Error('invalid_project_action');
     if(has(input,'sceneId')&&(!['create','update'].includes(input.action)||typeof input.sceneId!=='string'||!has(projectScenes,input.sceneId)))throw Error('invalid_project_scene');
+    if(has(input,'directory'))assertProjectBinding(this,{directory:input.directory});
     return this.action('project',input,()=>{
       if(input.action==='create'){
         if(input.projectId!==undefined||input.revision!==undefined&&input.revision!==0)throw Error('invalid_project_action');
@@ -212,6 +218,7 @@ export class ProjectStore {
       if(input.action==='archive'&&project.status!=='active'||input.action==='restore'&&project.status!=='archived')throw Error('invalid_project_status');
       let next={...project};
       if(input.action==='update'){
+        assertProjectBinding(this,project);
         if(has(input,'sceneId')){
           next.sceneId=input.sceneId;
           if(next.sceneId!=='film'){delete next.recastMode;delete next.recastPreparation;}
@@ -227,6 +234,7 @@ export class ProjectStore {
         }
         if(has(input,'directory')){
           next.directory=directory(input.directory);next.managedWorkspace=next.directory===null;next.workspace=next.directory??join(this.home,'projects',project.id,'workspace');
+          assertProjectBinding(this,{workspace:next.workspace});
           if(next.managedWorkspace)mkdirSync(next.workspace,{recursive:true,mode:0o700});
           const selected=this.state();
           if(next.workspace!==project.workspace&&selected.projectId===project.id)this.put('opennova_project_state',{id:'selection',...selected,revision:selected.revision+1,updatedAt:this.now()});

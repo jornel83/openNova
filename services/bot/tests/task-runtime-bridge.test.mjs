@@ -20,14 +20,12 @@ async function fixture(t,{invoke,mediaInvoke}={}){
   const otherTask={...task,id:'task-two',runId:'run-two'},otherRun={...run,id:'run-two',taskId:'task-two',toolTokenHash:digest('other-token')};
   let checkEnabled=false,enabled=true,teamEnabled=true,busy=false;
   const checked=[],tools=[],controls=[],grants=[],media=[];
-  const tasks={closed:false,row(kind,id){const value=(kind==='task'?[task,otherTask]:[run,otherRun]).find(v=>v.id===id);if(!value)throw Error('unknown_task');return structuredClone(value);},
+  // Exercise the complete manager admission chain, including inherited project
+  // and developer permissions. Only storage, budget inputs and execution are fake.
+  const tasks=Object.assign(Object.create(TaskManager.prototype),{closed:false,home,row(kind,id){const value=(kind==='task'?[task,otherTask]:[run,otherRun]).find(v=>v.id===id);if(!value)throw Error('unknown_task');return structuredClone(value);},
     automation:{canCheck:()=>checkEnabled},agentHome:()=>home,queries:{related:()=>[]},
     create(input,options){checked.push({input,options});return {task:{id:input.id,runId:'check-run'},status:'queued'};},
-    createCheck:TaskManager.prototype.createCheck,
-    runBudget:TaskManager.prototype.runBudget,
-    assertOpen:TaskManager.prototype.assertOpen,
-    closureAncestor:TaskManager.prototype.closureAncestor,
-  };
+  });
   if(mediaInvoke)tasks.media={execute:async args=>{media.push(args);return mediaInvoke(args);}};
   const team={chiefId:'chief',bot:id=>({id}),enabled:()=>teamEnabled,profile:()=>({enabled})};
   const actors=new TeamActors({tasks,team}),issue=actors.issue.bind(actors);
@@ -114,6 +112,20 @@ test('check requests obey task mode, explicit automation budget and original ass
   assert.equal(f.checked[0].input.assignedBotId,'employee');assert.equal(f.checked[0].options.check.taskId,'task-one');assert.equal(f.checked[0].options.check.runId,'run-one');
   assert.notEqual((await f.post('/task-runtime/check',{...body,taskId:'task-two'})).status,200);assert.equal(f.checked.length,1);
 });
+test('a live Run token and forged mode cannot authorize development checks or host tools',async t=>{
+  const f=await fixture(t),body={stepId:'step-one',command:'true',developerMode:{enabled:true}};
+  f.setCheck(true);
+  for(const flag of ['selfDevelopment','candidateReview']){
+    f.task[flag]=true;
+    assert.throws(()=>f.tasks.createCheck({...body,taskId:f.task.id,runId:f.run.id}),/developer_mode_required/);
+    assert.equal((await f.post('/task-runtime/check',body)).body.error,'developer_mode_required');
+    assert.equal((await f.post('/task-runtime/tool',{...body,name:'browser_open'})).body.error,'developer_mode_required');
+    delete f.task[flag];
+  }
+  assert.equal(f.checked.length,0);
+  assert.equal(f.tools.length,0);
+});
+
 test('disabling employee delegation preserves the chief background runtime',async t=>{
   const f=await fixture(t);f.setTeamEnabled(false);
   assert.equal((await f.post('/task-runtime/admission')).body.error,'actor_disabled');

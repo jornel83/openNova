@@ -40,7 +40,7 @@ test('foreground delegation freezes the profile and the real worker stamps the r
   const git=args=>execFileSync('git',args,{cwd:source,stdio:'pipe'});
   git(['init','-q']);writeFileSync(join(source,'sample.txt'),'original\n');git(['add','.']);
   git(['-c','user.name=Nova','-c','user.email=nova@localhost','commit','-qm','baseline']);
-  const tasks=new TaskManager({ops,home,workspace:source,agentProviderModule:provider});
+  const tasks=new TaskManager({ops,home,developerMode:{enabled:true},workspace:source,agentProviderModule:provider});
   try{
     const tool=taskTools(tasks,()=>({id:'candidate-admission'})).find(([name])=>name==='background_agent_start');
     const input={title:'候选验收',goal:'FIXTURE_EDIT',candidateReview:true,workspaceMode:'code',managementEnabled:false,timeoutMs:40000};

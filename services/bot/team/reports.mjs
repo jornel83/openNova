@@ -80,15 +80,26 @@ export class TeamReports {
   currentId(task){return this.db.prepare("SELECT id FROM team_report WHERE json_extract(body,'$.taskId')=? AND json_extract(body,'$.runId')=? AND json_extract(body,'$.assignmentVersion')=? ORDER BY json_extract(body,'$.version') DESC LIMIT 1").get(task.id,task.runId,task.assignmentVersion??1)?.id??null;}
   current(task){const id=this.currentId(task);return id?this.get(id):null;}
   view(task){
-    const current=this.current(task),gate=current?.evidence?.candidateReview;
-    if(gate?.patchSha256)gate.patchCurrent=this.candidatePatchCurrent(task,current);
-    return {current,history:this.history(task.id)};
+    const current=this.current(task),history=this.history(task.id),gate=current?.evidence?.candidateReview;
+    if(this.tasks.developmentLocked?.(task)){
+      for(const report of [current,...history]){
+        if(!report?.evidence)continue;
+        const {execution,candidateReview,captureIncomplete}=report.evidence;
+        const hidden=new Set(candidateReview?.artifactIds);
+        report.artifacts=report.artifacts.filter(a=>!hidden.has(a.id));
+        report.evidence={execution:{status:execution?.status,exitCode:execution?.exitCode,cleanupConfirmed:execution?.cleanupConfirmed},
+          captureIncomplete,steps:[],commands:[],checks:[],codeChanges:[],
+          candidateReview:candidateReview&&{kind:candidateReview.kind,status:candidateReview.status}};
+      }
+    }else if(gate?.patchSha256)gate.patchCurrent=this.candidatePatchCurrent(task,current);
+    return {current,history};
   }
   isDelivered(id){const report=this.raw(id),row=this.db.prepare('SELECT body FROM team_outbox WHERE id=?').get(report.eventId);return !!row&&JSON.parse(row.body).status==='delivered';}
   close(){return this.candidateChecks.close();}
   candidatePatchCurrent(task,report,{fresh=false}={}){
     const gate=report.evidence?.candidateReview;
     if(!gate?.patchSha256)return true;
+    if(this.tasks.developmentLocked?.(task))return; // No live patch inspection while viewing history.
     try{
       // Completed self-development work is frozen. Display the matching
       // application receipt without polling the old worktree after restart.
@@ -120,6 +131,7 @@ export class TeamReports {
   artifact({id,reportId,artifactId}){
     // An individual preview must not rehash every other video in the report.
     const report=this.raw(reportId);if(report.taskId!==id)throw Error('team_report_stale');
+    if(report.evidence?.candidateReview?.artifactIds?.includes(artifactId)&&this.tasks.developmentLocked?.(this.tasks.row('task',id)))throw Error('developer_mode_required');
     const row=report.artifacts.find(a=>a.id===artifactId);
     const item=row&&this.observedArtifact(row,true);
     if(item?.status!=='available')throw Error('team_report_artifact_changed');

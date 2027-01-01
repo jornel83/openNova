@@ -202,6 +202,7 @@ export class TeamSupervisor {
       for(const row of this.db.prepare("SELECT body FROM team_review WHERE json_extract(body,'$.status') IN ('queued','reviewing')").all()){
         const review=JSON.parse(row.body);if(!['queued','reviewing'].includes(review.status))continue;
         let current;try{current=this.current(review,{verifyCandidate:false});}catch(error){
+          if(error.message==='developer_mode_required')continue;
           this.put({...review,status:error.message==='task_closed'?'paused':'stale',error:error.message==='task_closed'?'task_closed':undefined,finishedAt:this.now()});
           try{const child=this.tasks.row('task',review.managementTaskId);if(live.has(child.status))this.tasks.pause({id:child.id,runId:child.runId});}catch{}
           continue;
@@ -232,6 +233,7 @@ export class TeamSupervisor {
         try{this.apply(review,receipt.decision);}catch(error){this.put({...review,status:error.message==='review_stale'?'stale':'needs_user',error:String(error.message).slice(0,200),finishedAt:this.now()});}
       }
       for(const task of this.tasks.queries?.pendingReviews()??this.tasks.all()){
+        if(this.tasks.developmentLocked?.(task))continue;
         const settings=this.management(task);
         if(taskIsClosed(task)||!task.management||!settings.enabled||settings.paused||task.managementReview||task.parentTaskId||!waiting.has(task.status))continue;
         // Accepted/history rows need no file hashing on every scheduler tick.

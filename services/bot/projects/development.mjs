@@ -1,5 +1,6 @@
-import {lstatSync,readFileSync,realpathSync} from 'node:fs';
+import {existsSync,lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {dirname,isAbsolute,join} from 'node:path';
+import {requireDeveloperMode} from '../developer-mode.mjs';
 import {ROOT} from '../../runtime/sources.mjs';
 import {developmentProfile} from '../tasks/self-development.mjs';
 import {git} from '../tasks/workspace.mjs';
@@ -14,6 +15,34 @@ export function installedSource(home){
     const hint=JSON.parse(readFileSync(file,'utf8'));
     if(hint.version===1)return hint.source;
   }catch{} // Moved checkouts and older installs can be linked from the workbench.
+}
+
+// A normal local project can point at the same checkout, including via a
+// symlink or a subdirectory. A project name alone never identifies our source.
+export function isDevelopmentSource(directory,home){
+  if(typeof directory!=='string'||!isAbsolute(directory))return false;
+  let current;
+  try{current=realpathSync(directory);}catch{return false;}
+  const hint=home&&installedSource(home);
+  let installed;
+  if(typeof hint==='string'&&isAbsolute(hint))try{installed=realpathSync(hint);}catch{}
+  for(;dirname(current)!==current;current=dirname(current)){
+    if(current===installed||current===ROOT)return true;
+    if(!existsSync(join(current,'services/bot/tasks/manager.mjs')))continue;
+    try{developmentProfile(current,'development');return true;}catch{}
+  }
+  return false;
+}
+
+// ProjectService is also used with lightweight stores (e.g. feedback replay).
+// Missing privilege is always standard mode, independently of the store type.
+export function developmentLocked(store,project){
+  return store.developerMode?.enabled!==true&&
+    (project.selfDevelopment===true||isDevelopmentSource(project.directory??project.workspace,store.home));
+}
+
+export function assertProjectBinding(store,project){
+  if(developmentLocked(store,project))throw Error('developer_mode_required');
 }
 
 async function checkout(directory){
@@ -37,6 +66,7 @@ export async function openDevelopmentProject(projects,body,sourceRoot=ROOT){
   let {directory}=body;
   const selfDevelopment=kind==='opennova';
   if(selfDevelopment){
+    requireDeveloperMode(projects.store.developerMode);
     if(directory!==undefined){
       // A manual selection is authoritative. A wrong choice must not silently
       // reopen another checkout.

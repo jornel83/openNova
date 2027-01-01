@@ -48,7 +48,11 @@ export class TaskEventEngine{
   put(kind,row){return this.tasks.put(kind,row);}
   rules(taskId){return this.db.prepare("SELECT body FROM background_rule WHERE json_extract(body,'$.taskId')=? ORDER BY rowid").all(taskId).map(r=>JSON.parse(r.body));}
   pending(){return this.db.prepare("SELECT body FROM background_delivery WHERE json_extract(body,'$.status')='pending' ORDER BY rowid").all().map(r=>JSON.parse(r.body));}
-  usable(rule){return ruleState(rule,this.now())==='enabled'&&!taskIsClosed(this.tasks.row('task',rule.taskId));}
+  usable(rule){
+    if(ruleState(rule,this.now())!=='enabled')return false;
+    const task=this.tasks.row('task',rule.taskId);
+    return !taskIsClosed(task)&&!this.tasks.developmentLocked?.(task);
+  }
   assertCapacity(rule,now){
     // A temporarily paused task keeps its slots. Expired and spent rules remain in history only.
     let total=0,local=0,hasCheck=false;
@@ -174,6 +178,7 @@ export class TaskEventEngine{
     if(this.tasks.closed||this.tasks.applying)return;
     for(const delivery of this.pending()){
       const rule=this.tasks.row('rule',delivery.ruleId),task=this.tasks.row('task',delivery.taskId),event=this.tasks.row('event',delivery.eventId);
+      if(this.tasks.developmentLocked?.(task))continue;
       if(taskIsClosed(task)){this.put('delivery',{...delivery,status:'cancelled',reason:'task_closed'});continue;}
       // Dispatch precedes polling on restart. Old deliveries need their own ownership check.
       const fileError=this.fileEventError(task,rule,event);
