@@ -209,7 +209,7 @@ function Studio({mode,store,projectId,read,selectProject,onCreated,onChange,onBa
     }finally{update({status:'',planning:null});}
   }
 
-  const context={projectId,revision,busy:busy||!!read?.error,routeFor,composerProvider:route.provider,live,uncertain,open,run,useReference,
+  const context={projectId,revision,busy:busy||!!read?.error,offline:!!read?.error,routeFor,composerProvider:route.provider,live,uncertain,open,run,useReference,
     retryRoundId:planning?.retryRoundId??pending?.retryRoundId,
     edit:round=>{change(restoredDraft(round));focus();}};
   const hasFiles=e=>Array.from(e.dataTransfer.types).includes('Files');
