@@ -354,20 +354,111 @@ class PoolTests(unittest.TestCase):
             self.pool.close()
         session.thread.join.assert_called_once_with(timeout=45)
         session.thread.is_alive.return_value = False
-        session.out = self.root
-        (self.root / 'cid').write_text(CID)
+        session.out = self.root / 'runs' / fixtures.ID / 'image'
+        session.out.mkdir(parents=True)
+        (session.out / 'cid').write_text(CID)
         with self.assertRaises(OSError):
             self.pool.close()
         self.assertIs(self.pool.session, session)
-        save(self.root / 'cleanup.json', dict(cid='c' * 64))
+        save(session.out / 'cleanup.json', dict(cid='c' * 64))
         with self.assertRaises(OSError):
             self.pool.close()
-        (self.root / 'cleanup.json').write_text('{')
+        (session.out / 'cleanup.json').write_text('{')
         with self.assertRaises(OSError):
             self.pool.close()
         self.assertIs(self.pool.session, session)
         self.assertEqual(self.marker.read_text(), fixtures.ID)
-        save(self.root / 'cleanup.json', dict(cid=CID))
+        save(session.out / 'cleanup.json', dict(cid=CID))
+        self.pool.close()
+        self.assertIsNone(self.pool.session)
+        self.assertFalse(self.marker.exists())
+
+    def test_prepared_but_unstarted_containers_need_no_cleanup_proof(self):
+        def prepare_only(name, *args, **kwargs):
+            for stage in ('geometry', 'warm', 'image'):
+                path = self.profile.ROOT / 'runs' / name / stage
+                path.mkdir(parents=True)
+                save(path / 'request.json', {})
+            raise RuntimeError('creation did not start')
+
+        self.profile.run = prepare_only
+        result = self.pool.run(*self.stage())
+        self.assertEqual(result['status'], 'failed')
+        self.assertTrue(self.marker.is_file())
+        self.pool.close()
+        self.assertIsNone(self.pool.session)
+        self.assertFalse(self.marker.exists())
+
+    def test_incomplete_cleanup_before_image_mounts_still_holds_session(self):
+        for name in ('geometry', 'warm'):
+            with self.subTest(stage=name):
+                row, folder = self.stage()
+                stage = self.profile.ROOT / 'runs' / folder.name / name
+
+                def interrupted(*args, **kwargs):
+                    stage.mkdir(parents=True)
+                    (stage / 'cid').write_text(CID)
+                    raise RuntimeError('interrupted stage')
+
+                self.profile.run = interrupted
+                self.assertEqual(self.pool.run(row, folder)['status'], 'failed')
+                session = self.pool.session
+                self.assertIsNone(session.out)
+                with self.assertRaises(OSError):
+                    self.pool.close()
+                self.assertIs(self.pool.session, session)
+                self.assertEqual(self.marker.read_text(), folder.name)
+                save(stage / 'cleanup.json', dict(cid=CID))
+                self.pool.close()
+                self.assertIsNone(self.pool.session)
+                self.assertFalse(self.marker.exists())
+
+    def test_reused_session_needs_independent_cleanup_for_every_first_job_container(self):
+        first = self.complete()['session']
+        self.assertTrue(self.complete(edit=True)['reused'])
+        session = self.pool.session
+        session.retire()
+        session.thread.join(timeout=3)
+        self.assertFalse(session.thread.is_alive())
+        run = self.profile.ROOT / 'runs' / first
+        stages = {'geometry': 'a' * 64, 'warm': 'b' * 64, 'image': CID}
+        for name, identity in stages.items():
+            if name != 'image':
+                (run / name).mkdir()
+                (run / name / 'cid').write_text(identity)
+                save(run / name / 'cleanup.json', dict(cid=identity))
+
+        def blocked():
+            with self.assertRaises(OSError):
+                self.pool.close()
+            self.assertIs(self.pool.session, session)
+            self.assertEqual(self.pool.marker, self.marker)
+            self.assertEqual(self.marker.read_text(), first)
+
+        for name, identity in stages.items():
+            cid, proof = run / name / 'cid', run / name / 'cleanup.json'
+            other = next(value for value in stages.values() if value != identity)
+            for artifact in (cid, proof):
+                original = artifact.read_bytes()
+                artifact.unlink()
+                with self.subTest(stage=name, missing=artifact.name):
+                    blocked()
+                artifact.symlink_to(run / 'nonexistent')
+                with self.subTest(stage=name, dangling=artifact.name):
+                    blocked()
+                artifact.unlink()
+                artifact.write_bytes(original)
+            for value in ['{', '[]', json.dumps(dict(cid=other)),
+                          '{"cid":"' + other + '","cid":"' + identity + '"}']:
+                with self.subTest(stage=name, malformed=value):
+                    proof.write_text(value)
+                    blocked()
+            with self.subTest(stage=name, malformed='matching invalid container ID'):
+                cid.write_text(identity.upper())
+                save(proof, dict(cid=identity.upper()))
+                blocked()
+            cid.write_text(identity)
+            save(proof, dict(cid=identity))
         self.pool.close()
         self.assertIsNone(self.pool.session)
         self.assertFalse(self.marker.exists())

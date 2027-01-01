@@ -1,4 +1,5 @@
 """Exercise the real scheduler and receipt transactions with a synthetic H3 pool."""
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import test_api as fixtures
+import test_resident_pool as host
 import resident
 import store
 import worker
@@ -36,6 +38,7 @@ class DispatchTests(unittest.TestCase):
         store.initialize(self.root)
         (self.root / 'work').mkdir()
         self.pool = Mock(spec=['poll', 'close', 'run', 'compatible'])
+        self.pool.session = None
         self.pool.compatible.return_value = True
         self.constructor = self.enterContext(patch.object(resident, 'Pool', return_value=self.pool))
         self.eligible = self.enterContext(patch.object(resident, 'eligible', wraps=resident.eligible))
@@ -295,6 +298,183 @@ class DispatchTests(unittest.TestCase):
         self.process_music.assert_not_called()
 
 
+class HandoffTests(unittest.TestCase):
+    """Real SQLite, lease, queue and monitor thread. Only the hardware is simulated."""
+    second = fixtures.ID[:-1] + '2'
+
+    def setUp(self):
+        self.host = host.PoolTests()
+        self.host.setUp()
+        self.dispatch = DispatchTests()
+        self.dispatch.setUp()
+        self.addCleanup(self.dispatch.doCleanups)
+        self.addCleanup(self.host.doCleanups)
+        self.dispatch.pool = self.pool = self.host.pool
+        self.work = self.dispatch.root / 'work'
+        self.host.marker = self.work / resident.MARKER
+        self.dispatch.put()
+        self.assertTrue(self.dispatch.step())
+        self.assertEqual(self.dispatch.row()['status'], 'succeeded')
+        self.session = self.pool.session
+        self.dispatch.put(self.second)
+        self.initial = dict(self.dispatch.row(self.second))
+        self.target = self.work / self.initial['internal']
+        with store.database(self.dispatch.root, write=True) as db:
+            db.execute("UPDATE scheduler SET previous='previous-account'")
+
+    def assert_waiting(self):
+        self.assertEqual(dict(self.dispatch.row(self.second)), self.initial)
+        with store.database(self.dispatch.root) as db:
+            self.assertEqual(db.execute('SELECT previous FROM scheduler').fetchone()[0], 'previous-account')
+        self.assertFalse((self.session.inbox / '1/ready').exists())
+        self.assertFalse(self.target.exists())
+        self.assertFalse(list(self.work.glob('.prepare-*')))
+        self.assertEqual(len(self.host.starts), 1)
+        self.dispatch.invoke.assert_not_called()
+
+    def test_retirement_during_prepare_never_claims_or_fails_the_followup(self):
+        prepare = worker.prepare
+
+        def expire(*args, **kwargs):
+            prepare(*args, **kwargs)
+            self.assertEqual(dict(self.dispatch.row(self.second)), self.initial)
+            self.session.retire()
+            self.session.thread.join(timeout=3)
+            self.assertFalse(self.session.thread.is_alive())
+            (self.session.out / 'cleanup.json').unlink()
+
+        self.dispatch.put(MUSIC, SONG)
+        with patch.object(worker, 'prepare', side_effect=expire), self.assertRaises(OSError):
+            self.dispatch.step()
+        self.assert_waiting()
+        self.assertTrue(self.host.marker.exists())
+        with self.assertRaises(OSError):
+            self.dispatch.step()
+        self.assert_waiting()
+        host.save(self.session.out / 'cleanup.json', dict(cid=host.CID))
+        self.assertTrue(self.dispatch.step())
+        self.assertEqual(self.dispatch.row(self.second)['status'], 'succeeded')
+        self.assertEqual(self.host.starts[1], self.initial['internal'])
+        self.assertEqual(self.dispatch.row(MUSIC)['status'], 'queued')
+        self.assertTrue(self.dispatch.step())
+        self.dispatch.process_music.assert_called_once()
+
+    def test_retirement_after_admission_before_ready_preserves_unsent_job(self):
+        send = self.session.send
+
+        def retire(ticket):
+            self.session.retire()
+            return send(ticket)
+
+        with patch.object(self.session, 'send', side_effect=retire):
+            self.assertFalse(self.dispatch.step())
+        self.assert_waiting()
+        with patch.object(worker.access, 'can_dispatch', return_value=False):
+            self.assertFalse(self.dispatch.step())
+        self.assertEqual(self.dispatch.row(self.second)['status'], 'cancelled')
+        self.assertFalse(self.target.exists())
+
+    def test_recheck_permission_immediately_before_ready(self):
+        with patch.object(worker.access, 'can_dispatch', side_effect=[True, False]):
+            self.assertFalse(self.dispatch.step())
+        self.assertEqual(self.dispatch.row(self.second)['status'], 'cancelled')
+        self.assertFalse((self.session.inbox / '1/ready').exists())
+        self.assertFalse(self.target.exists())
+
+    def test_rename_failure_rolls_back_claim_and_keeps_queue_order(self):
+        original = Path.rename
+        errors = []
+
+        def refuse(source, target):
+            if target == self.target:
+                errors.append(source)
+                with (source / 'supervisor.lock').open() as lease, self.assertRaises(BlockingIOError):
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                raise OSError('simulated rename failure')
+            return original(source, target)
+
+        with patch.object(Path, 'rename', new=refuse):
+            self.assertFalse(self.dispatch.step())
+        self.assertEqual(len(errors), 1)
+        self.assert_waiting()
+        self.assertTrue(self.dispatch.step())
+        self.assertEqual(self.dispatch.row(self.second)['status'], 'succeeded')
+        self.assertEqual(self.host.starts[1], self.initial['internal'])
+
+    def test_transaction_rollback_after_rename_removes_only_our_unsent_staging(self):
+        errors = []
+
+        @contextmanager
+        def fail_commit(root, *, write=False):
+            with store.database(root, write=write) as db:
+                yield db
+                if write and self.target.exists() and not errors:
+                    errors.append(True)
+                    raise sqlite3.OperationalError('simulated commit failure')
+
+        with patch.object(worker, 'database', fail_commit):
+            self.assertFalse(self.dispatch.step())
+        self.assertEqual(errors, [True])
+        self.assert_waiting()
+        self.assertTrue(self.dispatch.step())
+        self.assertEqual(self.dispatch.row(self.second)['status'], 'succeeded')
+
+    def test_cancel_while_preparing_never_publishes_ready(self):
+        prepare = worker.prepare
+
+        def cancel(*args, **kwargs):
+            prepare(*args, **kwargs)
+            with store.database(self.dispatch.root, write=True) as db:
+                store.cancel(db, self.initial['owner'], self.second)
+
+        with patch.object(worker, 'prepare', side_effect=cancel):
+            self.assertFalse(self.dispatch.step())
+        self.assertEqual(self.dispatch.row(self.second)['status'], 'cancelled')
+        self.assertFalse((self.session.inbox / '1/ready').exists())
+        self.assertFalse(self.target.exists())
+        self.assertFalse(self.host.marker.exists())
+
+    def test_reused_output_lost_after_commit_only_queries_the_original_supervisor(self):
+        handoff = self.pool.handoff
+
+        def lost(*args):
+            self.assertEqual(handoff(*args)['status'], 'succeeded')
+            raise RuntimeError('lost response')
+
+        with patch.object(self.pool, 'handoff', side_effect=lost) as called, self.assertRaises(OSError):
+            self.dispatch.step()
+        called.assert_called_once()
+        self.assertEqual(self.dispatch.row(self.second)['status'], 'running')
+        self.assertTrue((self.session.inbox / '1/ready').is_file())
+        self.dispatch.invoke.side_effect = lambda *args: resident.read(self.target / 'state.json')
+        self.assertTrue(self.dispatch.step())
+        self.dispatch.invoke.assert_called_once_with(self.dispatch.image, self.target, 'status')
+        self.assertEqual(self.dispatch.row(self.second)['status'], 'succeeded')
+        self.assertFalse(self.dispatch.step())
+        self.assertEqual(len(self.host.starts), 1)
+
+    def test_music_waits_for_warmup_cleanup_even_when_image_cleanup_passed(self):
+        self.session.retire()
+        self.session.thread.join(timeout=3)
+        warm = self.session.out.parent / 'warm'
+        warm.mkdir()
+        (warm / 'cid').write_text('a' * 64)
+        with store.database(self.dispatch.root, write=True) as db:
+            store.cancel(db, self.initial['owner'], self.second)
+        self.dispatch.put(MUSIC, SONG)
+        with self.assertRaises(OSError):
+            self.dispatch.step()
+        self.assertEqual(self.dispatch.row(MUSIC)['status'], 'queued')
+        self.dispatch.process_music.assert_not_called()
+        self.assertTrue(self.host.marker.exists())
+        worker.collect(self.dispatch.root, 10**11)
+        self.assertTrue((self.work / self.session.first_id / 'job.json').is_file())
+        host.save(warm / 'cleanup.json', dict(cid='a' * 64))
+        self.assertTrue(self.dispatch.step())
+        self.dispatch.process_music.assert_called_once()
+        self.assertFalse(self.host.marker.exists())
+
+
 class ReconcileTests(unittest.TestCase):
     """A restart has no live Session object and must rely on the persisted job identity."""
     def setUp(self):
@@ -360,6 +540,24 @@ class ReconcileTests(unittest.TestCase):
         self.assertFalse((self.other / 'stop').exists())
         self.assertTrue(self.marker.exists())
 
+    def test_restart_requires_all_stage_proofs_even_when_hardware_is_idle(self):
+        self.command.return_value = b''
+        for index, stage in enumerate(('geometry', 'warm', 'image')):
+            path = self.inbox.parent / stage
+            path.mkdir()
+            cid = str(index) * 64
+            (path / 'cid').write_text(cid)
+            for proof in (None, 'b' * 64):
+                if proof:
+                    host.save(path / 'cleanup.json', dict(cid=proof))
+                with self.assertRaisesRegex(OSError, stage), worker.dispatcher(self.root):
+                    self.fail('unverified release')
+                self.assertTrue(self.marker.exists())
+                self.assertTrue((self.inbox / 'stop').exists())
+            host.save(path / 'cleanup.json', dict(cid=cid))
+        with worker.dispatcher(self.root):
+            self.assertFalse(self.marker.exists())
+
     def test_inbox_symlink_must_not_signal_another_task(self):
         self.inbox.rmdir()
         self.inbox.symlink_to(self.other, target_is_directory=True)
@@ -378,6 +576,7 @@ class DispatchApiTests(fixtures.Fixture):
         queued = self.put(SPEC)
         running = dict(queued, status='running')
         pool = Mock()
+        pool.session = None
 
         def run(row, folder):
             self.assertEqual(self.request(), running)

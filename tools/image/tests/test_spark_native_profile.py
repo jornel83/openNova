@@ -532,6 +532,47 @@ class NativeProfile(unittest.TestCase):
             self.assertEqual(sample["memory_current"], 1024)
             self.assertEqual(sample.get("memory_peak_bytes"), 3221225472 if value == "3221225472\n" else None)
 
+    def test_geometry_cleanup_receipt_requires_verified_removal(self):
+        model = self.root / "models/MiniMax-H3-Image"
+        for item in ("tokenizer", "processor", "model_index.json", "transformer/config.json"):
+            src = model / item
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.touch()
+        self.base.touch()
+        cid = "a"*64
+        for failure in ("none", "wait", "stop", "rm", "ps"):
+            out = self.root / failure
+            out.mkdir()
+            digest = self.profile.hashlib.sha256(b"p").hexdigest()
+            (out / "fa4-geometry.json").write_text(json.dumps({"prompt_sha256": digest}))
+
+            def command(*args, **options):
+                if args[0] != "docker":
+                    return ""
+                action = args[1]
+                if action == "ps":
+                    self.assertEqual(args[-1], "id=" + cid)
+                    return cid if failure == "ps" else ""
+                if action == failure:
+                    raise RuntimeError("simulated interrupt")
+                return {"create": cid, "wait": "0", "inspect": "true" if failure == "stop" else "false"}.get(action, "")
+
+            with self.subTest(failure=failure), patch.object(self.profile, "command", side_effect=command), \
+                    patch.object(self.profile.subprocess, "run"):
+                def prepare():
+                    return self.profile.prepare_geometry("cpu", out, "p", self.base, float(10**12))
+                if failure == "none":
+                    self.assertEqual(prepare(), out / "fa4-geometry.json")
+                else:
+                    with self.assertRaises(RuntimeError):
+                        prepare()
+                proof = out / "cleanup.json"
+                self.assertEqual((out / "cid").read_text(), cid)
+                if failure in ("none", "wait"):
+                    self.assertEqual(json.loads(proof.read_text()), {"cid": cid})
+                else:
+                    self.assertFalse(proof.exists())
+
     def test_cpu_command_uses_only_requested_references_and_native_pipeline(self):
         model = self.root / "models/MiniMax-H3-Image"
         for item in ("tokenizer", "processor", "model_index.json", "transformer/config.json"):

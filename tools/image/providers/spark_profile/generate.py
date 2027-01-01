@@ -222,6 +222,9 @@ def prepare_geometry(run_id, out, prompt, reference, deadline, *, canvas=(864, 1
         (out / "exit.json").write_text(command("docker", "inspect", "-f", "{{json .State}}", cid))
         command("docker", "rm", cid)
         subprocess.run(["systemctl", "--user", "stop", cutoff + ".timer"], capture_output=True, timeout=10)
+        if command("docker", "ps", "-aq", "--no-trunc", "--filter", "id=" + cid):
+            raise RuntimeError("CPU geometry container cleanup unconfirmed")
+        (out / "cleanup.json").write_text(json.dumps({"cid": cid}))
     geometry = out / "fa4-geometry.json"
     payload = json.loads(geometry.read_text())
     if payload["prompt_sha256"] != hashlib.sha256(prompt.encode("utf-8")).hexdigest():

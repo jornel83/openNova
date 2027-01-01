@@ -286,6 +286,8 @@ def deploy(payload):
                     require(not db.execute("SELECT 1 FROM jobs WHERE status IN ('queued','running')").fetchone(),
                             'Existing work in progress, wait before upgrading')
                 ctl('stop', SERVICES[1])
+                require(not os.path.lexists(data / 'work' / '.h3-resident'),
+                        'H3 resident session cleanup unconfirmed, wait before upgrading')
                 snapshot_before_access(data)
             except BaseException:
                 ctl('start', *prior_services)

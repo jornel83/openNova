@@ -230,10 +230,19 @@ class H3Release(unittest.TestCase):
                 provision.checked_h3(response, False)
 
     def test_failed_service_check_restores_previous_policy_and_pairing(self):
+        self.verify_rollback('gateway down')
+
+    def test_unconfirmed_resident_cleanup_keeps_installed_host(self):
+        self.verify_rollback('resident session cleanup unconfirmed', outstanding=True)
+
+    def verify_rollback(self, error, outstanding=False):
         data = self.home / 'data'
         units = self.home / 'units'
         units.mkdir()
         store.initialize(data)
+        if outstanding:
+            (data / 'work').mkdir()
+            (data / 'work/.h3-resident').touch()
         auth = provision.auth_record(CONFIG, 'c'*64)
         (data / 'auth.json').write_text(json.dumps(auth))
         (self.home / 'h3-image-deploy/build').mkdir(parents=True)
@@ -257,7 +266,7 @@ class H3Release(unittest.TestCase):
                              gateway_check=Mock(side_effect=[RuntimeError('gateway down'), None]),
                              preflight_veda=Mock(), preflight_music=Mock()),
               patch.object(host.time, 'sleep'), redirect_stdout(io.StringIO()),
-              self.assertRaisesRegex(RuntimeError, 'gateway down')):
+              self.assertRaisesRegex(RuntimeError, error)):
             host.deploy(dict(endpoint=CONFIG['endpoint'], auth=auth, files=provision.bundle(), h3Image=OFF,
                              h3ImageReference=REFERENCE_OFF))
         self.assertEqual(policy.read_bytes(), original)

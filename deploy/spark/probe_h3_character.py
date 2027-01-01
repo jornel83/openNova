@@ -16,7 +16,7 @@ from PIL import Image
 # installed scripts and uses the original image, GPU locks, cutoff and PSI guard.
 PROFILE = {
     "edit_probe.py": "9e05b3e49e2b3b11926f677c29d40f84d52a486b195f8a1728b1142f3b4024b4",
-    "generate.py": "2abd34eecf52398f493373b3749eb6532aaf9d22f703dff2ba855385b1bd5b23",
+    "generate.py": "c7578b6a26efc341f75958bd35468c57cc0a5c919456c3a2990fd2cb57d45d0f",
     "portrait_pipeline.json": "f3418c3544c2a6900d0486d7d79d213d5e915e6db21aa6cd282fdaf7ae3ea5a2",
     "portrait_stage.py": "b64850fba637b95c19b17cfb8450868dcda31c2f2469d23b858533c09a027fbe",
 }

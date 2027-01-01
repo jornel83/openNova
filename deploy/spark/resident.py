@@ -16,9 +16,9 @@ import subprocess
 import sys
 import threading
 import time
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
-from store import H3_SIZES, MODEL, image_job
+from store import Error, H3_SIZES, MODEL, image_job, unique_keys
 
 MAX_JOBS = 4
 MAX_IDLE_SECONDS = 240
@@ -67,6 +67,7 @@ class Ticket(NamedTuple):
     prompt: str
     reference: Path | None
     result: Future
+    accept: Callable[[], bool] | None = None
 
 
 def verified_file(path, limit):
@@ -79,6 +80,31 @@ def read(path, limit=65536):
     return json.loads(verified_file(path, limit).read_bytes())
 
 
+def check_cleanup(run):
+    """All three containers belong to the first job, even before the image mounts exist."""
+    for name in ('geometry', 'warm', 'image'):
+        stage = run / name
+        try:
+            if stage.resolve() != stage:
+                raise ValueError('unexpected stage path')
+            try:
+                entries = {p.name for p in stage.iterdir()}
+            except FileNotFoundError:
+                continue
+            # The host persists cid before docker start. A request alone is
+            # allowed when creation failed. Later artifacts require a cid.
+            if not entries.intersection({'cid', 'cleanup.json', 'exit.json', 'container.log', 'passed'}):
+                continue
+            cid = verified_file(stage / 'cid', 64).read_bytes()
+            proof = json.loads(verified_file(stage / 'cleanup.json', 65536).read_bytes(),
+                               object_pairs_hook=unique_keys)
+            if (not re.fullmatch(b'[0-9a-f]{64}', cid) or not isinstance(proof, dict)
+                    or proof.get('cid') != cid.decode('ascii')):
+                raise ValueError('invalid cleanup proof')
+        except (Error, OSError, ValueError, RuntimeError) as exc:
+            raise OSError(f'resident {name} cleanup unconfirmed') from exc
+
+
 def reconcile(work):
     """Only after taking the process lease. Never dispatch over an orphaned session."""
     marker = work / MARKER
@@ -86,7 +112,8 @@ def reconcile(work):
     if (not re.fullmatch('h3-image-[0-9a-f]{32}', first)
             or read(work / first / 'job.json').get('id') != first):
         raise OSError('unrecognized resident session')
-    inbox = Path.home() / 'h3-image-deploy' / 'runs' / first / 'resident-in'
+    run = Path.home() / 'h3-image-deploy' / 'runs' / first
+    inbox = run / 'resident-in'
     if inbox.is_dir() and inbox.resolve() == inbox:
         stop = inbox / 'stop'
         if not os.path.lexists(stop):
@@ -97,6 +124,7 @@ def reconcile(work):
                     ['nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader']):
         if subprocess.check_output(command, timeout=15).strip():
             raise OSError('waiting for previous image session to release GPU')
+    check_cleanup(run)
     marker.unlink()
 
 
@@ -163,6 +191,10 @@ class Session:
         data = dict(prompt=ticket.prompt, seed=ticket.job.get('seed', 42),
                     referenceSha256=ticket.job['referenceSha256'])
         (folder / 'request.json').write_text(json.dumps(data, ensure_ascii=False))
+        if ticket.accept is not None:
+            with self.guard:
+                if self.closing or not ticket.accept():
+                    raise RuntimeError('resident handoff no longer eligible')
         # A crash after this one-way transition can only reconcile this ID.
         self.sent = True
         (folder / 'ready').touch(exist_ok=False)
@@ -186,7 +218,7 @@ class Session:
                     raise RuntimeError('resident shutdown timeout')
             return
         if not self.sent:
-            if not healthy:
+            if not healthy or self.closing:
                 raise RuntimeError('PSI or memory reserve prevents H3 reuse')
             check_cache(self.cache, self.warmed['objects'])
             self.send(ticket)
@@ -278,15 +310,10 @@ class Session:
         self.thread.join(timeout=45)
         if self.thread.is_alive():
             raise OSError('resident cleanup still running')
-        if self.out is not None and (self.out / 'cid').exists():
-            try:
-                cid = verified_file(self.out / 'cid', 64).read_text()
-                cleanup = read(self.out / 'cleanup.json')
-                if (not re.fullmatch('[0-9a-f]{64}', cid) or not isinstance(cleanup, dict)
-                        or cleanup.get('cid') != cid):
-                    raise ValueError('invalid cleanup proof')
-            except (OSError, ValueError) as exc:
-                raise OSError('resident cleanup unconfirmed') from exc
+        run = self.profile.ROOT / 'runs' / self.first_id
+        if self.out is not None and self.out != run / 'image':
+            raise OSError('unexpected resident image directory')
+        check_cleanup(run)
 
 
 class Pool:
@@ -319,6 +346,31 @@ class Pool:
         if session and (session.closing or time.monotonic() >= session.expires):
             self.close()
 
+    def handoff(self, row, staged, target, accept):
+        """A tentative follow-up has no authority to cold-start or retry a job."""
+        session = self.session
+        worker = session.worker
+        job = image_job(row['internal'], json.loads(row['request']))
+        with (staged / 'supervisor.lock').open('x') as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            worker.write_at(staged, job, 'running')
+            ticket = self.ticket(worker, staged, target, job, accept)
+            if not session.admit(row['owner'], ticket):
+                return None
+            result = ticket.result.result()
+            if not session.sent:
+                return None
+            return worker.write_at(target, job, 'failed' if 'reason' in result else 'succeeded', **result)
+
+    @staticmethod
+    def ticket(worker, source, target, job, accept=None):
+        if worker.read_job(source) != job:
+            raise ValueError('unexpected H3 job')
+        prompt = (source / 'prompt.txt').read_bytes()
+        if hashlib.sha256(prompt).hexdigest() != job['promptSha256']:
+            raise ValueError('unexpected H3 prompt')
+        return Ticket(target, job, prompt.decode(), worker.checked_references(job, source), Future(), accept)
+
     def run(self, row, folder):
         if not eligible(row):
             raise ValueError('not a single native H3 job')
@@ -340,12 +392,7 @@ class Pool:
             worker = self.modules[0]
             worker.write_at(folder, job, 'running')
             try:
-                if worker.read_job(folder) != job:
-                    raise ValueError('unexpected H3 job')
-                prompt = (folder / 'prompt.txt').read_bytes()
-                if hashlib.sha256(prompt).hexdigest() != job['promptSha256']:
-                    raise ValueError('unexpected H3 prompt')
-                ticket = Ticket(folder, job, prompt.decode(), worker.checked_references(job, folder), Future())
+                ticket = self.ticket(worker, folder, folder, job)
                 if not self.session or not self.session.admit(row['owner'], ticket):
                     self.close()
                     session = Session(self.modules, row['owner'], self.ttl, ticket)

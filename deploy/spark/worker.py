@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -56,6 +57,15 @@ def next_job(root, db):
         cancel(db, row['owner'], row['id'])
 
 
+def mark_running(db, row, reuse):
+    receipt = row['receipt']
+    if reuse:
+        receipt = encode(dict(json.loads(receipt), status='running'))
+    db.execute("UPDATE jobs SET status='running',started=?,receipt=? WHERE seq=?",
+               (int(time.time()), receipt, row['seq']))
+    db.execute("UPDATE scheduler SET previous=?", (row['owner'],))
+
+
 def _claim(root, pool, stopping):
     """Release incompatible sessions before committing a one-way dispatch decision."""
     released = pool is None
@@ -63,21 +73,17 @@ def _claim(root, pool, stopping):
         with database(root, write=True) as db:
             row = next_job(root, db)
             if not row or (stopping and stopping()):
-                return None, False, False
+                return None, False, False, False
             fresh = row['status'] == 'queued'
             reuse = (pool is not None and fresh and row['internal'].startswith('h3-image-')
                      and resident.eligible(row) and resident.enabled_size(row))
             if released or (reuse and pool.compatible(row)):
-                if fresh:
-                    # Synchronous pool calls can occupy the dispatcher for the
-                    # whole inference. GET returns receipt.status, not jobs.status.
-                    receipt = row['receipt']
-                    if reuse:
-                        receipt = encode(dict(json.loads(receipt), status='running'))
-                    db.execute("UPDATE jobs SET status='running',started=?,receipt=? WHERE seq=?",
-                               (int(time.time()), receipt, row['seq']))
-                    db.execute("UPDATE scheduler SET previous=?", (row['owner'],))
-                return row, fresh, reuse
+                # A compatible session can expire during preparation. Leave
+                # the cursor and job untouched until its monitor is ready.
+                handoff = reuse and pool.session is not None
+                if fresh and not handoff:
+                    mark_running(db, row, reuse)
+                return row, fresh, reuse, handoff
         # A failed release must leave the next job queued. Keep the API usable
         # during shutdown, then recheck cancellation, authorization and order.
         pool.close()
@@ -85,7 +91,7 @@ def _claim(root, pool, stopping):
 
 
 def claim(root):
-    row, fresh, _ = _claim(root, None, None)
+    row, fresh, _, _ = _claim(root, None, None)
     return row, fresh
 
 
@@ -130,7 +136,7 @@ def prepare_veda(root, row, spec, video):
     (folder / 'workflow.json').write_text(encode(graph))
 
 
-def prepare(root, row, image):
+def prepare(root, row, image, *, staging=None):
     """Build a private working directory from DB content and server-owned files only."""
     space(root)
     spec = json.loads(row['request'])
@@ -138,7 +144,7 @@ def prepare(root, row, image):
     if row['internal'].startswith('veda_'):
         return prepare_veda(root, row, spec, image.parent / 'video')
     job = image_job(row['internal'], spec)
-    folder = work_dir(root, row['internal'])
+    folder = work_dir(root, row['internal']) if staging is None else staging / row['internal']
     folder.mkdir(mode=0o700, exist_ok=False)
     (folder / 'profile').symlink_to((image / 'spark_profile').resolve(strict=True), target_is_directory=True)
     (folder / 'job.json').write_text(encode(job))
@@ -346,15 +352,70 @@ def process_music(root, row, fresh):
             update(db, 'failed', failure.phase, error_code=failure.code)
 
 
+def handoff_image(root, row, image, pool, stopping):
+    """Prepare privately while queued. Only the original monitor can commit a send."""
+    target = work_dir(root, row['internal'])
+    with tempfile.TemporaryDirectory(dir=root / 'work', prefix='.prepare-') as temp:
+        staging = Path(temp)
+        folder = staging / row['internal']
+        committed = False
+        promoted = False
+
+        def accept():
+            nonlocal committed, promoted
+            if os.path.lexists(target):
+                raise OSError('existing image supervisor')
+            with database(root, write=True) as db:
+                current = next_job(root, db)
+                if (not current or current['seq'] != row['seq'] or current['status'] != 'queued'
+                        or current['internal'] != row['internal'] or current['owner'] != row['owner']
+                        or current['fingerprint'] != row['fingerprint'] or (stopping and stopping())):
+                    return False
+                mark_running(db, current, True)
+                # The open lease follows the rename. Keep this inside the
+                # short write transaction so an I/O error rolls back both
+                # the claim and the scheduler cursor. No ready signal yet.
+                folder.rename(target)
+                promoted = True
+            committed = True
+            return True
+
+        try:
+            prepare(root, row, image, staging=staging)
+            result = pool.handoff(row, folder, target, accept)
+        except Exception as exc:
+            if committed:
+                # The caller can only reconcile this original supervisor.
+                raise OSError('spark_resident_result_unknown') from exc
+        else:
+            if committed:
+                return result
+        if promoted:
+            # A database commit itself may fail after the atomic move.
+            # Keep the supervisor intact on an uncertain or durable claim.
+            with database(root, write=True) as db:
+                current = db.execute('SELECT internal,status FROM jobs WHERE seq=?', (row['seq'],)).fetchone()
+                if current and current['internal'] == row['internal'] and current['status'] == 'queued':
+                    target.rename(folder)
+    # No signal was sent. Re-enter the regular scheduler only after cleanup.
+    # A failed cleanup leaves this job queued, cancellable and in its old place.
+    pool.close()
+    return None
+
+
 def step(root, image=IMAGE, pool=None, *, stopping=None):
-    row, fresh, reuse = _claim(root, pool, stopping)
+    row, fresh, reuse, handoff = _claim(root, pool, stopping)
     if not row:
         if pool is not None and not (stopping and stopping()):
             pool.poll()
         return False
     veda = row['internal'].startswith('veda_')
     song = row['internal'].startswith('music_')
-    if fresh and not song:
+    if handoff:
+        state = handoff_image(root, row, image, pool, stopping)
+        if state is None:
+            return False
+    elif fresh and not song:
         try:
             prepare(root, row, image)
         except (Error, ValueError, KeyError, TypeError, OSError):
@@ -374,12 +435,13 @@ def step(root, image=IMAGE, pool=None, *, stopping=None):
         folder = work_dir(root, row['internal'])
         # Never replay start. If it may have run, only inspect the original supervisor.
         if reuse:
-            try:
-                state = pool.run(row, folder)
-            except Exception as exc:
-                # The supervisor may already have received this job. Keep the
-                # original dispatch fence and reconcile through status only.
-                raise OSError('spark_resident_result_unknown') from exc
+            if not handoff:
+                try:
+                    state = pool.run(row, folder)
+                except Exception as exc:
+                    # The supervisor may already have received this job. Keep the
+                    # original dispatch fence and reconcile through status only.
+                    raise OSError('spark_resident_result_unknown') from exc
             require(isinstance(state, dict) and state.get('status') in TERMINAL)
         else:
             state = invoke(image, folder, 'start' if fresh else 'status')
@@ -402,6 +464,9 @@ def step(root, image=IMAGE, pool=None, *, stopping=None):
 
 
 def collect(root, now):
+    # Never retire the first job's identity while cleanup is still disputed.
+    if os.path.lexists(root / 'work' / resident.MARKER):
+        return
     for _ in range(32):
         with database(root, write=True) as db:
             retired, cleared = cleanup(db, now)
