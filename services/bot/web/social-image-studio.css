@@ -105,7 +105,7 @@ html[data-theme="dark"] .si-studio {
   pointer-events:auto; display:inline-grid; place-items:center; vertical-align:middle; height:23px; width:23px;
   border:1px solid var(--line-soft); border-radius:6px; color:var(--si-hint); background:var(--surface-hover);
 }
-.si-controls { margin-top:16px; gap:5px; flex-wrap:wrap; }
+.si-controls { position:relative; margin-top:16px; gap:5px; flex-wrap:wrap; }
 .si-analysis-note { margin-top:6px; font-size:12px; line-height:1.5; color:var(--si-sub); }
 .si-model { display:flex; flex-wrap:wrap; gap:4px 14px; margin-top:6px; }
 .si-model-bar { position:relative; align-items:center; gap:4px 10px; padding-left:6px; font-size:12px; color:var(--si-sub); }
@@ -134,9 +134,15 @@ html[data-theme="dark"] .si-studio {
 }
 .si-connection button:hover { background:var(--surface-hover); }
 .si-model + .si-controls { margin-top:8px; }
-.si-tool { padding:8px 10px; gap:7px; font-size:13px; white-space:nowrap; font-weight:490; border-radius:9px; }
-.si-tool small { font-size:inherit; }
-.si-unavailable { color:var(--si-sub); }
+.si-tool { flex:none; justify-content:center; width:36px; height:36px; border-radius:9px; }
+.si-tool[aria-expanded=true] { color:var(--accent-ink); background:var(--surface-picked); }
+.si-tool[aria-disabled=true] { color:var(--si-sub); cursor:default; opacity:.62; }
+.si-tool-tip {
+  position:absolute; bottom:calc(100% + 5px); left:clamp(0px,var(--tip-left),100% - 255px);
+  width:max-content; max-width:min(255px,100%); pointer-events:none; z-index:3;
+  padding:6px 10px; font-size:12px; line-height:1.5; color:var(--ink-strong); overflow-wrap:anywhere;
+  background:var(--surface-elevated); border:1px solid var(--line-soft); border-radius:8px; box-shadow:var(--si-shadow);
+}
 .si-canvas-status { display:flex; gap:8px; align-items:center; padding:8px 5px 0; font-size:12px; color:var(--si-hint); }
 .si-go { margin-left:auto; border-radius:50%; width:36px; height:36px; display:grid; place-items:center; flex:none; color:white; background:var(--primary-btn); }
 .si-go svg { stroke-width:2.2; }
@@ -278,7 +284,6 @@ html[data-theme="dark"] .si-look-grid button[aria-pressed=true] span { outline-c
   .si-caption strong { font-size:14px; }
   .si-caption>span { font-size:12px; padding:3px 7px; }
   .si-desc { padding:11px 12px; font-size:12.5px; }
-  .si-tool { padding:8px 7px; font-size:12.5px; }
 }
 @container si (max-width:710px) {
   .si-wrap { width:calc(100% - 30px); }
@@ -297,9 +302,7 @@ html[data-theme="dark"] .si-look-grid button[aria-pressed=true] span { outline-c
   .si-prompt-line { font-size:14px; }
   .si-entry textarea { height:69px; }
   .si-draft:has(.si-ref) textarea,.si-chips+.si-entry textarea { height:55px; }
-  .si-tool { padding:7px 6px; font-size:12px; gap:4px; }
-  .si-controls { margin-top:10px; gap:1px; }
-  .si-tool small { display:none; }
+  .si-controls { margin-top:10px; gap:3px; }
   .si-go { width:31px; height:31px; }
   .si-menu:not(.si-looks) { bottom:55px; }
   .si-look-grid { grid-template-columns:repeat(3,minmax(0,1fr)); gap:13px 10px; padding:2px 12px; }
@@ -321,12 +324,10 @@ html[data-theme="dark"] .si-look-grid button[aria-pressed=true] span { outline-c
   .si-choices .si-photo { width:28px; height:31px; }
   .si-look-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .si-look-tabs button { padding-inline:9px; }
-  .si-scene-tool span,.si-scene-tool svg:last-child { display:none; }
-  .si-tool { padding-inline:4px; }
   .si-request-note { gap:6px; font-size:11px; }
 }
 @container si (max-width:350px) {
-  .si-style-tool span,.si-request-note span:last-child:not(:only-child) { display:none; }
+  .si-request-note span:last-child:not(:only-child) { display:none; }
   .si-look-tabs button { padding-inline:6px; }
   .si-request-note { top:calc(100% - var(--si-foot) + 3px); }
   .si-menu { padding:8px; }
@@ -348,6 +349,7 @@ html[data-theme="dark"] .si-look-grid button[aria-pressed=true] span { outline-c
   .si-intro h1 { margin-bottom:16px; font-size:21px; }
   .si-hero { aspect-ratio:1.72; }
   .si-desc { padding-block:9px; }
+  .si-looks { bottom:58px; max-height:calc(100cqh - var(--si-foot) - 70px); }
 }
 @media (prefers-reduced-motion:reduce) {
   .si-loader,.si-wait { animation:none; }

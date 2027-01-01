@@ -237,6 +237,8 @@ test('a disconnected Spark account keeps the cover draft and creates no empty pr
   t.mock.method(api,'call',async method=>{calls.push(method);return {configured:false};});
   const view=await mount(SocialImageStudio,{mode:'cover',selectProject});
   noReviewControls(view);
+  assert.equal(toolValue(view,'scene'),'旅行笔记封面');
+  assert.equal(ratioText(view),'3:4 · 2K · 1536×2048');
   assert.equal(view.getByRole('link',{name:'返回'}).getAttribute('href'),'#/work/new/social');
   const prompt=view.getByRole('textbox').value;
   await click(view,'生成图片');
@@ -807,15 +809,15 @@ test('a lone portrait is attached while editing, but typing a fresh idea or clea
   assert.match(view.getByRole('status').textContent,/本轮引用.*自动关联第 1 组 · 图 1/);
   assert.match(view.container.querySelector('.si-analysis-note').textContent,/当前模型分析/);
   assert.equal(view.container.querySelector('.si-ref img').alt,'photo-0.png');
-  assert.equal(view.container.querySelector('.si-count-tool').textContent,'1 张');
-  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/3:4.*960×1280/);
+  assert.equal(toolValue(view,'count'),'1 张');
+  assert.match(ratioText(view),/3:4.*960×1280/);
   await typePrompt(view,'');
   assert.equal(view.container.querySelector('.si-ref'),null);
   assert.equal(view.container.querySelector('.si-analysis-note'),null);
   await typePrompt(view,'将上面文字去掉');
   await typePrompt(view,'再帮我画一组雪山风景');
   assert.equal(view.container.querySelector('.si-ref'),null);
-  assert.equal(view.container.querySelector('.si-count-tool').textContent,'1 张');
+  assert.equal(toolValue(view,'count'),'1 张');
   await click(view,'生成图片');
   assert.equal(requests.length,1);
   assert.deepEqual(requests[0].refs,[]);
@@ -1288,7 +1290,7 @@ test('a 2K-only service requires an explicit choice and templates keep the chose
   assert.ok(view.getByRole('button',{name:'1K 960 × 1280 px'}).disabled);
   assert.doesNotMatch(menu.textContent,/2\.35:1|864/);
   await click(view,'智能比例');
-  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/智能.*3:4.*1536×2048/);
+  assert.match(ratioText(view),/智能.*3:4.*1536×2048/);
   await click(view,'比例与清晰度');
   await click(view,'3:4');
   await click(view,'试一试旅行笔记封面');
@@ -1301,7 +1303,7 @@ test('a 2K-only service requires an explicit choice and templates keep the chose
   await click(view,'比例与清晰度');
   assert.deepEqual([...view.container.querySelectorAll('.si-ratios button:enabled')].map(el=>el.textContent),['智能比例','1:1']);
   await click(view,'1:1');
-  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/1:1.*2048×2048/);
+  assert.match(ratioText(view),/1:1.*2048×2048/);
   assert.equal(requests.length,0);
   await click(view,'生成图片');
   assert.equal(requests.length,1);
@@ -1340,7 +1342,7 @@ test('a saved 1K cover needs a new canvas choice, while using its old file as a 
   assert.equal(view.getByRole('button',{name:'生成图片'}).disabled,true);
   await click(view,'比例与清晰度');
   await click(view,'2K 1536 × 2048 px');
-  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/1536×2048/);
+  assert.match(ratioText(view),/1536×2048/);
   await click(view,'用作参考');
   await click(view,'生成图片');
   assert.equal(requests.length,1);
@@ -1382,7 +1384,7 @@ test('an almost 3:4 reference is refused before project creation, upload or anal
   assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
   await click(view,'比例与清晰度');
   await click(view,'2K 1536 × 2048 px');
-  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/3:4.*1536×2048/);
+  assert.match(ratioText(view),/3:4.*1536×2048/);
   await click(view,'生成图片');
   assert.deepEqual(requests.map(([name])=>name),['project-action','projects','social-image-action']);
   assert.equal(uploads.length,1);
@@ -1486,13 +1488,13 @@ test('a capability change between display and click cannot silently move an auto
   await typePrompt(view,'柚子气泡水');
   await click(view,'比例与清晰度');
   await click(view,'智能比例');
-  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/3:4/);
+  assert.match(ratioText(view),/3:4/);
   caps=config({create:['1024x1024']});
   await click(view,'生成图片');
   assert.equal(requests.length,0);
   assert.equal(view.getByRole('textbox').value,'柚子气泡水');
   assert.match(view.getByRole('alert').textContent,/重新编辑/);
-  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/1:1/);
+  assert.match(ratioText(view),/1:1/);
   await click(view,'生成图片');
   assert.equal(requests.length,1);
   assert.equal(requests[0].ratio,'1:1');
@@ -1555,13 +1557,83 @@ const smallSizes={'1:1':'1024x1024','3:4':'960x1280','4:3':'1280x960','9:16':'86
 const nativeSizes=[...Object.values(smallSizes),...allSizes];
 const nativeConfig=()=>config({create:nativeSizes,edit:nativeSizes,multi:nativeSizes}).h3Image;
 const refreshModel=()=>act(async()=>window.dispatchEvent(new window.Event('opennova.image-settings.changed')));
-const ratioText=view=>view.container.querySelector('.si-ratio-tool').textContent;
+function toolValue(view,key){
+  const tool=view.container.querySelector('.si-'+key+'-tool');
+  assert.equal(tool.textContent,'');
+  assert.equal(tool.querySelectorAll('svg[aria-hidden=true]').length,1);
+  return tool.getAttribute('aria-description');
+}
+const ratioText=view=>toolValue(view,'ratio');
 const modelButton=view=>view.getByRole('button',{name:/^切换图片模型/});
 async function pickModel(view,provider){
   await click(view,/^切换图片模型/);
   const list=within(view.getByRole('group',{name:'本轮图片模型'}));
   await click(list,provider==='ark'?/^方舟 · Seedream/:provider==='spark'?/^Spark · MiniMax/:/^跟随媒体生成默认/);
 }
+
+test('the four icon tools disclose current values on hover or focus and keep their menu selections',async t=>{
+  const {requests}=modelService(t);
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
+  const controls=view.container.querySelector('.si-controls');
+  const tools=[
+    ['scene','创作场景','图片生成','创意产品海报'],
+    ['ratio','比例与清晰度','1:1 · 1K · 1024×1024','3:4'],
+    ['count','生成张数','1 张','2 张'],
+    ['style','画面风格','未选择','治愈日漫风'],
+  ];
+  assert.equal(controls.textContent,'');
+  for(const [key,name,initial,option] of tools){
+    const button=within(controls).getByRole('button',{name});
+    assert.equal(toolValue(view,key),initial);
+    fireEvent.mouseEnter(button);
+    assert.equal(view.getByRole('tooltip').textContent,name+' · '+initial);
+    fireEvent.mouseLeave(button);
+    assert.equal(view.queryByRole('tooltip'),null);
+    await act(async()=>button.focus());
+    assert.equal(view.getByRole('tooltip').textContent,name+' · '+initial);
+    await click(view,name);
+    assert.equal(button.getAttribute('aria-expanded'),'true');
+    assert.equal(view.queryByRole('tooltip'),null);
+    assert.ok(view.container.querySelector('.si-menu').contains(document.activeElement));
+    await click(view,option);
+    if(key!=='style')await click(view,name);
+    const selected=within(view.container.querySelector('.si-menu')).getByRole('button',{name:option});
+    assert.equal(selected.getAttribute('aria-pressed'),'true');
+    fireEvent.keyDown(selected,{key:'Escape'});
+    assert.equal(document.activeElement,button);
+    assert.equal(button.getAttribute('aria-expanded'),'false');
+    assert.equal(controls.textContent,'');
+    fireEvent.mouseEnter(button);
+    assert.ok(view.getByRole('tooltip').textContent.includes(option));
+    fireEvent.mouseLeave(button);
+  }
+  assert.equal(ratioText(view),'3:4 · 1K · 960×1280');
+  assert.match(view.container.querySelector('.si-request-note').textContent,/原生 960 × 1280 px.*Spark 分两次生成/);
+  await click(view,'生成图片');
+  assert.deepEqual(requests.map(r=>[r.scene,r.ratio,r.quality,r.count,r.style]),[[1,'3:4','1K',2,2]]);
+});
+
+test('Ark shows its destination for a bound reference only, including after a failed refresh',async t=>{
+  const {settings,requests}=modelService(t,{provider:'ark',available:{spark:false,ark:true}});
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(workflow(['ready']))});
+  const status=()=>view.container.querySelector('.si-model-bar').textContent;
+  assert.match(status(),/方舟.*Seedream 5.5.*已配置/);
+  assert.doesNotMatch(status(),/发往/);
+  assert.equal(view.container.querySelector('.si-model-bar [title*="发往"]'),null);
+  await click(view,'用作参考');
+  assert.match(status(),/提示词和引用图发往火山方舟云端/);
+  assert.match(view.container.querySelector('.si-composer').textContent,/所选图片的预览发给当前模型分析/);
+  settings.available.ark=false;
+  await refreshModel();
+  assert.match(status(),/暂不可用.*引用图发往火山方舟云端/);
+  assert.ok(view.getByRole('button',{name:'生成图片'}).disabled);
+  settings.available.ark=true;
+  await click(view,'刷新连接');
+  assert.match(status(),/已配置.*引用图发往火山方舟云端/);
+  await click(view,'移除参考图 1');
+  assert.doesNotMatch(status(),/发往/);
+  assert.equal(requests.length,0);
+});
 
 test('new project selects an in-place model for this draft and keeps its exact native square through creation',async t=>{
   const calls=[],requests=[],opened=[];
@@ -1577,14 +1649,17 @@ test('new project selects an in-place model for this draft and keeps its exact n
     return {workflow:workflow(['ready'])};
   });
   const view=await mount(SocialImageStudio,{selectProject,onCreated:id=>opened.push(id)});
+  assert.equal(view.container.querySelector('.si-controls').textContent,'');
   assert.equal(ratioText(view),'1:1 · 1K · 1024×1024');
-  assert.equal(view.container.querySelector('.si-count-tool').textContent,'1 张');
+  assert.equal(toolValue(view,'count'),'1 张');
   await click(view,'试一试创意产品海报');
+  assert.equal(toolValue(view,'scene'),'创意产品海报');
   await click(view,'比例与清晰度');
   await click(view,'1K 1024 × 1024 px');
   await pickModel(view,'ark');
   assert.match(modelButton(view).textContent,/Seedream 5.5/);
-  assert.match(view.container.querySelector('.si-provider').textContent,/提示词发往火山方舟云端/);
+  assert.match(view.container.querySelector('.si-provider').textContent,/方舟.*已配置/);
+  assert.doesNotMatch(view.container.querySelector('.si-provider').textContent,/提示词发往火山方舟云端/);
   assert.equal(ratioText(view),'1:1 · 2K · 2048×2048');
   await pickModel(view,'spark');
   assert.equal(ratioText(view),'1:1 · 1K · 1024×1024');
@@ -1615,7 +1690,7 @@ test('a manual provider stays in its own project draft until sent, and the next 
   assert.deepEqual(requests.map(r=>[r.provider,r.modelChoice,r.ratio,r.quality,r.count]),[['spark','spark','16:9','1K',2]]);
   assert.equal(settings.provider,'ark');
   assert.equal(ratioText(view),'1:1 · 2K · 2048×2048');
-  assert.equal(view.container.querySelector('.si-count-tool').textContent,'1 张');
+  assert.equal(toolValue(view,'count'),'1 张');
   await typePrompt(view,'画一张草地');
   await click(view,'生成图片');
   assert.deepEqual(requests.map(r=>[r.provider,r.modelChoice,r.count]),[['spark','spark',2],['ark',undefined,1]]);
@@ -1725,7 +1800,7 @@ test('a historical Ark round restores its model and original count while repeati
   await click(view,'重新编辑');
   assert.match(modelButton(view).textContent,/Seedream/);
   assert.equal(ratioText(view),'3:4 · 2K · 1536×2048');
-  assert.equal(view.container.querySelector('.si-count-tool').textContent,'2 张');
+  assert.equal(toolValue(view,'count'),'2 张');
   await click(view,'生成图片');
   assert.deepEqual(requests.map(r=>[r.provider,r.modelChoice,r.ratio,r.count]),Array(2).fill(['ark','ark','3:4',2]));
 });
@@ -1735,7 +1810,7 @@ test('only the quantity control changes the number of generated candidates',asyn
   const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
   for(const prompt of ['画两张椅子，一张桌子，正面视角','帮我画两张扑克牌放在同一个画面里','不要 生成两张，只要一张','生成两张风景照片']){
     await typePrompt(view,prompt);
-    assert.equal(view.container.querySelector('.si-count-tool').textContent,'1 张');
+    assert.equal(toolValue(view,'count'),'1 张');
     await click(view,'生成图片');
     assert.equal(requests.at(-1)?.prompt,prompt);
   }
@@ -1941,7 +2016,7 @@ test('an 888 × 1184 poster keeps Spark 3:4 and authorizes source planning only'
   assert.match(view.container.querySelector('.si-model').textContent,/MiniMax H3.*已连接.*引用图发往 Spark/);
   noReviewControls(view);
   assert.match(view.container.querySelector('.si-analysis-note').textContent,/所选图片的预览发给当前模型分析.*可能使用云端服务/);
-  assert.match(view.container.querySelector('.si-ratio-tool').textContent,/3:4.*960×1280/);
+  assert.match(ratioText(view),/3:4.*960×1280/);
   await click(view,'生成图片');
   assert.equal(requests.length,1);
   const {provider,modelRevision,ratio,quality,allowVision,allowReview,refs}=requests[0];
@@ -1975,7 +2050,8 @@ test('explicit model overrides are visible before sending and never replace an u
   assert.match(view.container.textContent,/暂不可用/);
   await typePrompt(view,'使用 Seedream 5.5 画一张柚子海报');
   assert.equal(generate().disabled,false);
-  assert.match(view.container.textContent,/Seedream 5.5.*发往火山方舟云端/);
+  assert.match(view.container.textContent,/Seedream 5.5.*按描述指定.*已配置/);
+  assert.doesNotMatch(view.container.querySelector('.si-provider').textContent,/发往火山方舟云端/);
   await click(view,'比例与清晰度');
   assert.doesNotMatch(view.container.querySelector('.si-menu').textContent,/864/);
   await click(view,'比例与清晰度');
