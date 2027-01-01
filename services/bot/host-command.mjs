@@ -1,6 +1,6 @@
 import {mkdirSync,existsSync,writeFileSync} from 'node:fs';
 import {randomBytes} from 'node:crypto';
-import {join,dirname} from 'node:path';
+import {join,dirname,resolve} from 'node:path';
 import {loadSettings,prepareHarnessProxy} from '../agent/settings.mjs';
 import {botSettings,ROOT} from './settings.mjs';
 import {setup} from './setup.mjs';
@@ -27,6 +27,8 @@ export function hostCommand(source,generation) {
   // JSON is valid YAML; no shell interpolation or generated executable expressions.
   const patchPath=join(b.home,'experiment.patch.yml');writeFileSync(patchPath,JSON.stringify(patch,null,2));
   const env=launchEnvironment(source);
+  // Keep a source launch on the same settings file as loadResearchConfig after the cwd changes.
+  if(source.OPENNOVA_PACKAGED!=='1')env.OPENNOVA_CONFIG=resolve(source.OPENNOVA_CONFIG||join(ROOT,'config/voice.local.json'));
   Object.assign(env,research.childEnv,{DSH_HOME:join(b.home,'harness'),OPENNOVA_BOT_PLUGIN:b.plugin,OPENNOVA_HARNESS_ROOT:s.harnessRoot,
     PATH:dirname(process.execPath)+':'+(env.PATH||'/usr/bin:/bin'),
     OPENNOVA_SIWC_ROOT:s.siwcRoot,OPENNOVA_SIWC_STORAGE:s.storageDir,OPENNOVA_KEYCHAIN_HELPER:s.keychainPath,

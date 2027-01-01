@@ -13,6 +13,7 @@ const routes=new Set(['team','team-member','desktop-open','voice-control','snaps
 routes.add('computer-use');
 routes.add('app-version');
 routes.add('developer-mode');
+routes.add('browser-access');
 routes.add('computer-summary');
 routes.add('computer-retry');
 routes.add('project-delivery-inbox');
@@ -184,6 +185,7 @@ export function browserHandler({assets,events,computerUse,computerSummary,comput
       return true;
     }
     const name=path.slice('/web/api/'.length);
+    if(name==='browser-access'&&req.url!==path){json(res,400,{error:'invalid_browser_access'});return true;}
     if(path!=='/web/events'&&(!path.startsWith('/web/api/')||!routes.has(name))){json(res,404,{error:'unknown_route'});return true;}
     try{
       const chunks=[];let bytes=0;for await(const chunk of req){bytes+=chunk.length;if(bytes>(name==='short-video-action'?512000:100000))throw Error('request_too_large');chunks.push(chunk);}
@@ -224,7 +226,7 @@ export function browserHandler({assets,events,computerUse,computerSummary,comput
       const sparkControl=name==='spark-access'||name==='spark-quick'||activation;
       const uploadDraft=name==='project-detail'&&body?.uploadDraft===true;
       if(sparkControl||uploadDraft||modelSettingsRoutes.includes(name))res.setHeader('Cache-Control','no-store');
-      const interactive=name==='developer-mode'||sparkControl||name==='media-image-model'||name==='project-image-action'||name.startsWith('social-image-')||name==='short-video-state'||name==='short-video-action'||name==='ask'||name==='music-state'||name==='music-action'||name==='background-task-feature-upgrade'||
+      const interactive=name==='browser-access'||name==='developer-mode'||sparkControl||name==='media-image-model'||name==='project-image-action'||name.startsWith('social-image-')||name==='short-video-state'||name==='short-video-action'||name==='ask'||name==='music-state'||name==='music-action'||name==='background-task-feature-upgrade'||
         uploadDraft||(name==='project-action'&&['prepare-delete','delete'].includes(body?.action));
       const result=await handle('/'+name,body,interactive);
       if(['delivery-preview','background-video-preview','image-preview','project-edition-file','experiment-evidence','project-media-preview','project-chat-image-preview','background-film-production-preview'].includes(name))sendArtifactBytes(res,result);

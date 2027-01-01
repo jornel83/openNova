@@ -148,6 +148,8 @@ export async function runResearch(options,api){
       for(const task of s.tasks){
         if(!['pending','running'].includes(task.status))continue;
         signal.throwIfAborted();
+        // Permission may change while planning or before a checkpoint is resumed.
+        if(task.target==='link')api.requireUserLink();
         task.status='running';persist();progress?.(task.title);
         try{await execute(task,s,api,limits,claim,persist);}
         catch(error){

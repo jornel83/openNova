@@ -1,3 +1,4 @@
+import {browserAccessRequest} from '../browser-access.mjs';
 import {sparkErrors} from '../spark-messages.mjs';
 import {chatImageReferenceErrors} from '../images/chat-image-messages.mjs';
 export {imageReferenceNotice} from '../images/chat-image-messages.mjs';
@@ -8,6 +9,9 @@ import {diagnosticHint,diagnosticText,errorEvent} from '../../agent/errors.mjs';
 const voiceDeviceLabels={voice_device_settings_changed:'设备设置已在其他窗口更新，请刷新并核对后保存。',voice_device_not_available:'所选设备已断开或不支持这个方向，请刷新设备列表。',voice_control_unavailable:'音频正在准备，请稍后再操作。',voice_devices_unsupported:'设备选择目前支持 macOS，请使用系统声音设置。',voice_devices_build_failed:'音频设备组件准备失败，请检查终端中的提示后重试。',voice_devices_unavailable:'暂时无法读取设备列表，请确认设备连接后刷新。',voice_device_settings_save_failed:'设备选择保存失败，请检查本地数据目录后重试。',voice_device_settings_invalid:'已保存的设备设置无法读取，请检查本地配置。',invalid_voice_devices:'设备选择无效，请刷新后重新选择。'};
 export const labels={
   ...sparkErrors,
+  invalid_browser_access:'请检查链接。浏览器连接仅支持已适配的视频站点。',
+  browser_access_forbidden:'请回到工作台，点击对应按钮后重试。',
+  browser_read_save_failed:'无法保存网页读取设置，请检查当前数据空间的配置后重试。',
   ...chatImageReferenceErrors,
   social_image_unavailable:'图片创作仅可在工作台中使用，请重新打开项目。',
   social_image_project_unavailable:'项目目录已更改或不可用，请恢复原目录后再试。',
@@ -372,6 +376,12 @@ export class WebApi {
     return readEvents(response,onEvent,{cursor,signal});
   }
   async call(name,body={},retry=true){
+    if(name==='browser-access'){
+      // Discard the caller's object before any network request or session retry.
+      try{body=browserAccessRequest(body);}catch{throw Object.assign(Error(labels.invalid_browser_access),{code:'invalid_browser_access'});}
+      if(body.action!=='status'&&(globalThis.document?.hidden||globalThis.navigator?.userActivation?.isActive===false))
+        throw Object.assign(Error(labels.browser_access_forbidden),{code:'browser_access_forbidden'});
+    }
     if(!this.csrf)await this.session();
     let response;
     if(name==='computer-use'&&body.action==='status'&&globalThis.document?.hidden)return null;

@@ -16,6 +16,8 @@ import {ProjectService} from '../projects/service.mjs';
 import {ProjectStore} from '../projects/store.mjs';
 import {digest} from '../projects/music-spark.mjs';
 import {createShortVideoService} from '../projects/short-video.mjs';
+import {shortVideoWebAccess} from '../projects/short-video-plan-sources.mjs';
+import {loadUserLinkRead,saveUserLinkRead} from '../../agent/web-config.mjs';
 import {pendingWindowReviews,reviewedWindows} from '../projects/short-video-overlays.mjs';
 import {materialLibrary} from '../projects/short-video-files.mjs';
 import {loadResearchConfig,publicResearchConfig} from '../research/config.mjs';
@@ -27,7 +29,7 @@ const clip=Buffer.from('000000146674797069736f6d0000020069736f6d','hex');
 const shots=()=>[1,2,3].map(i=>({title:'镜头 '+i,prompt:'第 '+i+' 个画面',dialogue:'对白 '+i,seconds:4}));
 const brief={topic:'图1是阿简，图3是厨房。阿简和小蓝讨论煎蛋粘锅。',ratio:'9:16',quality:720,seconds:null};
 
-async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,arkCredential,documents,
+async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,arkCredential,documents,browserAccess,
   inspectText=async()=>({status:'clear',regions:[]}),compareFrames,reviewMedia,visualContext}={}){
   const home=realpathSync(mkdtempSync(join(tmpdir(),'nova-short-video-'))),workspace=join(home,'default');
   const ops=new Operations({home,workspace}),store=new ProjectStore({ops,home,workspace});
@@ -104,7 +106,7 @@ async function fixture(t,{plain=false,realCut=false,modelContext,audit,planner,a
     await service?.close();
     service=createShortVideoService({home,ops,projects,music,modelContext:visualContext??modelContext,audit,arkCredential,
       inspectText:inspectText??undefined,compareFrames,reviewMedia,plan:planner??(modelContext?undefined:plan),generate,compose:realCut?undefined:compose});
-    handle=createControls({home,ops,projects,shortVideo:service,documents,requests:{exclusive:fn=>fn(),
+    handle=createControls({home,ops,projects,shortVideo:service,documents,browserAccess,requests:{exclusive:fn=>fn(),
       submit:(id,text,source,entry)=>ops.submit(id,text,source,undefined,projects.admit(entry))}});
     service.recover();
   }
@@ -853,6 +855,59 @@ const browserModel=()=>({
   observeVideo:async()=>captured(),
   readNative:async()=>({status:'read',content:'F01 开场锅中红油跳动，F18 两人品尝。'}),
   complete:async()=>JSON.stringify({title:'麻婆豆腐',summary:'开场红油特写',seconds:30,hasCharacters:true}),
+});
+
+test('short video: live submitted-link permission opens only the supplied article or video without a search key',async t=>{
+  const temp=mkdtempSync(join(tmpdir(),'nova-link-read-'));
+  t.after(()=>rmSync(temp,{recursive:true,force:true}));
+  const configFile=join(temp,'config.json'),secretsFile=join(temp,'secrets.json');
+  writeFileSync(configFile,JSON.stringify({web:{enabled:false}}));
+  const webConfig=publicResearchConfig(loadResearchConfig({configFile,secretsFile,env:{}}));
+  const reader=await createContentFetcher(loadSettings({},configFile).harnessRoot);
+  const article='https://example.org/recipe?token=private',reads=[],videos=[],prompts=[],queries=[];
+  reader.transport.fetch=async({url})=>{
+    reads.push(url);
+    return {url,statusCode:200,truncated:false,body:{kind:'html',
+      content:'<article><h1>麻婆豆腐</h1><p>烹饪文章样例</p></article>'}};
+  };
+  const policy={env:{},configFile};
+  const context={...browserModel(),webConfig,curateWeb:true,readUserLinks:()=>loadUserLinkRead(policy),
+    fetchPage:(request,signal)=>reader.fetch(request,signal),
+    observeVideo:async({url})=>{videos.push(url);return captured();},
+    search:async({query})=>{queries.push(query);return {sources:[]};},
+    complete:async({text})=>{
+      const request=JSON.parse(text);prompts.push(request);
+      if('topic' in request)return JSON.stringify({subject:'麻婆豆腐',tasks:[
+        {kind:'search',query:'麻婆豆腐 步骤'},{kind:'article',target:'link',url:'https://invented.test/'},
+      ]});
+      if(request.candidates)return JSON.stringify({decision:'finish',selected:[]});
+      return JSON.stringify({title:'麻婆豆腐',summary:'家庭烹饪',seconds:30,hasCharacters:false});
+    }};
+  const browserAccess={access:()=>shortVideoWebAccess(context),setRead:enabled=>saveUserLinkRead(enabled,policy),
+    desktop:()=>assert.fail('an article does not need the browser')};
+  const {act,call,renders}=await fixture(t,{modelContext:context,browserAccess});
+  const access=async()=>(await call('short-video-state',{researchOnly:true})).webAccess;
+  const supplied=url=>({brief:{...brief,topic:'麻婆豆腐',url}});
+  assert.deepEqual(await access(),{read:false,search:false});
+  assert.equal((await act('research',supplied(article),'failed')).error,'short_video_plan_web_disabled');
+  assert.equal(prompts.length+reads.length+videos.length,0);
+  assert.deepEqual(await call('browser-access',{action:'enableRead'}),{state:'readable',read:true,search:false});
+  assert.equal(prompts.length+reads.length+videos.length,0);
+  assert.deepEqual(await access(),{read:true,search:false});
+  const first=(await act('resume')).research;
+  assert.deepEqual(first.sources.map(s=>s.url),['https://example.org/recipe']);
+  assert.match(first.sources[0].excerpt,/烹饪文章样例/);
+  const second=(await act('research',supplied(linkedBrief.url))).research;
+  assert.equal(second.observation.status,'observed');
+  assert.deepEqual(reads,[article]);assert.deepEqual(videos,[linkedBrief.url]);
+  assert.doesNotMatch(JSON.stringify({first,second,prompts}),/private|xsec_token|invented\.test/);
+  assert.deepEqual(prompts.filter(r=>'topic' in r).map(r=>r.tools.map(t=>t.kind)),[['article'],['video']]);
+  assert.deepEqual(await call('browser-access',{action:'disableRead',site:'www.xiaohongshu.com'}),
+    {state:'disabled',site:'www.xiaohongshu.com',read:false,search:false});
+  assert.deepEqual(await access(),{read:false,search:false});
+  assert.equal((await act('research',supplied(linkedBrief.url),'failed')).error,'short_video_plan_web_disabled');
+  assert.equal(videos.length,1);
+  assert.equal(queries.length+renders.length,0);
 });
 
 test('a link alone survives HTTP 403, yields previewable sheets and carries visual evidence into directions and storyboard',async t=>{

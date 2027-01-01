@@ -4,6 +4,7 @@
   },
   "web": {
     "enabled": false,
+    "readUserLinks": true,
     "provider": "exa"
   },
   "tts": {

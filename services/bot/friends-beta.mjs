@@ -9,7 +9,7 @@ export const friendsBeta=existsSync(join(ROOT,'packaging/macos/friends-beta.json
 // authenticated /voice/publish, /voice/poll and /voice-device-settings in standby.
 export function betaRestricted(path,body) {
   return path==='/spark-access'||path==='/background-task-feature-upgrade'||
-    path.startsWith('/desktop/')||path==='/desktop-open'||path.startsWith('/computer-')||
+    path.startsWith('/desktop/')||path==='/browser-access'||path==='/desktop-open'||path.startsWith('/computer-')||
     path==='/voice-control'||path==='/voice-devices'||path==='/voice-devices-select'||
     path==='/short-video-state'&&body?.pairVideo===true||
     path==='/project-development-open'&&body?.kind==='opennova'||

@@ -106,7 +106,11 @@ export function validateWritableLayout(layout){
 export function ensureConfiguration(layout){
   validateWritableLayout(layout);
   for(const path of [layout.data,layout.config,layout.logs,layout.botHome,layout.workspace,join(layout.data,'auth')])mkdirSync(path,{recursive:true,mode:0o700});
-  if(!existsSync(layout.settings))atomicJSON(layout.settings,{agent:{},web:{enabled:false,provider:'deepseek'},tts:{provider:'doubao',doubao_voice:'zh_female_vv_uranus_bigtts'},desktop:{},app:layout.dataProfile?{proxyMode:'system',proxy:''}:{proxy:''}});
+  if(!existsSync(layout.settings)){
+    const web={enabled:false,provider:'deepseek'};
+    if(layout.dataProfile)web.readUserLinks=true;
+    atomicJSON(layout.settings,{agent:{},web,tts:{provider:'doubao',doubao_voice:'zh_female_vv_uranus_bigtts'},desktop:{},app:layout.dataProfile?{proxyMode:'system',proxy:''}:{proxy:''}});
+  }
   if(!existsSync(layout.secrets))atomicJSON(layout.secrets,{doubao:{api_key:'',tts_api_key:''}});
   const veda=join(layout.config,'veda.json');
   if(!existsSync(veda))atomicJSON(veda,{memoryGiB:64});

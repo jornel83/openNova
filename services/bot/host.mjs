@@ -46,6 +46,8 @@ import {createMediaExportTool} from './images/export.mjs';
 import {createAiEditService} from './projects/ai-edit.mjs';
 import {observeVideo} from './projects/short-video-browser.mjs';
 import {createShortVideoService} from './projects/short-video.mjs';
+import {shortVideoWebAccess} from './projects/short-video-plan-sources.mjs';
+import {loadUserLinkRead,saveUserLinkRead} from '../agent/web-config.mjs';
 import {createStaticImagePipeline} from './images/static-image-pipeline.mjs';
 import {createSocialImageService} from './projects/social-image.mjs';
 import {imageModelTimeoutMs} from './projects/social-image-timing.mjs';
@@ -274,11 +276,15 @@ export async function apply(ctx,config) {
   const music=createMusicService({home:config.home,ops,projects,events});
   resources.add(()=>music.close());
   music.recover();
+  // Only the submitted-link workflow gets a live permission. Tool lists and
+  // paid search keep the separate research policy established at startup.
+  const videoContext={models:modelProviders,clientFactory:config.chatGPTClientFactory,readNative,readVisual:readSocialImage,
+    observeVideo:request=>observeVideo({...request,bridge:desktop}),
+    videoBridge:friendsBeta?undefined:()=>desktop,curateWeb:true,
+    readUserLinks:()=>!friendsBeta&&loadUserLinkRead(),
+    webConfig:config.research,search:(request,signal)=>ctx.get('web').search(request,signal),harnessRoot:config.harnessRoot};
   const shortVideo=createShortVideoService({home:config.home,ops,projects,events,music,arkCredential:readVideoCredential,
-    modelContext:{models:modelProviders,clientFactory:config.chatGPTClientFactory,readNative,readVisual:readSocialImage,
-      observeVideo:request=>observeVideo({...request,bridge:desktop}),
-      videoBridge:friendsBeta?undefined:()=>desktop,curateWeb:true,
-      webConfig:config.research,search:(request,signal)=>ctx.get('web').search(request,signal),harnessRoot:config.harnessRoot}});
+    modelContext:videoContext});
   resources.add(()=>shortVideo.close());
   shortVideo.recover();
   const images=createImageGenerator({...mediaOptions,context,pipeline:imagePipeline,getChatRuntime:cropRuntime});
@@ -662,6 +668,7 @@ export async function apply(ctx,config) {
   const handle=createControls({home:config.home,ops,requests,tasks,team,skills,notifications,memory,projects,context,documentGenerator,imageEdit,aiEdit,music,socialImage,images,imagePipeline,shortVideo,
     activeModelProvider:()=>modelProviders.active(),validateChatImage:input=>ctx.get('attachments').validateImage(input),
     documents:{...documents,open:(...args)=>taskHostTools.foreground(()=>documents.open(...args))},events,voice,voiceDevices,research,replyStream,modelSettings,pickDirectory,browserState:()=>desktop?.status()??{connected:false},
+    browserAccess:{access:()=>shortVideoWebAccess(videoContext),setRead:saveUserLinkRead,desktop:()=>desktop},
     desktopOpen:options=>desktop?taskHostTools.foreground(()=>desktop.handle('/desktop/open',{...options,activate:true,workbench:true})):Promise.reject(Error('browser_not_enabled')),
     health:()=>({workbenchBuild,toolPolicyConsistent,taskNotifications:{version:1,text:true,voice:true,problem:notifications.lastError?'task_notification_failed':null},team:{version:4,enabled:team.enabled(),reports:true,supervisor:true,dependencies:true,watch:true,overview:true,taskClosure:true,skills:true,experience:true,video:true},backgroundTasks:{version:5,agentSessions:true,eventContinuation:true,activity:true,agentDefaults:{maxSteps:0,tokenBudget:0,timeoutMs:0},executionPolicy:2,permissions:['full','read-only'],templates:['general','code','documents'],concurrency:1,defaultTimeoutMs:1800000,maxTimeoutMs:7200000},research:research.health(),modelRetry:MODEL_RETRY_POLICY,runtimeId,desktopEnabled:!!desktop,ready:!requests.closed,model:selectedModel(),botId:bot.id,sessionId:rt.chatOf(bot.id),workspace:config.workspace,permission:bot.permission,projectTools:PROJECT_TOOLS,turnTimeoutMs:TURN_TIMEOUT_MS,filmTurnTimeout:{idleMs:TURN_TIMEOUT_MS,maxMs:FILM_TURN_MAX_MS},outputMode:replyStream.enabled?'hybrid-stream':'settled-answer',replyStreaming:{version:1,enabled:replyStream.enabled,event:'reply.stream',endpoint:'/events'},executionMode:'direct',webUrl:config.webAssets?config.url:undefined}),
     memoryView:()=>scopedMemory.view(),
@@ -669,7 +676,7 @@ export async function apply(ctx,config) {
   });
   const server=createBridge({token:readFileSync(config.tokenPath,'utf8').trim(),events,taskRuntime,
     handle:(path,body,interactiveWeb)=>path.startsWith('/desktop/')&&desktop?
-      ['/desktop/status','/desktop/context','/desktop/pair'].includes(path)?desktop.handle(path,body):taskHostTools.foreground(()=>desktop.handle(path,body)):handle(path,body,interactiveWeb),
+      ['/desktop/status','/desktop/context','/desktop/pair','/desktop/native'].includes(path)?desktop.handle(path,body):taskHostTools.foreground(()=>desktop.handle(path,body)):handle(path,body,interactiveWeb),
     extension:(req,res)=>desktop?.handleHttp(req,res),web:config.webAssets?{assets:config.webAssets,events,computerUse,computerSummary,computerRetry}:undefined});
   if(config.desktop){
     const {createDesktop}=await import('./desktop/controller.mjs');
