@@ -98,18 +98,18 @@ test('Beta controller refuses the owner login CLI, browser pairing and secret wr
   const runner=join(root,'packaging/macos/runner.mjs');
   copyFileSync(new URL('../runner.mjs',import.meta.url),runner);
   mkdirSync(join(root,'services/runtime'),{recursive:true});
-  for(const name of ['git-environment.mjs','paths.mjs','sources.mjs'])
+  for(const name of ['git-environment.mjs','paths.mjs','sources.mjs','network-proxy.mjs','oauth-proxy-check.mjs'])
     copyFileSync(new URL('../../../services/runtime/'+name,import.meta.url),join(root,'services/runtime',name));
   mkdirSync(join(root,'tools/voice'),{recursive:true});
   writeFileSync(join(root,'tools/voice/start.mjs'),'export async function launch() {}');
   mkdirSync(join(root,'output/bot/web'),{recursive:true});
   for(const html of ['workbench','index'])writeFileSync(join(root,'output/bot/web',html+'.html'),'fixture');
-  const input=['authorize','pair','save-settings','quit'].map(action=>JSON.stringify({action,asrKey:'unused'})).join('\n')+'\n';
+  const input=['authorize','pair','save-settings','test-proxy','quit'].map(action=>JSON.stringify({action,asrKey:'unused'})).join('\n')+'\n';
   const result=spawnSync(process.execPath,[runner,...beta],{env:{HOME:home},cwd:home,input,timeout:8000,encoding:'utf8'});
   assert.ifError(result.error);
   assert.equal(result.status,0,result.stderr);
   const errors=result.stdout.trim().split('\n').map(line=>JSON.parse(line)).filter(event=>event.type==='error');
-  assert.deepEqual(errors.map(event=>event.text),Array(3).fill('OpenNova Beta 不支持此操作。'));
+  assert.deepEqual(errors.map(event=>event.text),Array(4).fill('OpenNova Beta 不支持此操作。'));
   assert.ok(!readFileSync(layout.secrets,'utf8').includes('unused'));
 });
 
