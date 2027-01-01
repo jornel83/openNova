@@ -129,14 +129,298 @@ private func runnerArguments(_ runner: URL, space: DataSpace, diagnose: Bool = f
     return arguments
 }
 
+private func row(_ views: [NSView]) -> NSStackView {
+    let stack = NSStackView(views: views)
+    stack.orientation = .horizontal
+    stack.alignment = .centerY
+    stack.spacing = 10
+    return stack
+}
+
+final class ConnectionSettings: NSObject, NSTextFieldDelegate {
+    private enum Mode: String, CaseIterable {
+        case system, direct, manual
+
+        var title: String {
+            switch self {
+            case .system: return "跟随系统"
+            case .direct: return "直接连接"
+            case .manual: return "手动配置"
+            }
+        }
+
+        var hint: String {
+            switch self {
+            case .system: return "默认使用 macOS 的 HTTP/HTTPS 代理并自动更新。无代理时直连，不读取浏览器插件。"
+            case .direct: return "OpenNova 不使用应用层代理。系统 VPN 仍可能影响连接。"
+            case .manual: return "请填写 HTTP/HTTPS 代理地址，不要包含账号或密码。"
+            }
+        }
+    }
+
+    let view = NSStackView()
+    let modeControl = NSSegmentedControl(labels: Mode.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
+    let proxyField = NSTextField()
+    let testButton = NSButton(title: "测试连接", target: nil, action: nil)
+    let asrKey = NSSecureTextField()
+    let ttsKey = NSSecureTextField()
+    let saveButton = NSButton(title: "保存设置", target: nil, action: nil)
+    let testResult = NSTextField(wrappingLabelWithString: "")
+    let saveResult = NSTextField(wrappingLabelWithString: "")
+    private let hint = NSTextField(wrappingLabelWithString: "")
+    private let addressRow: NSStackView
+    private let send: (String, [String: Any]) -> Bool
+    private var loaded = false
+    private var testID: String?
+    private let saving = StartupDeadline<NSObject>()
+    // Controller errors are shared by several operations. Accept a subsequent
+    // save acknowledgement until the user starts editing a new draft.
+    private var submitted = false
+    private var mode: Mode { Mode.allCases[modeControl.selectedSegment] }
+    private var address: String {
+        mode == .manual ? proxyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+    }
+
+    init(send: @escaping (String, [String: Any]) -> Bool) {
+        self.send = send
+        func fieldRow(_ title: String, _ field: NSTextField) -> NSStackView {
+            let label = NSTextField(labelWithString: title)
+            label.widthAnchor.constraint(equalToConstant: 104).isActive = true
+            field.setAccessibilityLabel(title)
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            field.heightAnchor.constraint(equalToConstant: 25).isActive = true
+            return row([label, field])
+        }
+        addressRow = fieldRow("代理地址", proxyField)
+        super.init()
+        let title = NSTextField(labelWithString: "网络代理")
+        title.font = .systemFont(ofSize: 14, weight: .semibold)
+        title.widthAnchor.constraint(equalToConstant: 104).isActive = true
+        modeControl.setAccessibilityLabel(title.stringValue)
+        modeControl.segmentDistribution = .fillEqually
+        modeControl.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        modeControl.selectedSegment = 0
+        modeControl.target = self
+        modeControl.action = #selector(proxyChanged)
+        proxyField.placeholderString = "例如 http://127.0.0.1:7897"
+        proxyField.delegate = self
+        asrKey.delegate = self
+        ttsKey.delegate = self
+        testButton.target = self
+        testButton.action = #selector(testConnection)
+        saveButton.target = self
+        saveButton.action = #selector(save)
+        let keyNote = NSTextField(wrappingLabelWithString: "语音密钥仅保存在本机，留空保留已有密钥。修改后请重新开启语音。")
+        for label in [hint, testResult, keyNote, saveResult] {
+            label.font = .systemFont(ofSize: 12)
+            label.textColor = .secondaryLabelColor
+            label.setContentCompressionResistancePriority(.required, for: .vertical)
+        }
+        saveResult.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let separator = NSBox()
+        separator.boxType = .separator
+        view.orientation = .vertical
+        view.alignment = .leading
+        view.spacing = 7
+        for part in [row([title, modeControl, testButton]), addressRow, hint, testResult, separator,
+                     fieldRow("豆包 ASR 密钥", asrKey), fieldRow("豆包 TTS 密钥", ttsKey), keyNote,
+                     row([saveButton, saveResult])] {
+            view.addArrangedSubview(part)
+            part.widthAnchor.constraint(equalTo: view.widthAnchor).isActive = true
+        }
+        view.setCustomSpacing(12, after: testResult)
+        view.setCustomSpacing(12, after: separator)
+        refreshMode()
+        refreshControls()
+    }
+
+    private func refreshControls() {
+        let editable = loaded && !saving.isWaiting
+        for control in [modeControl, proxyField, asrKey, ttsKey, saveButton] as [NSControl] {
+            control.isEnabled = editable
+        }
+        testButton.isEnabled = editable && testID == nil
+    }
+
+    private func refreshMode() {
+        addressRow.isHidden = mode != .manual
+        hint.stringValue = mode.hint
+        testID = nil
+        testResult.stringValue = "测试仅检查 OpenAI 登录服务的连通性，不会登录或保存设置。"
+        testResult.textColor = .secondaryLabelColor
+    }
+
+    func receiveSettings(_ event: [String: Any]) {
+        guard !loaded || submitted else { return }
+        let address = (event["proxy"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let selected = (event["proxyMode"] as? String).flatMap(Mode.init) ?? (address.isEmpty ? .system : .manual)
+        let saved = submitted
+        let sameProxy = selected == mode && (mode != .manual || self.address == address)
+        guard !saved || saving.isWaiting || sameProxy else { return }
+        saving.cancel()
+        submitted = false
+        modeControl.selectedSegment = Mode.allCases.firstIndex(of: selected)!
+        if !loaded || selected == .manual || !address.isEmpty {
+            proxyField.stringValue = Self.validAddress(address) ? address : ""
+        }
+        loaded = true
+        asrKey.placeholderString = event["hasAsrKey"] as? Bool == true ? "已保存，留空保留" : "豆包 ASR API Key"
+        ttsKey.placeholderString = event["hasTtsKey"] as? Bool == true ? "已保存，留空保留" : "选填，可使用 ASR 密钥的 TTS 权限"
+        if saved {
+            asrKey.stringValue = ""
+            ttsKey.stringValue = ""
+        }
+        saveResult.stringValue = saved ? "已保存，新的网络请求将使用当前设置。" : "保存后对当前空间的新请求生效。"
+        saveResult.textColor = .secondaryLabelColor
+        if !saved || !sameProxy { refreshMode() }
+        refreshControls()
+    }
+
+    func disconnected() {
+        loaded = false
+        submitted = false
+        saving.cancel()
+        refreshMode()
+        refreshControls()
+        saveResult.stringValue = "控制器已断开，请重新启动服务后再试。"
+    }
+
+    func saveFailed() {
+        guard saving.isWaiting else { return }
+        saving.cancel()
+        saveResult.stringValue = "未能确认保存，请检查设置后重试。"
+        saveResult.textColor = .systemRed
+        refreshControls()
+    }
+
+    private func edited() {
+        submitted = false
+        saveResult.stringValue = "尚未保存。保存后对当前空间的新请求生效。"
+        saveResult.textColor = .secondaryLabelColor
+    }
+
+    @objc private func proxyChanged() {
+        refreshMode()
+        refreshControls()
+        edited()
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        if notification.object as? NSTextField === proxyField { proxyChanged() }
+        else { edited() }
+    }
+
+    private static func validAddress(_ value: String) -> Bool {
+        guard value.utf8.count <= 2048, let url = URLComponents(string: value),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.host?.isEmpty == false, url.user == nil, url.password == nil,
+              url.path.isEmpty || url.path == "/", url.query == nil, url.fragment == nil,
+              (1...65535).contains(url.port ?? 80) else { return false }
+        return true
+    }
+
+    private func parameters() -> [String: Any]? {
+        guard mode != .manual || Self.validAddress(address) else {
+            testResult.stringValue = "请检查代理地址。仅支持 HTTP/HTTPS 主机和端口，不能包含账号、密码、路径或参数。"
+            testResult.textColor = .systemRed
+            return nil
+        }
+        return ["proxyMode": mode.rawValue, "proxy": address]
+    }
+
+    @objc func testConnection() {
+        guard testButton.isEnabled, var message = parameters() else { return }
+        let id = UUID().uuidString
+        message["requestId"] = id
+        testID = id
+        refreshControls()
+        testResult.stringValue = "正在测试 OpenAI 登录服务…"
+        testResult.textColor = .secondaryLabelColor
+        guard send("test-proxy", message) else {
+            finishTest(ok: false, text: "无法发送测试请求，请检查服务状态。")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self, self.testID == id else { return }
+            self.finishTest(ok: false, text: "测试超时，请检查网络后重试。")
+        }
+    }
+
+    func receiveTest(_ event: [String: Any]) {
+        guard let testID, event["requestId"] as? String == testID else { return }
+        // The runner returns a short, sanitized diagnosis. Never log a test payload.
+        guard let ok = event["ok"] as? Bool, let text = event["text"] as? String,
+              !text.isEmpty, text.count <= 240,
+              text.range(of: #"(?i)[\r\n@?]|://|bearer\s|authorization:|password=|token="#, options: .regularExpression) == nil
+        else { finishTest(ok: false, text: "未收到有效的测试结果，请重试。"); return }
+        finishTest(ok: ok, text: text)
+    }
+
+    private func finishTest(ok: Bool, text: String) {
+        testID = nil
+        testResult.stringValue = (ok ? "连接成功 · " : "连接失败 · ") + text
+        testResult.textColor = ok ? .labelColor : .systemRed
+        refreshControls()
+    }
+
+    @objc func save() {
+        guard saveButton.isEnabled, var message = parameters() else { return }
+        message["asrKey"] = asrKey.stringValue
+        message["ttsKey"] = ttsKey.stringValue
+        submitted = true
+        saving.begin(NSObject(), seconds: 15) { [weak self] in
+            self?.saveResult.stringValue = "保存确认超时，请重试。"
+            self?.refreshControls()
+        }
+        saveResult.stringValue = "正在保存…"
+        saveResult.textColor = .secondaryLabelColor
+        refreshControls()
+        if !send("save-settings", message) {
+            submitted = false
+            saveFailed()
+        }
+    }
+}
+
+// Keep controls at their natural height when the diagnostics window is short.
+private final class SettingsDocument: NSView {
+    override var isFlipped: Bool { true }
+}
+
+private func settingsViewport(_ stack: NSStackView) -> NSScrollView {
+    let scroll = NSScrollView()
+    scroll.drawsBackground = false
+    scroll.hasVerticalScroller = true
+    scroll.autohidesScrollers = true
+    let document = SettingsDocument()
+    document.translatesAutoresizingMaskIntoConstraints = false
+    scroll.documentView = document
+    let clip = scroll.contentView
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    document.addSubview(stack)
+    let fit = document.heightAnchor.constraint(equalTo: clip.heightAnchor)
+    fit.priority = .defaultLow
+    NSLayoutConstraint.activate([
+        document.topAnchor.constraint(equalTo: clip.topAnchor),
+        document.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+        document.widthAnchor.constraint(equalTo: clip.widthAnchor),
+        document.heightAnchor.constraint(greaterThanOrEqualTo: clip.heightAnchor), fit,
+        stack.topAnchor.constraint(equalTo: document.topAnchor, constant: 20),
+        stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -20),
+        stack.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 24),
+        stack.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -24)
+    ])
+    return scroll
+}
+
 final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow!
     private var aboutWindow: NSWindow?
     private var product: ProductWindows?
     private let statusLabel = NSTextField(wrappingLabelWithString: "正在准备 OpenNova…")
-    private let asrKey = NSSecureTextField()
-    private let ttsKey = NSSecureTextField()
-    private let proxyField = NSTextField()
+    private lazy var settings = ConnectionSettings { [weak self] action, extra in
+        self?.send(action, extra: extra) ?? false
+    }
     private let logView = NSTextView()
     private var controller: Process?
     private var controllerInput: FileHandle?
@@ -346,30 +630,19 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         return button
     }
 
-    private func row(_ views: [NSView]) -> NSStackView {
-        let stack = NSStackView(views: views)
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 10
-        return stack
-    }
-
-    private func fieldRow(_ title: String, _ field: NSTextField) -> NSStackView {
-        let label = NSTextField(labelWithString: title)
-        label.widthAnchor.constraint(equalToConstant: 128).isActive = true
-        field.widthAnchor.constraint(greaterThanOrEqualToConstant: 380).isActive = true
-        field.heightAnchor.constraint(equalToConstant: 25).isActive = true
-        return row([label, field])
-    }
-
     private func buildWindow() {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 760),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = nativeWindows ? (friendsBeta ? edition : trial ? "OpenNova 试用版" : "OpenNova · " + space.title) + " · 设置与诊断" : "OpenNova · 内部测试版"
-        window.minSize = NSSize(width: 640, height: 720)
+        window.contentMinSize = NSSize(width: 560, height: 460)
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.center()
+        window.contentView = makeSettingsContent(settings)
+        if !nativeWindows { window.makeKeyAndOrderFront(nil) }
+    }
+
+    func makeSettingsContent(_ settings: ConnectionSettings) -> NSScrollView {
         let title = NSTextField(labelWithString: edition)
         title.font = .systemFont(ofSize: 30, weight: .semibold)
         let intro = NSTextField(wrappingLabelWithString: "在这台 Mac 上登录、配置并启动你的助手。首次启动使用文字模式，语音由对话窗口中的开关控制。")
@@ -380,14 +653,6 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let instructions = NSTextField(wrappingLabelWithString: "首次使用：① 登录 ChatGPT  ② 启动服务并打开对话  ③ 配对 Chrome 扩展。\n需要语音时保存下方密钥，再到对话窗口点击“开启语音”。")
         if nativeWindows { instructions.stringValue = "首次对话请先登录 ChatGPT。浏览器扩展用于外部网页协作，可按需配对。" }
         instructions.font = .systemFont(ofSize: 13)
-        let voiceTitle = NSTextField(labelWithString: "语音与网络设置")
-        voiceTitle.font = .systemFont(ofSize: 15, weight: .semibold)
-        asrKey.placeholderString = "豆包 ASR API Key"
-        ttsKey.placeholderString = "选填；留空可使用 ASR 密钥的 TTS 权限"
-        proxyField.placeholderString = "可选，例如 http://127.0.0.1:7897"
-        let keyNote = NSTextField(wrappingLabelWithString: "密钥只保存到本机用户配置；已有密钥不会显示，留空保留。修改代理后请停止服务再启动。")
-        keyNote.font = .systemFont(ofSize: 11)
-        keyNote.textColor = .secondaryLabelColor
         let footer = NSTextField(wrappingLabelWithString: "关闭此窗口会保留服务；使用“退出 OpenNova”停止本次启动的服务。浏览器需安装 Google Chrome。")
         if nativeWindows {
             footer.stringValue = (trial ? "试用版单独保存数据，不会导入原版账号和历史。" : "同一通道的候选版共用数据目录。") + "按 ⌘Q 可退出并停止服务。"
@@ -409,7 +674,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         logView.isHorizontallyResizable = false
         logView.textContainer?.widthTracksTextView = true
         scroll.documentView = logView
-        scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
+        scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 100).isActive = true
         var views: [NSView] = [title, intro, statusLabel]
         if friendsBeta {
             intro.stringValue = "在工作台的 Spark 连接设置中输入专属邀请码，即可使用本地图片、视频和音乐生成。"
@@ -417,35 +682,30 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             footer.stringValue = "内测版单独保存项目和设备授权。按 ⌘Q 完全退出后，可用新版 DMG 手动更新。"
             views += [
                 row([button("启动服务", #selector(startService)), button("打开工作台", #selector(openWorkbench)), button("停止服务", #selector(stopService))]),
-                instructions, row([button("打开数据目录", #selector(openData)), button("打开日志", #selector(openLogs))])
+                instructions
             ]
         } else {
             views += [
                 row([button("启动服务", #selector(startService)), button("打开 OpenNova 对话", #selector(openChat)), button("停止服务", #selector(stopService))]),
                 row([button("登录 ChatGPT", #selector(authorize)), button("连接浏览器扩展", #selector(pairBrowser))]),
-                instructions, voiceTitle, fieldRow("豆包 ASR 密钥", asrKey), fieldRow("豆包 TTS 密钥", ttsKey),
-                fieldRow("网络代理", proxyField), keyNote,
-                row([button("保存设置", #selector(saveSettings)), button("打开数据目录", #selector(openData)), button("打开日志", #selector(openLogs))])
+                instructions, settings.view
             ]
         }
-        let stack = NSStackView(views: views + [logTitle, scroll, footer])
+        logTitle.widthAnchor.constraint(equalToConstant: 104).isActive = true
+        let logs = row([logTitle, button("打开数据目录", #selector(openData)), button("打开日志", #selector(openLogs))])
+        let stack = NSStackView(views: views + [logs, scroll, footer])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        window.contentView!.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 22),
-            stack.bottomAnchor.constraint(equalTo: window.contentView!.bottomAnchor, constant: -22),
-            stack.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor, constant: -24),
-            scroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            intro.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            instructions.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            footer.widthAnchor.constraint(equalTo: stack.widthAnchor)
-        ])
-        if !friendsBeta { keyNote.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
-        if !nativeWindows { window.makeKeyAndOrderFront(nil) }
+        stack.spacing = 9
+        stack.setCustomSpacing(16, after: instructions)
+        for item in [intro, statusLabel, instructions, footer, scroll, logs] as [NSView] {
+            item.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        if !friendsBeta {
+            settings.view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            stack.setCustomSpacing(16, after: settings.view)
+        }
+        return settingsViewport(stack)
     }
 
     private func launchController() {
@@ -486,6 +746,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 self.controllerDeadline.cancel()
                 self.controller = nil
                 self.controllerInput = nil
+                if !friendsBeta { self.settings.disconnected() }
                 if self.pendingTermination { NSApp.reply(toApplicationShouldTerminate: true) }
                 else if self.retryOnExit { self.launchController() }
                 else {
@@ -552,9 +813,9 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                                    url: (event["url"] as? String).flatMap { URL(string: $0) },
                                    runtime: event["runtimeId"] as? String)
         case "settings":
-            proxyField.stringValue = event["proxy"] as? String ?? ""
-            asrKey.placeholderString = (event["hasAsrKey"] as? Bool == true) ? "已保存；留空保留" : "豆包 ASR API Key"
-            ttsKey.placeholderString = (event["hasTtsKey"] as? Bool == true) ? "已保存；留空保留" : "选填；留空可使用 ASR 密钥的 TTS 权限"
+            if !friendsBeta { settings.receiveSettings(event) }
+        case "proxy-test":
+            if !friendsBeta { settings.receiveTest(event) }
         case "paths":
             if let path = event["data"] as? String { dataURL = URL(fileURLWithPath: path) }
             if let path = event["logs"] as? String { logsURL = URL(fileURLWithPath: path) }
@@ -566,6 +827,7 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         case "notice":
             appendLog(event["text"] as? String ?? "")
         case "error":
+            if !friendsBeta { settings.saveFailed() }
             let message = event["text"] as? String ?? "操作未完成。"
             if controllerDeadline.isWaiting { controllerIssue = message }
             appendLog(message)
@@ -578,17 +840,17 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private func appendLog(_ text: String) {
         guard !text.isEmpty else { return }
         let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-        logView.textStorage?.append(NSAttributedString(string: "[\(stamp)] \(text)\n", attributes: [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)]))
+        logView.textStorage?.append(NSAttributedString(string: "[\(stamp)] \(text)\n", attributes: [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular), .foregroundColor: NSColor.textColor]))
         if logView.string.utf16.count > 80000 {
             logView.textStorage?.deleteCharacters(in: NSRange(location: 0, length: logView.string.utf16.count - 60000))
         }
         logView.scrollToEndOfDocument(nil)
     }
 
-    private func send(_ action: String, extra: [String: Any] = [:]) {
+    @discardableResult private func send(_ action: String, extra: [String: Any] = [:]) -> Bool {
         guard let input = controllerInput, controller?.isRunning == true else {
             statusLabel.stringValue = "控制器未运行，请退出并重新打开应用。"
-            return
+            return false
         }
         var message = extra
         message["action"] = action
@@ -596,7 +858,11 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             var data = try JSONSerialization.data(withJSONObject: message)
             data.append(10)
             try input.write(contentsOf: data)
-        } catch { appendLog("无法发送应用操作，请重新打开 OpenNova。") }
+            return true
+        } catch {
+            appendLog("无法发送应用操作，请重新打开 OpenNova。")
+            return false
+        }
     }
 
     private func showPairing(_ event: [String: Any]) {
@@ -642,10 +908,6 @@ final class OpenNovaDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     @objc private func pairBrowser() { send("pair") }
     @objc private func openData() { if let dataURL { NSWorkspace.shared.open(dataURL) } }
     @objc private func openLogs() { if let logsURL { NSWorkspace.shared.open(logsURL) } }
-    @objc private func saveSettings() {
-        send("save-settings", extra: ["asrKey": asrKey.stringValue, "ttsKey": ttsKey.stringValue, "proxy": proxyField.stringValue])
-        asrKey.stringValue = ""; ttsKey.stringValue = ""
-    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
