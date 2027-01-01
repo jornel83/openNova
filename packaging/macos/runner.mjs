@@ -1,5 +1,5 @@
 /** Internal macOS application controller. stdout is a JSON-lines protocol for Launcher.swift. */
-import {spawn} from 'node:child_process';
+import {execFile,spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {createInterface} from 'node:readline';
 import {request} from 'node:http';
@@ -11,6 +11,7 @@ import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {writableRuntimePath} from '../../services/runtime/paths.mjs';
 import {withoutInheritedGit} from '../../services/runtime/git-environment.mjs';
+import {manualProxy,proxyMode,resolveProxy} from '../../services/runtime/network-proxy.mjs';
 
 const HERE=dirname(fileURLToPath(import.meta.url));
 export function runtimeLayout(root=resolve(HERE,'../..'),env=process.env,home=homedir()){
@@ -105,21 +106,26 @@ export function validateWritableLayout(layout){
 export function ensureConfiguration(layout){
   validateWritableLayout(layout);
   for(const path of [layout.data,layout.config,layout.logs,layout.botHome,layout.workspace,join(layout.data,'auth')])mkdirSync(path,{recursive:true,mode:0o700});
-  if(!existsSync(layout.settings))atomicJSON(layout.settings,{agent:{},web:{enabled:false,provider:'deepseek'},tts:{provider:'doubao',doubao_voice:'zh_female_vv_uranus_bigtts'},desktop:{},app:{proxy:''}});
+  if(!existsSync(layout.settings))atomicJSON(layout.settings,{agent:{},web:{enabled:false,provider:'deepseek'},tts:{provider:'doubao',doubao_voice:'zh_female_vv_uranus_bigtts'},desktop:{},app:layout.dataProfile?{proxyMode:'system',proxy:''}:{proxy:''}});
   if(!existsSync(layout.secrets))atomicJSON(layout.secrets,{doubao:{api_key:'',tts_api_key:''}});
   const veda=join(layout.config,'veda.json');
   if(!existsSync(veda))atomicJSON(veda,{memoryGiB:64});
+}
+function proxyInput(input){
+  if(input.proxyMode!==undefined&&typeof input.proxyMode!=='string')throw Error('请选择有效的网络代理模式。');
+  if(input.proxy!==undefined&&typeof input.proxy!=='string')throw Error('代理地址无效。');
+  const mode=proxyMode(input);
+  const address=(mode==='manual'||input.proxy?.trim())?manualProxy(input.proxy):'';
+  return {proxyMode:mode,proxy:mode==='manual'?address:''};
 }
 export function saveSettings(layout,input){
   if(layout.friendsBeta)throw Error('OpenNova Beta 请在工作台使用邀请码连接 Spark。');
   validateWritableLayout(layout);
   if(!input||typeof input!=='object')throw Error('设置内容无效。');
-  const proxy=typeof input.proxy==='string'?input.proxy.trim():'';
-  if(proxy){let url;try{url=new URL(proxy);}catch{throw Error('代理地址需要以 http:// 或 https:// 开头。');}
-    if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw Error('代理需要 HTTP/HTTPS 地址，且不包含用户名或密码。');}
+  const network=input.proxy!==undefined||input.proxyMode!==undefined?proxyInput(input):{};
   for(const key of ['asrKey','ttsKey'])if(input[key]!==undefined&&(typeof input[key]!=='string'||input[key].length>8192||/[\r\n\0]/.test(input[key])))throw Error('语音密钥格式无效。');
   const config=readJSON(layout.settings),secrets=readJSON(layout.secrets);
-  config.app={...config.app,proxy};config.tts={provider:'doubao',...config.tts};
+  config.app={...config.app,...network};config.tts={provider:'doubao',...config.tts};
   secrets.doubao={...secrets.doubao};
   if(input.asrKey?.trim())secrets.doubao.api_key=input.asrKey.trim();
   if(input.ttsKey?.trim())secrets.doubao.tts_api_key=input.ttsKey.trim();
@@ -129,9 +135,13 @@ export function saveSettings(layout,input){
 export function settingsSummary(layout){
   if(layout.friendsBeta)return {proxy:'',hasAsrKey:false,hasTtsKey:false};
   const config=readJSON(layout.settings),secrets=readJSON(layout.secrets);
-  return {proxy:config.app?.proxy||'',hasAsrKey:!!secrets.doubao?.api_key,hasTtsKey:!!secrets.doubao?.tts_api_key};
+  // Never reflect a legacy value containing credentials, even on malformed input.
+  let mode='system',proxy='';
+  try{mode=proxyMode(config.app);if(mode==='manual')proxy=manualProxy(config.app.proxy);}catch{}
+  return {...(layout.dataProfile?{proxyMode:mode}:{}),proxy,hasAsrKey:!!secrets.doubao?.api_key,hasTtsKey:!!secrets.doubao?.tts_api_key};
 }
-export function appEnvironment(layout,source=process.env){
+const proxyKey=/^(?:(?:http|https|all|no|opennova)_proxy|node_use_env_proxy)$/i;
+export function appEnvironment(layout,source=process.env,{authorize=false,readSystem}={}){
   if(layout.friendsBeta||layout.dataProfile)validateWritableLayout(layout);
   const settings=layout.friendsBeta?{}:readJSON(layout.settings);
   const configuredProvider=settings.tts?.provider||'doubao';
@@ -145,7 +155,7 @@ export function appEnvironment(layout,source=process.env){
     for(const name of ['USER','LOGNAME','TMPDIR','LANG','LC_CTYPE','LC_ALL','TZ'])
       if(source[name])env[name]=source[name];
   }else{
-    for(const key of Object.keys(env))if(/^(OPENNOVA_|DSH_|NODE_OPTIONS$|PYTHONHOME$|PYTHONPATH$|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$|http_proxy$|https_proxy$|all_proxy$|DOUBAO_)/.test(key)||/(KEY|TOKEN|SECRET|PASSWORD)/.test(key))delete env[key];
+    for(const key of Object.keys(env))if(proxyKey.test(key)||/^(OPENNOVA_|DSH_|NODE_OPTIONS$|PYTHONHOME$|PYTHONPATH$|DOUBAO_)/.test(key)||/(KEY|TOKEN|SECRET|PASSWORD)/.test(key))delete env[key];
   }
   Object.assign(env,{OPENNOVA_PACKAGED:'1',OPENNOVA_APP_DATA:layout.data,OPENNOVA_CONFIG:layout.settings,
     OPENNOVA_SECRETS_FILE:layout.secrets,OPENNOVA_SECRETS:layout.secrets,OPENNOVA_BOT_HOME:layout.botHome,
@@ -158,9 +168,39 @@ export function appEnvironment(layout,source=process.env){
     PATH:[layout.bin,join(layout.runtime,'python/bin'),'/usr/bin','/bin','/usr/sbin','/sbin'].join(':'),NO_PROXY:'localhost,127.0.0.1'});
   const certificate=join(layout.runtime,'python/lib/python3.11/site-packages/certifi/cacert.pem');
   if(existsSync(certificate))env.SSL_CERT_FILE=certificate;
-  const proxy=settings.app?.proxy;
-  if(proxy){env.OPENNOVA_PROXY=proxy;env.HTTPS_PROXY=proxy;env.HTTP_PROXY=proxy;env.NODE_USE_ENV_PROXY='1';}
+  // A startup proxy becomes Node's permanent fallback dispatcher. The unified
+  // Bot starts clean and reloads OPENNOVA_CONFIG. Only a fresh, one-shot login
+  // child (or a legacy launcher) receives a startup proxy.
+  if(!layout.friendsBeta&&(layout.dataProfile?authorize:settings.app?.proxy)){
+    const {env:network,warning}=resolveProxy(settings,{readSystem});
+    if(warning&&authorize)throw Error(warning);
+    Object.assign(env,network);
+  }
   return env;
+}
+export async function testProxy(layout,input,{readSystem,run=execFile,signal}={}){
+  if(!layout.dataProfile)return {ok:false,text:'此版本不支持连接测试。'};
+  if(typeof input?.proxyMode!=='string')return {ok:false,text:'请选择要测试的网络代理模式。'};
+  let app;
+  try{app=proxyInput(input);}catch(error){return {ok:false,text:error.message};}
+  const {env,route,warning}=resolveProxy({app},{readSystem});
+  if(warning)return {ok:false,text:warning};
+  const failure={ok:false,text:route+'，无法完成授权服务连接测试。'};
+  // No shell, inherited settings, accounts, NODE_OPTIONS, or mutable global
+  // dispatcher. Child startup uses the same Node and proxy environment as SIWC.
+  const probe=join(layout.root,'services/runtime/oauth-proxy-check.mjs');
+  return new Promise(done=>{
+    run(layout.node,[probe],{env,cwd:layout.root,timeout:12000,killSignal:'SIGKILL',maxBuffer:4096,signal},(error,stdout)=>{
+      if(error)return done(error.killed?{ok:false,text:route+'，连接测试超时。'}:failure);
+      try{
+        const response=JSON.parse(stdout);
+        if(typeof response.ok==='boolean'&&typeof response.text==='string'&&response.text.length<=160&&
+            /^(?:[\p{Script=Han} ，。、0-9]|HTTP|DNS|TLS)+$/u.test(response.text))
+          return done({ok:response.ok,text:route+'，'+response.text});
+      }catch{}
+      done(failure);
+    });
+  }).catch(()=>failure);
 }
 function query(layout,path,body={},signal){
   return new Promise((done,reject)=>{
@@ -265,7 +305,14 @@ export async function openSpace(layout,authorize=false){
     const existingHost = cold && existsSync(layout.botHome);
     if(existingHost)await checkColdPorts(layout);
     ensureConfiguration(layout);
-    const env=appEnvironment(layout);
+    const env=appEnvironment(layout,process.env,{authorize});
+    if(authorize&&layout.dataProfile){
+      // If the settings changed across spawn, Node may have a different
+      // startup dispatcher. Never silently send login over the former path.
+      const keys=new Set([...Object.keys(process.env),...Object.keys(env)]);
+      for(const key of keys)if(proxyKey.test(key)&&process.env[key]!==env[key])
+        throw Error('网络设置刚刚发生变化，请重新发起登录。');
+    }
     if(cold&&!existingHost)await checkColdPorts(layout);
     return {env,unlock};
   }catch(error){unlock?.();throw error;}
@@ -278,6 +325,10 @@ export async function main(args=process.argv.slice(2),{startupMs=args.includes('
   if(args.includes('--diagnose')){
     const required={node:layout.node,python:layout.python,keychain:layout.keychain??join(layout.root,'output/bin/siwc-keychain'),web:join(layout.root,'output/bot/web/index.html'),harness:join(layout.root,'engine/harness/apps/cli/lib/bin.js'),vad:join(layout.runtime,'models/silero_vad.onnx')};
     if(nativeWindows)required.workbench=join(layout.root,'output/bot/web/workbench.html');
+    if(layout.dataProfile){
+      required.proxyPolicy=join(layout.root,'services/runtime/network-proxy.mjs');
+      required.proxyTest=join(layout.root,'services/runtime/oauth-proxy-check.mjs');
+    }
     if(layout.friendsBeta)delete required.vad;
     const files=Object.fromEntries(Object.entries(required).map(([key,path])=>[key,{path,exists:existsSync(path)}]));
     console.log(JSON.stringify({type:'diagnostic',platform:process.platform,arch:process.arch,node:process.versions.node,
@@ -288,13 +339,22 @@ export async function main(args=process.argv.slice(2),{startupMs=args.includes('
   const {env,unlock}=await openSpace(layout,args.includes('--authorize'));
   for(const key of Object.keys(process.env))if(!(key in env))delete process.env[key];Object.assign(process.env,env);
   if(args.includes('--authorize')){
-    const {authorizeAccount}=await import('../../services/agent/authorize.mjs');
+    const {authorizeAccount,authorizationFailureText}=await import('../../services/agent/authorize.mjs');
     const abort=new AbortController();for(const sig of ['SIGINT','SIGTERM'])process.once(sig,()=>abort.abort());
-    try{await authorizeAccount([],{port:0,signal:abort.signal});}catch(error){console.error('授权未完成：'+String(error.code||error.message||'authorization_failed').slice(0,200));process.exitCode=1;}
+    const send=event=>process.stdout.write(JSON.stringify(event)+'\n');
+    try{
+      await authorizeAccount([],{port:0,signal:abort.signal,log:line=>{
+        const match=/^请打开 (http:\/\/127\.0\.0\.1:\d{1,5}\/login)\s/.exec(line);
+        if(match)send({type:'open-url',url:match[1]});
+      }});
+    }catch(error){
+      const text=typeof authorizationFailureText==='function'?authorizationFailureText(error):'ChatGPT 授权未完成，请检查网络后重试。';
+      send({type:'authorization-failed',text});process.exitCode=1;
+    }
     return;
   }
   const logFile=join(layout.logs,'application.log');
-  let closing=false,launchTask=null,stopTask=null,abort=null,ownRuntime=null,ownedBot=null,login=null,lastStatus='',poll=null;
+  let closing=false,launchTask=null,stopTask=null,abort=null,ownRuntime=null,ownedBot=null,login=null,lastStatus='',poll=null,connectionTest=null;
   const redact=value=>{
     let text=String(value).slice(0,4000);
     try{const secret=readJSON(layout.secrets).doubao||{};for(const key of [secret.api_key,secret.tts_api_key])if(key)text=text.replaceAll(key,'[已隐藏]');}catch{}
@@ -336,7 +396,7 @@ export async function main(args=process.argv.slice(2),{startupMs=args.includes('
     if(stopTask&&launchError){await stopTask;if(connectedRuntime)return;}
     if(launchTask||stopTask||closing)return;
     // Refresh non-secret network preferences only when starting a fresh launch.
-    const next=appEnvironment(layout);for(const key of ['OPENNOVA_PROXY','HTTPS_PROXY','HTTP_PROXY','NODE_USE_ENV_PROXY'])delete process.env[key];Object.assign(process.env,next);
+    const next=appEnvironment(layout);for(const key of Object.keys(process.env))if(proxyKey.test(key))delete process.env[key];Object.assign(process.env,next);
     cancelProbe();
     const controller=new AbortController();abort=controller;
     if(!connectedRuntime){
@@ -404,7 +464,7 @@ export async function main(args=process.argv.slice(2),{startupMs=args.includes('
     try{return await stopTask;}finally{stopTask=null;}
   }
   async function quit(){
-    if(closing)return;closing=true;clearInterval(poll);
+    if(closing)return;closing=true;clearInterval(poll);connectionTest?.abort();
     try{await stop();}catch(error){log('退出清理：'+error.message);}finally{unlock();process.exit(0);}
   }
   async function open(){
@@ -427,27 +487,52 @@ export async function main(args=process.argv.slice(2),{startupMs=args.includes('
   }
   function authorize(){
     if(login?.exitCode===null){emit('error',{text:'登录窗口已打开，请先完成当前授权。'});return;}
-    const child=spawn(layout.node,[fileURLToPath(import.meta.url),...args,'--authorize'],{env:process.env,cwd:layout.workspace,stdio:['ignore','pipe','pipe']});login=child;
-    for(const stream of [child.stdout,child.stderr]){
-      const lines=createInterface({input:stream});lines.on('line',line=>{
-        log(line);const match=line.match(/http:\/\/127\.0\.0\.1:\d+\/login\b/);
-        if(match)emit('open-url',{url:match[0]});
-      });
-    }
-    child.on('error',()=>emit('error',{text:'无法启动登录程序，请查看应用日志。'}));
-    child.on('exit',code=>{if(login===child)login=null;if(!closing)emit(code===0?'notice':'error',{text:code===0?'ChatGPT 授权已就绪，可以开始对话。':'授权未完成；可再次点击登录 ChatGPT。'});});
+    const env=appEnvironment(layout,process.env,{authorize:true});
+    const child=spawn(layout.node,[fileURLToPath(import.meta.url),...args,'--authorize'],{env,cwd:layout.workspace,stdio:['ignore','pipe','ignore']});login=child;
+    let failure='授权未完成，请再次点击登录 ChatGPT。';
+    // Never log the child stream: it can contain account labels and OAuth URLs.
+    createInterface({input:child.stdout}).on('line',line=>{
+      if(closing||line.length>2048)return;
+      let event;try{event=JSON.parse(line);}catch{return;}
+      if(event?.type==='open-url'&&typeof event.url==='string'&&/^http:\/\/127\.0\.0\.1:\d{1,5}\/login$/.test(event.url))
+        emit('open-url',{url:event.url});
+      if(event?.type==='authorization-failed'&&typeof event.text==='string'&&event.text.length<=500)
+        failure=event.text;
+    });
+    child.on('error',()=>{failure='无法启动登录程序，请重新打开 OpenNova。';});
+    child.on('close',code=>{if(login===child)login=null;if(!closing)emit(code===0?'notice':'error',{text:code===0?'ChatGPT 授权已就绪，可以开始对话。':failure});});
+  }
+  async function checkProxy(message){
+    const {requestId}=message;
+    if(typeof requestId!=='string'||!/^[a-zA-Z0-9_-]{1,80}$/.test(requestId))throw Error('连接测试编号无效。');
+    if(connectionTest)return emit('proxy-test',{requestId,ok:false,text:'已有连接测试进行中，请稍后再试。'});
+    connectionTest=new AbortController();
+    try{
+      const result=await testProxy(layout,message,{signal:connectionTest.signal});
+      if(!closing)emit('proxy-test',{requestId,...result});
+    }finally{connectionTest=null;}
   }
   const lines=createInterface({input:process.stdin});
   lines.on('line',line=>{void(async()=>{
-    if(line.length>20000)throw Error('请求过大。');const message=JSON.parse(line);
+    if(line.length>20000)throw Error('请求过大。');
+    let message;try{message=JSON.parse(line);}catch{throw Error('应用请求格式无效。');}
+    if(!message||typeof message!=='object')throw Error('应用请求格式无效。');
     if(layout.friendsBeta&&!['start','open','status','stop','quit'].includes(message.action))
       throw Error('OpenNova Beta 不支持此操作。');
-    switch(message.action){
+    switch(message.action??(message.command==='test-proxy'?'test-proxy':undefined)){
       case 'start':await start();break;
       case 'open':await open();break;
       case 'authorize':authorize();break;
       case 'pair':await pair();break;
-      case 'save-settings':emit('settings',saveSettings(layout,message));emit('notice',{text:'设置已保存。已有语音请关闭后再开启；更换代理需停止服务后重新启动。'});break;
+      case 'test-proxy':await checkProxy(message);break;
+      case 'save-settings':{
+        const saved=saveSettings(layout,message);
+        emit('settings',saved);
+        const warning=layout.dataProfile&&resolveProxy({app:saved}).warning;
+        const tip=layout.dataProfile?'新的网络请求将使用当前设置。':'更换代理需停止服务后重新启动。';
+        emit('notice',{text:'设置已保存。'+(warning||tip)+'已有语音请关闭后再开启。'});
+        break;
+      }
       case 'status':emit('settings',settingsSummary(layout));await checkStatus();break;
       case 'stop':await stop();break;
       case 'quit':await quit();break;
@@ -458,6 +543,10 @@ export async function main(args=process.argv.slice(2),{startupMs=args.includes('
   for(const sig of ['SIGINT','SIGTERM'])process.once(sig,()=>void quit());
   poll=setInterval(()=>void checkStatus(),2000);poll.unref();
   emit('settings',settingsSummary(layout));emit('paths',{data:layout.data,logs:layout.logs,workspace:layout.workspace});
+  if(layout.dataProfile){
+    const {warning}=resolveProxy(readJSON(layout.settings));
+    if(warning)emit('notice',{text:warning});
+  }
   if(nativeWindows)await start();
   else setStatus('stopped','准备就绪。先登录 ChatGPT，再启动对话；语音可稍后配置。');
 }

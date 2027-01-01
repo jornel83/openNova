@@ -102,6 +102,8 @@ test('diagnostics for all three cold starts are read only and expose no user set
     assert.equal(data.data,join(support,folder));
     assert.deepEqual([data.port,data.webPort,data.ttsPort],[base,base+1,base+2]);
     assert.equal(data.files.keychain.path,join(dirname(runner),'../../output/bin',helper));
+    assert.equal(data.files.proxyPolicy.exists,true);
+    assert.equal(data.files.proxyTest.exists,true);
     assert.ok(!result.stdout.includes('foreign'));
   }
   assert.ok(!existsSync(support));
