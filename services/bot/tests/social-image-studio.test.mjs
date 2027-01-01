@@ -637,9 +637,10 @@ test('analysis timing distinguishes model invocation from entering analysis, wit
   assert.doesNotMatch(details(),/分析耗时|调用耗时|已发送/);
 });
 
-test('generation timing ticks locally in the collapsed summary across polling, suspension, project switches and remount',async t=>{
+test('generation timing includes analysis and last-byte delivery across polling, suspension, project switches and remount',async t=>{
   const start=Date.now(),timers=new Map(),requests=[];
-  let now=start+13100,serial=0;
+  const plan=Promise.withResolvers(),image=Promise.withResolvers();
+  let now=start,serial=0,generationId;
   t.mock.method(Date,'now',()=>now);
   t.mock.method(globalThis,'setInterval',(fn,ms)=>{
     assert.equal(ms,1000);
@@ -647,31 +648,42 @@ test('generation timing ticks locally in the collapsed summary across polling, s
     return serial;
   });
   t.mock.method(globalThis,'clearInterval',id=>timers.delete(id));
-  t.mock.method(api,'call',async name=>{
+  t.mock.method(api,'call',async (name,body)=>{
     requests.push(name);
     if(name==='social-image-config')return config();
-    if(name==='social-image-media')return media('result');
+    if(name==='projects'){now+=5000;return {state:binding};}
+    if(name==='social-image-action'){generationId=body.actionId;return plan.promise;}
+    if(name==='social-image-media')return image.promise;
     assert.fail(name);
   });
   const w=analysisWorkflow('submitted',2,{timing:{startedAt:start-95000,elapsedMs:12330}});
   const round=w.rounds[0];
   round.refs=[];
   round.createdAt=start-70000;
-  round.candidates=[{status:'running',index:0,generationTiming:{startedAt:start},prompt:'绿叶与水珠'}];
+  let view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
+  await typePrompt(view,'清晨的绿叶与水珠');
+  await act(async()=>fireEvent.keyDown(view.getByRole('textbox'),{key:'Enter',metaKey:true}));
+  assert.match(view.container.querySelector('.si-progress').textContent,/生成中 · 已用 0 秒/);
+  await act(async()=>{now+=12000;for(const tick of timers.values())tick();});
+  assert.match(view.container.querySelector('.si-progress').textContent,/生成中 · 已用 12 秒/);
+  round.generationId=generationId;
+  round.candidates=[{status:'running',index:0,generationTiming:{startedAt:now},prompt:'绿叶与水珠'}];
+  now+=1100;
+  await act(async()=>plan.resolve({workflow:w}));
   const props={projectId,selectProject,read:read(w)};
-  let view=await mount(SocialImageProject,props);
   const summary=()=>view.container.querySelector('.si-plan summary');
   assert.equal(summary().parentElement.open,false);
-  assert.equal(summary().textContent,'本轮分析与提示词 · 生成中 · 已用 13 秒');
+  assert.equal(summary().textContent,'生成中 · 已用 13 秒');
   assert.equal(timers.size,1);
+  const runningTimer=serial;
   const before=[...requests];
-  await act(async()=>{now+=1000;timers.get(1)();});
+  await act(async()=>{now+=1000;timers.get(runningTimer)();});
   assert.equal(view.getByRole('timer').textContent,'已用 14 秒');
   fireEvent.click(summary());
   assert.match(view.container.querySelector('.si-plan dl').textContent,/分析耗时12.33 秒/);
   assert.match(view.container.querySelector('.si-plan-prompt').textContent,/绿叶与水珠/);
   await updateProject(view,{read:read(structuredClone(w))});
-  assert.equal(serial,1);
+  assert.equal(serial,runningTimer);
   assert.equal(summary().parentElement.open,true);
   await act(async()=>{now+=41000;document.dispatchEvent(new window.Event('visibilitychange'));});
   assert.match(summary().textContent,/已用 55 秒/);
@@ -693,53 +705,261 @@ test('generation timing ticks locally in the collapsed summary across polling, s
   assert.equal(timers.size,1);
   const done=structuredClone(w);
   done.revision++;
-  Object.assign(done.rounds[0].candidates[0],{status:'ready',file:file(0),
-    generationTiming:{startedAt:start,finishedAt:now+1000}});
+  Object.assign(done.rounds[0].candidates[0],{status:'ready',file:file(0),visualReview:{status:'pending'},
+    generationTiming:{startedAt:start+17000,finishedAt:now+1000}});
   now+=4000;
   await updateProject(view,{read:read(done)});
-  assert.equal(summary().textContent,'本轮分析与提示词 · 生成完成 · 用时 70 秒');
+  await act(async()=>{now+=2000;window.dispatchEvent(new window.Event('pageshow'));});
+  assert.equal(summary().textContent,'生成中 · 已用 75 秒');
+  await act(async()=>{now+=3200;image.resolve(media('result'));});
+  assert.equal(summary().textContent,'生成完成 · 用时 78 秒');
   assert.equal(timers.size,0);
-  assert.ok(requests.every(name=>['social-image-config','social-image-media'].includes(name)));
+  assert.equal(requests.filter(name=>name==='social-image-media').length,1);
+  now+=60000;
+  delete done.rounds[0].candidates[0].visualReview;
+  await updateProject(view,{read:read(done)});
+  assert.equal(summary().textContent,'生成完成 · 用时 78 秒');
+  view.unmount();
+  view=await mount(SocialImageProject,{...props,read:read(done)});
+  assert.equal(summary().textContent,'生成完成 · 用时 78 秒');
+  assert.equal(requests.filter(name=>name==='social-image-action').length,1);
+  assert.equal(timers.size,0);
 });
 
-test('generation timing adds only measured intervals, freezes for review and isolates a single retry',async t=>{
-  mockProject(t,()=>assert.fail('view only'));
+test('one client interval spans both sequential candidates and a retry starts a new one for its own slot',async t=>{
   const start=Date.now()-100000;
-  let now=start+60000;
+  let now=start;
   t.mock.method(Date,'now',()=>now);
   const w=workflow(['ready','pending']);
   const r=w.rounds[0];
+  const {requests,files}=mockProject(t,body=>{
+    r.generationId=body.actionId;
+    if(body.action==='retry'){
+      r.retryIndex=1;
+      b.status='running';
+      b.generationTiming={startedAt:now+300};
+      now+=1800;
+    }else now+=21000;
+    w.revision++;
+    return structuredClone(w);
+  });
   r.report={state:'submitted',timing:{elapsedMs:12330}};
   const [a,b]=r.candidates;
   a.generationTiming={startedAt:start,finishedAt:start+8750};
   a.visualReview={status:'pending'};
-  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(w)});
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
+  await typePrompt(view,'春天的森林');
+  await click(view,'生成张数');
+  await click(view,'2 张');
+  await click(view,'生成图片');
+  assert.equal(requests[0].count,2);
   const refresh=()=>updateProject(view,{read:read(structuredClone(w))});
   const summary=()=>view.container.querySelector('.si-plan summary').textContent;
-  assert.match(summary(),/审阅中 · 生成用时 8 秒/);
-  assert.equal(view.queryByRole('timer'),null);
+  assert.equal(summary(),'生成中 · 已用 21 秒');
   delete a.visualReview;
+  now+=45000;
   b.status='running';
   b.generationTiming={startedAt:now-5250};
   await refresh();
-  assert.match(summary(),/生成中 · 已用 14 秒/);
+  await act(async()=>window.dispatchEvent(new window.Event('pageshow')));
+  assert.equal(summary(),'生成中 · 已用 66 秒');
   b.generationTiming.finishedAt=now;
   b.status='failed';
   await refresh();
-  assert.match(summary(),/部分生成失败 · 用时 14 秒/);
+  assert.equal(summary(),'部分生成失败');
   assert.equal(view.queryByRole('timer'),null);
   now+=300000;
-  r.retryIndex=1;
-  b.status='running';
-  b.generationTiming={startedAt:now-1800};
-  await refresh();
+  await click(view,'重试第 2 张');
+  assert.notEqual(requests[0].actionId,requests[1].actionId);
   assert.match(summary(),/第 2 张重试 · 生成中 · 已用 1 秒/);
   b.status='ready';b.file=file(1);
   b.generationTiming.finishedAt=now+600;
   now+=10000;
   await refresh();
-  assert.match(summary(),/第 2 张重试 · 生成完成 · 用时 2 秒/);
+  assert.equal(summary(),'第 2 张重试 · 生成完成 · 用时 11 秒');
+  assert.deepEqual(requests.map(r=>r.action),['generate','retry']);
+  assert.deepEqual(files.map(f=>f.id),['photo-0','photo-1']);
   assert.equal(view.queryByRole('timer'),null);
+});
+
+test('the last response while away belongs to the original request, not the next project or its repaint',async t=>{
+  let now=Date.now(),sends=0;
+  t.mock.method(Date,'now',()=>now);
+  const w=workflow(),r=w.rounds[0],reads=[];
+  r.refs=[file(8)];
+  const deferred=[Promise.withResolvers(),Promise.withResolvers()];
+  t.mock.method(api,'call',async (name,body)=>{
+    if(name==='social-image-config')return config();
+    if(name==='projects')return {state:binding};
+    if(name==='social-image-media'){
+      if(body.projectId!==projectId||body.id==='photo-8')return media(body.id);
+      reads.push(body.id);
+      return reads.length<=2?deferred[Number(body.id.at(-1))].promise:media(body.id);
+    }
+    assert.equal(name,'social-image-action');
+    sends++;
+    r.generationId=body.actionId;
+    now+=24000;
+    return {workflow:w};
+  });
+  const props={projectId,selectProject,read:read(null)};
+  const view=await mount(SocialImageProject,props);
+  const summary=()=>view.container.querySelector('.si-plan summary').textContent;
+  await typePrompt(view,'一片云');
+  await click(view,'生成张数');
+  await click(view,'2 张');
+  await click(view,'生成图片');
+  assert.equal(summary(),'生成中 · 已用 24 秒');
+  await act(async()=>{now+=2000;deferred[0].resolve(media('photo-0'));});
+  assert.match(summary(),/^生成中/);
+  const other={...structuredClone(w),projectId:'different'};
+  await updateProject(view,{projectId:'different',read:read(other)});
+  assert.equal(summary(),'生成完成');
+  await act(async()=>{now+=3000;deferred[1].resolve(media('photo-1'));});
+  assert.equal(summary(),'生成完成');
+  now+=180000;
+  await updateProject(view,{read:read(w)});
+  assert.equal(summary(),'生成完成 · 用时 29 秒');
+  assert.equal(sends,1);
+  assert.deepEqual(reads,['photo-0','photo-1','photo-0','photo-1']);
+});
+
+test('a failed transfer stops the clock, only the missing slot is read again, and neither reference previews nor zoom count',async t=>{
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const w=workflow(),r=w.rounds[0],requests=[],files=[];
+  const left=Promise.withResolvers(),right=Promise.withResolvers();
+  r.refs=[file(8)];
+  t.mock.method(api,'call',async(name,body)=>{
+    if(name==='social-image-config')return config();
+    if(name==='projects')return {state:binding};
+    if(name==='social-image-media'){
+      files.push(body.id);
+      if(files.length===2)return left.promise;
+      if(files.length===3)return right.promise;
+      return media(body.id);
+    }
+    assert.equal(name,'social-image-action');
+    requests.push(body);
+    r.generationId=body.actionId;
+    return {workflow:w};
+  });
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(null)});
+  const summary=()=>view.container.querySelector('.si-plan summary').textContent;
+  await typePrompt(view,'一片云');
+  await click(view,'生成张数');
+  await click(view,'2 张');
+  await click(view,'生成图片');
+  assert.deepEqual(files,['photo-8','photo-0','photo-1']);
+  await click(view,'放大第 1 张');
+  await click(view,'关闭');
+  await act(async()=>{now+=18000;right.resolve(media('photo-1'));});
+  assert.match(summary(),/^生成中/);
+  await act(async()=>{now+=5000;left.reject(Error('network'));});
+  assert.equal(summary(),'图片读取失败');
+  assert.equal(view.queryByRole('timer'),null);
+  now+=15000;
+  await click(view,'重新读取图片');
+  assert.equal(summary(),'生成完成 · 用时 38 秒');
+  assert.equal(requests.length,1);
+  assert.deepEqual(files,['photo-8','photo-0','photo-1','photo-0','photo-0']);
+});
+
+test('a matching result poll can finish while an inspiration submission is still waiting for its reply',async t=>{
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const receipt=Promise.withResolvers();
+  const {requests,files}=mockProject(t,()=>receipt.promise);
+  const old=workflow(['ready']);
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(old)});
+  await click(view,'新建图片');
+  await typePrompt(view,'落日下的城市天际线');
+  await click(view,'生成图片');
+  now+=19300;
+  const polled=structuredClone(old);
+  polled.revision+=2;
+  polled.rounds.push({...old.rounds[0],id:'next',generationId:requests[0].actionId,
+    candidates:[{status:'ready',index:0,file:file(4)}]});
+  await updateProject(view,{read:read(polled)});
+  const summary=()=>view.container.querySelector('.si-round:last-child .si-plan summary').textContent;
+  assert.equal(summary(),'生成完成 · 用时 19 秒');
+  assert.equal(view.queryByRole('timer'),null);
+  now+=60000;
+  await act(async()=>receipt.reject(Error('social_image_wait_lost')));
+  assert.equal(summary(),'生成完成 · 用时 19 秒');
+  assert.equal(requests.length,1);
+  assert.equal(files.filter(f=>f.id==='photo-4').length,1);
+});
+
+for(const mode of ['write','cover'])test(mode+' creation carries one client clock through navigation and a fresh app bundle',async t=>{
+  let now=Date.now(),opened;
+  t.mock.method(Date,'now',()=>now);
+  const submit=Promise.withResolvers(),calls=[];
+  const w=workflow(['running']),r=w.rounds[0];
+  r.count=1;
+  const service=async(method,body)=>{
+    if(method==='social-image-config')return config();
+    if(method==='project-action'){now+=57000;return {result:{id:projectId}};}
+    if(method==='projects')return {state:binding};
+    if(method==='social-image-state')return {workflow:mode==='cover'?w:null};
+    if(method==='social-image-media')return media(body.id);
+    assert.equal(method,'social-image-action');
+    calls.push(body);
+    r.generationId=body.actionId;
+    return submit.promise;
+  };
+  t.mock.method(api,'call',service);
+  const home=await mount(SocialImageStudio,{mode,selectProject,onCreated:id=>{opened=id;}});
+  await typePrompt(home,'一棵松树和云海');
+  await click(home,'生成图片');
+  assert.equal(home.getByRole('timer').textContent,'已用 0 秒');
+  assert.equal(!!home.queryByRole('button',{name:'取消分析'}),mode==='write');
+  await act(async()=>{now+=12330;submit.resolve({workflow:w});});
+  assert.equal(opened,projectId);
+  home.unmount();
+  const project=await mount(SocialImageProject,{projectId,selectProject,read:{loading:true}});
+  assert.match(project.getByRole('status').textContent,/生成中 · 已用 12 秒/);
+  now+=2000;
+  await updateProject(project,{read:read(w)});
+  assert.equal(project.getByRole('timer').textContent,'已用 14 秒');
+  project.unmount();
+  const reload=async n=>{
+    const path=join(directory,mode+'-'+n+'.cjs');
+    writeFileSync(path,bundle.outputFiles[0].text);
+    const fresh=require(path);
+    t.mock.method(fresh.api,'call',service);
+    return mount(fresh.SocialImageProject,{projectId,selectProject,read:read(w)});
+  };
+  now+=10000;
+  Object.assign(r.candidates[0],{status:'ready',file:file(3)});
+  const after=await reload(1);
+  assert.equal(after.container.querySelector('.si-plan summary').textContent,'生成完成 · 用时 24 秒');
+  after.unmount();
+  now+=90000;
+  const again=await reload(2);
+  assert.equal(again.container.querySelector('.si-plan summary').textContent,'生成完成 · 用时 24 秒');
+  assert.equal(calls.length,1);
+  assert.doesNotMatch(window.sessionStorage.getItem('opennova.social-image.delivery.v1'),/一棵松树|base64|\.png/);
+});
+
+for(const action of ['direct','confirmPlan'])test(action+' starts after the user decision, even while authorization is pending',async t=>{
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const response=Promise.withResolvers(),w=analysisWorkflow('submitted',11);
+  const {requests}=mockProject(t,body=>{
+    w.rounds[0].generationId=body.actionId;
+    return response.promise;
+  });
+  const draft=analysisWorkflow(action==='direct'?'failed':'planned',10,{timing:{startedAt:now-12330,elapsedMs:12330}});
+  const view=await mount(SocialImageProject,{projectId,selectProject,read:read(draft)});
+  if(action==='direct')await click(view,'直接生成');
+  assert.equal(view.queryByRole('timer'),null);
+  now+=240000;
+  await click(view,action==='direct'?'确认直接生成':'确认方案并生成');
+  assert.equal(view.getByRole('timer').textContent,'已用 0 秒');
+  await act(async()=>{now+=6300;response.resolve(w);});
+  assert.equal(view.container.querySelector('.si-plan summary').textContent,'生成完成 · 用时 6 秒');
+  assert.deepEqual(requests.map(r=>r.action),[action]);
 });
 
 test('generation timing never conflates pending, interrupted, lookup or old records with an active generation',async t=>{
@@ -752,15 +972,15 @@ test('generation timing never conflates pending, interrupted, lookup or old reco
   for(const [status,generationTiming,label] of [
     ['pending',undefined,'等待生成'],['running',undefined,'生成中'],['ready',undefined,'生成完成'],
     ['ready',{startedAt:start},'生成完成'],['ready',{startedAt:start,finishedAt:start-1},'生成完成'],
-    ['running',{startedAt:start,finishedAt:start+5000,stopped:true},'已停止等待 · 用时 5 秒'],
-    ['unknown',{startedAt:start,finishedAt:start+7000},'待核对 · 用时 7 秒'],
+    ['running',{startedAt:start,finishedAt:start+5000,stopped:true},'已停止等待'],
+    ['unknown',{startedAt:start,finishedAt:start+7000},'待核对'],
     ['running',{lookupOnly:true},'正在取回原图'],['ready',{lookupOnly:true},'已取回原图'],
-    ['failed',{startedAt:start,finishedAt:start+9000},'生成失败 · 用时 9 秒'],
+    ['failed',{startedAt:start,finishedAt:start+9000},'生成失败'],
     ['cancelled',undefined,'已取消'],
   ]){
     r.candidates=[{index:0,status,generationTiming,createdAt:start,...status==='ready'&&{file:file(0)}}];
     await updateProject(view,{read:read(structuredClone(w))});
-    assert.equal(view.container.querySelector('.si-plan summary').textContent,'本轮分析与提示词 · '+label);
+    assert.equal(view.container.querySelector('.si-plan summary').textContent,label);
     assert.equal(view.queryByRole('timer'),null);
   }
 });
@@ -794,9 +1014,9 @@ test('a first text creation polls only its own action, ticks locally and cancels
   const status=view.getByRole('group',{name:'图片分析进度'});
   assert.equal(view.getByRole('link',{name:'返回'}).getAttribute('aria-disabled'),'true');
   assert.equal(view.container.querySelector('a[href="#/work/new/social"]'),null);
-  assert.match(status.textContent,/正在等待模型返回方案.*已用 38 秒/);
+  assert.match(status.textContent,/正在等待模型返回方案.*生成中 · 已用 0 秒/);
   await act(async()=>{now+=2000;tick();});
-  assert.equal(within(status).getByRole('timer').textContent,'已用 40 秒');
+  assert.equal(within(status).getByRole('timer').textContent,'已用 2 秒');
   assert.equal(requests[0].prompt,prompt);
   const stop=within(status).getByRole('button',{name:'取消分析'});
   await act(async()=>{fireEvent.click(stop);fireEvent.click(stop);});

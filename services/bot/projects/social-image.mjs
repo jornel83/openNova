@@ -69,6 +69,7 @@ function view(w){
     const candidates=r.candidates.map(c=>({...candidateView(c),
       ...c.visualReview&&{canRepair:c.status==='ready'&&['failed','uncertain'].includes(c.visualReview.status)&&!repaired.has(c.operationId)}}));
     return {id,scene,prompt,ratio,quality,count,camera,tone,style,width,height,frame,selected,createdAt,order:r.order,
+      ...r.generationId&&{generationId:r.generationId},
       ...Number.isInteger(r.retryIndex)&&{retryIndex:r.retryIndex},
       provider:r.provider??'spark',model:r.model??staticModels[r.provider??'spark'],allowReview:r.allowReview===true,
       ...r.referenceMode&&{referenceMode:r.referenceMode},...r.imageMode&&{imageMode:r.imageMode},
@@ -771,6 +772,12 @@ export function createSocialImageService({home,ops,projects,getRuntime,events,mo
           items=[c];
         }
       }
+    }
+    // Join the client's send and receive timestamps even when a poll beats
+    // the action response. A lookup never starts another generation.
+    if(items&&action!=='recover'){
+      if(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(actionId))r.generationId=actionId;
+      else delete r.generationId;
     }
     projects.store.transaction(()=>{save(w);ops.put(receipt);});
     if(action==='stop')job.controller.abort();

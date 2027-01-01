@@ -254,7 +254,7 @@ export function imageSession(projectId){
 
 // The create, each individual file and the generation have distinct replay
 // keys. A second click after a lost response may only replay the same payload.
-export async function submitImageAction({api,session,selectProject,revision,fields,draft,progress,planning,active,rounds,requested,route}){
+export async function submitImageAction({api,session,selectProject,revision,fields,draft,progress,planning,sending,active,rounds,requested,route}){
   if(draft && invalidDraft(draft,rounds))throw Error('social_image_invalid');
   const resumes=fields&&['retry','direct','confirmPlan','reanalyze','repair'].includes(fields.action);
   let canvas,authorization,referenceMode;
@@ -353,6 +353,7 @@ export async function submitImageAction({api,session,selectProject,revision,fiel
   if(draft||['reanalyze','repair'].includes(payload.action))planning?.({projectId:id,id:actionId,startedAt:Date.now(),
     ...payload.action==='reanalyze'&&{retryRoundId:payload.roundId},
     stage:payload.action==='reanalyze'?'等待重新分析，暂不生成图片':'等待分析进度'});
+  if(['generate','repair','confirmPlan','direct','retry'].includes(payload.action))sending?.(id,actionId);
   const response=await api.call('social-image-action',{...payload,...authorization,actionId,expectedProject,revision});
   if((draft||payload.action==='reanalyze')&&response?.needsReference===true){
     if(response.workflow&&response.workflow.projectId!==id)throw Error('social_image_changed');

@@ -172,6 +172,7 @@ test('text produces two distinct ordered candidates, with replay, selection, dow
   const actionId=id();
   const {workflow}=await f.submit('generate',{actionId});
   assert.equal(workflow.rounds[0].count,2);
+  assert.equal(workflow.rounds[0].generationId,actionId);
   const r=await f.wait();
   assert.deepEqual(r.candidates.map(x=>x.status),['ready','ready']);
   assert.equal(r.prompt,defaults.prompt);
@@ -202,6 +203,8 @@ test('text produces two distinct ordered candidates, with replay, selection, dow
   assert.equal(f.calls.at(-1).args.references[0],join(f.projects.project().workspace,a.file.name));
   await f.restart();
   assert.equal(f.state().rounds[0].selected,1);
+  assert.equal(f.state().rounds[0].generationId,actionId);
+  assert.notEqual(f.state().rounds[1].generationId,actionId);
   assert.equal(f.state().rounds.length,2);
   assert.equal(f.calls.length,3);
   assert.equal((await f.media(b.file.id)).url,second.url);
@@ -261,6 +264,7 @@ test('generation timing starts after approval and measures each executor without
   const proposal=await f.wait();
   assert.equal(proposal.report.state,'planned');
   assert.deepEqual(proposal.candidates,[]);
+  assert.equal(proposal.generationId,undefined);
   now+=80000;
   f.settings.probe=()=>{now+=3000;return caps;};
   const starts=[],atReview=[];
@@ -275,8 +279,10 @@ test('generation timing starts after approval and measures each executor without
   };
   const first=now+3000,second=first+8750+45000+3000;
   const a={startedAt:first,finishedAt:first+8750},b={startedAt:second,finishedAt:second+5250};
-  await f.submit('confirmPlan',{roundId:proposal.id,...enabled});
+  const confirmation=id();
+  await f.submit('confirmPlan',{roundId:proposal.id,...enabled,actionId:confirmation});
   const result=await f.wait();
+  assert.equal(result.generationId,confirmation);
   assert.equal(result.createdAt,first-83000);
   assert.deepEqual(starts,[[{startedAt:first},undefined],[a,{startedAt:second}]]);
   assert.deepEqual(atReview,[[a,undefined],[a,b]]);
@@ -304,9 +310,12 @@ test('Ark timing freezes on failure and retry measures only the new attempt',asy
   assert.equal(failed.candidates[1].generationTiming,undefined);
   now+=80000;
   const second=now;
-  await f.submit('retry',{...grant,roundId:failed.id,index:0});
+  const retryId=id();
+  await f.submit('retry',{...grant,roundId:failed.id,index:0,actionId:retryId});
   const result=await f.wait();
   assert.equal(result.retryIndex,0);
+  assert.notEqual(failed.generationId,retryId);
+  assert.equal(result.generationId,retryId);
   assert.deepEqual(result.candidates[0].generationTiming,{startedAt:second,finishedAt:second+2400});
   assert.deepEqual(f.ops.list('social_image')[0].rounds[0].candidates[0].attempts[0].generationTiming,
     failed.candidates[0].generationTiming);
@@ -337,6 +346,7 @@ test('stopping freezes generation before abort settles and receipt lookup never 
   f.settings.before=()=>{now+=5000;};
   const lookup=await f.submit('recover',{roundId,index:0});
   assert.equal(lookup.workflow.rounds[0].candidates[0].generationTiming.lookupOnly,true);
+  assert.equal(lookup.workflow.rounds[0].generationId,stopped.generationId);
   const result=await f.wait();
   assert.equal(result.candidates[0].status,'ready');
   assert.equal(result.candidates[0].generationTiming.lookupOnly,true);
