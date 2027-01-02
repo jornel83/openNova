@@ -1,24 +1,37 @@
 /** Isolated, tool-free planning for social projects. Stage results contain no host paths or credentials. */
+import {isDeepStrictEqual} from 'node:util';
+import {visualGrantBinding} from '../images/media-model-binding.mjs';
 import {canObserveVideo} from './short-video-browser.mjs';
 import {normalizeOverlays} from './short-video-overlays.mjs';
 import {timingPlan} from './short-video-assembly.mjs';
 import {createTextCompletion} from '../../agent/text-completion.mjs';
-import {shortVideoEvidence,stripShortVideoLinkSecrets} from './short-video-plan-sources.mjs';
+import {checkCorrectionLink,shortVideoEvidence,stripShortVideoLinkSecrets} from './short-video-plan-sources.mjs';
 
 const fail=code=>{throw Error('short_video_plan_'+code);};
+// Only local schema checks can request another completion. Never include
+// model output, provider errors or arbitrary field names in this feedback.
+class InvalidOutput extends Error{
+  constructor(hint){
+    super('short_video_plan_response');
+    this.hint=hint;
+  }
+}
+const invalid=hint=>{throw new InvalidOutput(hint);};
 const valid=(value,min,max)=>Number.isInteger(value)&&value>=min&&value<=max;
 const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
-function string(value,max,optional=false){
+function string(value,max,optional=false,field='字段'){
   if(typeof value!=='string'||!value.isWellFormed()||value.length>max||(!optional&&!value.trim())||
-      /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(value))fail('response');
+      /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(value))invalid(field+' 必须是'+(optional?'':'非空')+'字符串，长度不超过 '+max+'。');
   return value.trim();
 }
 function parse(raw){
-  if(typeof raw!=='string'||raw.length>180000)fail('response');
+  if(raw.length>180000)invalid('请精简并返回单个 JSON 对象。');
   const json=raw.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1');
   let value;
-  try{value=JSON.parse(json);}catch{fail('response');}
-  if(!object(value))fail('response');
+  try{value=JSON.parse(json);}catch{invalid('请返回完整且语法正确的 JSON 对象。');}
+  if(!object(value))invalid('顶层必须是一个 JSON 对象。');
+  // Some compatible endpoints wrap failures in a JSON error envelope.
+  if(value.error&&!['title','summary','options','shots','edits'].some(k=>Object.hasOwn(value,k)))fail('model');
   return value;
 }
 const common=[
@@ -32,26 +45,30 @@ const common=[
 const prompts={
   research:[
     '根据简报和可用资料调研选题，输出 {"title":"标题","summary":"策划依据","seconds":30,"hasCharacters":true}。',
+    '顶层四个字段全部必填。title 和 summary 是非空字符串。seconds 是整数，brief.seconds 非空时原样填写。hasCharacters 必须是 JSON 布尔值 true 或 false。不可写成字符串、null 或省略。',
     '标题不超过 60 字。summary 不超过 1200 字，提炼关键事实、受众、切入点和有用的剧情细节，说明信息缺口和材料读取局限。',
-    '若有网页资料，按编号注明依据，不把搜索摘要当作正文。没有网页资料时只分析简报和素材，不得假称联网。',
+    '若有网页资料，按 sources 中实际提供的 number 逐项用 [编号] 注明依据，不把搜索摘要当作正文。没有网页资料时只分析简报和素材，不得假称联网或编造编号。',
     '遵守 researchPlan 中的任务完成状态与资料局限。回答有证据的重点问题，仍有分歧时注明不同依据。对未分析、跳过或失败的内容不得声称已核实。',
     '若有 searchPlan，请根据新来源回答其中有依据的问题，事实句末用 [1]、[2] 标明对应编号，缺乏依据的问题明确标记。不得用画面推断专业事实。'+
     '另说明参考视频中可迁移的情节和具体帧号，区别于真实资料；不要把原片食物、角色或字幕替换为用户选题。保留用户给定图号、外观和创作要求。没有视频观察则不引用帧号。',
     '若用户指定时长，严格遵从。自动时长按内容密度和可读语速规划，seconds 是 1 到 300 之间的整数。',
     '根据叙述手法决定是否需要角色，hasCharacters 为布尔值。明确要求无人出镜、纯物件或空镜的为 false。图号指定的人物和拟人角色按用户要求处理。',
+    '提交前检查 title、summary、seconds、hasCharacters 四项均已写入，不能只返回标题和摘要。',
   ].join('\n'),
   directions:[
     '根据简报与调研内容动态构思三个有明显差异、可以落地的原创方向。不要复用历史标题或仅调整措辞。使用指定时长和画幅。',
-    '输出 {"recommended":0,"options":[{"title":"标题","format":"形式","synopsis":"故事梗概","hook":"第一句或开场画面","reason":"推荐依据"}]}。',
+    '输出 '+JSON.stringify({recommended:0,options:[1,2,3].map(i=>({title:'标题'+i,format:'形式'+i,synopsis:'故事梗概'+i,hook:'开场'+i,reason:'推荐依据'+i}))})+'。',
+    'recommended 和 options 都必填。每项的五个字段都要填写非空字符串，三项标题和梗概分别互不重复。',
     'options 恰好三个。标题不超过 50 字，形式不超过 30 字，梗概不超过 300 字，开场和理由各不超过 180 字。recommended 是最适合目标和受众的唯一推荐项的下标 0、1 或 2。',
   ].join('\n'),
   storyboard:[
     '严格落实用户已选方向和用户改动，用开场钩子串起原创剧本并编排分镜。画幅、节奏、构图适合简报目标，使用自动节奏。',
+    '顶层必须有 roles 数组、scene 对象和 shots 数组。每个角色填写 name、description，场景填写 description。每镜至少填写非空的 title 和 prompt、整数 seconds 和字符串 dialogue（无台词用空字符串）。',
     '输出 {"roles":[{"name":"角色名","description":"定妆图描述","ref":1}],"scene":{"description":"场景图描述","ref":null},"shots":[{"title":"镜头名","seconds":5,"prompt":"分镜原文","visual":"场景与主体","camera":"运镜","narration":"画外旁白","sound":"环境声与音效","overlays":[{"kind":"teaching","text":"教学提示","start":1,"end":3,"position":"middle","enabled":true}],"cast":["角色名"],"actions":["必须拍到的动作"],"dialogue":"台词","lines":[{"text":"台词","speaker":"角色名","offscreen":false}],"generationSeconds":6}]}。',
     '按用户指定的图号匹配实际角色与场景。ref 只能是 referenceNumbers 中明确对应的整数，未指定时用 null，不可把同一编号分给不同主体。',
     'hasCharacters 为 false 时角色数组为空，全片不引入人物。否则设计 1 到 6 个有独立名字的角色，名字最多 30 字。角色和场景描述分别不超过 400 字，场景不重复绘制角色。',
     '按故事转折、动作和台词决定镜头数，不强求等长。对话、特写可用 2 到 4 秒，长叙述可参考 suggestedSeconds。每镜 seconds 是 1 至 15 的整数，总和严格等于 targetSeconds，最多 60 镜。标题最多 50 字。prompt 保留原分镜文案，最多 600 字。visual 仅描述可见画面和空间关系，camera 只写运镜，sound 只写原声环境和音效，无内容用空字符串。保留招牌、包装等合理实物字。',
-    'cast 只列实际出镜的角色名，无人或道具特写填 []。actions 按时间列出 1 至 5 个可核对的画面动作，注明连续性、物件前后状态。generationSeconds 为建议拍摄秒数，至少 4 秒，至多 15 秒，尽量比入片多留半拍。',
+    'cast 只列实际出镜的角色名，无人或道具特写填 []。actions 按时间列出 1 至 5 个可核对的画面动作，注明连续性、物件前后状态。generationSeconds 为建议拍摄秒数，整数，至少 4 秒且不短于本镜 seconds，至多 15 秒，尽量比入片多留半拍。',
     'lines 逐句标明谁在说话和是否画外，画外对白仍用角色名，独立旁白不重复写进 lines。dialogue 按同样顺序逐句换行，文本逐字一致。若给定角色原话不可擅改。只借鉴参考片的表现手法，勿复制画面与对白。',
     'dialogue 仅含实际台词，narration 是另录的画外旁白，两项不重复。中文按每秒 3 至 4 字估算，无人声用空字符串。',
     '字幕和标题标注均由后期完成。visual、camera、actions、定妆和场景描述中禁止加字指令。overlays 是镜内时间轴，没有时填 []。对白字幕 dialogue、教学字幕 teaching、标题标注 title 分开，保留原文及标点。每条填 start 和 end 秒（允许小数，0≤start<end≤本镜秒数），position 取 top/middle/bottom，enabled 表示是否启用。',
@@ -67,61 +84,98 @@ const prompts={
   ].join('\n'),
 };
 
+function validateResearch(value,context){
+  // The duration control is authoritative, including a duration confirmed
+  // before refreshing research. Never infer a cast from a title or an image.
+  const seconds=context.brief.seconds??value.seconds;
+  const issues=[];
+  if(!valid(seconds,1,300))issues.push('seconds 必须是 1 到 300 的整数');
+  if(typeof value.hasCharacters!=='boolean')issues.push('hasCharacters 必须为布尔值 true 或 false');
+  if(issues.length)invalid(issues.join('。')+'。');
+  function clean(field,max){
+    const text=string(value[field],max,false,field);
+    return string(stripShortVideoLinkSecrets(text),max,false,field);
+  }
+  const title=clean('title',80),summary=clean('summary',1700);
+  for(const [,n] of summary.matchAll(/\[(\d+)\]/gu)){
+    if(!valid(Number(n),1,context.sources.length))invalid('summary 只能引用 sources 中已有的编号。没有来源时不写编号。');
+  }
+  return {title,summary,seconds,hasCharacters:value.hasCharacters};
+}
+
 function validateDirections(value,prior){
-  if(!Array.isArray(value.options)||value.options.length!==3||!valid(value.recommended,0,2))fail('response');
+  if(!Array.isArray(value.options)||value.options.length!==3)invalid('options 必须包含恰好三个方向。');
+  if(!valid(value.recommended,0,2))invalid('recommended 必须是整数 0、1 或 2。');
   const options=value.options.map(item=>({
-    title:string(item?.title,60),format:string(item?.format,40),synopsis:string(item?.synopsis,500),
-    hook:string(item?.hook,300),reason:string(item?.reason,300),
+    title:string(item?.title,60,false,'title'),format:string(item?.format,40,false,'format'),
+    synopsis:string(item?.synopsis,500,false,'synopsis'),hook:string(item?.hook,300,false,'hook'),reason:string(item?.reason,300,false,'reason'),
   }));
   const normalized=s=>s.normalize('NFKC').replace(/[\s\p{P}]/gu,'').toLowerCase();
   const old=new Set(prior.filter(p=>typeof p.title==='string').map(p=>normalized(p.title)));
-  if(options.some(o=>old.has(normalized(o.title)))||['title','synopsis'].some(k=>new Set(options.map(o=>normalized(o[k]))).size!==3))fail('response');
+  if(options.some(o=>old.has(normalized(o.title)))||['title','synopsis'].some(k=>new Set(options.map(o=>normalized(o[k]))).size!==3))
+    invalid('请更换重复的 title 或 synopsis，不沿用 prior 中的标题。');
   return {options,recommended:value.recommended};
 }
 
 function shotOf(row,editable=false){
-  if(!valid(row?.seconds,1,15))fail('response');
-  return {title:string(row.title,editable?160:80),seconds:row.seconds,
-    prompt:string(row.prompt,editable?2400:1200),dialogue:string(row.dialogue,editable?1000:500,true)};
+  if(!valid(row?.seconds,1,15))invalid('每镜 seconds 必须是 1 到 15 的整数。');
+  return {title:string(row.title,editable?160:80,false,'title'),seconds:row.seconds,
+    prompt:string(row.prompt,editable?2400:1200,false,'prompt'),dialogue:string(row.dialogue,editable?1000:500,true,'dialogue')};
 }
 const lengthOf=shots=>shots.reduce((sum,s)=>sum+s.seconds,0);
 
 function storyboard(value,context){
   const {roles,scene,shots}=value;
-  if(!Array.isArray(roles)||roles.length>6||Boolean(roles.length)!==context.research.hasCharacters||
-     !Array.isArray(shots)||!valid(shots.length,1,60)||!object(scene))fail('response');
+  if(!Array.isArray(roles)||roles.length>6||Boolean(roles.length)!==context.research.hasCharacters)
+    invalid('roles 数组须符合 research.hasCharacters 的人数要求。');
+  if(!Array.isArray(shots)||!valid(shots.length,1,60)||!object(scene))invalid('请填写 scene 对象和含 1 至 60 镜的 shots 数组。');
   const free=new Set(context.referenceNumbers);
   function reference(n){
     if(n==null)return null;
-    if(!free.delete(n))fail('response');
+    if(!free.delete(n))invalid('ref 只能使用 referenceNumbers 中的整数，不能重复分配。');
     return n;
   }
-  const cast=roles.map(r=>({name:string(r?.name,36),description:string(r.description,600),ref:reference(r.ref)}));
-  if(new Set(cast.map(r=>r.name)).size!==cast.length)fail('response');
+  const cast=roles.map(r=>({name:string(r?.name,36,false,'roles.name'),description:string(r.description,600,false,'roles.description'),ref:reference(r.ref)}));
+  if(new Set(cast.map(r=>r.name)).size!==cast.length)invalid('roles 中的名字不能重复。');
+  // Only a single omitted duration can be reconstructed by subtraction.
+  // It must still satisfy all duration, dialogue and overlay constraints.
+  const timed=shots.filter(row=>valid(row?.seconds,1,15));
+  const remainder=timed.length===shots.length-1?context.targetSeconds-lengthOf(timed):undefined;
   const rows=shots.map(row=>{
-    const s=shotOf({...row,prompt:row?.prompt??row?.visual});
+    const s=shotOf({seconds:remainder,...row,prompt:row?.prompt??row?.visual});
     for(const [key,max] of Object.entries({visual:1200,camera:500,sound:500,narration:500})){
-      if(row[key]!==undefined)s[key]=string(row[key],max,key!=='visual');
+      if(row[key]!==undefined)s[key]=string(row[key],max,key!=='visual',key);
     }
     if(row.overlays!==undefined){
-      try{s.overlays=normalizeOverlays(row.overlays,row.seconds);}catch{fail('response');}
+      try{s.overlays=normalizeOverlays(row.overlays,s.seconds);}catch{invalid('请核对 overlays 字段类型、位置和镜内起止秒数。');}
     }
     if(row.cast!==undefined){
-      if(!Array.isArray(row.cast))fail('response');
+      if(!Array.isArray(row.cast))invalid('cast 必须是角色名数组。');
       const ids=row.cast.map(name=>cast.findIndex(c=>c.name===name));
-      if(ids.some(i=>i<0))fail('response');
+      if(ids.some(i=>i<0))invalid('cast 只能引用 roles 中定义的角色名。');
       s.cast=[...new Set(ids)];
     }
-    if(Array.isArray(row.actions))s.actions=row.actions.slice(0,5).map(a=>string(a,160));
-    if(valid(row.generationSeconds,Math.max(4,s.seconds),15))s.generationSeconds=row.generationSeconds;
-    if(Array.isArray(row.lines)&&row.lines.length<=30){
-      const list=row.lines.map(l=>({speaker:string(l?.speaker,64,true),text:string(l?.text,500),offscreen:l.offscreen===true}));
-      if(list.map(l=>l.text).join('')===s.dialogue.replace(/\r?\n/g,''))s.lines=list;
+    if(row.actions!==undefined){
+      if(!Array.isArray(row.actions)||row.actions.length>5)invalid('actions 必须是最多 5 个动作的数组。');
+      s.actions=row.actions.map(a=>string(a,160,false,'actions'));
+    }
+    if(row.generationSeconds!==undefined){
+      if(!valid(row.generationSeconds,Math.max(4,s.seconds),15))invalid('generationSeconds 必须是 4 到 15 的整数且不短于本镜。');
+      s.generationSeconds=row.generationSeconds;
+    }
+    if(row.lines!==undefined){
+      if(!Array.isArray(row.lines)||row.lines.length>30)invalid('lines 必须是最多 30 句的数组。');
+      const list=row.lines.map(l=>{
+        if(l?.offscreen!==undefined&&typeof l.offscreen!=='boolean')invalid('lines.offscreen 必须是布尔值。');
+        return {speaker:string(l?.speaker,64,true,'lines.speaker'),text:string(l?.text,500,false,'lines.text'),offscreen:l.offscreen===true};
+      });
+      if(list.map(l=>l.text).join('')!==s.dialogue.replace(/\r?\n/g,''))invalid('lines.text 按顺序拼接须与 dialogue 逐字一致。');
+      s.lines=list;
     }
     return s;
   });
-  if(lengthOf(rows)!==context.targetSeconds)fail('response');
-  return {roles:cast,scene:{description:string(scene.description,800),ref:reference(scene.ref)},shots:rows};
+  if(lengthOf(rows)!==context.targetSeconds)invalid('各镜 seconds 之和必须等于 targetSeconds。');
+  return {roles:cast,scene:{description:string(scene.description,800,false,'scene.description'),ref:reference(scene.ref)},shots:rows};
 }
 
 function editShots(value,prior){
@@ -205,7 +259,10 @@ async function prepare(options){
     }
     // URLs (including private sharing parameters) are not needed by the model.
     context.sources=sources.map(({title,excerpt},i)=>({number:i+1,title,excerpt}));
-    context.materials=materials;
+    // Existing checkpoints can predate manuscript link filtering. Sanitize
+    // the transient model input without modifying a saved project.
+    context.materials=materials.map(m=>({...m,...(m.text?{text:stripShortVideoLinkSecrets(m.text)}:{}),
+      ...(m.note?{note:stripShortVideoLinkSecrets(m.note)}:{})}));
     context.webNotes=webNotes;
     if(options.retryResearch?.needsVideo&&options.retryResearch.summary)
       context.brief.topic=[context.brief.topic,stripShortVideoLinkSecrets(options.retryResearch.summary)].filter(Boolean).join('\n');
@@ -233,19 +290,62 @@ async function prepare(options){
   return {context};
 }
 
+// Retry the text contract, not the stage. Context contains only the already
+// prepared text evidence. Never replay observers, tools or a failed transport.
+async function structuredPlan(options,context,complete,binding){
+  const {stage,models,signal}=options;
+  const text=JSON.stringify(context),system=common+'\n'+prompts[stage];
+  function checkCorrection(){
+    signal.throwIfAborted();
+    try{
+      if(models&&!isDeepStrictEqual(binding,visualGrantBinding(models.activeRef(),models)))fail('model');
+    }catch{fail('model');}
+    options.checkCorrection?.();
+    if(stage==='research')checkCorrectionLink(options);
+    signal.throwIfAborted();
+  }
+  async function request(instructions){
+    signal.throwIfAborted();
+    let raw;
+    try{raw=await complete({system:instructions,text,signal});}catch{fail('model');}
+    signal.throwIfAborted();
+    if(typeof raw!=='string'||!raw.trim())fail('model');
+    return raw;
+  }
+  function validate(raw){
+    const value=parse(raw);
+    if(stage==='directions')return validateDirections(value,context.prior);
+    if(stage==='storyboard')return storyboard(value,context);
+    if(stage==='edit')return editShots(value,options.prior);
+    return validateResearch(value,context);
+  }
+  const first=await request(system);
+  try{return validate(first);}catch(error){
+    if(stage==='edit'||!(error instanceof InvalidOutput))throw error;
+    if(stage==='research')options.onResearchProgress?.('正在校正调研汇总格式（1/1）');
+    checkCorrection();
+    const corrected=await request(system+'\n上次输出未通过格式校验。'+error.hint+
+      '请使用本次提供的同一份资料，重新输出本阶段完整的 JSON 对象，不要只返回改动字段。');
+    checkCorrection();
+    return validate(corrected);
+  }
+}
+
 async function executePlan(options){
-  const {stage,home,models,clientFactory,brief,signal,prior}=options;
+  const {stage,home,models,clientFactory,brief,signal}=options;
   if(!Object.hasOwn(prompts,stage))fail('invalid');
-  let complete=options.complete,providerRef;
+  let complete=options.complete,providerRef,binding;
   try{
     providerRef=models?.activeRef();
+    if(models)binding=structuredClone(visualGrantBinding(providerRef,models));
     if(!complete){
       if(!providerRef)fail('model');
       complete=createTextCompletion({getProvider:()=>models.resolveRef(providerRef),modelProviderHome:home,clientFactory});
     }
   }catch{fail('model');}
   const researchModel=options.refreshResearch||options.curateWeb?complete:undefined;
-  const {context,sources,observation,needsVideo}=await prepare({...options,providerRef,researchModel});
+  const request={...options,providerRef,researchModel};
+  const {context,sources,observation,needsVideo}=await prepare(request);
   signal.throwIfAborted();
   const videoNotes=options.refreshResearch?.videoNotes??context.materials?.filter(m=>m.id==='参考观察'||m.kind?.startsWith('video/'))
     .map(({id,text,note})=>({id,text,note}));
@@ -275,19 +375,10 @@ async function executePlan(options){
     else if(context.researchPlan)options.onResearchProgress?.('正在整合调研资料与创作要求');
     else if(observation)options.onVideoProgress?.('正在整合调研资料与创作要求');
   }
-  let raw;
-  try{
-    raw=await complete({system:common+'\n'+prompts[stage],text:JSON.stringify(context),signal});
-  }catch{fail('model');}
+  const value=await structuredPlan(request,context,complete,binding);
   signal.throwIfAborted();
-  const value=parse(raw);
-  if(stage==='directions')return validateDirections(value,context.prior);
-  if(stage==='storyboard')return storyboard(value,context);
-  if(stage==='edit')return editShots(value,prior);
-  const seconds=brief.seconds??value.seconds;
-  if(!valid(seconds,1,300)||typeof value.hasCharacters!=='boolean')fail('response');
-  const title=stripShortVideoLinkSecrets(string(value.title,80)),body=stripShortVideoLinkSecrets(string(value.summary,1700));
-  if(context.searchPlan&&[...body.matchAll(/\[(\d+)\]/gu)].some(([,n])=>Number(n)<1||Number(n)>sources.length))fail('response');
+  if(stage!=='research')return value;
+  const {title,seconds,summary:body}=value;
   const summary=sources.length||observation?.status==='observed'?body:'未使用网络资料，以下基于创作要求和已有素材。\n'+body;
   if(context.researchPlan){
     context.researchPlan.tasks.at(-1).status='done';
@@ -310,6 +401,8 @@ export async function planShortVideo({signal:parent,files=[],...options}){
   }catch(error){
     parent?.throwIfAborted();
     if(deadline.aborted)fail('timeout');
+    if(error instanceof InvalidOutput)fail('response');
+    if(['short_video_changed','project_asset_changed','project_directory_unavailable','project_state_changed'].includes(error?.message))throw error;
     if(/^short_video_plan_(invalid|model|response|unreadable|vision|url|web|web_disabled|web_search|web_empty)$/u.test(error?.message))throw error;
     fail('invalid');
   }

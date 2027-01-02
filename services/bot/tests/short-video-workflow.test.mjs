@@ -1002,16 +1002,51 @@ test('a plate of thumbnails without a successful vision response is never labell
 });
 
 test('browser evidence survives a downstream planning failure, no second upload or browser on resume',async t=>{
-  const ctx=browserModel();let launches=0,calls=0,plans=0;
+  const ctx=browserModel();let launches=0,calls=0,plans=0,pages=0,read=true;
+  ctx.readUserLinks=()=>read;
+  ctx.fetchPage=async req=>{pages++;return browserModel().fetchPage(req);};
   ctx.observeVideo=async()=>{launches++;return captured();};
   ctx.readNative=async()=>{calls++;return {status:'read',content:'F02 切豆腐'};};
-  ctx.complete=async()=>++plans===1?'{}':browserModel().complete();
+  ctx.complete=async()=>{
+    if(++plans===1)throw Error('network failure');
+    return browserModel().complete();
+  };
   const {act,restart}=await fixture(t,{modelContext:ctx});
-  await act('research',{brief:linkedBrief},'failed');
+  assert.equal((await act('research',{brief:linkedBrief},'failed')).error,'short_video_plan_model');
+  assert.equal(plans,1);
   await restart();
+  read=false;
+  assert.equal((await act('resume',{},'failed')).error,'short_video_plan_web_disabled');
+  assert.deepEqual([launches,calls,pages,plans],[1,1,1,1]);
+  read=true;
   const second=await act('resume',{});
   assert.equal(second.research.observation.status,'observed');assert.match(second.research.videoNotes[0].text,/F02/);
-  assert.equal(launches,1);assert.equal(calls,1);assert.equal(plans,2);
+  assert.equal(launches,1);assert.equal(calls,1);assert.equal(plans,2);assert.equal(pages,1);
+});
+
+test('a new research job in the same project never adopts a dismissed article checkpoint',async t=>{
+  const urls=['https://example.org/moon','https://example.org/sun'],pages=[],prompts=[];
+  const modelContext={...browserModel(),readUserLinks:()=>true,
+    fetchPage:async({url})=>{
+      pages.push(url);
+      return {url,statusCode:200,body:{kind:'text',content:url===urls[0]?'旧资料，月相变化。':'新资料，太阳活动。'}};
+    },
+    complete:async({text})=>{
+      prompts.push(text);
+      return prompts.length<=2?'{}':JSON.stringify({title:'太阳',summary:'太阳活动 [1]',seconds:12,hasCharacters:false});
+    }};
+  const {act,restart,ops}=await fixture(t,{modelContext});
+  await act('research',{brief:{...brief,url:urls[0]}},'failed');
+  assert.equal(ops.list('short_video')[0].job.researchCheckpoint.prepared.sources[0].url,urls[0]);
+  await restart();
+  await act('dismiss');
+  const next=await act('research',{brief:{...brief,url:urls[1]}});
+  assert.deepEqual(pages,urls);
+  assert.equal(prompts.length,3);
+  assert.match(prompts[0],/旧资料/);
+  assert.doesNotMatch(prompts[2],/旧资料/);
+  assert.match(prompts[2],/新资料/);
+  assert.equal(next.research.sources[0].url,urls[1]);
 });
 
 test('HTTP 200 login shell is not creative evidence, real visible frames still get analysed when available',async t=>{
@@ -2674,6 +2709,135 @@ async function flashRoute(t,reply){
 }
 const flashReading=content=>({status:'read',content,limitation:null});
 const consentFor=w=>({allowAnalysis:true,expectedVisualModel:w.visualModelKey});
+
+const moonBrief={...linkedBrief,topic:'调研月相变化，制作一条月相科普短片。',seconds:30};
+const moonResult={title:'月相变化',summary:'月球公转改变了可见的受光部分 [1]。',seconds:30,hasCharacters:false};
+for(const scenario of ['local duration','automatic correction','rejected correction and restart','correct directions and shots'])
+test('structured research: Flash moon phases, '+scenario,async t=>{
+  const local=scenario==='local duration',manual=scenario==='rejected correction and restart';
+  const downstream=scenario==='correct directions and shots';
+  const counts={plan:0,search:0,page:0,observe:0,vision:0,review:0,summary:0,directions:0,storyboard:0};
+  const {models,readNative,calls}=await flashRoute(t,({images,text})=>{
+    if(images.length){
+      counts.vision++;
+      return flashReading('F01 新月、F02 上弦月、F03 满月');
+    }
+    const req=JSON.parse(text);
+    if('topic' in req){
+      counts.plan++;
+      return {subject:'月相',tasks:[{kind:'video',target:'link'},
+        ...['月相成因','月相周期'].map(query=>({kind:'search',query,title:query}))]};
+    }
+    if(req.candidates){
+      counts.review++;
+      return {decision:'finish',reason:'已覆盖成因和周期',selected:req.candidates.map(({id})=>({
+        id,passage:1,credibility:'high',reason:'核对月相变化',
+      }))};
+    }
+    if(req.prior){
+      counts.directions++;
+      if(downstream&&counts.directions===1)return {recommended:0,options:[]};
+      return {recommended:0,options:[1,2,3].map(n=>({title:'月相'+n,format:'科普',synopsis:'讲解'+n,hook:'问题'+n,reason:'直观'}))};
+    }
+    if(req.selectedDirection){
+      counts.storyboard++;
+      const ref=downstream&&counts.storyboard===1?1:null;
+      return {roles:[],scene:{description:'夜空',ref},shots:[3,4,4,4,4,4,4,3].map((seconds,n)=>({
+        seconds,title:'月相'+n,prompt:'月相变化第'+n+'阶段',dialogue:'',
+      }))};
+    }
+    counts.summary++;
+    if(downstream)return moonResult;
+    if(local)return {...moonResult,seconds:undefined};
+    if(counts.summary===1)return {title:'INVALID_FIRST_OUTPUT',summary:moonResult.summary};
+    if(manual&&counts.summary===2)return {...moonResult,summary:'INVALID_SOURCE [5]'};
+    return moonResult;
+  });
+  const modelContext={models,readNative,curateWeb:true,webConfig:{enabled:true,available:true,httpAvailable:true},
+    observeVideo:async()=>{counts.observe++;return {status:'captured',duration:30,count:3,images:captured().images.slice(0,1)};},
+    search:async({query})=>{
+      counts.search++;
+      return {sources:[1,2].map(i=>({url:'https://moon'+counts.search+'.example.org/'+i,title:query+i,snippet:query}))};
+    },
+    fetchPage:async({url})=>{
+      counts.page++;
+      return {url,statusCode:200,body:{kind:'text',content:'月相变化随月球公转呈现周期性。'.repeat(12)}};
+    },
+  };
+  const {act,call,restart,state,ops,renders,cuts,scores}=await fixture(t,{modelContext});
+  const expected={plan:1,search:2,page:4,observe:1,vision:1,review:1,summary:local||downstream?1:2,directions:0,storyboard:0};
+  const permission=consentFor(await call('short-video-state',{researchOnly:true}));
+  let w=await act('research',{brief:moonBrief,...permission},manual?'failed':'ready');
+  assert.deepEqual(counts,expected);
+  assert.match(calls.at(-1).text,/F03 满月/);
+  if(expected.summary===2)assert.equal(calls.at(-1).text,calls.at(-2).text);
+  if(manual){
+    assert.equal(w.error,'short_video_plan_response');
+    const saved=ops.list('short_video')[0];
+    assert.equal(saved.job.researchCheckpoint.done.sources.length,4);
+    assert.doesNotMatch(JSON.stringify([saved,w]),/INVALID_FIRST_OUTPUT|INVALID_SOURCE/);
+    await restart();
+    assert.equal(state().status,'failed');
+    assert.deepEqual(counts,expected);
+    w=await act('resume',consentFor(state()));
+    expected.summary++;
+  }
+  assert.equal(w.research.observation.status,'observed');
+  assert.equal(w.research.observation.count,3);
+  assert.equal(w.research.sources.length,4);
+  assert.equal(w.research.seconds,30);
+  assert.equal(w.research.hasCharacters,false);
+  const d=await act('directions',{summary:w.research.summary,seconds:30,selected:[0,1,2,3]});
+  assert.equal(d.groups[0].options.length,3);
+  const {board}=await act('storyboard',{group:0,choice:d.choice,option:d.groups[0].options[d.choice]});
+  assert.equal(board.shots.length,8);
+  assert.equal(board.shots.reduce((sum,s)=>sum+s.seconds,0),30);
+  assert.deepEqual(counts,{...expected,directions:downstream?2:1,storyboard:downstream?2:1});
+  assert.equal(calls.flatMap(c=>c.images).length,1);
+  assert.doesNotMatch(JSON.stringify(calls),/xsec_token|INVALID_FIRST_OUTPUT|INVALID_SOURCE/);
+  assert.equal(renders.length+cuts.length+scores.length,0);
+});
+
+for(const change of ['project','model','credential change','restart','restart during correction'])
+test('structured research: no corrective request after '+change,async t=>{
+  const pending=Promise.withResolvers(),model={id:'deepseek',model:'deepseek-flash',endpointKey:'fixture'};
+  const interruptAt=change==='restart during correction'?2:1;
+  let captures=0,reads=0,requests=0,revision='first';
+  const modelContext={...browserModel(),models:{activeRef:()=>({...model}),visualRevision:()=>revision},
+    observeVideo:async()=>{captures++;return captured();},
+    readNative:async()=>{reads++;return flashReading('F01 月相变化');},
+    complete:async({signal})=>{
+      if(++requests<interruptAt)return '{}';
+      if(requests>interruptAt)return JSON.stringify({...moonResult,summary:'月相变化'});
+      signal.addEventListener('abort',()=>pending.resolve('{}'),{once:true});
+      return pending.promise;
+    },
+  };
+  const {call,body,act,create,projects,projectId,state,wait,restart,renders}=await fixture(t,{modelContext});
+  const permission=consentFor(await call('short-video-state',{researchOnly:true}));
+  await call('short-video-action',body('research',{brief:moonBrief,...permission}));
+  await tick();
+  assert.deepEqual([captures,reads,requests],[1,1,interruptAt]);
+  if(change.startsWith('restart')){
+    await restart();
+    assert.equal(state().status,'paused');
+    assert.equal(state().error,'short_video_interrupted');
+  }else{
+    if(change==='project')await create();
+    else if(change==='credential change')revision='second';
+    else model.endpointKey='changed';
+    pending.resolve('{}');
+    const w=await wait('failed');
+    assert.equal(w.error,change==='project'?'project_state_changed':'short_video_plan_model');
+    if(change==='project')await projects.action({action:'select',actionId:randomUUID(),projectId,
+      revision:projects.state().revision,focus:'work'});
+    else await assert.rejects(act('resume',permission),/short_video_analysis_permission/);
+  }
+  assert.equal(requests,interruptAt);
+  const w=await act('resume',consentFor(state()));
+  assert.equal(w.research.observation.status,'observed');
+  assert.deepEqual([captures,reads,requests,renders.length],[1,1,interruptAt+1,0]);
+});
 
 test('DeepSeek Flash: authorized browser sheets and uploaded pixels feed a real planning and storyboard request',async t=>{
   const directions={recommended:0,options:[1,2,3].map(n=>({title:'主题'+n,format:'演示',synopsis:'第'+n+'种处理',hook:'提问',reason:'直观'}))};

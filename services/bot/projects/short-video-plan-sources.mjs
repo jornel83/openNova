@@ -215,7 +215,9 @@ async function manuscript(file,signal){
     note=data.limitation;
   }
   if(!text?.trim())fail('unreadable');
-  return {text:text.trim().slice(0,24000).toWellFormed(),note:clip([note,text.length>24000?'正文仅提供前 24000 字。':''].filter(Boolean).join(' '),500)};
+  // Sanitize the extracted copy before any per-file or final checkpoint.
+  return {text:stripShortVideoLinkSecrets(text.trim().slice(0,24000).toWellFormed()),
+    note:stripShortVideoLinkSecrets(clip([note,text.length>24000?'正文仅提供前 24000 字。':''].filter(Boolean).join(' '),500))};
 }
 // Process only a private, verified copy. The original may change between ffprobe and
 // any one of the frame requests. Never send snapshots until the original is checked again.
@@ -301,15 +303,29 @@ async function describeImages(data,reference,name,{readNative,providerRef,signal
   return {text:clip(stripShortVideoLinkSecrets(result.content),reference?1600:800),
     note:clip([scope,typeof result.limitation==='string'?stripShortVideoLinkSecrets(result.limitation):''].filter(Boolean).join(' '),500)};
 }
-async function agentEvidence(options){
-  const {files,brief,refreshResearch:previous}=options;
-  const access=shortVideoWebAccess(options);
-  const direct=brief.url?.trim(),url=direct&&publicLink(direct);
-  if(direct&&!url)fail('url');
+function agentLinks({brief,refreshResearch:previous}){
+  const direct=brief.url?.trim();
   const linked=!!direct&&canObserveVideo(direct);
   const noWeb=!previous&&/(?:不要|不必|无需|禁止|不用|不允许|不)(?:再)?(?:联网|上网|搜索网络|网络搜索|网上搜索)|仅(?:用|使用|根据)本地素材/iu.test(brief.topic);
   const article=!!direct&&!linked&&!noWeb;
-  if(article||linked&&!previous&&!noWeb)requireUserLink(options,access);
+  return {direct,linked,noWeb,article,required:article||linked&&!previous&&!noWeb};
+}
+
+// Match the initial access boundary. A search or a local-only brief does
+// not require permission to read user-submitted links.
+export function checkCorrectionLink(options){
+  if(!options.brief.url?.trim())return;
+  if(options.researchModel&&!options.retryResearch&&!agentLinks(options).required)return;
+  requireUserLink(options);
+}
+
+async function agentEvidence(options){
+  const {files,brief,refreshResearch:previous}=options;
+  const access=shortVideoWebAccess(options);
+  const {direct,linked,noWeb,article,required}=agentLinks(options);
+  const url=direct&&publicLink(direct);
+  if(direct&&!url)fail('url');
+  if(required)requireUserLink(options,access);
   if(previous&&!access.search)fail(options.webConfig?.enabled===false?'web_disabled':'web');
   const topic=researchQuery(previous?.publicSubject)||researchQuery(brief.topic)||
     researchQuery(previous?.needsVideo?previous.userRequirement:previous?.searchPlan?.subject);
@@ -348,6 +364,13 @@ async function agentEvidence(options){
 
 export async function shortVideoEvidence(options){
   const {files,brief}=options;
+  // Direct planning and video-only retries do not pass through the research
+  // agent's done checkpoint. Reuse the same job's prepared text on resume.
+  const prepared=options.researchCheckpoint?.prepared;
+  if(prepared){
+    if(brief.url?.trim())requireUserLink(options);
+    return structuredClone(prepared);
+  }
   if(options.researchModel&&!options.retryResearch)return agentEvidence(options);
   if(options.refreshResearch)fail('model');
   // Resolve network prerequisites first so a disabled service never triggers paid image analysis.
@@ -369,7 +392,10 @@ export async function shortVideoEvidence(options){
   }
   const input=await readMaterials(options,files);
   web.webNotes.push(...input.webNotes);
-  return {materials:[...materials,...input.materials],...web};
+  const result={materials:[...materials,...input.materials],...web};
+  options.signal.throwIfAborted();
+  options.saveResearchCheckpoint?.({prepared:result});
+  return result;
 }
 
 async function readMaterials(options,files,completed=[],save){
