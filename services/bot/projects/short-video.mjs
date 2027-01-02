@@ -559,8 +559,12 @@ export function createShortVideoService({home,ops,projects,events,music,arkCrede
   }
   function planningTools(w,lib){
     const j=w.job,tools={...modelContext};
-    if(j.kind!=='research')return tools;
     const active=()=>!signal.aborted&&w.job===j&&w.status==='running';
+    tools.checkCorrection=()=>{
+      ensure(active()&&!j.stop,'short_video_changed');
+      visual.validate(w,lib);
+    };
+    if(j.kind!=='research')return tools;
     if(j.refreshResearch){
       // A refresh reuses previous video evidence and file metadata only.
       delete tools.observeVideo;delete tools.videoBridge;delete tools.readNative;

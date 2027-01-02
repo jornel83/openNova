@@ -85,13 +85,14 @@ test('invalid final source numbers can be retried without a second search, read 
   const saveResearchCheckpoint=value=>{checkpoint=structuredClone(value);};
   await assert.rejects(planShortVideo({...fixture,saveResearchCheckpoint,complete:async req=>{
     const text=await fixture.complete(req);
-    return calls.length===3?JSON.stringify({...final,summary:'不在列表中的来源 [2]'}):text;
+    return calls.length>=3?JSON.stringify({...final,summary:'不在列表中的来源 [2]'}):text;
   }}),/short_video_plan_response/);
+  assert.equal(calls.length,4);assert.deepEqual(calls[2],calls[3]);
   assert.equal(checkpoint.done.sources.length,1);
   assert.doesNotMatch(JSON.stringify(checkpoint),/xsec|private|旧结论|观察/);
   const done=await planShortVideo({...fixture,researchCheckpoint:checkpoint});
   assert.deepEqual(queries,plan.queries);assert.equal(pages.length,1);
-  assert.equal(calls.length,4);assert.deepEqual(calls[2],calls[3]);
+  assert.equal(calls.length,5);assert.deepEqual(calls[2],calls[4]);
   assert.equal(done.summary,final.summary);
 });
 test('refresh rejects unsafe and unrelated keywords, ignores invented URLs and labels snippets separately',async()=>{
